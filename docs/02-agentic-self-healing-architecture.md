@@ -117,7 +117,7 @@ flowchart TD
      ]
    }
    ```
-2. **提交最终分析资产（`status = "READY"`）**：返回标准的 `FeatureAsset`（含 `business_rules` 和 `test_cases`）。
+2. **提交最终分析资产（`status = "READY"`）**：Stage 1 返回标准化的 `FeatureAsset` SRS 规格资产（含 `sub_use_cases`、`access_control`、`table_schemas`、`api_contracts` 和 `business_rules`）；若运行在 `--mode full` 下，随后在 Stage 2 基于 Stage 1 资产生成带 `related_rules` 追溯的 `test_cases`。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 

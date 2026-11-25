@@ -318,68 +318,178 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
 
 ```mermaid
 classDiagram
+    class SubUseCaseSpec {
+        +String use_case_name
+        +String scene_type (FORM | LIST | CUSTOM_PAGE | BACKGROUND)
+        +Boolean need_flowchart
+        +String flow_mermaid
+        +List~UseCaseFlowStep~ flow_steps
+        +List~FormFieldSpec~ form_fields
+        +List~ListColumnSpec~ list_columns
+        +List~FilterConditionSpec~ filters
+        +List~ButtonLogicSpec~ buttons
+        +String permissions
+        +String non_functional_reqs
+    }
+
+    class TableSchemaEntity {
+        +String table_name
+        +String entity_name
+        +String primary_key
+        +List~String~ key_columns
+        +String constraints
+        +String source_anchor
+    }
+
+    class ApiContractEntity {
+        +String endpoint
+        +String purpose
+        +String request_params
+        +String response_schema
+        +String error_handling
+        +String grounding_type (源码实证 | 契约推演)
+    }
+
     class BusinessRuleEntity {
         +String rule_id
-        +String rule_type (VALIDATION | PERMISSION | STATE_MACHINE | EXCEPTION)
-        +String source_tier (CLIENT_UI | BACKEND_SERVICE)
-        +String code_anchor (File + Line)
-        +String rule_description
+        +String rule_type (VALIDATION | PERMISSION | STATE_MACHINE | CALCULATION | EXCEPTION)
+        +String tier (CLIENT_UI | BACKEND_SERVICE)
+        +String related_action
+        +String code_anchor
+        +String description
     }
 
     class TestCaseEntity {
         +String case_id
-        +String case_type (POSITIVE | NEGATIVE | BOUNDARY | SECURITY)
+        +String type (POSITIVE | NEGATIVE | BOUNDARY | SECURITY)
         +String title
-        +String pre_conditions
+        +String pre_condition
         +String input_and_steps
-        +String expected_ui_feedback
-        +String expected_backend_state
+        +String expected_ui
+        +String expected_db
+        +List~String~ related_rules
     }
 
     class FeatureAsset {
-        +String menu_title
+        +String feature_name
+        +String menu_path
         +String api_endpoint
-        +List~BusinessRuleEntity~ rules
+        +String summary
+        +List~SubUseCaseSpec~ sub_use_cases
+        +AccessControlSpec access_control
+        +List~TableSchemaEntity~ table_schemas
+        +List~ApiContractEntity~ api_contracts
+        +List~BusinessRuleEntity~ business_rules
         +List~TestCaseEntity~ test_cases
+        +Dict agent_metadata
     }
 
+    FeatureAsset "1" *-- "many" SubUseCaseSpec
+    FeatureAsset "1" *-- "many" TableSchemaEntity
+    FeatureAsset "1" *-- "many" ApiContractEntity
     FeatureAsset "1" *-- "many" BusinessRuleEntity
     FeatureAsset "1" *-- "many" TestCaseEntity
 ```
 
-### 6.1 大模型产出物强契约定义（JSON Schema 示例）
-无论切换到哪种大模型，均要求其严格按此 Schema 输出，以确保 100% 格式稳定：
+### 6.1 大模型产出物强契约定义（两阶段 JSON Schema 示例）
+
+为防止长文档单次生成截断，当前实现将大模型输出拆分为 **Stage 1（SRS 需求规格资产，见 `AGENTIC_SYSTEM_PROMPT`）** 与 **Stage 2（可追溯验收测试用例，见 `TESTCASE_SYSTEM_PROMPT`，`--mode srs` 时跳过）**，并在代码层通过 Pydantic 模型（`case_builder/model/entities.py`）强校验：
+
+#### Stage 1：功能需求规格资产（`status = "READY"`）
 ```json
 {
-  "feature_name": "客户管理 - 新建客户",
-  "menu_path": "CRM -> 客户管理 -> 客户列表",
-  "api_endpoint": "POST /api/v1/customers",
-  "business_rules": [
+  "status": "READY",
+  "feature_name": "项目工程类型",
+  "menu_path": "/pzgl/xmlx",
+  "api_endpoint": "POST /pzgl/pzglXmlx/save.do",
+  "summary": "用于维护项目工程类型基础配置，支持查询、新增、编辑、删除与数据收集跳转。",
+  "sub_use_cases": [
     {
-      "rule_type": "VALIDATION",
-      "tier": "CLIENT_UI",
-      "description": "手机号输入框失焦后触发正则格式校验 (^1[3-9]\\d{9}$)"
-    },
-    {
-      "rule_type": "PERMISSION",
-      "tier": "BACKEND_SERVICE",
-      "description": "接口必须具备 crm:customer:add 权限标识"
-    },
-    {
-      "rule_type": "STATE_MACHINE",
-      "tier": "BACKEND_SERVICE",
-      "description": "初始生成客户状态为 0 (待跟进)"
+      "use_case_name": "新增与编辑项目工程类型",
+      "description": "维护项目工程类型的名称与编码，并校验全局唯一性。",
+      "actors": "系统管理员、部门领导、普通工作人员",
+      "priority": "高",
+      "pre_condition": "用户已登录并具备配置管理权限",
+      "post_condition": "保存成功后关闭弹窗并刷新列表",
+      "need_flowchart": false,
+      "flow_mermaid": "",
+      "flow_steps": [
+        {
+          "step_no": 1,
+          "actor": "用户",
+          "system_behavior": "填写名称与编码并点击保存",
+          "business_rule": "名称与编码均必填且全局唯一"
+        }
+      ],
+      "scene_type": "FORM",
+      "form_fields": [
+        {
+          "label": "名称",
+          "widget_type": "文本输入框",
+          "business_rule": "必填，最大长度40字符，全局唯一"
+        }
+      ],
+      "buttons": [
+        {
+          "name": "保存",
+          "logic": "校验必填与唯一性后提交保存并刷新列表"
+        }
+      ],
+      "case_business_rules": "编辑时唯一性校验排除当前记录自身。",
+      "permissions": "管理员查看全部；部门领导查看本部门；普通用户查看本人创建。",
+      "non_functional_reqs": "保存与更新均记录操作日志。"
     }
   ],
+  "access_control": {
+    "roles_or_permissions": ["管理员 -> 全部数据", "部门领导 -> 本部门数据"],
+    "data_scope": "按角色分级隔离"
+  },
+  "table_schemas": [
+    {
+      "table_name": "t_pzgl_xmlx",
+      "entity_name": "PzglXmlx",
+      "primary_key": "id",
+      "key_columns": ["id", "name", "code", "dept_id", "create_time"],
+      "constraints": "名称与编码应用层唯一校验，含审计字段",
+      "source_anchor": "PzglXmlx.xml"
+    }
+  ],
+  "api_contracts": [
+    {
+      "endpoint": "POST /pzgl/pzglXmlx/save.do",
+      "purpose": "新增项目工程类型",
+      "request_params": "name(必填,最大40), code(必填,英文数字)",
+      "response_schema": "操作成功/失败状态",
+      "error_handling": "重名/重码时抛出业务校验异常",
+      "grounding_type": "源码实证"
+    }
+  ],
+  "business_rules": [
+    {
+      "rule_id": "BR_001",
+      "rule_type": "VALIDATION",
+      "tier": "BACKEND_SERVICE",
+      "related_action": "新增 / 编辑",
+      "code_anchor": "PzglXmlxAppService.java:73-83",
+      "description": "项目工程类型名称与编码必须全局唯一，编辑时排除自身。"
+    }
+  ]
+}
+```
+
+#### Stage 2：可追溯验收测试用例（`--mode full` 时触发）
+```json
+{
   "test_cases": [
     {
       "case_id": "TC_001",
       "type": "POSITIVE",
-      "title": "合法信息创建客户成功",
-      "pre_condition": "操作员具备新增权限且手机号未被注册",
-      "steps": "在客户端表单中填写合法姓名、手机号，点击保存",
-      "expected_ui": "页面弹出创建成功提示，弹窗关闭，列表刷新显示新数据",
-      "expected_db": "t_customer 新增一条记录，status=0"
+      "title": "合法名称与编码新增项目工程类型成功",
+      "pre_condition": "用户已登录且具备新增权限，名称与编码未被占用",
+      "input_and_steps": "点击新增按钮，输入唯一名称与英文数字编码，点击保存",
+      "expected_ui": "弹出保存成功提示，弹窗关闭，列表刷新显示新增记录",
+      "expected_db": "t_pzgl_xmlx 新增一条记录并自动写入所属部门、创建人与创建时间",
+      "related_rules": ["BR_001"]
     }
   ]
 }
