@@ -156,11 +156,11 @@ sequenceDiagram
     Orch->>Orch: 导出 MD / JSON / CSV
 ```
 
-**Critic 的 4 条硬性核查清单**：
-1. **代码锚点真实性核查（程序化校验，零成本）**：检查每条 `business_rule.code_anchor` 中声明的文件路径和符号名，是否在已读取/已检索的上下文中真实存在。
-2. **动作与接口覆盖核查**：对照页面中提取出的按钮事件（`add`/`edit`/`remove`/`save`/`import`/`export`）及已解析接口，检查是否有主流程接口完全未被提及。
-3. **伪用例拦截**：检查测试用例的输入步骤中，是否出现了类似“将 Loading 状态变量 `width` 设为 80”这类非用户可操控的内部 UI 状态。
-4. **幻觉标签核查**：对无本地后端源码切片（`matched=False`）的接口，校验描述中是否明确标记为“契约推演”，防止把猜测当成代码实证。
+**Critic 的 4 条硬性核查清单（`CriticValidator.verify`）**：
+1. **代码锚点真实性核查（程序化校验，零成本）**：检查每条 `business_rule.code_anchor` 中声明的文件名（`.java`/`.kt`/`.vue`/`.js`/`.ts`/`.xml`/`.sql`），是否在已读取/已检索的 `observed_files` 中真实存在。
+2. **伪用例拦截**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
+3. **无本地源码诚实性核查**：当所有接口均无本地后端源码切片（`matched=False`）时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
+4. **关键写操作/认证接口覆盖提示**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），若未在规则与用例中体现则记录 `warnings`（在 `--mode full` 下检查）。
 
 ---
 
@@ -176,8 +176,8 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `ANOMALY_ZERO_API` | 组件脚本出现 `axios`/`request`/`fetch`/`dispatch` 或 `@/api` 导入，但 `extract_network_calls()` 返回 0 条 | 遇到了未支持的新 API 封装写法（如 `this.$api.post`、新别名形式） |
 | `ANOMALY_ZERO_UI_RULES` | 组件或同级配置文件出现 `required`/`rules`/`validate`/`v-permission` 关键字，但 `extract_ui_rules()` 返回空 | 遇到了未支持的表单定义风格（如 `el-form :rules="rules"` 对象形式、TS 装饰器） |
-| `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在 `*Xxx*Controller` | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
-| `ANOMALY_CRITIC_REPEAT` | 同一类页面连续两次触发 Critic 驳回且原因相同 | Prompt 引导或适配器切片策略存在系统性盲区 |
+| `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
+| `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
 ### 4.2 沙箱进化与回归门禁（严守安全边界）
 
@@ -202,10 +202,10 @@ stateDiagram-v2
     Completed --> [*]
 ```
 
-**关键工程约束**：
-* **Test-First 自愈**：修复智能体每次修改 `vue_adapter.py` 或 `graph_slicer.py`，**必须同步在 `test_case_builder.py` 中生成一条覆现该异常样本的新单元测试**。
-* **不破坏旧逻辑**：新测试和原有 10+ 项回归测试必须全部绿灯才算修复成功；若 3 次尝试仍未通过，立即熔断隔离（`Quarantined`），当前页面自动降级为内循环 I 逐页分析，绝不阻塞主流水线。
-* **代码变更留痕**：自动生成独立的 `.patch` 差异文件或 Git 分支提交，支持配置为 `auto_apply`（本地个人提效）或 `review_required`（团队 CI 人工确认）。
+**关键工程约束（`AdapterMaintainer` 四道安全闸门）**：
+* **修改白名单隔离**：仅允许修改 `case_builder/client/`、`case_builder/normalizer/` 和 `case_builder/tests/`，禁止越权改动调度内核。
+* **Test-First 自愈**：修复智能体每次修改 `vue_adapter.py` 或 `path_normalizer.py`，**必须同步在 `case_builder/tests/test_evolved_cases.py` 中生成一条覆现该异常样本的新单元测试**。
+* **不破坏旧逻辑 + 原子回滚**：新测试和原有全部回归测试必须 100% 通过，且热加载（`importlib.reload()`）后重跑当前页面确认异常消除才算修复成功；任一步失败立即原子回滚；同一信号达到防振荡上限（默认 `max_evolutions_per_signal=2`）或超过最大尝试次数（默认 `3` 次）即熔断隔离（`Quarantined`），降级交由内循环 I 兜底处理。
 
 ---
 
@@ -240,27 +240,26 @@ classDiagram
     }
 
     class AgenticInvestigator {
-        +IModelProvider explorer_model
-        +IModelProvider reasoner_model
-        +IInvestigationToolkit toolkit
-        +CriticValidator critic
-        +investigate_and_build(initial_context, max_steps=4) FeatureAsset
+        +IModelProvider model_provider
+        +int max_steps
+        +investigate_and_build(base_user_prompt, entry, toolkit, anomalies, network_calls, backend_slices, mode) Tuple
+        -_generate_stage2_test_cases(asset)
     }
 
     class IInvestigationToolkit {
         <<interface>>
         +codegraph_explore(query) str
         +read_code_lines(file_path, start, end) str
-        +search_code(keyword) str
+        +search_code(keyword, scope) str
+        +get_observed_files() Set~str~
     }
 
     class CriticValidator {
-        +verify(asset, observed_files, network_calls) CriticReport
+        +verify(asset, observed_files, network_calls, backend_slices, require_test_cases) CriticReport
     }
 
     class AdapterMaintainer {
-        +diagnose_and_patch(anomaly, adapter_path, test_path) PatchResult
-        +run_regression_suite() bool
+        +evolve_and_hot_reload(signal, sample_source, reverify_fn) PatchResult
     }
 
     PipelineOrchestrator --> AnomalyDetector
@@ -272,14 +271,21 @@ classDiagram
 
 ---
 
-## 六、 分阶段演进建议与待拍板决策
+## 六、 落地实现状态与当前默认策略
 
-### 推荐实施节奏
-1. **Phase 1（优先落地：内循环 I 原型）**：在 `case_builder` 中实现 `IInvestigationToolkit`（复用本地 `codegraph` 与安全行读取）+ `Allow-Ask` 迭代循环（上限 4 轮）+ 确定性 `CriticValidator`（锚点核查 + 伪用例规则拦截）。这一步收益最大、无自改代码风险，可直接消灭 `store.dispatch` 漏抓与截断盲区。
-2. **Phase 2（可观测与探测器）**：上线 `AnomalyDetector`，在批量 `all` 扫描报告中输出每个模块的**切片完整度评分**与异常信号清单，量化盲区比例。
-3. **Phase 3（内循环 II 试运行）**：针对高频出现的异常信号，引入 `AdapterMaintainer` 自动生成适配器补丁与回归测试用例，在沙箱验证通过后以 Patch/PR 形式输出。
+上述双闭环自愈架构及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全部 23 项单元测试）：
 
-### 需要和你深入讨论拍板的 3 个关键问题
-1. **关于运行期延迟 vs 准确率的权衡**：引入内循环 I 后，触发补查的页面会从 1 次大模型调用变为 2~4 次调用（耗时可能从 ~15s 增至 ~40s）。你更倾向**全量默认开启内循环**，还是**仅当 AnomalyDetector 发现信号或模型主动发出 `NEED_CONTEXT` 时才触发**？
-2. **关于内循环 II（自改代码）的权限策略**：当修复智能体通过了全部 `unittest` 回归测试时，你是希望**自动热更新适配器并继续扫剩余页面**，还是**先暂停/旁路输出 Patch 文件，等你确认后再合入**？
-3. **关于模型路由配置**：你手头是否有其他适合高速工具调用的轻量模型（如 `qwen`/`deepseek-v3`）配合 `deepseek-r1` 做双模型协同，还是希望这套内循环先完全围绕当前的 `deepseek-r1` 单模型打磨？
+### 各阶段落地状态
+1. **Phase 1（内循环 I 原型）— ✅ 已落地**：
+   * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 4`）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
+2. **Phase 2（可观测与探测器）— ✅ 已落地**：
+   * 上线 `AnomalyDetector`，在批量扫描时自动计算 4 类确定性异常信号并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；`README.md` 汇总表输出每个模块的规则数、用例数、实证分（`grounding_score`）与 `Critic` 通过轮次。
+3. **Phase 3（内循环 II 自进化）— ✅ 已落地（`--self-heal` 显式开关）**：
+   * 上线 `AdapterMaintainer`，针对 `ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES` / `ANOMALY_ORPHAN_BACKEND` 自动生成白名单内最小补丁并追加回归单测到 `case_builder/tests/test_evolved_cases.py`，经全量 `unittest` 与热加载复核通过后继续扫描（失败则原子回滚）。
+4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
+   * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
+
+### 当前代码采用的默认运行策略
+1. **运行期延迟 vs 准确率策略**：默认开启内循环 I（`agentic=True`，可用 `--no-agentic` 关闭），但仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
+2. **内循环 II 自改代码权限策略**：默认关闭（`--self-heal` 默认 `False`）；显式传入 `--self-heal` 时，仅在通过**白名单路径限制 + 全量 `unittest` + 热加载复验**全部门禁后才直接热更新并保留修改，任一环节失败立即原子回滚并熔断降级。
+3. **模型路由与容错策略**：当前默认使用 `Qoder-dsf4.1` 单模型双模态运行（`reasoning_effort="none"` 快速探查 + 默认深度思考推理），并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。
