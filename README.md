@@ -11,7 +11,7 @@
 本项目完整的架构演进与技术方案沉淀于 `docs/` 目录：
 
 1. **[系统总体架构设计书](docs/01-system-architecture-guide.md)**  
-   阐述微内核 + SPI 插件化分层架构、客户端抽象接口（`IClientAdapter`）、网络路径归一化器（`PathNormalizer`）、CodeGraph 递归 CTE 后端切片引擎、统一大模型网关及领域资产实体模型（`BusinessRuleEntity` / `TestCaseEntity` / `FeatureAsset`）。
+   阐述微内核 + SPI 插件化分层架构、客户端抽象接口（`IClientAdapter` 与菜单优先/子组件聚合）、网络路径归一化器（`PathNormalizer`）、CodeGraph 递归 CTE 后端切片与库表提取引擎、统一大模型网关及领域资产实体模型（`SubUseCaseSpec` / `FeatureAsset` / `BusinessRuleEntity` / `TestCaseEntity`）。
 2. **[智能体双闭环自愈架构设计方案](docs/02-agentic-self-healing-architecture.md)**  
    阐述从“开环流水线”向“确定性快路径 + 双层自愈内循环”的演进：
    * **内循环 I（`Agent-as-Investigator`）**：基于 `Allow-Ask` 文本 JSON 协议的按需源码补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换（`reasoning_effort="none"` 快速探查 vs 深度思考推理）+ `CriticValidator` 实证校验门禁。
@@ -86,20 +86,20 @@ pip install -e .
 ### 3. 常用命令示例
 
 ```bash
-# 1. 扫描目标工程的全部前端菜单与业务入口
+# 1. 扫描目标工程的全部前端菜单与业务入口 (默认菜单优先并聚合子组件)
 python run_builder.py scan --project /path/to/your_project
 
-# 2. 对单个业务模块执行端到端规则提炼与用例生成 (默认开启内循环 I)
+# 2. 对单个业务模块执行端到端需求规格沉淀与用例生成 (默认 full 模式，支持 --mode srs 仅生成需求规格)
 python run_builder.py build --project /path/to/your_project --entry 项目工程类型
 
 # 3. 批量分析全系统 (4 线程并发 + 断点续跑 + 开启内循环 II 自进化热更新)
-python run_builder.py all --project /path/to/your_project --workers 4 --resume --self-heal
+python run_builder.py all --project /path/to/your_project --workers 4 --resume --self-heal --mode full
 
 # 4. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \
   --project /path/to/your_project \
   --base-url http://10.1.20.30:8777/v1 \
-  --model deepseek-r1 \
+  --model Qoder-dsf4.1 \
   --api-key your_api_key \
   --entry 部门管理
 ```
@@ -110,6 +110,9 @@ python run_builder.py build \
 | :--- | :--- | :--- |
 | `--project` | 待分析的目标全栈工程根目录（支持自动向下探测子工程与 `*-vue` 前端目录） | 内置默认验证路径 |
 | `--framework` | 客户端适配器标识（`vue` / `vue2` / `vue3` / `generic`） | `vue` |
+| `--model` | OpenAI 兼容大模型名称 | `Qoder-dsf4.1` |
+| `--mode` | 生成模式：`full`（标准功能用例规格 + 附录 + 验收测试用例）或 `srs`（仅沉淀需求规格资产，两阶段加速） | `full` |
+| `--include-standalone` | 扫描并包含未被路由引用的独立顶层视图（已归属子组件与 demo 仍自动过滤） | `False` |
 | `--workers` | 批量构建并发线程数 | `3` |
 | `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已成功生成的模块 | `False` |
 | `--self-heal` | 开启内循环 II：遇静态解析盲区自动修复适配器、跑通单测并热更新 | `False` |

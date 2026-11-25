@@ -91,12 +91,19 @@ class ClientEntry(BaseModel):
     entry_title: str          # 菜单/功能名称
     route_path: str           # 前端路由/页面标识
     component_path: str       # 关联的视图源码路径
+    module: Optional[str] = ""
+    is_standalone: bool = False             # 是否为未被路由引用的孤立视图
+    consumed_components: List[str] = []     # 已聚合归属的子组件路径列表
 
 class UIRules(BaseModel):
-    """从任意客户端代码中提取出的通用业务约束"""
+    """从任意客户端代码中提取出的通用业务约束与结构化直通要素"""
     validation_rules: List[str]  # 必填、格式正则、范围约束等
     state_controls: List[str]    # 按钮置灰 (disabled)、显示/隐藏 (v-if/hidden)
     data_mappings: List[str]     # 字典映射 (如 statusMap)、单位/脱敏格式化
+    fields: List[FieldSpec] = [] # 结构化字段字典 (直通 SRS)
+    actions: List[UIActionSpec] = [] # 结构化按钮与操作清单
+    permissions: List[str] = []  # 前端权限标识列表
+    aggregated_components: List[str] = [] # 合并提取的子组件相对路径
 
 class NetworkCall(BaseModel):
     """客户端发起的通用网络调用特征"""
@@ -144,7 +151,7 @@ class ClientAdapterRegistry:
         return adapter
 ```
 
-> **扩展说明**：当项目是 React 时加载 `ReactAdapter`，当是 Vue 时加载 `VueAdapter`，当是原生 App 时加载 `MobileAdapter`。调度微内核只面对 `IClientAdapter` 编程，彻底解耦。
+> **扩展说明与粒度收敛策略**：当项目是 React 时加载 `ReactAdapter`，当是 Vue 时加载 `VueAdapter`，当是原生 App 时加载 `MobileAdapter`。调度微内核只面对 `IClientAdapter` 编程，彻底解耦。`VueAdapter` 默认采用**菜单优先 + 子组件 Import 聚合**策略：主菜单自动吸收其引用的表单/弹窗子组件（记录于 `consumed_components`），避免弹窗碎片化；未被路由引用的 `demo*`/`test*` 默认过滤，真孤立视图标记 `is_standalone=True` 并由 `--include-standalone` 控制是否导出。
 
 ---
 
@@ -269,12 +276,14 @@ import requests
 class UniversalOpenAICompatibleProvider(IModelProvider):
     """通用兼容协议提供商：适用于 95% 以上的商业与私有化模型"""
     
-    def __init__(self, base_url: str, api_key: str, model_name: str):
+    def __init__(self, base_url: str, api_key: str, model_name: str, timeout: int = 360):
         self.endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self.api_key = api_key
         self.model_name = model_name
+        self.timeout = timeout
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
+                 max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}"
@@ -285,18 +294,27 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            "temperature": temperature
+            "temperature": temperature,
+            "max_tokens": max_tokens
         }
-        resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=180)
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        # 遇 ReadTimeout 或 502/504 网关超时时，自动降级 reasoning_effort='low' 重试一次
+        ...
 ```
 
 ---
 
-## 六、 领域核心资产模型（Domain Asset Model）
+## 六、 领域核心资产模型与两阶段交付（Domain Asset Model & SRS Upgrade）
 
-系统最终沉淀的不是杂乱的文本，而是符合规范的**结构化业务资产实体**：
+系统最终沉淀的不只是“规则 + 用例清单”，而是面向需求资产沉淀的**标准功能需求规格说明书（SRS）+ 可追溯验收用例库**：
+
+1. **四类标准场景子用例（`SubUseCaseSpec`）**：自动按页面形态拆分（如既有列表又含弹窗的页面拆为 `LIST` + `FORM`，另有 `CUSTOM_PAGE` 与 `BACKGROUND`），每个子用例遵循顺排 `1 系统操作流程/审批流程`、`2 规则与约束`、`3 功能及数据权限`、`4 非功能性需求` 结构，并在复杂分支/多角色流转时自动生成 Mermaid 流程图。
+2. **技术溯源后置为附录（确定性直通 + LLM 归纳）**：
+   * **附录 A**：`ApiContractEntity`（后端接口契约与实证类型）与 `TableSchemaEntity`（`GraphSlicer._extract_table_schemas` 从 MyBatis XML / Entity 确定性提取的库表与主外键/审计列）。
+   * **附录 B**：`BusinessRuleEntity`（带 `related_action`、`code_anchor`、`VALIDATION/PERMISSION/STATE_MACHINE/CALCULATION/EXCEPTION`）与 `TestCaseEntity`（带 `related_rules` 实现用例到规则的双向追溯）。
+   * **附录 C**：`agent_metadata` 智能体实证统计（源码实证 vs 契约推演、迭代轮次、工具补查轨迹）。
+3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `PipelineOrchestrator._merge_deterministic_srs` 中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
 
 ```mermaid
 classDiagram

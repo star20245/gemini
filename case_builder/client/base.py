@@ -10,7 +10,32 @@ class ClientEntry(BaseModel):
     route_path: str = Field(description="前端路由/页面标识")
     component_path: str = Field(description="关联的视图组件源码相对路径")
     module: Optional[str] = Field(default="", description="所属模块")
+    is_standalone: bool = Field(default=False, description="是否为未被路由引用的孤立视图")
+    consumed_components: List[str] = Field(default_factory=list, description="已聚合归属的子组件路径列表")
     meta: Dict[str, Any] = Field(default_factory=dict, description="其他元数据")
+
+
+class FieldSpec(BaseModel):
+    """结构化提取的前端字段定义"""
+    label: str = ""
+    prop: str = ""
+    widget_type: str = ""
+    source_section: str = ""
+    required: bool = False
+    constraints: str = ""
+    options: List[str] = Field(default_factory=list)
+    dict_code: str = ""
+    show_if: str = ""
+    disabled: str = ""
+
+
+class UIActionSpec(BaseModel):
+    """结构化提取的前端交互按钮/操作定义"""
+    name: str
+    handler: str = ""
+    permission: str = ""
+    trigger_condition: str = ""
+    api_ref: str = ""
 
 
 class UIRules(BaseModel):
@@ -19,6 +44,11 @@ class UIRules(BaseModel):
     state_controls: List[str] = Field(default_factory=list, description="状态控制 (如按钮置灰 disabled、显隐控制 v-if/hidden)")
     data_mappings: List[str] = Field(default_factory=list, description="字典与展示字段映射 (如 statusMap、列定义)")
     raw_snippets: List[str] = Field(default_factory=list, description="关键约束代码原始片段")
+    # 结构化直通字段 (用于需求资产沉淀)
+    fields: List[FieldSpec] = Field(default_factory=list, description="结构化字段字典")
+    actions: List[UIActionSpec] = Field(default_factory=list, description="结构化按钮与操作清单")
+    permissions: List[str] = Field(default_factory=list, description="前端权限标识列表")
+    aggregated_components: List[str] = Field(default_factory=list, description="合并提取的子组件相对路径")
 
 
 class NetworkCall(BaseModel):

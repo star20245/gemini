@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import inspect
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Dict
@@ -10,7 +11,14 @@ from .client.registry import ClientAdapterRegistry
 from .normalizer.path_normalizer import PathNormalizer
 from .graph.graph_slicer import GraphSlicer, BackendSlice
 from .model.provider import IModelProvider
-from .model.entities import FeatureAsset
+from .model.entities import (
+    FeatureAsset,
+    AccessControlSpec,
+    UIActionEntity,
+    FieldDictionaryEntity,
+    TableSchemaEntity,
+    ApiContractEntity,
+)
 from .model.prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
 from .exporter.markdown_exporter import MarkdownExporter
 from .exporter.json_exporter import JsonExporter
@@ -41,7 +49,9 @@ class PipelineOrchestrator:
         agentic: bool = True,
         self_heal: bool = False,
         max_steps: int = 4,
-        repo_root: Optional[str] = None
+        repo_root: Optional[str] = None,
+        mode: str = "full",
+        include_standalone: bool = False
     ):
         self.project_root = self._resolve_project_root(os.path.abspath(project_root))
         self.model_provider = model_provider
@@ -51,6 +61,8 @@ class PipelineOrchestrator:
         self.self_heal = self_heal
         self.max_steps = max_steps
         self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.mode = mode if mode in ("full", "srs") else "full"
+        self.include_standalone = include_standalone
 
         self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
@@ -110,6 +122,9 @@ class PipelineOrchestrator:
 
     def scan_entries(self) -> List[ClientEntry]:
         """扫描并返回所有业务功能入口/菜单"""
+        sig = inspect.signature(self.client_adapter.discover_entries)
+        if "include_standalone" in sig.parameters:
+            return self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
         return self.client_adapter.discover_entries(self.client_root)
 
     def _extract_and_slice(self, entry: ClientEntry):
@@ -226,6 +241,8 @@ class PipelineOrchestrator:
         if self.agentic and self.investigator is not None:
             toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
             toolkit.register_observed_file(entry.component_path)
+            for agg_comp in ui_rules.aggregated_components:
+                toolkit.register_observed_file(agg_comp)
             comp_dir = os.path.dirname(entry.component_path)
             for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
                 toolkit.register_observed_file(os.path.join(comp_dir, extra))
@@ -245,7 +262,8 @@ class PipelineOrchestrator:
                 toolkit=toolkit,
                 anomalies=anomalies,
                 network_calls=network_calls,
-                backend_slices=backend_slices
+                backend_slices=backend_slices,
+                mode=self.mode
             )
             steps = asset.agent_metadata.get("steps_taken", 1)
             tools_used = len(asset.agent_metadata.get("tool_calls", []))
@@ -253,7 +271,7 @@ class PipelineOrchestrator:
         else:
             asset = self.model_provider.generate_feature_asset(SYSTEM_PROMPT, user_prompt)
 
-        # 确定性元信息回填（保留原始路由与完整菜单路径，便于 resume 精确匹配）
+        # 确定性元信息与 SRS 骨架直通回填
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
@@ -262,7 +280,101 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
             asset.api_endpoint = net_summary
 
+        self._merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices)
+
         return asset
+
+    @staticmethod
+    def _merge_deterministic_srs(
+        asset: FeatureAsset,
+        ui_rules: UIRules,
+        network_calls: List[NetworkCall],
+        backend_slices: List[BackendSlice]
+    ):
+        """将静态/图谱确定性提取的结构化要素直通补全到 FeatureAsset"""
+        # 1. 权限标识
+        if ui_rules.permissions:
+            if asset.access_control is None:
+                asset.access_control = AccessControlSpec(roles_or_permissions=list(ui_rules.permissions))
+            else:
+                existing_perms = set(asset.access_control.roles_or_permissions)
+                for p in ui_rules.permissions:
+                    if p not in existing_perms:
+                        asset.access_control.roles_or_permissions.append(p)
+
+        # 2. 操作按钮矩阵 (仅当模型未输出 ui_actions 时才用静态按钮兜底，避免产生无说明的 '-' 噪音行)
+        if ui_rules.actions and not asset.ui_actions:
+            for a in ui_rules.actions:
+                asset.ui_actions.append(UIActionEntity(
+                    action_name=a.name,
+                    area="页面操作",
+                    permission_code=a.permission,
+                    trigger_and_guard=a.trigger_condition,
+                    api_ref=a.api_ref or a.handler,
+                ))
+
+        # 3. 业务字段字典 (按 prop/label 差集补齐，过滤纯隐藏技术字段与操作列)
+        if ui_rules.fields:
+            # 过滤 LLM 误放进业务字段表的纯隐藏/后端技术字段或表格操作列
+            asset.data_dictionary = [
+                f for f in asset.data_dictionary
+                if not (
+                    (f.widget_type or "").lower() == "hidden"
+                    or (f.prop or "").lower() == "btns"
+                    or ((f.widget_type or "").lower() == "custom" and f.label == "操作")
+                    or (f.display_scope or "").strip() in ("后端", "后端/接口", "后端/数据权限")
+                )
+            ]
+            existing_props = {(f.prop or f.label).lower() for f in asset.data_dictionary}
+            for f in ui_rules.fields:
+                if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
+                    continue
+                key = (f.prop or f.label).lower()
+                if key not in existing_props:
+                    existing_props.add(key)
+                    extra_parts = []
+                    if f.constraints:
+                        extra_parts.append(f.constraints)
+                    if f.dict_code:
+                        extra_parts.append(f"字典:{f.dict_code}")
+                    if f.options:
+                        extra_parts.append(f"选项:[{', '.join(f.options)}]")
+                    if f.show_if:
+                        extra_parts.append(f"显隐:{f.show_if}")
+                    if f.disabled:
+                        extra_parts.append(f.disabled)
+                    asset.data_dictionary.append(FieldDictionaryEntity(
+                        label=f.label,
+                        prop=f.prop,
+                        widget_type=f.widget_type,
+                        required=f.required,
+                        constraints_or_dict="；".join(extra_parts),
+                        display_scope=f.source_section
+                    ))
+
+        # 4. 后端库表模型 (按 table_name 差集补齐)
+        seen_tables = {t.table_name.lower() for t in asset.table_schemas if t.table_name}
+        for bs in backend_slices:
+            for ts in bs.table_schemas:
+                tname = ts.get("table_name", "")
+                if tname and tname.lower() not in seen_tables:
+                    seen_tables.add(tname.lower())
+                    asset.table_schemas.append(TableSchemaEntity.model_validate(ts))
+
+        # 5. 接口契约保底 (按 endpoint 差集补齐)
+        if network_calls:
+            existing_eps = {c.endpoint.strip().lower() for c in asset.api_contracts}
+            matched_map = {f"{s.route_method} {s.route_path}": s.matched for s in backend_slices}
+            for c in network_calls:
+                ep = f"{c.method} {c.path}"
+                if ep.lower() not in existing_eps:
+                    existing_eps.add(ep.lower())
+                    is_matched = matched_map.get(ep, any(s.matched and c.path in s.route_path for s in backend_slices))
+                    asset.api_contracts.append(ApiContractEntity(
+                        endpoint=ep,
+                        purpose=c.callee_name or "接口调用",
+                        grounding_type="源码实证" if is_matched else "契约推演"
+                    ))
 
     def _match_and_slice_call(self, raw_path: str, http_method: str, fallback_external: bool = True) -> Optional[BackendSlice]:
         matched_route = self.normalizer.find_best_route_match(
@@ -370,7 +482,10 @@ class PipelineOrchestrator:
         for e in entries:
             if resume:
                 existing = cumulative_dict.get(e.route_path) or cumulative_dict.get(e.entry_title)
-                if existing and len(existing.test_cases) > 0:
+                if existing and (
+                    (self.mode == "srs" and (len(existing.business_rules) > 0 or len(existing.data_dictionary) > 0))
+                    or len(existing.test_cases) > 0
+                ):
                     skipped_cnt += 1
                     continue
             pending_entries.append(e)

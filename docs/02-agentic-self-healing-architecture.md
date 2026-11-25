@@ -103,7 +103,7 @@ flowchart TD
 
 ### 3.1 协议无关的 Allow-Ask 迭代机制
 
-考虑到私有化部署的模型（如 `deepseek-r1`）对原生 OpenAI `tools`（Function Calling）支持度参差不齐，内循环 I 采用**结构化 JSON 状态机（Allow-Ask 协议）**，100% 兼容任何文本输出模型：
+考虑到各类模型（如 `Qoder-dsf4.1`、`deepseek-r1` 或私有化部署端点）对原生 OpenAI `tools`（Function Calling）支持度参差不齐，内循环 I 采用**结构化 JSON 状态机（Allow-Ask 协议）**，100% 兼容任何文本输出模型：
 
 模型每轮仅允许输出以下两种形态之一：
 1. **请求补充上下文（`status = "NEED_CONTEXT"`）**：
@@ -218,9 +218,9 @@ stateDiagram-v2
 | 角色 | 职责特点 | 推荐模型选型 |
 | :--- | :--- | :--- |
 | **Explorer / Critic 轻量路由** | 多轮短输入输出、判断是否缺上下文、生成工具查询参数、核对锚点 | 响应快的通用对话/Tool-Use 模型（如 Qwen3 / DeepSeek-V3 等，或同款低温度快捷端点） |
-| **Reasoner 深度推理路由** | 基于完整切片进行跨层业务规则归纳、状态机推导、安全/边界用例设计 | 强推理模型（如当前接入的 **`deepseek-r1`**） |
+| **Reasoner 深度推理路由** | 基于完整切片进行跨层业务规则归纳、状态机推导、安全/边界用例设计 | 强推理模型（如当前默认接入的 **`Qoder-dsf4.1`**，或 `deepseek-r1` 等） |
 
-> 注：如果只配置了单个 `deepseek-r1` 端点，系统通过第 3.1 节的 **Allow-Ask 文本 JSON 协议**同样可以无缝运行单模型内循环。
+> 注：当仅配置单个模型端点（如 `Qoder-dsf4.1`）时，系统通过第 3.1 节的 **Allow-Ask 文本 JSON 协议**配合 `reasoning_effort="none"`（快速探查）与默认深度思考切换即可无缝运行单模型内循环；且 `UniversalOpenAICompatibleProvider` 在遇到网关 `502`/`504` 或 `ReadTimeout` 时会自动降级 `reasoning_effort="low"` 重试兜底。
 
 ### 5.2 与现有 `case_builder` 的类结构演进
 

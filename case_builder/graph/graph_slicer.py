@@ -27,6 +27,7 @@ class BackendSlice(BaseModel):
     controller_file: str = ""
     controller_line: int = 0
     call_tree: List[CallTreeNode] = Field(default_factory=list)
+    table_schemas: List[Dict[str, Any]] = Field(default_factory=list)
     markdown_context: str = ""
     notes: str = ""
 
@@ -341,6 +342,7 @@ class GraphSlicer:
                         depth=3,
                         code_snippet=xml_text
                     ))
+                    self._extract_table_schemas(bslice)
                     return
 
     def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 3) -> BackendSlice:
@@ -450,12 +452,20 @@ class GraphSlicer:
             conn.close()
 
             # 若涉及 Pzgl* 等 Dao 调用了 getSqlMapClientTemplate，顺带附上对应 XML mapper
+            matched_xml = False
             for item in list(bslice.call_tree):
                 m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|ServiceImpl|Dao)$', item.name)
                 if m:
                     self._append_mybatis_xml(m.group(1), bslice)
+                    matched_xml = True
                     break
+            if not matched_xml and controller_file:
+                ctrl_base = os.path.splitext(os.path.basename(controller_file))[0]
+                m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller)$', ctrl_base)
+                if m:
+                    self._append_mybatis_xml(m.group(1), bslice)
 
+            self._extract_table_schemas(bslice)
             bslice.markdown_context = self._format_markdown_context(bslice)
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {str(e)}"
@@ -515,3 +525,71 @@ class GraphSlicer:
                 md.append(f"```{lang}\n{item.code_snippet}\n```")
 
         return "\n".join(md)
+
+    @staticmethod
+    def _extract_table_schemas(bslice: BackendSlice):
+        """从 MyBatis XML / SQL / JPA 注解中确定性提取关联库表与核心字段"""
+        tables: Dict[str, Dict[str, Any]] = {}
+
+        def _ensure_table(tname: str, anchor: str, entity: str = "") -> Dict[str, Any]:
+            key = tname.lower()
+            if key not in tables:
+                tables[key] = {
+                    "table_name": tname,
+                    "entity_name": entity,
+                    "primary_key": "",
+                    "key_columns": [],
+                    "constraints": "",
+                    "source_anchor": anchor,
+                }
+            elif entity and not tables[key]["entity_name"]:
+                tables[key]["entity_name"] = entity
+            return tables[key]
+
+        for item in bslice.call_tree:
+            code = item.code_snippet or ""
+            if not code:
+                continue
+
+            if item.file_path.endswith(".xml") or item.kind == "sql_mapper":
+                clean_xml = re.sub(r'<!--[\s\S]*?-->', '', code)
+                entity_name = ""
+                rm_m = re.search(r'<resultMap[^>]+type\s*=\s*[\'"]([^\'"]+)[\'"]', clean_xml)
+                if rm_m:
+                    entity_name = rm_m.group(1).split(".")[-1]
+
+                # 提取 SQL 中的表名 (FROM / INTO / UPDATE)
+                found_tables: List[str] = []
+                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+([A-Za-z_][A-Za-z0-9_]*)', clean_xml, re.IGNORECASE):
+                    t = tm.group(1)
+                    if t.upper() in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR"):
+                        continue
+                    if t.lower() not in {x.lower() for x in found_tables}:
+                        found_tables.append(t)
+
+                # 提取 resultMap 中的主键与列
+                pk_col = ""
+                id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', code)
+                if id_m:
+                    pk_col = id_m.group(1)
+                cols: List[str] = []
+                for cm in re.finditer(r'<(?:id|result)\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"][^>]*property\s*=\s*[\'"]([^\'"]+)[\'"]', code):
+                    col_name, prop_name = cm.group(1), cm.group(2)
+                    entry_str = f"{col_name}({prop_name})" if col_name != prop_name else col_name
+                    if entry_str not in cols:
+                        cols.append(entry_str)
+
+                for t in found_tables[:5]:
+                    tb = _ensure_table(t, item.file_path, entity_name)
+                    if pk_col and not tb["primary_key"]:
+                        tb["primary_key"] = pk_col
+                    for c in cols[:20]:
+                        if c not in tb["key_columns"]:
+                            tb["key_columns"].append(c)
+
+            elif item.file_path.endswith((".java", ".kt")):
+                t_m = re.search(r'@(?:Table|TableName)\s*\(\s*(?:name\s*=\s*)?[\'"]([^\'"]+)[\'"]', code)
+                if t_m:
+                    _ensure_table(t_m.group(1), item.file_path, item.name)
+
+        bslice.table_schemas = list(tables.values())

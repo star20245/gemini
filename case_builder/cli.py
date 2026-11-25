@@ -12,11 +12,12 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     d_none = None if with_defaults else argparse.SUPPRESS
     d_fw = "vue" if with_defaults else argparse.SUPPRESS
     d_url = "http://10.1.20.30:8777/v1" if with_defaults else argparse.SUPPRESS
-    d_model = "deepseek-r1" if with_defaults else argparse.SUPPRESS
+    d_model = "Qoder-dsf4.1" if with_defaults else argparse.SUPPRESS
     d_key = "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd" if with_defaults else argparse.SUPPRESS
     d_false = False if with_defaults else argparse.SUPPRESS
     d_steps = 4 if with_defaults else argparse.SUPPRESS
     d_workers = 3 if with_defaults else argparse.SUPPRESS
+    d_mode = "full" if with_defaults else argparse.SUPPRESS
 
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录")
@@ -26,6 +27,8 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--model", default=d_model, help="大模型模型名称")
     p.add_argument("--api-key", default=d_key, help="大模型 API Key")
     p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
+    p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
+    p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
     p.add_argument("--no-agentic", action="store_true", default=d_false, help="关闭内循环 I (Allow-Ask 按需补查与 Critic 自检)")
     p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁、跑单测并热更新)")
@@ -80,7 +83,9 @@ def main(argv: Optional[Sequence[str]] = None):
         auto_index=not args.no_auto_index,
         agentic=not args.no_agentic,
         self_heal=args.self_heal,
-        max_steps=args.max_steps
+        max_steps=args.max_steps,
+        mode=args.mode,
+        include_standalone=args.include_standalone
     )
 
     if args.command == "scan":

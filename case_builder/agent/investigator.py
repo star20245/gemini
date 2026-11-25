@@ -2,7 +2,8 @@ import json
 from typing import List, Dict, Any, Tuple, Optional
 
 from ..model.provider import IModelProvider
-from ..model.entities import FeatureAsset
+from ..model.entities import FeatureAsset, TestCaseEntity
+from ..model.prompts import TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..client.base import ClientEntry, NetworkCall
 from ..graph.graph_slicer import BackendSlice
 from .toolkit import IInvestigationToolkit
@@ -10,8 +11,8 @@ from .anomaly_detector import AnomalySignal
 from .critic import CriticValidator, CriticReport
 
 
-AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的资深全栈架构与测试专家（Agent-as-Investigator）。
-你的任务是基于已提供的代码切片与显性规则，推理端到端业务规则并生成高保真测试用例。
+AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品需求分析师与全栈架构专家（Agent-as-Investigator）。
+你的产出物是给**产品经理/需求人员（BA/PM）**阅读的【功能需求规格说明书（SRS）】，同时在附录保留技术溯源信息。
 
 【Allow-Ask 自主调查协议】
 你可以按需采取两种输出状态之一（必须严格输出合法 JSON，不要附带额外解释）：
@@ -28,39 +29,95 @@ AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的资深�
      ]
    }
 
-2. **当证据充足时，直接输出最终资产 `READY`**：
+2. **当证据充足时，输出需求规格资产 `READY`**（结构化生成 `sub_use_cases` 以对齐需求团队功能用例模板）：
+   - **子用例自动拆分原则**：
+     * 若页面同时包含“列表/筛选”和“新增/编辑表单弹窗”，自动拆分为 **列表类子用例 (`scene_type="LIST"`)** 与 **表单类子用例 (`scene_type="FORM"`)**（如有独立删除/审批等复杂动作也可单列）；
+     * 若仅列表页则输出 1 个 `LIST`；仅表单/登录页输出 1 个 `FORM`；首页/统计图页输出 `CUSTOM_PAGE`；定时任务/纯后端任务输出 `BACKGROUND`。
+   - **流程图判定**：仅当用例涉及多角色协作(≥2角色)、条件分支、异常处理(重试/回滚)或跨模块流转时，`need_flowchart=true` 并输出 `flow_mermaid`；简单顺序操作 `need_flowchart=false` 即可。
+
+   JSON 结构如下：
    {
      "status": "READY",
-     "feature_name": "功能名称",
+     "feature_name": "模块名称",
      "menu_path": "菜单路径",
      "api_endpoint": "请求方法与路径",
-     "summary": "功能核心逻辑概述",
+     "summary": "1-2句话简要描述该模块的功能定位和作用（业务语言，勿暴露代码变量名）",
+     "sub_use_cases": [
+       {
+         "use_case_name": "子功能用例名称 (如 项目工程类型列表查询与管理 / 新增与编辑项目工程类型)",
+         "description": "功能描述（业务语言）",
+         "actors": "参与者角色 (如 系统管理员、部门领导、普通工作人员)",
+         "priority": "高 | 中 | 低",
+         "pre_condition": "前置条件",
+         "post_condition": "后置条件",
+         "need_flowchart": true,
+         "flow_mermaid": "flowchart LR\\n  A[步骤1] --> B[步骤2]",
+         "flow_steps": [
+           {"step_no": 1, "actor": "用户", "system_behavior": "操作及系统响应描述", "business_rule": "触发的业务规则"}
+         ],
+         "scene_type": "LIST | FORM | CUSTOM_PAGE | BACKGROUND",
+         "form_fields": [
+           {"label": "字段中文名", "widget_type": "文本输入框", "business_rule": "填写、校验、显示、默认值、字典值"}
+         ],
+         "list_columns": [
+           {"label": "字段中文名", "display_rule": "显示规则（如默认按创建时间倒序，只读）"}
+         ],
+         "filters": [
+           {"label": "筛选字段名", "widget_type": "文本输入框", "description": "筛选说明（如支持模糊匹配）"}
+         ],
+         "page_elements": [
+           {"element": "元素名", "description": "仅 CUSTOM_PAGE 填写"}
+         ],
+         "buttons": [
+           {"name": "按钮名", "logic": "操作逻辑（业务语言）"}
+         ],
+         "case_business_rules": "用例级别的业务规则（非字段级，如唯一性校验顺序、删除二次确认、数据范围隔离）",
+         "permissions": "功能及数据权限说明（无则写'无'）",
+         "non_functional_reqs": "非功能性需求（如操作日志审计、数据库唯一索引兜底、未登录拦截、分页限制等；无则写'无'）"
+       }
+     ],
+     "access_control": {
+       "roles_or_permissions": ["角色/身份 -> 可见数据范围与可执行操作"],
+       "data_scope": "数据隔离规则概括"
+     },
+     "table_schemas": [
+       {
+         "table_name": "数据库表名",
+         "entity_name": "Java实体类名",
+         "primary_key": "主键列名",
+         "key_columns": ["col1", "col2"],
+         "constraints": "唯一约束/逻辑删除/审计字段说明",
+         "source_anchor": "Mapper.xml"
+       }
+     ],
+     "api_contracts": [
+       {
+         "endpoint": "POST /sys/dept/save.do",
+         "purpose": "新增部门",
+         "request_params": "fdName(必填), fdCode(必填)",
+         "response_schema": "操作结果状态与数据",
+         "error_handling": "异常与事务说明",
+         "grounding_type": "源码实证 | 契约推演"
+       }
+     ],
      "business_rules": [
        {
          "rule_id": "BR_001",
-         "rule_type": "VALIDATION | PERMISSION | STATE_MACHINE | EXCEPTION",
+         "rule_type": "VALIDATION | PERMISSION | STATE_MACHINE | CALCULATION | EXCEPTION",
          "tier": "CLIENT_UI | BACKEND_SERVICE",
+         "related_action": "关联的页面操作 (如 新增 / 编辑、删除、查询、全局)",
          "code_anchor": "真实存在的文件名:行号或符号名",
-         "description": "详细业务规则描述"
-       }
-     ],
-     "test_cases": [
-       {
-         "case_id": "TC_001",
-         "type": "POSITIVE | NEGATIVE | BOUNDARY | SECURITY",
-         "title": "用例标题",
-         "pre_condition": "前置条件",
-         "input_and_steps": "操作步骤与输入数据",
-         "expected_ui": "前端界面预期表现",
-         "expected_db": "后端/状态/数据库预期表现"
+         "description": "用清晰业务语言描述规则，避免暴露内部变量名"
        }
      ]
    }
 
-【严格实证与质量要求】
+【严格实证与面向对象（需求人员）规范】
+- **去技术黑话**：`summary` 与 `sub_use_cases` 全文面向需求人员阅读，**禁止出现 `modelPop`、`where`、`BwResult`、`authFilterType` 等代码变量/包装类名**；所有源码细节放进附录的 `business_rules.code_anchor`、`table_schemas` 和 `api_contracts`。
+- **界面字段与技术字段分离**：`form_fields` / `list_columns` / `filters` **只保留用户在界面可见或可输入的业务字段**；`id`、`deptId`、`createUserId`、`updateTime` 等隐藏主键/外键/技术审计字段统一归入 `table_schemas`。
 - **严禁伪造代码锚点**：`code_anchor` 中出现的文件名必须真实存在于本轮已展示或工具读取过的文件中；无本地后端源码的外部依赖接口，请注明“【契约推演】”且不要编造 `.java:行号`。
 - **严禁把内部 UI/Loading 状态变量（如 width==80、show、loading）当成用户输入项**。
-- 提炼 5~10 条核心规则和 6~10 条高价值用例（覆盖 POSITIVE / NEGATIVE / BOUNDARY / SECURITY）。
+- `business_rules` 提炼 5~10 条最核心规则用于附录溯源。
 """
 
 
@@ -81,7 +138,8 @@ class AgenticInvestigator:
         toolkit: IInvestigationToolkit,
         anomalies: List[AnomalySignal],
         network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice]
+        backend_slices: List[BackendSlice],
+        mode: str = "full"
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
         tool_history: List[str] = []
@@ -155,15 +213,30 @@ class AgenticInvestigator:
             asset_payload = {k: v for k, v in resp_dict.items() if k != "status"}
             last_asset = FeatureAsset.model_validate(asset_payload)
 
+            # Stage 1: 若处于 srs 模式，或尚未生成 test_cases（两阶段模式），先校验 SRS 与业务规则
+            stage1_require_cases = (mode == "full" and len(last_asset.test_cases) > 0)
             last_critic = CriticValidator.verify(
                 asset=last_asset,
                 observed_files=toolkit.get_observed_files(),
                 network_calls=network_calls,
-                backend_slices=backend_slices
+                backend_slices=backend_slices,
+                require_test_cases=stage1_require_cases
             )
 
             if last_critic.passed or is_final_step:
+                # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），单独生成可追溯测试用例库
+                if mode == "full" and not last_asset.test_cases:
+                    self._generate_stage2_test_cases(last_asset)
+                    last_critic = CriticValidator.verify(
+                        asset=last_asset,
+                        observed_files=toolkit.get_observed_files(),
+                        network_calls=network_calls,
+                        backend_slices=backend_slices,
+                        require_test_cases=True
+                    )
+
                 last_asset.agent_metadata = {
+                    "mode": mode,
                     "steps_taken": step,
                     "tool_calls": tool_history,
                     "anomalies_detected": [a.model_dump() for a in anomalies],
@@ -184,6 +257,7 @@ class AgenticInvestigator:
         # 兜底返回
         assert last_asset is not None
         last_asset.agent_metadata = {
+            "mode": mode,
             "steps_taken": self.max_steps,
             "tool_calls": tool_history,
             "anomalies_detected": [a.model_dump() for a in anomalies],
@@ -193,6 +267,36 @@ class AgenticInvestigator:
             "critic_warnings": last_critic.warnings
         }
         return last_asset, last_critic
+
+    def _generate_stage2_test_cases(self, asset: FeatureAsset):
+        """Stage 2: 基于已实证的 SRS 规格与业务规则，生成可追溯测试用例"""
+        dict_lines = [
+            f"- {f.label} ({f.prop}) | 控件={f.widget_type} | 必填={f.required} | 约束={f.constraints_or_dict}"
+            for f in asset.data_dictionary
+        ]
+        contract_lines = [
+            f"- {c.endpoint} ({c.grounding_type}): {c.purpose} | 入参={c.request_params} | 异常={c.error_handling}"
+            for c in asset.api_contracts
+        ]
+        rule_lines = [
+            f"- [{r.rule_id}] ({r.rule_type}/{r.tier}) {r.description}"
+            for r in asset.business_rules
+        ]
+        tc_prompt = TESTCASE_USER_PROMPT_TEMPLATE.format(
+            feature_name=asset.feature_name,
+            menu_path=asset.menu_path,
+            api_endpoint=asset.api_endpoint,
+            summary=asset.summary or "",
+            data_dictionary_text="\n".join(dict_lines) or "无结构化字段字典",
+            api_contracts_text="\n".join(contract_lines) or asset.api_endpoint,
+            business_rules_text="\n".join(rule_lines) or "无",
+        )
+        try:
+            tc_resp = self.model_provider.complete_json(TESTCASE_SYSTEM_PROMPT, tc_prompt)
+            raw_cases = tc_resp.get("test_cases") or []
+            asset.test_cases = [TestCaseEntity.model_validate(item) for item in raw_cases]
+        except Exception as e:
+            print(f"    [Stage 2 测试用例生成警告] {e}")
 
     @staticmethod
     def _execute_tool(toolkit: IInvestigationToolkit, tool_name: str, args: Dict[str, Any]) -> str:

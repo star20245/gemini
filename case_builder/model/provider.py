@@ -52,11 +52,20 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     支持通过 reasoning_effort="none" 在单模型上实现“快速探查态”与“深度推理态”切换
     """
 
-    def __init__(self, base_url: str, api_key: str, model_name: str, timeout: int = 240):
+    def __init__(self, base_url: str, api_key: str, model_name: str, timeout: int = 360):
         self.endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self.api_key = api_key
         self.model_name = model_name
         self.timeout = timeout
+
+    def _post_and_collect(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> str:
+        resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        choice = data["choices"][0]
+        if choice.get("finish_reason") == "length":
+            print(f"[ModelProvider] 警告: 模型响应因达到 max_tokens={max_tokens} 被截断，将尝试修复 JSON。")
+        return choice["message"].get("content", "")
 
     def complete(
         self,
@@ -83,25 +92,18 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             payload["reasoning_effort"] = reasoning_effort
 
         try:
-            resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            choice = data["choices"][0]
-            finish_reason = choice.get("finish_reason")
-            if finish_reason == "length":
-                print(f"[ModelProvider] 警告: 模型响应因达到 max_tokens={max_tokens} 被截断，将尝试修复 JSON。")
-            content = choice["message"].get("content", "")
-            return content
-        except requests.exceptions.ReadTimeout:
-            # 若默认深度思考超时，自动降级为 low 思考强度重试一次
-            if payload.get("reasoning_effort") != "low" and payload.get("reasoning_effort") != "none":
-                print("[ModelProvider] 提示: 默认思考模式超时，自动切换 reasoning_effort='low' 重试...")
-                payload["reasoning_effort"] = "low"
-                resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
-                resp.raise_for_status()
-                data = resp.json()
-                return data["choices"][0]["message"].get("content", "")
-            raise RuntimeError(f"调用大模型网关超时 ({self.endpoint}, timeout={self.timeout}s)")
+            return self._post_and_collect(headers, payload, max_tokens)
+        except (requests.exceptions.ReadTimeout, requests.exceptions.HTTPError) as e:
+            is_retryable_http = isinstance(e, requests.exceptions.HTTPError) and (
+                e.response is not None and e.response.status_code in (502, 504)
+            )
+            if isinstance(e, requests.exceptions.ReadTimeout) or is_retryable_http:
+                # 若默认深度思考超时/网关502/504，自动降级为 low 思考强度重试一次
+                if payload.get("reasoning_effort") != "low" and payload.get("reasoning_effort") != "none":
+                    print(f"[ModelProvider] 提示: 默认思考模式超时/网关异常 ({type(e).__name__})，自动切换 reasoning_effort='low' 重试...")
+                    payload["reasoning_effort"] = "low"
+                    return self._post_and_collect(headers, payload, max_tokens)
+            raise RuntimeError(f"调用大模型网关失败 ({self.endpoint}): {str(e)}")
         except Exception as e:
             raise RuntimeError(f"调用大模型网关失败 ({self.endpoint}): {str(e)}")
 

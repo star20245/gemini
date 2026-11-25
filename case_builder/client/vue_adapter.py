@@ -1,7 +1,7 @@
 import os
 import re
-from typing import List, Dict, Any, Optional, Tuple
-from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall
+from typing import List, Dict, Any, Optional, Tuple, Set
+from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall, FieldSpec, UIActionSpec
 
 
 class VueAdapter(IClientAdapter):
@@ -94,11 +94,64 @@ class VueAdapter(IClientAdapter):
         return objs
 
     # ------------------------------------------------------------------
-    # 1. 业务入口 / 菜单发现
+    # 1. 业务入口 / 菜单发现 (Menu-First + 子组件聚合 + 孤立视图收敛)
     # ------------------------------------------------------------------
-    def discover_entries(self, client_root: str) -> List[ClientEntry]:
+    def _collect_child_vue_components(self, client_root: str, comp_rel: str, max_depth: int = 2) -> List[str]:
+        """沿着 import 链追踪当前视图组件引用的局部业务子组件 (.vue)"""
+        visited: Set[str] = {comp_rel}
+        result: List[str] = []
+        queue: List[Tuple[str, int]] = [(comp_rel, 0)]
+
+        while queue:
+            cur_rel, depth = queue.pop(0)
+            if depth >= max_depth:
+                continue
+            cur_full = os.path.join(client_root, cur_rel)
+            if not os.path.isfile(cur_full):
+                continue
+            try:
+                with open(cur_full, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+            except Exception:
+                continue
+
+            cur_dir = os.path.dirname(cur_full)
+            # 匹配静态 import X from '...' 与异步 () => import('...')
+            for m in re.finditer(r'(?:from\s+|import\s*\(\s*)[\'"`]([^\'"`]+)[\'"`]', content):
+                spec = m.group(1).strip()
+                if not (spec.startswith(".") or spec.startswith("@/")):
+                    continue
+                if "components/layouts" in spec:
+                    continue
+                resolved = self._resolve_vue_module_path(client_root, cur_dir, spec)
+                if not resolved:
+                    continue
+                child_rel = os.path.relpath(resolved, client_root).replace("\\", "/")
+                if child_rel not in visited:
+                    visited.add(child_rel)
+                    result.append(child_rel)
+                    queue.append((child_rel, depth + 1))
+
+        return result
+
+    @staticmethod
+    def _resolve_vue_module_path(client_root: str, current_dir: str, import_spec: str) -> Optional[str]:
+        if import_spec.startswith("@/"):
+            base = os.path.join(client_root, import_spec.replace("@/", "src/").replace("/", os.sep))
+        elif import_spec.startswith("."):
+            base = os.path.normpath(os.path.join(current_dir, import_spec))
+        else:
+            return None
+
+        for candidate in [base, base + ".vue", os.path.join(base, "index.vue")]:
+            if os.path.isfile(candidate) and candidate.endswith(".vue"):
+                return candidate
+        return None
+
+    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
         entries: List[ClientEntry] = []
-        seen_components = set()
+        seen_components: Set[str] = set()
+        consumed_components: Set[str] = set()
 
         router_dir = os.path.join(client_root, "src", "router")
         router_files = []
@@ -116,26 +169,39 @@ class VueAdapter(IClientAdapter):
             except Exception as e:
                 print(f"[VueAdapter] 警告: 读取路由文件 {rf} 失败: {e}")
 
-        # 扫描 views 目录补充未被路由直接引用的独立组件
-        views_dir = os.path.join(client_root, "src", "views")
-        if os.path.isdir(views_dir):
-            for root, _, files in os.walk(views_dir):
-                for f in files:
-                    if f.endswith(".vue"):
+        # 追踪路由入口所引用的子组件，避免重复作为孤立视图扫描
+        for e in entries:
+            children = self._collect_child_vue_components(client_root, e.component_path, max_depth=2)
+            e.consumed_components = children
+            consumed_components.update(children)
+
+        # 仅当显式开启 include_standalone 时才扫描未被路由引用的独立顶层视图
+        if include_standalone:
+            views_dir = os.path.join(client_root, "src", "views")
+            if os.path.isdir(views_dir):
+                for root, _, files in os.walk(views_dir):
+                    for f in files:
+                        if not f.endswith(".vue"):
+                            continue
                         full_path = os.path.join(root, f)
                         rel_path = os.path.relpath(full_path, client_root).replace("\\", "/")
-                        if rel_path not in seen_components:
-                            seen_components.add(rel_path)
-                            name = os.path.basename(os.path.dirname(full_path))
-                            if name in ["index", "views", "src"] or f != "index.vue":
-                                name = os.path.splitext(f)[0]
-                            entries.append(ClientEntry(
-                                entry_id=f"view_{rel_path}",
-                                entry_title=f"视图: {name}",
-                                route_path=f"/{name}",
-                                component_path=rel_path,
-                                module="views_standalone"
-                            ))
+                        lower_rel = rel_path.lower()
+                        if rel_path in seen_components or rel_path in consumed_components:
+                            continue
+                        if any(skip in lower_rel for skip in ("/components/", "demo", "/test/")):
+                            continue
+                        seen_components.add(rel_path)
+                        name = os.path.basename(os.path.dirname(full_path))
+                        if name in ["index", "views", "src"] or f != "index.vue":
+                            name = os.path.splitext(f)[0]
+                        entries.append(ClientEntry(
+                            entry_id=f"view_{rel_path}",
+                            entry_title=f"视图: {name}",
+                            route_path=f"/{name}",
+                            component_path=rel_path,
+                            module="views_standalone",
+                            is_standalone=True
+                        ))
 
         return entries
 
@@ -219,7 +285,7 @@ class VueAdapter(IClientAdapter):
                 self._walk_route_array(children_body, next_titles, router_file, client_root, seen, entries)
 
     # ------------------------------------------------------------------
-    # 2. UI 规则与上下文提取
+    # 2. UI 规则、字段字典与交互动作聚合提取
     # ------------------------------------------------------------------
     def extract_ui_rules(self, client_root: str, component_path: str) -> UIRules:
         rules = UIRules()
@@ -227,44 +293,89 @@ class VueAdapter(IClientAdapter):
         if not os.path.isfile(full_comp_path):
             return rules
 
-        with open(full_comp_path, "r", encoding="utf-8", errors="ignore") as f:
-            comp_content = f.read()
+        child_rels = self._collect_child_vue_components(client_root, component_path, max_depth=2)
+        rules.aggregated_components = child_rels
+        all_vue_rels = [component_path] + child_rels
 
-        comp_dir = os.path.dirname(full_comp_path)
-        related_files = [full_comp_path]
-        for extra_name in ["custom.js", "custom.ts", "config.js", "rules.js"]:
-            extra_path = os.path.join(comp_dir, extra_name)
-            if os.path.isfile(extra_path):
-                related_files.append(extra_path)
+        seen_files: Set[str] = set()
+        seen_field_keys: Set[Tuple[str, str]] = set()
+        seen_action_keys: Set[Tuple[str, str]] = set()
 
-        for fpath in related_files:
-            try:
-                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                    c = f.read()
-                self._extract_rules_from_text(c, os.path.basename(fpath), rules)
-            except Exception as e:
-                print(f"[VueAdapter] 读取规则文件 {fpath} 失败: {e}")
+        for vrel in all_vue_rels:
+            vfull = os.path.join(client_root, vrel)
+            if not os.path.isfile(vfull) or vfull in seen_files:
+                continue
+            seen_files.add(vfull)
 
-        # 收集高价值源码切片 (template 摘要 + script 核心逻辑 + custom.js)，消除语义误解
-        script_m = re.search(r'<script[^>]*>([\s\S]*?)</script>', comp_content)
-        if script_m:
-            script_body = script_m.group(1).strip()
-            if len(script_body) > 8000:
-                script_body = script_body[:8000] + "\n// ... (script 已截断)"
-            rules.raw_snippets.append(f"### 组件脚本 ({os.path.basename(component_path)})\n```javascript\n{script_body}\n```")
+            with open(vfull, "r", encoding="utf-8", errors="ignore") as f:
+                comp_content = f.read()
 
-        for extra_name in ["custom.js", "custom.ts"]:
-            extra_path = os.path.join(comp_dir, extra_name)
-            if os.path.isfile(extra_path):
-                with open(extra_path, "r", encoding="utf-8", errors="ignore") as f:
-                    custom_body = f.read().strip()
-                if len(custom_body) > 5000:
-                    custom_body = custom_body[:5000] + "\n// ... (custom.js 已截断)"
-                rules.raw_snippets.append(f"### 配置文件 ({extra_name})\n```javascript\n{custom_body}\n```")
+            vdir = os.path.dirname(vfull)
+            related_files = [vfull]
+            for extra_name in ["custom.js", "custom.ts", "config.js", "rules.js"]:
+                extra_path = os.path.join(vdir, extra_name)
+                if os.path.isfile(extra_path) and extra_path not in seen_files:
+                    seen_files.add(extra_path)
+                    related_files.append(extra_path)
+
+            for fpath in related_files:
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        c = f.read()
+                    self._extract_rules_from_text(
+                        c, os.path.basename(fpath), rules, seen_field_keys, seen_action_keys
+                    )
+                except Exception as e:
+                    print(f"[VueAdapter] 读取规则文件 {fpath} 失败: {e}")
+
+            # 收集高价值源码切片 (主组件保留 8000 字符，子组件保留 4000 字符)
+            limit = 8000 if vrel == component_path else 4000
+            script_m = re.search(r'<script[^>]*>([\s\S]*?)</script>', comp_content)
+            if script_m:
+                script_body = script_m.group(1).strip()
+                if len(script_body) > limit:
+                    script_body = script_body[:limit] + "\n// ... (script 已截断)"
+                rules.raw_snippets.append(f"### 组件脚本 ({vrel})\n```javascript\n{script_body}\n```")
+
+            for extra_name in ["custom.js", "custom.ts"]:
+                extra_path = os.path.join(vdir, extra_name)
+                if os.path.isfile(extra_path):
+                    extra_rel = os.path.relpath(extra_path, client_root).replace("\\", "/")
+                    tag = f"### 配置文件 ({extra_rel})"
+                    if any(tag in s for s in rules.raw_snippets):
+                        continue
+                    with open(extra_path, "r", encoding="utf-8", errors="ignore") as f:
+                        custom_body = f.read().strip()
+                    if len(custom_body) > 5000:
+                        custom_body = custom_body[:5000] + "\n// ... (custom.js 已截断)"
+                    rules.raw_snippets.append(f"{tag}\n```javascript\n{custom_body}\n```")
 
         return rules
 
-    def _extract_rules_from_text(self, text: str, source_name: str, rules: UIRules):
+    @staticmethod
+    def _classify_section(var_name: str) -> str:
+        vl = var_name.lower()
+        if "search" in vl:
+            return "查询区"
+        if "table" in vl or "cols" in vl or "column" in vl:
+            return "列表"
+        if "form" in vl:
+            return "表单"
+        return var_name
+
+    def _extract_rules_from_text(
+        self,
+        text: str,
+        source_name: str,
+        rules: UIRules,
+        seen_field_keys: Optional[Set[Tuple[str, str]]] = None,
+        seen_action_keys: Optional[Set[Tuple[str, str]]] = None,
+    ):
+        if seen_field_keys is None:
+            seen_field_keys = set()
+        if seen_action_keys is None:
+            seen_action_keys = set()
+
         # 1. 解析导出的或组件内的列/表单数组配置 (支持任意嵌套对象)
         # 常见变量名: searchCols, tableCols, formCols, searchList, tableList, form, formList, folderFormCols, columns
         arr_pattern = re.compile(
@@ -273,6 +384,7 @@ class VueAdapter(IClientAdapter):
         )
         for m in arr_pattern.finditer(text):
             var_name = m.group(1)
+            section_name = self._classify_section(var_name)
             bracket_idx = m.end() - 1
             end_idx = self._find_matching_delimiter(text, bracket_idx, "[", "]")
             if end_idx == -1:
@@ -298,7 +410,8 @@ class VueAdapter(IClientAdapter):
                     continue
 
                 # 必填校验
-                if re.search(r'\brequired\s*:\s*true\b', obj):
+                is_required = bool(re.search(r'\brequired\s*:\s*true\b', obj))
+                if is_required:
                     rules.validation_rules.append(f"[{source_name}] 字段 {field_desc} 为必填项 (required: true)")
 
                 # 长度/数值范围约束
@@ -320,51 +433,109 @@ class VueAdapter(IClientAdapter):
                 val_m = re.search(r'\bvalidate\s*:\s*([A-Za-z_]\w*)', obj)
                 if val_m:
                     rules.validation_rules.append(f"[{source_name}] 字段 {field_desc} 绑定自定义校验器 `{val_m.group(1)}`")
+                    constraints.append(f"校验器={val_m.group(1)}")
 
                 # JS 内静态 disabled / showIf 条件显隐
+                disabled_str = ""
                 if re.search(r'\bdisabled\s*:\s*true\b', obj):
+                    disabled_str = "disabled: true"
                     rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 为只读禁用状态 (disabled: true)")
                 showif_m = re.search(r'\bshowIf\s*:\s*([^\n,}]+)', obj)
+                showif_str = ""
                 if showif_m:
-                    rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 动态显隐条件: showIf={showif_m.group(1).strip()}")
+                    showif_str = showif_m.group(1).strip()
+                    rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 动态显隐条件: showIf={showif_str}")
 
                 # 字典与选项枚举
                 dic_m = re.search(r'\bdicCode\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                if dic_m:
-                    rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 关联系统字典 `{dic_m.group(1)}`")
+                dict_code = dic_m.group(1) if dic_m else ""
+                if dict_code:
+                    rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 关联系统字典 `{dict_code}`")
+
+                opt_pairs = []
                 opt_m = re.search(r'\b(radio|select)\s*:\s*\[', obj)
                 if opt_m:
                     opt_start = opt_m.end() - 1
                     opt_end = self._find_matching_delimiter(obj, opt_start, "[", "]")
                     if opt_end != -1:
                         opt_items = self._extract_top_level_objects_in_array(obj[opt_start:opt_end + 1])
-                        pairs = []
                         for oi in opt_items:
                             ol = re.search(r'\blabel\s*:\s*[\'"`]([^\'"`]+)[\'"`]', oi)
                             ov = re.search(r'\bvalue\s*:\s*[\'"`]([^\'"`]+)[\'"`]', oi)
                             if ol and ov:
-                                pairs.append(f"{ol.group(1)}={ov.group(1)}")
-                        if pairs:
-                            rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 枚举选项: [{', '.join(pairs)}]")
+                                opt_pairs.append(f"{ol.group(1)}={ov.group(1)}")
+                        if opt_pairs:
+                            rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 枚举选项: [{', '.join(opt_pairs)}]")
+
+                # 结构化记录 FieldSpec
+                fkey = (prop or lbl, section_name)
+                if fkey not in seen_field_keys:
+                    seen_field_keys.add(fkey)
+                    rules.fields.append(FieldSpec(
+                        label=lbl or prop,
+                        prop=prop,
+                        widget_type=ftype,
+                        source_section=section_name,
+                        required=is_required,
+                        constraints=", ".join(constraints),
+                        options=opt_pairs,
+                        dict_code=dict_code,
+                        show_if=showif_str,
+                        disabled=disabled_str,
+                    ))
 
             if labels:
                 rules.data_mappings.append(f"[{source_name}] `{var_name}` 定义包含字段: {', '.join(labels[:15])}")
 
-        # 2. 自定义校验函数回调 callBack('...')
+        # 2. 提取模板中的按钮与交互动作 (<el-button ...>文案</el-button> / <button ...>文案</button>)
+        btn_pattern = re.compile(
+            r'<(?:el-button|a-button|button)\b([^>]*)>([\s\S]{1,120}?)</(?:el-button|a-button|button)>',
+            re.IGNORECASE
+        )
+        for bm in btn_pattern.finditer(text):
+            attrs, inner = bm.group(1), bm.group(2)
+            label = re.sub(r'<[^>]+>', '', inner).strip()
+            label = re.sub(r'\s+', ' ', label)
+            if not label or len(label) > 24:
+                continue
+            click_m = re.search(r'@click(?:\.\w+)?\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
+            handler = click_m.group(1).strip() if click_m else ""
+            perm_m = re.search(r'v-permission\s*=\s*"\'([^\']+)\'"|v-permission\s*=\s*\'([^\']+)\'', attrs)
+            perm = (perm_m.group(1) or perm_m.group(2)) if perm_m else ""
+            dis_m = re.search(r':disabled\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
+            vif_m = re.search(r'v-if\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
+            guards = []
+            if dis_m:
+                guards.append(f"disabled={dis_m.group(1)}")
+            if vif_m:
+                guards.append(f"v-if={vif_m.group(1)}")
+            akey = (label, handler)
+            if akey not in seen_action_keys:
+                seen_action_keys.add(akey)
+                rules.actions.append(UIActionSpec(
+                    name=label,
+                    handler=handler,
+                    permission=perm,
+                    trigger_condition="; ".join(guards),
+                ))
+
+        # 3. 自定义校验函数回调 callBack('...')
         for m in re.finditer(r'callBack\s*\(\s*[\'"`]([^\'"`]+)[\'"`]\s*\)', text):
             rules.validation_rules.append(f"[{source_name}] 自定义校验提示: '{m.group(1)}'")
 
-        # 3. 交互提示与二次确认 ($message / $confirm)
+        # 4. 交互提示与二次确认 ($message / $confirm)
         for m in re.finditer(r'this\.\$message\.(?:error|warning|success)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]\s*\)', text):
             rules.validation_rules.append(f"[{source_name}] 页面提示文案: '{m.group(1)}'")
 
         for m in re.finditer(r'this\.\$confirm\s*\(\s*[\'"`]([^\'"`]+)[\'"`]', text):
             rules.state_controls.append(f"[{source_name}] 危险/删除操作二次确认弹窗: '{m.group(1)}'")
 
-        # 4. 模板权限指令 v-permission & 动态禁用 :disabled & 文件上传限制
+        # 5. 模板权限指令 v-permission & 动态禁用 :disabled & 文件上传限制
         for m in re.finditer(r'v-permission\s*=\s*"\'([^\']+)\'"|v-permission\s*=\s*\'([^\']+)\'', text):
             perm_code = m.group(1) or m.group(2)
             rules.state_controls.append(f"[{source_name}] 前端按钮权限标识: `{perm_code}`")
+            if perm_code not in rules.permissions:
+                rules.permissions.append(perm_code)
 
         for m in re.finditer(r':disabled\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
             rules.state_controls.append(f"[{source_name}] 控件动态禁用条件: `:disabled=\"{m.group(1)}\"`")
@@ -373,43 +544,44 @@ class VueAdapter(IClientAdapter):
             rules.validation_rules.append(f"[{source_name}] 上传文件格式限制: `accept=\"{m.group(1)}\"`")
 
     # ------------------------------------------------------------------
-    # 3. 网络请求提取 (支持别名、标准函数、Vuex store.dispatch)
+    # 3. 网络请求提取 (支持别名、标准函数、Vuex store.dispatch、子组件聚合)
     # ------------------------------------------------------------------
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         calls: List[NetworkCall] = []
-        full_comp_path = os.path.join(client_root, component_path)
-        if not os.path.isfile(full_comp_path):
-            return calls
+        child_rels = self._collect_child_vue_components(client_root, component_path, max_depth=2)
+        for vrel in [component_path] + child_rels:
+            full_comp_path = os.path.join(client_root, vrel)
+            if not os.path.isfile(full_comp_path):
+                continue
 
-        with open(full_comp_path, "r", encoding="utf-8", errors="ignore") as f:
-            comp_content = f.read()
+            with open(full_comp_path, "r", encoding="utf-8", errors="ignore") as f:
+                comp_content = f.read()
 
-        # 1. 模板直接写的 url="/..." 或 action="/..."
-        for m in re.finditer(r'(?:url|action)\s*=\s*[\'"`]([^\'"`]+)[\'"`]', comp_content):
-            path = m.group(1).strip()
-            if path.startswith("/"):
-                calls.append(NetworkCall(
-                    method="POST",
-                    path=path,
-                    callee_name="template_url",
-                    api_file=component_path
-                ))
+            # 1. 模板直接写的 url="/..." 或 action="/..."
+            for m in re.finditer(r'(?:url|action)\s*=\s*[\'"`]([^\'"`]+)[\'"`]', comp_content):
+                path = m.group(1).strip()
+                if path.startswith("/"):
+                    calls.append(NetworkCall(
+                        method="POST",
+                        path=path,
+                        callee_name="template_url",
+                        api_file=vrel
+                    ))
 
-        # 2. 解析组件脚本中的 API 导入 (支持别名 `add as addFolderApi` 与相对路径)
-        self._collect_api_imports_from_source(comp_content, os.path.dirname(full_comp_path), client_root, calls)
+            # 2. 解析组件脚本中的 API 导入 (支持别名 `add as addFolderApi` 与相对路径)
+            self._collect_api_imports_from_source(comp_content, os.path.dirname(full_comp_path), client_root, calls)
 
-        # 3. 追踪 Vuex store.dispatch('user/Login', ...)
-        for m in re.finditer(r'store\.dispatch\s*\(\s*[\'"`]([A-Za-z_]\w*)/([A-Za-z_]\w*)[\'"`]', comp_content):
-            mod_name, action_name = m.group(1), m.group(2)
-            store_file = self._resolve_module_path(client_root, os.path.join(client_root, "src", "store", "modules"), mod_name)
-            if store_file and os.path.isfile(store_file):
-                try:
-                    with open(store_file, "r", encoding="utf-8", errors="ignore") as sf:
-                        store_content = sf.read()
-                    # 在 action_name 块中查找调用的函数名并解析其 API 导入
-                    self._collect_api_imports_from_source(store_content, os.path.dirname(store_file), client_root, calls)
-                except Exception as e:
-                    print(f"[VueAdapter] 追踪 store {store_file} 失败: {e}")
+            # 3. 追踪 Vuex store.dispatch('user/Login', ...)
+            for m in re.finditer(r'store\.dispatch\s*\(\s*[\'"`]([A-Za-z_]\w*)/([A-Za-z_]\w*)[\'"`]', comp_content):
+                mod_name, action_name = m.group(1), m.group(2)
+                store_file = self._resolve_module_path(client_root, os.path.join(client_root, "src", "store", "modules"), mod_name)
+                if store_file and os.path.isfile(store_file):
+                    try:
+                        with open(store_file, "r", encoding="utf-8", errors="ignore") as sf:
+                            store_content = sf.read()
+                        self._collect_api_imports_from_source(store_content, os.path.dirname(store_file), client_root, calls)
+                    except Exception as e:
+                        print(f"[VueAdapter] 追踪 store {store_file} 失败: {e}")
 
         # 去重
         unique_calls = []

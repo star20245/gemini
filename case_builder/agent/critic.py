@@ -38,14 +38,15 @@ class CriticValidator:
         asset: FeatureAsset,
         observed_files: Set[str],
         network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice]
+        backend_slices: List[BackendSlice],
+        require_test_cases: bool = True
     ) -> CriticReport:
         issues: List[str] = []
         warnings: List[str] = []
 
         if not asset.business_rules:
             issues.append("未生成任何业务规则 (business_rules 为空)。")
-        if not asset.test_cases:
+        if require_test_cases and not asset.test_cases:
             issues.append("未生成任何测试用例 (test_cases 为空)。")
 
         observed_basenames = {os.path.basename(p).lower() for p in observed_files}
@@ -88,23 +89,24 @@ class CriticValidator:
                         f"规则 {rule.rule_id} 声称存在本地后端源码行号 ({rule.code_anchor})，但当前后端无本地源码匹配，请修正。"
                     )
 
-        # 4. 关键写操作端点覆盖检查 (只对确已匹配且非重复的端点检查)
-        full_text = (
-            asset.api_endpoint + " "
-            + " ".join(r.description + " " + r.code_anchor for r in asset.business_rules) + " "
-            + " ".join(tc.title + " " + tc.input_and_steps + " " + tc.expected_db for tc in asset.test_cases)
-        ).lower()
+        # 4. 关键写操作端点覆盖检查 (仅在需要测试用例时核查)
+        if require_test_cases:
+            full_text = (
+                asset.api_endpoint + " "
+                + " ".join(r.description + " " + r.code_anchor for r in asset.business_rules) + " "
+                + " ".join(tc.title + " " + tc.input_and_steps + " " + tc.expected_db for tc in asset.test_cases)
+            ).lower()
 
-        missing_critical = []
-        for c in network_calls:
-            tail = c.path.strip("/").split("/")[-1].lower()
-            stem = tail[:-3] if tail.endswith(".do") else tail
-            if stem in ("save", "delete", "update", "dologin", "login"):
-                if stem not in full_text and c.path.lower() not in full_text:
-                    missing_critical.append(f"{c.method} {c.path}")
+            missing_critical = []
+            for c in network_calls:
+                tail = c.path.strip("/").split("/")[-1].lower()
+                stem = tail[:-3] if tail.endswith(".do") else tail
+                if stem in ("save", "delete", "update", "dologin", "login"):
+                    if stem not in full_text and c.path.lower() not in full_text:
+                        missing_critical.append(f"{c.method} {c.path}")
 
-        if missing_critical:
-            warnings.append(f"以下关键变更/认证接口未在用例描述中显式体现: {', '.join(missing_critical)}")
+            if missing_critical:
+                warnings.append(f"以下关键变更/认证接口未在用例描述中显式体现: {', '.join(missing_critical)}")
 
         score = 1.0
         if total_file_anchors > 0:
