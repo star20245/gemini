@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "code-to-requirements"
+version = "1.0.0"
+description = "基于 CodeGraph 代码拓扑图谱与智能体双闭环的端到端业务规则与测试用例自动构建系统"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.0.0",
+    "requests>=2.28.0",
+    "json-repair>=0.25.0",
+]
+
+[project.scripts]
+code2req = "case_builder.cli:main"
+case-builder = "case_builder.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["case_builder*"]

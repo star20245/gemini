@@ -1,0 +1,482 @@
+import os
+import re
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Optional, Dict
+
+from .client.base import ClientEntry, UIRules, NetworkCall
+from .client.registry import ClientAdapterRegistry
+from .normalizer.path_normalizer import PathNormalizer
+from .graph.graph_slicer import GraphSlicer, BackendSlice
+from .model.provider import IModelProvider
+from .model.entities import FeatureAsset
+from .model.prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
+from .exporter.markdown_exporter import MarkdownExporter
+from .exporter.json_exporter import JsonExporter
+from .exporter.csv_exporter import CsvExporter
+from .agent.toolkit import LocalCodeGraphToolkit
+from .agent.anomaly_detector import AnomalyDetector, AnomalySignal
+from .agent.investigator import AgenticInvestigator
+from .agent.maintainer import AdapterMaintainer
+
+
+class PipelineOrchestrator:
+    """
+    核心调度微内核 (Pipeline Orchestrator)
+    支持：
+    - 确定性快路径 + 内循环 I (Allow-Ask 按需补查与 Critic 自检)
+    - 内循环 II (异常自进化与热更新，带并发互斥锁)
+    - 断点续跑 (resume) + 增量实时落盘 + ThreadPoolExecutor 并发加速 (workers)
+    """
+
+    def __init__(
+        self,
+        project_root: str,
+        model_provider: IModelProvider,
+        client_dir: Optional[str] = None,
+        framework: str = "vue",
+        output_dir: Optional[str] = None,
+        auto_index: bool = True,
+        agentic: bool = True,
+        self_heal: bool = False,
+        max_steps: int = 4,
+        repo_root: Optional[str] = None
+    ):
+        self.project_root = self._resolve_project_root(os.path.abspath(project_root))
+        self.model_provider = model_provider
+        self.framework = framework
+        self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
+        self.agentic = agentic
+        self.self_heal = self_heal
+        self.max_steps = max_steps
+        self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        self._heal_lock = threading.Lock()
+        self._export_lock = threading.Lock()
+
+        # 1. 探测或绑定客户端前端根目录
+        self.client_root = self._resolve_client_root(client_dir)
+
+        # 2. 初始化核心组件
+        self.client_adapter = ClientAdapterRegistry.get(framework)
+        self.normalizer = PathNormalizer()
+        self.slicer = GraphSlicer(self.project_root, auto_index=auto_index)
+
+        # 3. 初始化智能体引擎
+        self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=max_steps) if agentic else None
+        self.maintainer = AdapterMaintainer(repo_root=self.repo_root, model_provider=model_provider) if self_heal else None
+
+        # 4. 预先拉取后端所有 Route 节点
+        self.registered_routes = self.slicer.get_all_routes()
+
+    @staticmethod
+    def _resolve_project_root(raw_root: str) -> str:
+        """若传入外层工作区目录，自动向下探测实际工程根目录 (包含 pom.xml / .codegraph / *-vue)"""
+        if os.path.exists(os.path.join(raw_root, ".codegraph")) or os.path.exists(os.path.join(raw_root, "pom.xml")):
+            return raw_root
+        if os.path.isdir(raw_root):
+            for item in sorted(os.listdir(raw_root)):
+                if item.startswith("."):
+                    continue
+                sub = os.path.join(raw_root, item)
+                if os.path.isdir(sub) and (
+                    os.path.exists(os.path.join(sub, ".codegraph"))
+                    or os.path.exists(os.path.join(sub, "pom.xml"))
+                    or os.path.exists(os.path.join(sub, "package.json"))
+                ):
+                    return sub
+        return raw_root
+
+    def _resolve_client_root(self, client_dir: Optional[str]) -> str:
+        if client_dir:
+            path = os.path.join(self.project_root, client_dir) if not os.path.isabs(client_dir) else client_dir
+            if os.path.isdir(path):
+                return path
+
+        if os.path.isdir(self.project_root):
+            for item in sorted(os.listdir(self.project_root)):
+                sub = os.path.join(self.project_root, item)
+                if os.path.isdir(sub) and item.endswith(("-vue", "-web", "-frontend", "-ui", "-client")):
+                    if os.path.isdir(os.path.join(sub, "src")):
+                        return sub
+
+        for candidate in ["vue", "frontend", "client", "web", "ui", "src/client"]:
+            p = os.path.join(self.project_root, candidate)
+            if os.path.isdir(p):
+                return p
+
+        return self.project_root
+
+    def scan_entries(self) -> List[ClientEntry]:
+        """扫描并返回所有业务功能入口/菜单"""
+        return self.client_adapter.discover_entries(self.client_root)
+
+    def _extract_and_slice(self, entry: ClientEntry):
+        adapter = ClientAdapterRegistry.get(self.framework)
+        ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
+        network_calls = adapter.extract_network_calls(self.client_root, entry.component_path)
+
+        backend_slices: List[BackendSlice] = []
+        seen_slice_keys = set()
+        if network_calls:
+            for call in network_calls:
+                bslice = self._match_and_slice_call(call.path, call.method)
+                skey = bslice.route_id or f"{call.method}:{call.path}"
+                if skey not in seen_slice_keys:
+                    seen_slice_keys.add(skey)
+                    backend_slices.append(bslice)
+        else:
+            bslice = self._match_and_slice_call(entry.route_path, "GET", fallback_external=False)
+            if bslice:
+                backend_slices.append(bslice)
+
+        anomalies = AnomalyDetector.inspect(
+            client_root=self.client_root,
+            entry=entry,
+            ui_rules=ui_rules,
+            network_calls=network_calls,
+            backend_slices=backend_slices,
+            registered_routes=self.registered_routes
+        )
+        return ui_rules, network_calls, backend_slices, anomalies
+
+    def _try_self_heal(self, entry: ClientEntry, anomalies: List[AnomalySignal]) -> Optional[tuple]:
+        if not self.maintainer:
+            return None
+
+        repairable = [a for a in anomalies if a.repair_target in ("vue_adapter", "generic_adapter", "path_normalizer")]
+        if not repairable:
+            return None
+
+        with self._heal_lock:
+            # 二次检查：如果其他并发线程刚刚热更新了适配器，先重跑提取看盲区是否已经消除
+            re_ui, re_calls, re_slices, re_anoms = self._extract_and_slice(entry)
+            re_repairable = [a for a in re_anoms if a.repair_target in ("vue_adapter", "generic_adapter", "path_normalizer")]
+            if not re_repairable:
+                return (re_ui, re_calls, re_slices, re_anoms)
+
+            comp_full = os.path.join(self.client_root, entry.component_path)
+            sample_parts = []
+            if os.path.isfile(comp_full):
+                with open(comp_full, "r", encoding="utf-8", errors="ignore") as f:
+                    comp_src = f.read()
+                sample_parts.append(f"// === {entry.component_path} ===\n{comp_src}")
+                comp_dir = os.path.dirname(comp_full)
+                for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+                    ep = os.path.join(comp_dir, extra)
+                    if os.path.isfile(ep):
+                        with open(ep, "r", encoding="utf-8", errors="ignore") as ef:
+                            sample_parts.append(f"// === {extra} ===\n{ef.read()}")
+                for imp in re.finditer(r'from\s+[\'"`](@/[^\'"`]+)[\'"`]', comp_src):
+                    mod = imp.group(1).replace("@/", "src/").replace("/", os.sep)
+                    for cand in (mod, mod + ".js", mod + ".ts"):
+                        ap = os.path.join(self.client_root, cand)
+                        if os.path.isfile(ap):
+                            with open(ap, "r", encoding="utf-8", errors="ignore") as af:
+                                sample_parts.append(f"// === {cand} ===\n{af.read()}")
+                            break
+            sample_src = "\n\n".join(sample_parts)
+
+            reloaded_tuple = None
+            for sig in re_repairable:
+                if not self.maintainer.can_evolve(sig.code):
+                    continue
+                print(f"  [InnerLoop II] 检测到静态解析盲区 [{sig.code}]，唤醒修复智能体...")
+
+                def reverify() -> bool:
+                    nonlocal reloaded_tuple
+                    new_ui, new_calls, new_slices, new_anoms = self._extract_and_slice(entry)
+                    reloaded_tuple = (new_ui, new_calls, new_slices, new_anoms)
+                    return all(na.code != sig.code for na in new_anoms)
+
+                res = self.maintainer.evolve_and_hot_reload(sig, sample_src, reverify_fn=reverify)
+                if res.success and reloaded_tuple is not None:
+                    self.client_adapter = ClientAdapterRegistry.get(self.framework)
+                    return reloaded_tuple
+
+        return None
+
+    def build_feature(self, entry: ClientEntry) -> FeatureAsset:
+        """
+        端到端构建单个业务功能点的业务规则矩阵与测试用例
+        """
+        ui_rules, network_calls, backend_slices, anomalies = self._extract_and_slice(entry)
+
+        if self.self_heal and anomalies:
+            healed = self._try_self_heal(entry, anomalies)
+            if healed is not None:
+                ui_rules, network_calls, backend_slices, anomalies = healed
+
+        client_rules_text = self._format_client_rules(ui_rules)
+        client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
+        backend_slice_text = self._format_backend_slices(backend_slices)
+        net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
+
+        user_prompt = USER_PROMPT_TEMPLATE.format(
+            feature_title=entry.entry_title,
+            menu_path=entry.route_path,
+            component_path=entry.component_path,
+            network_calls_summary=net_summary,
+            client_rules_text=client_rules_text,
+            client_snippets_text=client_snippets_text,
+            backend_slice_text=backend_slice_text
+        )
+
+        if self.agentic and self.investigator is not None:
+            toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
+            toolkit.register_observed_file(entry.component_path)
+            comp_dir = os.path.dirname(entry.component_path)
+            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+                toolkit.register_observed_file(os.path.join(comp_dir, extra))
+            for call in network_calls:
+                if call.api_file:
+                    toolkit.register_observed_file(call.api_file)
+            for bs in backend_slices:
+                if bs.controller_file:
+                    toolkit.register_observed_file(bs.controller_file)
+                for node in bs.call_tree:
+                    if node.file_path:
+                        toolkit.register_observed_file(node.file_path)
+
+            asset, critic_report = self.investigator.investigate_and_build(
+                base_user_prompt=user_prompt,
+                entry=entry,
+                toolkit=toolkit,
+                anomalies=anomalies,
+                network_calls=network_calls,
+                backend_slices=backend_slices
+            )
+            steps = asset.agent_metadata.get("steps_taken", 1)
+            tools_used = len(asset.agent_metadata.get("tool_calls", []))
+            print(f"  [{entry.entry_title}] InnerLoop I: 轮次={steps} | 补查={tools_used} | Critic={'PASS' if critic_report.passed else 'WARN'} (实证分={critic_report.grounding_score})")
+        else:
+            asset = self.model_provider.generate_feature_asset(SYSTEM_PROMPT, user_prompt)
+
+        # 确定性元信息回填（保留原始路由与完整菜单路径，便于 resume 精确匹配）
+        if not asset.feature_name or asset.feature_name == "功能名称":
+            asset.feature_name = entry.entry_title
+        asset.menu_path = entry.route_path or asset.menu_path
+        if network_calls:
+            asset.api_endpoint = net_summary
+        elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
+            asset.api_endpoint = net_summary
+
+        return asset
+
+    def _match_and_slice_call(self, raw_path: str, http_method: str, fallback_external: bool = True) -> Optional[BackendSlice]:
+        matched_route = self.normalizer.find_best_route_match(
+            raw_path=raw_path,
+            http_method=http_method,
+            registered_routes=self.registered_routes
+        )
+        if matched_route:
+            return self.slicer.slice_by_route(matched_route, max_depth=3)
+
+        inherited_slice = self.slicer.match_inherited_controller_route(
+            raw_path=raw_path,
+            http_method=http_method,
+            normalizer=self.normalizer,
+            registered_routes=self.registered_routes
+        )
+        if inherited_slice:
+            return inherited_slice
+
+        if fallback_external:
+            return self.slicer.create_external_slice(raw_path, http_method)
+        return None
+
+    @staticmethod
+    def _safe_filename(entry_title: str) -> str:
+        safe_name = "".join([c if c.isalnum() or c in ("-", "_") else "_" for c in entry_title]).strip("_")
+        return "_".join(filter(None, safe_name.split("_"))) or "feature"
+
+    def _load_cumulative_assets(self, all_json_path: str) -> Dict[str, FeatureAsset]:
+        cumulative_dict: Dict[str, FeatureAsset] = {}
+        if os.path.exists(all_json_path):
+            try:
+                with open(all_json_path, "r", encoding="utf-8") as f:
+                    old_list = json.load(f)
+                for item in old_list:
+                    asset_obj = FeatureAsset.model_validate(item)
+                    key = asset_obj.menu_path or asset_obj.feature_name
+                    cumulative_dict[key] = asset_obj
+            except Exception as e:
+                print(f"[Orchestrator] 读取历史用例总表失败: {e}")
+        return cumulative_dict
+
+    def _persist_asset_incremental(
+        self,
+        entry: ClientEntry,
+        asset: FeatureAsset,
+        feature_dir: str,
+        cumulative_dict: Dict[str, FeatureAsset],
+        catalog_path: str,
+        all_json_path: str,
+        csv_path: str
+    ):
+        with self._export_lock:
+            safe_name = self._safe_filename(entry.entry_title)
+            md_path = os.path.join(feature_dir, f"{safe_name}.md")
+            json_path = os.path.join(feature_dir, f"{safe_name}.json")
+            MarkdownExporter.export_feature(asset, md_path)
+            JsonExporter.export_feature(asset, json_path)
+
+            key = asset.menu_path or asset.feature_name
+            cumulative_dict[key] = asset
+            all_assets = list(cumulative_dict.values())
+
+            MarkdownExporter.export_summary_catalog(all_assets, catalog_path)
+            JsonExporter.export_all(all_assets, all_json_path)
+            CsvExporter.export_test_cases(all_assets, csv_path)
+
+    def run_pipeline(
+        self,
+        target_entry_id: Optional[str] = None,
+        max_entries: Optional[int] = None,
+        resume: bool = False,
+        workers: int = 1
+    ) -> List[FeatureAsset]:
+        """执行端到端处理流水线并导出交付资产 (支持断点续跑与可控并发)"""
+        entries = self.scan_entries()
+        if not entries:
+            print("[Orchestrator] 未发现任何业务入口，请检查客户端路径与适配器配置。")
+            return []
+
+        if target_entry_id:
+            entries = [
+                e for e in entries
+                if e.entry_id == target_entry_id
+                or target_entry_id in e.entry_title
+                or target_entry_id in e.route_path
+            ]
+            if not entries:
+                print(f"[Orchestrator] 未找到指定的入口: {target_entry_id}")
+                return []
+        elif max_entries:
+            entries = entries[:max_entries]
+
+        feature_dir = os.path.join(self.output_dir, "features")
+        os.makedirs(feature_dir, exist_ok=True)
+        catalog_path = os.path.join(self.output_dir, "README.md")
+        all_json_path = os.path.join(self.output_dir, "all_test_cases.json")
+        csv_path = os.path.join(self.output_dir, "test_cases_matrix.csv")
+
+        cumulative_dict = self._load_cumulative_assets(all_json_path)
+
+        # 断点续跑过滤：跳过已有有效结果（且存在单模块文件）的入口
+        pending_entries: List[ClientEntry] = []
+        skipped_cnt = 0
+        for e in entries:
+            if resume:
+                existing = cumulative_dict.get(e.route_path) or cumulative_dict.get(e.entry_title)
+                if existing and len(existing.test_cases) > 0:
+                    skipped_cnt += 1
+                    continue
+            pending_entries.append(e)
+
+        workers = max(1, workers)
+        mode_desc = f"Agentic={'ON' if self.agentic else 'OFF'} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
+        print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
+        print(f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | 总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}")
+
+        if not pending_entries:
+            print("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
+            return list(cumulative_dict.values())
+
+        generated_assets: List[FeatureAsset] = []
+        failed_entries: List[str] = []
+
+        def process_one(idx: int, entry: ClientEntry):
+            print(f"\n[{idx}/{len(pending_entries)}] 正在分析: {entry.entry_title} ({entry.route_path})...")
+            asset = self.build_feature(entry)
+            self._persist_asset_incremental(
+                entry, asset, feature_dir, cumulative_dict, catalog_path, all_json_path, csv_path
+            )
+            print(f"  ✓ [{entry.entry_title}] 完成: {len(asset.business_rules)} 条规则, {len(asset.test_cases)} 条测试用例")
+            return asset
+
+        if workers == 1 or len(pending_entries) == 1:
+            for idx, entry in enumerate(pending_entries, 1):
+                try:
+                    generated_assets.append(process_one(idx, entry))
+                except Exception as e:
+                    print(f"  ✗ [{entry.entry_title}] 处理失败: {e}")
+                    failed_entries.append(f"{entry.entry_title}: {e}")
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                future_map = {
+                    executor.submit(process_one, idx, entry): entry
+                    for idx, entry in enumerate(pending_entries, 1)
+                }
+                for fut in as_completed(future_map):
+                    entry = future_map[fut]
+                    try:
+                        generated_assets.append(fut.result())
+                    except Exception as e:
+                        print(f"  ✗ [{entry.entry_title}] 处理失败: {e}")
+                        failed_entries.append(f"{entry.entry_title}: {e}")
+
+        print(f"\n==========================================")
+        print(f"🎉 处理完成！本次成功 {len(generated_assets)} 个，失败 {len(failed_entries)} 个，累计总计 {len(cumulative_dict)} 个功能导出至: {self.output_dir}")
+        print(f"  - 总览文档: {catalog_path}")
+        print(f"  - 完整 JSON: {all_json_path}")
+        print(f"  - Excel/CSV: {csv_path}")
+        if failed_entries:
+            print(f"  - 失败清单 (可用 --resume 续跑): {len(failed_entries)} 项")
+        print(f"==========================================")
+
+        return generated_assets
+
+    def _format_client_rules(self, rules: UIRules) -> str:
+        parts = []
+        if rules.validation_rules:
+            parts.append("- 界面表单与操作校验规则:")
+            for r in rules.validation_rules:
+                parts.append(f"  * {r}")
+        if rules.state_controls:
+            parts.append("- 按钮与控件交互状态控制:")
+            for s in rules.state_controls:
+                parts.append(f"  * {s}")
+        if rules.data_mappings:
+            parts.append("- 字段列与数据展示映射:")
+            for d in rules.data_mappings:
+                parts.append(f"  * {d}")
+
+        return "\n".join(parts) if parts else "暂未提取到显性表单校验规则 (请结合脚本源码切片或使用调查工具查证)"
+
+    def _format_backend_slices(self, slices: List[BackendSlice]) -> str:
+        if not slices:
+            return "未关联或未检测到后端调用切片。"
+
+        summary_lines = []
+        unique_snippets = {}
+
+        for s in slices:
+            if not s.matched:
+                summary_lines.append(s.markdown_context.strip())
+                continue
+            summary_lines.append(f"- 接口端点: `{s.route_name}` (入口: `{s.controller_file}:{s.controller_line}`)")
+            if s.notes:
+                summary_lines.append(f"  * {s.notes}")
+            for item in s.call_tree:
+                if item.name in ("BwResult", "success", "fail", "getNamespace", "getSqlMapClientTemplate"):
+                    continue
+                if "/dto/" in item.file_path.lower() and item.kind == "method":
+                    continue
+                indent = "  " * (item.depth + 1)
+                summary_lines.append(
+                    f"{indent}* [深度 {item.depth}] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)"
+                )
+                key = (item.file_path, item.start_line, item.end_line)
+                if item.code_snippet and key not in unique_snippets:
+                    unique_snippets[key] = (item.kind, item.name, item.code_snippet)
+
+        parts = ["### 3.1 后端接口与调用树概览", "\n".join(summary_lines)]
+        if unique_snippets:
+            parts.append("\n### 3.2 后端源码切片 (已去重)")
+            for (fpath, sline, eline), (kind, name, code) in unique_snippets.items():
+                lang = "xml" if fpath.endswith(".xml") else ("java" if fpath.endswith((".java", ".kt")) else "javascript")
+                parts.append(f"#### `{name}` ({fpath}:{sline}-{eline})\n```{lang}\n{code}\n```")
+
+        return "\n".join(parts)

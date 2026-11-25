@@ -1,0 +1,517 @@
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+from typing import List, Dict, Any, Optional, Set
+from pydantic import BaseModel, Field
+
+
+class CallTreeNode(BaseModel):
+    node_id: str
+    kind: str
+    name: str
+    file_path: str
+    start_line: int
+    end_line: int
+    depth: int
+    code_snippet: str = ""
+
+
+class BackendSlice(BaseModel):
+    matched: bool = True
+    route_id: str = ""
+    route_name: str = ""
+    route_method: str = ""
+    route_path: str = ""
+    controller_file: str = ""
+    controller_line: int = 0
+    call_tree: List[CallTreeNode] = Field(default_factory=list)
+    markdown_context: str = ""
+    notes: str = ""
+
+
+class GraphSlicer:
+    """
+    基于 CodeGraph 拓扑图谱的后端调用链路切片器
+    支持：
+    - 自动检查并触发 CodeGraph 索引
+    - 同语言域过滤 (阻断 Java->angular.js 等跨语言同名误连噪声)
+    - 接口->实现类 (Interface <-implements- ServiceImpl) 反向补全
+    - Spring 继承型 Controller (如 ExtendController + @RequestMapping 子类) 跨层路由对齐与切片
+    - MyBatis XML SQL 映射切片关联
+    """
+
+    BACKEND_LANGS = ("java", "kotlin", "go", "python", "csharp")
+
+    def __init__(self, project_root: str, auto_index: bool = True):
+        self.project_root = os.path.abspath(project_root)
+        self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
+        self._file_cache: Dict[str, List[str]] = {}
+        self._controller_prefixes: Optional[List[Dict[str, Any]]] = None
+        self._lock = threading.Lock()
+        if auto_index and not self.is_indexed():
+            self.ensure_indexed()
+
+    def is_indexed(self) -> bool:
+        return os.path.isfile(self.db_path)
+
+    def ensure_indexed(self) -> bool:
+        if self.is_indexed():
+            return True
+        print(f"[GraphSlicer] 未检测到图谱索引，正在对 {self.project_root} 执行 codegraph init ...")
+        try:
+            proc = subprocess.run(
+                ["codegraph", "init", self.project_root],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                shell=(os.name == "nt")
+            )
+            if proc.returncode == 0 and self.is_indexed():
+                print(f"[GraphSlicer] CodeGraph 索引构建完成: {self.db_path}")
+                return True
+            print(f"[GraphSlicer] 警告: codegraph init 执行未生成数据库 (code={proc.returncode}): {proc.stderr or proc.stdout}")
+        except Exception as e:
+            print(f"[GraphSlicer] 警告: 无法自动运行 codegraph init: {e}")
+        return False
+
+    def get_all_routes(self) -> List[Dict[str, Any]]:
+        """获取图数据库中索引的所有 Route 节点"""
+        if not self.is_indexed():
+            print(f"[GraphSlicer] 提示: {self.db_path} 不存在，无法读取后端路由。")
+            return []
+
+        routes = []
+        try:
+            conn = sqlite3.connect(self.db_path)
+            c = conn.cursor()
+            c.execute("SELECT id, name, file_path, start_line, language FROM nodes WHERE kind = 'route'")
+            for row in c.fetchall():
+                node_id, name, file_path, start_line, language = row
+                parts = name.split(" ", 1)
+                method = parts[0] if len(parts) > 1 else "GET"
+                path = parts[1] if len(parts) > 1 else parts[0]
+                routes.append({
+                    "id": node_id,
+                    "name": name,
+                    "method": method,
+                    "path": path,
+                    "file_path": file_path,
+                    "start_line": start_line,
+                    "language": language
+                })
+            conn.close()
+        except Exception as e:
+            print(f"[GraphSlicer] 警告: 查询 Route 节点失败: {e}")
+
+        return routes
+
+    def _get_controller_prefixes(self) -> List[Dict[str, Any]]:
+        """扫描所有 Java Controller 类的 @RequestMapping 类级前缀与继承关系"""
+        with self._lock:
+            if self._controller_prefixes is not None:
+                return self._controller_prefixes
+
+            result = []
+            if not self.is_indexed():
+                self._controller_prefixes = result
+                return result
+
+            try:
+                conn = sqlite3.connect(self.db_path)
+                c = conn.cursor()
+                c.execute(
+                    "SELECT id, name, file_path, start_line, end_line FROM nodes WHERE kind = 'class' AND name LIKE '%Controller'"
+                )
+                rows = c.fetchall()
+                conn.close()
+
+                for cid, cname, fpath, sline, eline in rows:
+                    abs_path = os.path.join(self.project_root, fpath)
+                    if not os.path.isfile(abs_path):
+                        continue
+                    with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                        src = f.read()
+                    # 类级 @RequestMapping("/xxx")
+                    req_m = re.search(
+                        r'@RequestMapping\s*\(\s*(?:value\s*=\s*)?[\'"]([^\'"]+)[\'"]\s*\)\s*(?:@\w+[^;{}]*)*public\s+(?:abstract\s+)?class\s+' + re.escape(cname),
+                        src
+                    )
+                    ext_m = re.search(
+                        r'class\s+' + re.escape(cname) + r'\s+extends\s+([A-Za-z_]\w*)',
+                        src
+                    )
+                    if req_m:
+                        prefix = "/" + req_m.group(1).strip().strip("/")
+                        result.append({
+                            "class_id": cid,
+                            "class_name": cname,
+                            "file_path": fpath,
+                            "start_line": sline,
+                            "end_line": eline,
+                            "prefix": prefix,
+                            "superclass": ext_m.group(1) if ext_m else None
+                        })
+            except Exception as e:
+                print(f"[GraphSlicer] 扫描 Controller 前缀失败: {e}")
+
+            # 按前缀长度降序，优先匹配更具体的 Controller
+            result.sort(key=lambda x: len(x["prefix"]), reverse=True)
+            self._controller_prefixes = result
+            return result
+
+    def match_inherited_controller_route(
+        self,
+        raw_path: str,
+        http_method: str,
+        normalizer: Any,
+        registered_routes: List[Dict[str, Any]]
+    ) -> Optional[BackendSlice]:
+        """
+        处理 Spring MVC 继承型 Controller 路由:
+        例如前端请求 /pzgl/pzglXmlx/save.do -> PzglXmlxController (@RequestMapping("/pzgl/pzglXmlx") extends ExtendController)
+        -> 匹配 ExtendController 上的 POST /save，并串联子类注入的 AppService/AuthBuilder/ServiceImpl/MyBatis XML
+        """
+        candidates = normalizer.generate_candidate_paths(raw_path)
+        ctrl_prefixes = self._get_controller_prefixes()
+        if not ctrl_prefixes or not candidates:
+            return None
+
+        matched_ctrl = None
+        sub_path = ""
+        for cand in candidates:
+            cand_norm = "/" + cand.strip().strip("/")
+            for ctrl in ctrl_prefixes:
+                p = ctrl["prefix"]
+                if cand_norm.lower().startswith(p.lower() + "/"):
+                    rem = cand_norm[len(p):]
+                    if rem.endswith(".do"):
+                        rem = rem[:-3]
+                    matched_ctrl = ctrl
+                    sub_path = rem
+                    break
+            if matched_ctrl:
+                break
+
+        if not matched_ctrl or not matched_ctrl.get("superclass"):
+            return None
+
+        super_name = matched_ctrl["superclass"]
+        # 在已注册路由中查找属于父类 (如 ExtendController.java) 的匹配路由
+        super_route = None
+        for r in registered_routes:
+            if super_name in r.get("file_path", "") and r.get("path", "").lower() == sub_path.lower():
+                if r.get("method", "").upper() == http_method.upper():
+                    super_route = r
+                    break
+        if not super_route:
+            for r in registered_routes:
+                if super_name in r.get("file_path", "") and r.get("path", "").lower() == sub_path.lower():
+                    super_route = r
+                    break
+
+        if not super_route:
+            return None
+
+        full_route_name = f"{http_method.upper()} {matched_ctrl['prefix']}{sub_path}"
+        bslice = BackendSlice(
+            matched=True,
+            route_id=f"inherited:{matched_ctrl['class_name']}:{sub_path}",
+            route_name=full_route_name,
+            route_method=http_method.upper(),
+            route_path=f"{matched_ctrl['prefix']}{sub_path}",
+            controller_file=matched_ctrl["file_path"],
+            controller_line=matched_ctrl["start_line"],
+            notes=f"继承路由对齐: `{matched_ctrl['class_name']}` 继承自 `{super_name}`"
+        )
+
+        # 1. 父类处理方法切片 (如 ExtendController.save / load / delete / edit / update)
+        super_slice = self.slice_by_route(super_route, max_depth=1)
+        bslice.call_tree.extend(super_slice.call_tree)
+
+        # 2. 子类 Controller 全貌（包含 getBaseAppService 与 buildQueryInfo 权限构建）
+        ctrl_snippet = self._read_source_snippet(matched_ctrl["file_path"], matched_ctrl["start_line"], matched_ctrl["end_line"])
+        bslice.call_tree.append(CallTreeNode(
+            node_id=matched_ctrl["class_id"],
+            kind="class",
+            name=matched_ctrl["class_name"],
+            file_path=matched_ctrl["file_path"],
+            start_line=matched_ctrl["start_line"],
+            end_line=matched_ctrl["end_line"],
+            depth=0,
+            code_snippet=ctrl_snippet
+        ))
+
+        # 3. 串联子类直接调用/注入的模块组件 (AppService, AuthBuilder, ServiceImpl, Dao)
+        self._append_subclass_module_chain(matched_ctrl, sub_path, bslice)
+        bslice.markdown_context = self._format_markdown_context(bslice)
+        return bslice
+
+    def _append_subclass_module_chain(self, ctrl_info: Dict[str, Any], sub_path: str, bslice: BackendSlice):
+        """追踪子类 Controller 对应的 AppService / AuthBuilder / ServiceImpl / MyBatis XML"""
+        if not self.is_indexed():
+            return
+        seen_ids: Set[str] = {n.node_id for n in bslice.call_tree}
+        # 推导模块前缀: PzglXmlxController -> PzglXmlx
+        prefix = ctrl_info["class_name"].replace("Controller", "")
+        if not prefix:
+            return
+
+        # 映射动作名 -> AppService 常见方法
+        action_name = sub_path.strip("/").lower()
+        method_hints = {
+            "save": ["add", "save"],
+            "update": ["update"],
+            "delete": ["delete"],
+            "deletebatch": ["delete"],
+            "load": ["findPage", "queryPage", "queryList", "build"],
+            "edit": ["findById", "getDics"],
+        }.get(action_name, [action_name])
+
+        try:
+            conn = sqlite3.connect(self.db_path)
+            c = conn.cursor()
+            # 寻找同名业务模块的 AppService / AuthBuilder / ServiceImpl / Dao
+            c.execute("""
+                SELECT id, kind, name, file_path, start_line, end_line
+                FROM nodes
+                WHERE language = 'java'
+                  AND kind IN ('class', 'method')
+                  AND (file_path LIKE ? OR name LIKE ?)
+                ORDER BY file_path ASC, start_line ASC
+            """, (f"%/{prefix}%", f"{prefix}%"))
+            rows = c.fetchall()
+            conn.close()
+
+            for nid, kind, name, fpath, sline, eline in rows:
+                if nid in seen_ids:
+                    continue
+                # 避免一次性塞入太多不相关 DTO getter/setter
+                if "Dto" in fpath or "/dto/" in fpath.lower() or "/model/" in fpath.lower():
+                    if kind == "method":
+                        continue
+                if kind == "method" and name not in method_hints and "AuthBuilder" not in fpath:
+                    continue
+                if kind == "class" and not any(k in name for k in ("AppService", "AuthBuilder", "ServiceImpl")):
+                    continue
+
+                seen_ids.add(nid)
+                snippet = self._read_source_snippet(fpath, sline, eline)
+                bslice.call_tree.append(CallTreeNode(
+                    node_id=nid,
+                    kind=kind,
+                    name=name,
+                    file_path=fpath,
+                    start_line=sline,
+                    end_line=eline,
+                    depth=1 if "AppService" in fpath or "AuthBuilder" in fpath else 2,
+                    code_snippet=snippet
+                ))
+        except Exception as e:
+            print(f"[GraphSlicer] 追踪模块链路失败: {e}")
+
+        # 查找对应 MyBatis XML 文件中的 SQL 定义摘要
+        self._append_mybatis_xml(prefix, bslice)
+
+    def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice):
+        for root, dirs, files in os.walk(self.project_root):
+            dirs[:] = [d for d in dirs if d not in ("node_modules", "target", "dist", ".git", ".codegraph")]
+            for f in files:
+                if f.lower() == f"{module_prefix.lower()}.xml" or f.lower() == f"{module_prefix.lower()}mapper.xml":
+                    full = os.path.join(root, f)
+                    rel = os.path.relpath(full, self.project_root).replace("\\", "/")
+                    with open(full, "r", encoding="utf-8", errors="ignore") as xf:
+                        xml_text = xf.read().strip()
+                    orig_lines = xml_text.count("\n") + 1
+                    if len(xml_text) > 8500:
+                        # 保留头部公共片段 (SELECT_CONTENT/SELECT_PARAMETER/ORDERBY) 与尾部自定义查询 (如 checkCodeExists/checkNameExists)
+                        xml_text = (
+                            xml_text[:4000]
+                            + "\n<!-- ... (中间通用批量 CRUD 已省略) ... -->\n"
+                            + xml_text[-4000:]
+                        )
+                    bslice.call_tree.append(CallTreeNode(
+                        node_id=f"xml:{rel}",
+                        kind="sql_mapper",
+                        name=f,
+                        file_path=rel,
+                        start_line=1,
+                        end_line=orig_lines,
+                        depth=3,
+                        code_snippet=xml_text
+                    ))
+                    return
+
+    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 3) -> BackendSlice:
+        """根据 Route 节点执行深度调用链路切片"""
+        route_id = route_dict["id"]
+        route_name = route_dict.get("name", "")
+        route_method = route_dict.get("method", "GET")
+        route_path = route_dict.get("path", "")
+        controller_file = route_dict.get("file_path", "")
+        controller_line = route_dict.get("start_line", 0)
+        route_lang = (route_dict.get("language") or "").lower()
+
+        bslice = BackendSlice(
+            matched=True,
+            route_id=route_id,
+            route_name=route_name,
+            route_method=route_method,
+            route_path=route_path,
+            controller_file=controller_file,
+            controller_line=controller_line
+        )
+
+        # 如果入口是 Java/Kotlin，强制只跟踪后端语言节点，过滤 angular.js 等跨语言误匹配
+        lang_filter_sql = ""
+        params: List[Any] = [route_id, max_depth]
+        if route_lang in self.BACKEND_LANGS:
+            lang_filter_sql = "AND n.language IN ('java', 'kotlin')"
+
+        query = f"""
+        WITH RECURSIVE call_tree(node_id, depth) AS (
+            SELECT target, 0 
+            FROM edges 
+            WHERE source = ? AND kind = 'references'
+            
+            UNION ALL
+            
+            SELECT e.target, ct.depth + 1
+            FROM edges e
+            JOIN call_tree ct ON e.source = ct.node_id
+            JOIN nodes n ON e.target = n.id
+            WHERE e.kind IN ('calls', 'references') 
+              AND ct.depth < ?
+              {lang_filter_sql}
+        )
+        SELECT DISTINCT 
+            n.id, 
+            n.kind, 
+            n.name, 
+            n.file_path, 
+            n.start_line, 
+            n.end_line, 
+            ct.depth
+        FROM call_tree ct
+        JOIN nodes n ON ct.node_id = n.id
+        ORDER BY ct.depth ASC, n.start_line ASC;
+        """
+
+        try:
+            conn = sqlite3.connect(self.db_path)
+            c = conn.cursor()
+            c.execute(query, tuple(params))
+            rows = c.fetchall()
+
+            seen_ids: Set[str] = set()
+            for r in rows:
+                nid, kind, name, fpath, sline, eline, depth = r
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                snippet = self._read_source_snippet(fpath, sline, eline)
+                bslice.call_tree.append(CallTreeNode(
+                    node_id=nid,
+                    kind=kind,
+                    name=name,
+                    file_path=fpath,
+                    start_line=sline,
+                    end_line=eline,
+                    depth=depth,
+                    code_snippet=snippet
+                ))
+
+            # 反向补全: 若链路到达了接口 (interface)，追踪实现它的类 (Impl <-implements- Interface)
+            interface_ids = [item.node_id for item in bslice.call_tree if item.kind == "interface"]
+            if interface_ids:
+                placeholders = ",".join(["?"] * len(interface_ids))
+                c.execute(f"""
+                    SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line
+                    FROM edges e
+                    JOIN nodes impl ON e.source = impl.id
+                    WHERE e.target IN ({placeholders}) AND e.kind = 'implements'
+                """, tuple(interface_ids))
+                for nid, kind, name, fpath, sline, eline in c.fetchall():
+                    if nid not in seen_ids:
+                        seen_ids.add(nid)
+                        snippet = self._read_source_snippet(fpath, sline, eline)
+                        bslice.call_tree.append(CallTreeNode(
+                            node_id=nid,
+                            kind=kind,
+                            name=name,
+                            file_path=fpath,
+                            start_line=sline,
+                            end_line=eline,
+                            depth=2,
+                            code_snippet=snippet
+                        ))
+
+            conn.close()
+
+            # 若涉及 Pzgl* 等 Dao 调用了 getSqlMapClientTemplate，顺带附上对应 XML mapper
+            for item in list(bslice.call_tree):
+                m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|ServiceImpl|Dao)$', item.name)
+                if m:
+                    self._append_mybatis_xml(m.group(1), bslice)
+                    break
+
+            bslice.markdown_context = self._format_markdown_context(bslice)
+        except Exception as e:
+            bslice.notes = f"切片过程发生异常: {str(e)}"
+            print(f"[GraphSlicer] 切片失败: {e}")
+
+        return bslice
+
+    def create_external_slice(self, raw_path: str, method: str) -> BackendSlice:
+        """当后端端点未在本地代码库索引时 (例如位于外部 Jar 包或公共服务平台)，生成后备切片"""
+        bslice = BackendSlice(
+            matched=False,
+            route_name=f"{method} {raw_path}",
+            route_method=method,
+            route_path=raw_path,
+            notes="本地代码库中未检索到该接口的 Controller 源码（可能属于外部 Jar 包、公共脚手架或微服务平台）。"
+        )
+        bslice.markdown_context = f"""- 接口: {method} {raw_path}
+- 状态: 属于外部依赖/二进制 Jar 库端点或独立微服务（无本地源码切片，后端规则需基于契约推演并标注）
+"""
+        return bslice
+
+    def _read_source_snippet(self, rel_path: str, start_line: int, end_line: int) -> str:
+        """从源码文件中提取 [start_line, end_line] 范围的代码片段"""
+        abs_path = os.path.join(self.project_root, rel_path)
+        if not os.path.isfile(abs_path):
+            return f"// [文件未在磁盘找到: {rel_path}]"
+
+        with self._lock:
+            if rel_path not in self._file_cache:
+                try:
+                    with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                        self._file_cache[rel_path] = f.readlines()
+                except Exception as e:
+                    return f"// [读取文件失败: {e}]"
+            lines = self._file_cache[rel_path]
+        total_lines = len(lines)
+        s = max(1, start_line)
+        e = min(total_lines, end_line)
+        snippet = "".join(lines[s - 1:e]).strip()
+        if len(snippet) > 3500:
+            snippet = snippet[:3500] + "\n// ... (代码片段过长已截断)"
+        return snippet
+
+    def _format_markdown_context(self, bslice: BackendSlice) -> str:
+        md = []
+        md.append(f"- 接口端点: `{bslice.route_name}`")
+        md.append(f"- 触发入口: `{bslice.controller_file}` (第 {bslice.controller_line} 行)")
+        if bslice.notes:
+            md.append(f"- 对齐说明: {bslice.notes}")
+        md.append("- 调用链深度追踪:")
+
+        for item in bslice.call_tree:
+            indent = "  " * (item.depth + 1)
+            lang = "xml" if item.file_path.endswith(".xml") else ("java" if item.file_path.endswith((".java", ".kt")) else "javascript")
+            md.append(f"{indent}* [深度 {item.depth}] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
+            if item.code_snippet:
+                md.append(f"```{lang}\n{item.code_snippet}\n```")
+
+        return "\n".join(md)

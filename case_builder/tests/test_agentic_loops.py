@@ -1,0 +1,268 @@
+import os
+import tempfile
+import unittest
+from typing import Optional, Dict, Any, List
+
+from case_builder.model.provider import IModelProvider
+from case_builder.model.entities import FeatureAsset
+from case_builder.client.base import ClientEntry, UIRules, NetworkCall
+from case_builder.graph.graph_slicer import BackendSlice
+from case_builder.agent.toolkit import LocalCodeGraphToolkit
+from case_builder.agent.anomaly_detector import AnomalyDetector, AnomalySignal
+from case_builder.agent.critic import CriticValidator
+from case_builder.agent.investigator import AgenticInvestigator
+from case_builder.agent.maintainer import AdapterMaintainer
+from case_builder.exporter.markdown_exporter import MarkdownExporter
+from case_builder.orchestrator import PipelineOrchestrator
+
+
+class MockDualModeProvider(IModelProvider):
+    """模拟支持 reasoning_effort 与 Allow-Ask 迭代的模型提供商"""
+
+    def __init__(self, responses: List[Dict[str, Any]]):
+        self.responses = list(responses)
+        self.recorded_efforts: List[Optional[str]] = []
+        self.recorded_prompts: List[str] = []
+
+    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
+        return "{}"
+
+    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+        self.recorded_efforts.append(reasoning_effort)
+        self.recorded_prompts.append(user_prompt)
+        if not self.responses:
+            raise RuntimeError("No more mock responses")
+        return self.responses.pop(0)
+
+    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
+        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt, reasoning_effort=reasoning_effort))
+
+
+class TestAgenticInnerLoop1(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, "src", "views"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "src", "store"), exist_ok=True)
+        with open(os.path.join(self.root, "src", "views", "Login.vue"), "w", encoding="utf-8") as f:
+            f.write("<script>\nimport { mapActions } from 'vuex'\nexport default {\n  methods: { login() { this.$store.dispatch('user/Login') } }\n}\n</script>")
+        with open(os.path.join(self.root, "src", "store", "user.js"), "w", encoding="utf-8") as f:
+            f.write("export const Login = () => request({ url: '/doLogin.do', method: 'post' })")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_toolkit_sandbox_and_search(self):
+        tk = LocalCodeGraphToolkit(self.root)
+        # 越权访问路径必须被拒绝
+        res_outside = tk.read_code_lines("../../Windows/win.ini", 1, 10)
+        self.assertIn("路径受限", res_outside)
+
+        # 正常搜索命中并记录 observed_files
+        res_search = tk.search_code("/doLogin.do")
+        self.assertIn("src/store/user.js", res_search)
+        self.assertIn("user.js", tk.get_observed_files())
+
+    def test_anomaly_detector_flags_zero_api_and_truncation(self):
+        with open(os.path.join(self.root, "src", "views", "Login.vue"), "w", encoding="utf-8") as f:
+            f.write("<script>store.dispatch('user/Login')</script>")
+        entry = ClientEntry(entry_id="1", entry_title="Login", route_path="/", component_path="src/views/Login.vue")
+        rules = UIRules(raw_snippets=["// ... (script 已截断)"])
+        signals = AnomalyDetector.inspect(self.root, entry, rules, [], [], [])
+        codes = {s.code for s in signals}
+        self.assertIn("ANOMALY_ZERO_API", codes)
+        self.assertIn("ANOMALY_TRUNCATED_SLICE", codes)
+
+    def test_critic_rejects_hallucinated_anchor_and_pseudo_input(self):
+        asset = FeatureAsset(
+            feature_name="Login",
+            menu_path="/login",
+            api_endpoint="POST /doLogin.do",
+            business_rules=[
+                {
+                    "rule_id": "BR_001",
+                    "rule_type": "VALIDATION",
+                    "tier": "BACKEND_SERVICE",
+                    "code_anchor": "FakeGhostController.java:99",
+                    "description": "不存在的锚点"
+                }
+            ],
+            test_cases=[
+                {
+                    "case_id": "TC_001",
+                    "type": "BOUNDARY",
+                    "title": "将 width 设置为 80 时按钮禁用",
+                    "pre_condition": "打开页面",
+                    "input_and_steps": "将 width 设置为 80 并点击登录",
+                    "expected_ui": "禁用",
+                    "expected_db": "无"
+                }
+            ]
+        )
+        report = CriticValidator.verify(asset, {"Login.vue"}, [], [])
+        self.assertFalse(report.passed)
+        self.assertEqual(len(report.issues), 2)
+        self.assertIn("FakeGhostController.java", report.issues[0])
+        self.assertIn("Loading 状态变量", report.issues[1])
+
+    def test_investigator_allow_ask_dual_mode_and_critic_self_correction(self):
+        tk = LocalCodeGraphToolkit(self.root)
+        tk.register_observed_file("src/views/Login.vue")
+        entry = ClientEntry(entry_id="1", entry_title="Login", route_path="/", component_path="src/views/Login.vue")
+        anomalies = [AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="missing api", target_file="src/views/Login.vue", repair_target="vue_adapter")]
+
+        # Step 1 (fast reasoning_effort="none"): NEED_CONTEXT -> search_code('/doLogin.do')
+        # Step 2 (deep reasoning_effort=None): READY with hallucinated file -> Critic REJECTS!
+        # Step 3 (deep reasoning_effort=None): READY with real observed files -> Critic PASSES!
+        mock = MockDualModeProvider([
+            {
+                "status": "NEED_CONTEXT",
+                "reasoning": "需要查找 user/Login 对应接口",
+                "requests": [{"tool": "search_code", "keyword": "/doLogin.do", "scope": "client"}]
+            },
+            {
+                "status": "READY",
+                "feature_name": "登录",
+                "menu_path": "/",
+                "api_endpoint": "POST /doLogin.do",
+                "business_rules": [
+                    {"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "NotExistFile.java:1", "description": "假锚点"}
+                ],
+                "test_cases": [
+                    {"case_id": "TC_1", "type": "POSITIVE", "title": "登录", "pre_condition": "无", "input_and_steps": "登录", "expected_ui": "成功", "expected_db": "成功"}
+                ]
+            },
+            {
+                "status": "READY",
+                "feature_name": "登录",
+                "menu_path": "/",
+                "api_endpoint": "POST /doLogin.do",
+                "business_rules": [
+                    {"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/store/user.js:1", "description": "调用 /doLogin.do"}
+                ],
+                "test_cases": [
+                    {"case_id": "TC_1", "type": "POSITIVE", "title": "登录", "pre_condition": "无", "input_and_steps": "输入账密点击登录", "expected_ui": "成功", "expected_db": "成功"}
+                ]
+            }
+        ])
+
+        inv = AgenticInvestigator(mock, max_steps=4)
+        asset, critic = inv.investigate_and_build("base prompt", entry, tk, anomalies, [], [])
+        self.assertTrue(critic.passed)
+        self.assertEqual(asset.agent_metadata["steps_taken"], 3)
+        self.assertEqual(mock.recorded_efforts[0], "none")
+        self.assertIsNone(mock.recorded_efforts[1])
+        self.assertIn("src/store/user.js", mock.recorded_prompts[1])
+        self.assertIn("NotExistFile.java", mock.recorded_prompts[2])
+
+
+class TestAdapterMaintainerSafetyGates(unittest.TestCase):
+    def test_whitelist_and_anti_oscillation_cap(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        mock = MockDualModeProvider([
+            {
+                "analysis": "try illegal edit",
+                "target_file": "case_builder/orchestrator.py",
+                "search_block": "class PipelineOrchestrator",
+                "replace_block": "class Hacked",
+                "test_method_name": "test_bad",
+                "test_method_code": "def test_bad(self): pass"
+            }
+        ] * 3)
+        maintainer = AdapterMaintainer(repo_root, mock, max_attempts=1, max_evolutions_per_signal=1)
+        sig = AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="test", target_file="a.vue", repair_target="vue_adapter")
+
+        res1 = maintainer.evolve_and_hot_reload(sig, "<script></script>")
+        self.assertFalse(res1.success)
+        self.assertTrue(res1.quarantined)
+        self.assertIn("白名单", res1.error)
+
+        # 第二次相同信号应被防振荡上限直接拦截
+        res2 = maintainer.evolve_and_hot_reload(sig, "<script></script>")
+        self.assertFalse(res2.success)
+        self.assertIn("防振荡熔断", res2.error)
+
+
+class TestBatchResumeWorkersAndObservability(unittest.TestCase):
+    def test_markdown_renders_grounding_and_summary_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = FeatureAsset(
+                feature_name="测试功能",
+                menu_path="/test",
+                api_endpoint="POST /test.do",
+                business_rules=[
+                    {"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "a.vue:1", "description": "规则1"},
+                    {"rule_id": "BR_2", "rule_type": "EXCEPTION", "tier": "BACKEND_SERVICE", "code_anchor": "【契约推演】POST /test.do", "description": "规则2"}
+                ],
+                test_cases=[
+                    {"case_id": "TC_1", "type": "POSITIVE", "title": "t1", "pre_condition": "p", "input_and_steps": "s", "expected_ui": "u", "expected_db": "d"}
+                ],
+                agent_metadata={
+                    "steps_taken": 2,
+                    "tool_calls": ["Step1:search_code(x)"],
+                    "critic_passed": True,
+                    "grounding_score": 1.0,
+                    "anomalies_detected": [],
+                    "critic_issues": [],
+                    "critic_warnings": []
+                }
+            )
+            md = MarkdownExporter.render_feature_markdown(asset)
+            self.assertIn("智能体实证与溯源报告", md)
+            self.assertIn("源码实证 `1` 条 / 契约推演 `1` 条", md)
+            self.assertIn("实证置信度 `1.0`", md)
+
+            cat_path = os.path.join(tmp, "README.md")
+            MarkdownExporter.export_summary_catalog([asset], cat_path)
+            with open(cat_path, "r", encoding="utf-8") as f:
+                cat = f.read()
+            self.assertIn("平均实证分 **`1.0`**", cat)
+            self.assertIn("Critic 通过 **`1/1`**", cat)
+
+    def test_orchestrator_parallel_workers_and_resume_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "p1"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "p2"), exist_ok=True)
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                const routes = [
+                  { path: '/p1', meta: { title: '页面一' }, component: () => import('@/views/p1/index.vue') },
+                  { path: '/p2', meta: { title: '页面二' }, component: () => import('@/views/p2/index.vue') }
+                ]
+                export default routes
+                """)
+            for p in ("p1", "p2"):
+                with open(os.path.join(tmp, "src", "views", p, "index.vue"), "w", encoding="utf-8") as f:
+                    f.write("<template><div>hi</div></template><script>export default {}</script>")
+
+            calls_count = 0
+
+            class CountingMock(MockDualModeProvider):
+                def complete_json(self, system_prompt, user_prompt, temperature=0.2, max_tokens=16384, reasoning_effort=None):
+                    nonlocal calls_count
+                    calls_count += 1
+                    return {
+                        "status": "READY",
+                        "feature_name": f"页面_{calls_count}",
+                        "menu_path": "/p",
+                        "api_endpoint": "无",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "index.vue", "description": "r"}],
+                        "test_cases": [{"case_id": "TC_1", "type": "POSITIVE", "title": "t", "pre_condition": "p", "input_and_steps": "s", "expected_ui": "u", "expected_db": "d"}]
+                    }
+
+            orch = PipelineOrchestrator(tmp, CountingMock([]), client_dir=tmp, auto_index=False, agentic=True)
+            assets1 = orch.run_pipeline(workers=2, resume=False)
+            self.assertEqual(len(assets1), 2)
+            self.assertEqual(calls_count, 2)
+
+            # 第二次开启 resume=True，应当全部跳过不再调用模型
+            assets2 = orch.run_pipeline(workers=2, resume=True)
+            self.assertEqual(len(assets2), 2)
+            self.assertEqual(calls_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

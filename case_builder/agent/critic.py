@@ -1,0 +1,120 @@
+import os
+import re
+from typing import List, Set
+from pydantic import BaseModel, Field
+
+from ..model.entities import FeatureAsset
+from ..client.base import NetworkCall
+from ..graph.graph_slicer import BackendSlice
+
+
+class CriticReport(BaseModel):
+    """Critic 裁判门禁审查报告"""
+    passed: bool = True
+    issues: List[str] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+    grounding_score: float = Field(default=1.0, description="实证锚点命中率 (0.0 ~ 1.0)")
+
+
+class CriticValidator:
+    """
+    Critic 自检裁判
+    负责在资产落盘前执行程序化实证核查:
+    1. 锚点真实性核查 (cited files must exist in observed_files)
+    2. 伪输入状态变量拦截 (禁止把 width=80 / show=true / loading=true 当成用户输入)
+    3. 外部切片诚实性核查 (无本地后端源码时不得伪造 .java 行号锚点)
+    4. 关键网络端点覆盖度核查
+    """
+
+    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|vue|js|ts|xml|sql))')
+    PSEUDO_INPUT_REGEX = re.compile(
+        r'(?:将|把|设置|输入)\s*(?:变量|字段)?\s*(?:width|show|loading|visible|dialogVisible)\s*(?:设置为|设为|改为|=|为)\s*(?:80|79|81|true|false)',
+        re.IGNORECASE
+    )
+
+    @classmethod
+    def verify(
+        cls,
+        asset: FeatureAsset,
+        observed_files: Set[str],
+        network_calls: List[NetworkCall],
+        backend_slices: List[BackendSlice]
+    ) -> CriticReport:
+        issues: List[str] = []
+        warnings: List[str] = []
+
+        if not asset.business_rules:
+            issues.append("未生成任何业务规则 (business_rules 为空)。")
+        if not asset.test_cases:
+            issues.append("未生成任何测试用例 (test_cases 为空)。")
+
+        observed_basenames = {os.path.basename(p).lower() for p in observed_files}
+        observed_lower = {p.replace("\\", "/").lower() for p in observed_files}
+
+        # 1. 锚点真实性核查
+        total_file_anchors = 0
+        grounded_anchors = 0
+        for i, rule in enumerate(asset.business_rules, 1):
+            rid = rule.rule_id or f"BR_{i:03d}"
+            anchor = rule.code_anchor or ""
+            refs = cls.FILE_REF_REGEX.findall(anchor)
+            for fname in refs:
+                total_file_anchors += 1
+                fl = fname.lower()
+                if fl in observed_basenames or any(obs.endswith("/" + fl) or obs == fl for obs in observed_lower):
+                    grounded_anchors += 1
+                else:
+                    issues.append(
+                        f"规则 {rid} 的 code_anchor 引用了未在本轮切片或工具读取中出现的源码文件 '{fname}'。"
+                        f"请使用 search_code/codegraph_explore 查证该文件，或移除虚构文件锚点。"
+                    )
+
+        # 2. 伪输入状态变量拦截
+        for i, tc in enumerate(asset.test_cases, 1):
+            cid = tc.case_id or f"TC_{i:03d}"
+            combined = f"{tc.title} {tc.input_and_steps}"
+            if cls.PSEUDO_INPUT_REGEX.search(combined):
+                issues.append(
+                    f"测试用例 {cid} ('{tc.title}') 疑似将前端内部 UI/Loading 状态变量作为用户手动输入项，"
+                    f"请改为真实的用户交互触发条件（如点击提交按钮后的禁用状态检查）。"
+                )
+
+        # 3. 外部依赖切片未标注契约推演检查 (仅作 warning 或严格检查)
+        has_any_local_backend = any(s.matched for s in backend_slices)
+        if network_calls and not has_any_local_backend:
+            for i, rule in enumerate(asset.business_rules, 1):
+                if rule.tier == "BACKEND_SERVICE" and re.search(r'\.(?:java|kt):\d+', rule.code_anchor or ""):
+                    issues.append(
+                        f"规则 {rule.rule_id} 声称存在本地后端源码行号 ({rule.code_anchor})，但当前后端无本地源码匹配，请修正。"
+                    )
+
+        # 4. 关键写操作端点覆盖检查 (只对确已匹配且非重复的端点检查)
+        full_text = (
+            asset.api_endpoint + " "
+            + " ".join(r.description + " " + r.code_anchor for r in asset.business_rules) + " "
+            + " ".join(tc.title + " " + tc.input_and_steps + " " + tc.expected_db for tc in asset.test_cases)
+        ).lower()
+
+        missing_critical = []
+        for c in network_calls:
+            tail = c.path.strip("/").split("/")[-1].lower()
+            stem = tail[:-3] if tail.endswith(".do") else tail
+            if stem in ("save", "delete", "update", "dologin", "login"):
+                if stem not in full_text and c.path.lower() not in full_text:
+                    missing_critical.append(f"{c.method} {c.path}")
+
+        if missing_critical:
+            warnings.append(f"以下关键变更/认证接口未在用例描述中显式体现: {', '.join(missing_critical)}")
+
+        score = 1.0
+        if total_file_anchors > 0:
+            score = round(grounded_anchors / total_file_anchors, 2)
+        if issues:
+            score = round(max(0.0, score - 0.15 * len(issues)), 2)
+
+        return CriticReport(
+            passed=(len(issues) == 0),
+            issues=issues,
+            warnings=warnings,
+            grounding_score=score
+        )

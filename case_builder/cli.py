@@ -1,0 +1,112 @@
+import argparse
+from typing import Optional, Sequence
+
+from .orchestrator import PipelineOrchestrator
+from .model.provider import UniversalOpenAICompatibleProvider
+
+DEFAULT_PROJECT = r"C:\Users\BW\Documents\trae_projects\claude_code_007"
+
+
+def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
+    d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
+    d_none = None if with_defaults else argparse.SUPPRESS
+    d_fw = "vue" if with_defaults else argparse.SUPPRESS
+    d_url = "http://10.1.20.30:8777/v1" if with_defaults else argparse.SUPPRESS
+    d_model = "deepseek-r1" if with_defaults else argparse.SUPPRESS
+    d_key = "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd" if with_defaults else argparse.SUPPRESS
+    d_false = False if with_defaults else argparse.SUPPRESS
+    d_steps = 4 if with_defaults else argparse.SUPPRESS
+    d_workers = 3 if with_defaults else argparse.SUPPRESS
+
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录")
+    p.add_argument("--client-dir", default=d_none, help="前端客户端子目录相对路径 (默认自动探测)")
+    p.add_argument("--framework", default=d_fw, help="客户端技术栈 (vue / generic 等，默认 vue)")
+    p.add_argument("--base-url", default=d_url, help="大模型网关基础 URL")
+    p.add_argument("--model", default=d_model, help="大模型模型名称")
+    p.add_argument("--api-key", default=d_key, help="大模型 API Key")
+    p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
+    p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
+    p.add_argument("--no-agentic", action="store_true", default=d_false, help="关闭内循环 I (Allow-Ask 按需补查与 Critic 自检)")
+    p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁、跑单测并热更新)")
+    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4)")
+    p.add_argument("--resume", action="store_true", default=d_false, help="断点续跑：跳过已成功生成的模块")
+    p.add_argument("--workers", type=int, default=d_workers, help="批量扫描并发线程数 (默认 3)")
+    return p
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root_common = _make_common_parser(with_defaults=True)
+    sub_common = _make_common_parser(with_defaults=False)
+
+    parser = argparse.ArgumentParser(
+        description="CodeGraph 智能体双闭环端到端业务规则与功能测试用例自动构建系统",
+        parents=[root_common]
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all")
+
+    subparsers.add_parser("scan", parents=[sub_common], help="扫描前端业务菜单与功能入口列表")
+
+    build_parser_sub = subparsers.add_parser("build", parents=[sub_common], help="构建指定功能入口的规则与用例")
+    build_parser_sub.add_argument("--entry", required=True, help="功能入口标题或路径匹配关键字")
+
+    all_parser = subparsers.add_parser("all", parents=[sub_common], help="批量构建全部或前 N 个功能")
+    all_parser.add_argument("--limit", type=int, default=None, help="限制处理的最大入口数量")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    provider = UniversalOpenAICompatibleProvider(
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model_name=args.model
+    )
+
+    orchestrator = PipelineOrchestrator(
+        project_root=args.project,
+        model_provider=provider,
+        client_dir=args.client_dir,
+        framework=args.framework,
+        output_dir=args.output,
+        auto_index=not args.no_auto_index,
+        agentic=not args.no_agentic,
+        self_heal=args.self_heal,
+        max_steps=args.max_steps
+    )
+
+    if args.command == "scan":
+        entries = orchestrator.scan_entries()
+        print(f"\n[Scan] 在工程 {orchestrator.project_root} (前端: {orchestrator.client_root}) 中扫描到 {len(entries)} 个业务入口:")
+        print("-" * 100)
+        print(f"{'序号':<4} | {'菜单/功能标题':<28} | {'路由路径':<30} | {'组件路径'}")
+        print("-" * 100)
+        for i, e in enumerate(entries, 1):
+            print(f"{i:<4} | {e.entry_title:<28} | {e.route_path:<30} | {e.component_path}")
+        print("-" * 100)
+
+    elif args.command == "build":
+        orchestrator.run_pipeline(
+            target_entry_id=args.entry,
+            resume=args.resume,
+            workers=args.workers
+        )
+
+    elif args.command == "all":
+        orchestrator.run_pipeline(
+            max_entries=args.limit,
+            resume=args.resume,
+            workers=args.workers
+        )
+
+
+if __name__ == "__main__":
+    main()

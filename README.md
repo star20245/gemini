@@ -1,93 +1,150 @@
-# 编码需求映射
+# 编码需求映射 (Code to Requirements)
 
+基于 **CodeGraph 代码拓扑图谱** 与 **智能体双闭环（Agentic Dual Closed-Loop）** 的自动化业务规则提炼与端到端测试用例构建系统。
 
+系统从前端业务菜单与页面入口出发，穿透网关路由与反向代理差异，结合 CodeGraph 的后端源码调用链切片（Controller $\rightarrow$ Service $\rightarrow$ DAO / MyBatis SQL），通过大模型的双模态推理与程序化自检门禁，自动沉淀结构化的**业务规则矩阵**与**多维度测试用例库**，实现**“代码即文档、代码即测试资产”**。
 
-## Getting started
+---
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## 一、 设计文档
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+本项目完整的架构演进与技术方案沉淀于 `docs/` 目录：
 
-## Add your files
+1. **[系统总体架构设计书](docs/01-system-architecture-guide.md)**  
+   阐述微内核 + SPI 插件化分层架构、客户端抽象接口（`IClientAdapter`）、网络路径归一化器（`PathNormalizer`）、CodeGraph 递归 CTE 后端切片引擎、统一大模型网关及领域资产实体模型（`BusinessRuleEntity` / `TestCaseEntity` / `FeatureAsset`）。
+2. **[智能体双闭环自愈架构设计方案](docs/02-agentic-self-healing-architecture.md)**  
+   阐述从“开环流水线”向“确定性快路径 + 双层自愈内循环”的演进：
+   * **内循环 I（`Agent-as-Investigator`）**：基于 `Allow-Ask` 文本 JSON 协议的按需源码补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换（`reasoning_effort="none"` 快速探查 vs 深度思考推理）+ `CriticValidator` 实证校验门禁。
+   * **内循环 II（`Agent-as-Maintainer`）**：异常探测（`ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES`）$\rightarrow$ 沙箱生成补丁与回归单测 $\rightarrow$ 全量 `unittest` 门禁 $\rightarrow$ `importlib.reload()` 进程内热更新并继续批量扫描。
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+---
+
+## 二、 核心能力与架构概览
 
 ```
-cd existing_repo
-git remote add origin http://gitlab.jxbw.com/ai/code_to_requirements.git
-git branch -M main
-git push -uf origin main
+[前端/客户端工程 (Vue / Generic SPI)]
+         │  菜单树发现 · 表单/校验提取 · API 导入与 Vuex 追踪
+         ▼
+[网关路径归一化器 (PathNormalizer)]
+         │  抹平 /api、ContextPath、.do 扩展名及路径参数差异
+         ▼
+[CodeGraph 拓扑切片器 (GraphSlicer)]
+         │  SQLite 递归 CTE · 同语言域隔离 · Spring 继承型 Controller · MyBatis XML 保留
+         ▼
+[智能体双闭环引擎 (InnerLoop I & InnerLoop II)]
+         ├─ 内循环 I: Allow-Ask 按需取证 + Critic 实证门禁 (grounding_score)
+         └─ 内循环 II: 异常样本自动修补适配器 + 回归单测 + 热重载 (--self-heal)
+         ▼
+[多端资产交付层 (Exporters)]
+         └─ Markdown 规格书 · 结构化 JSON · Excel/CSV 矩阵 · 实证溯源报告
 ```
 
-## Integrate with your tools
+---
 
-* [Set up project integrations](http://gitlab.jxbw.com/ai/code_to_requirements/-/settings/integrations)
+## 三、 目录结构
 
-## Collaborate with your team
+```
+code_to_requirements/
+├── docs/
+│   ├── 01-system-architecture-guide.md          # 总体架构与领域模型设计书
+│   └── 02-agentic-self-healing-architecture.md  # 智能体双闭环自愈架构设计方案
+├── case_builder/
+│   ├── agent/                 # 智能体双闭环核心 (探测器 / 工具箱 / 调查员 / Critic / 自进化维护者)
+│   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / Registry)
+│   ├── normalizer/            # 网关与路由路径归一化器
+│   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器
+│   ├── model/                 # 统一大模型网关、Prompt 与 Pydantic 领域实体
+│   ├── exporter/              # Markdown / JSON / CSV 交付导出器
+│   ├── tests/                 # 单元测试与自进化回归测试集
+│   ├── orchestrator.py        # 核心调度微内核 (并发 / 断点续跑 / 增量落盘)
+│   └── cli.py                 # CLI 命令行入口
+├── run_builder.py             # 顶层快捷启动脚本
+├── pyproject.toml             # Python 打包配置 (注册 code2req / case-builder 命令)
+└── requirements.txt           # 运行依赖清单
+```
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+---
 
-## Test and Deploy
+## 四、 快速开始
 
-Use the built-in continuous integration in GitLab.
+### 1. 环境前置依赖
+* **Python**: `>= 3.10`
+* **Node.js & CodeGraph CLI**（用于对目标项目的 Java/后端源码生成 `.codegraph/codegraph.db` 拓扑库）：
+  ```bash
+  npm install -g @colbymchenry/codegraph
+  ```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+### 2. 安装项目依赖
+```bash
+# 安装依赖
+pip install -r requirements.txt
 
-***
+# （可选）以可编辑模式安装 CLI 命令 `code2req` / `case-builder`
+pip install -e .
+```
 
-# Editing this README
+### 3. 常用命令示例
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+# 1. 扫描目标工程的全部前端菜单与业务入口
+python run_builder.py scan --project /path/to/your_project
 
-## Suggestions for a good README
+# 2. 对单个业务模块执行端到端规则提炼与用例生成 (默认开启内循环 I)
+python run_builder.py build --project /path/to/your_project --entry 项目工程类型
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+# 3. 批量分析全系统 (4 线程并发 + 断点续跑 + 开启内循环 II 自进化热更新)
+python run_builder.py all --project /path/to/your_project --workers 4 --resume --self-heal
 
-## Name
-Choose a self-explaining name for your project.
+# 4. 指定自定义 OpenAI 兼容大模型网关
+python run_builder.py build \
+  --project /path/to/your_project \
+  --base-url http://10.1.20.30:8777/v1 \
+  --model deepseek-r1 \
+  --api-key your_api_key \
+  --entry 部门管理
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+### 4. CLI 关键参数说明
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+| 参数 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `--project` | 待分析的目标全栈工程根目录（支持自动向下探测子工程与 `*-vue` 前端目录） | 内置默认验证路径 |
+| `--framework` | 客户端适配器标识（`vue` / `vue2` / `vue3` / `generic`） | `vue` |
+| `--workers` | 批量构建并发线程数 | `3` |
+| `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已成功生成的模块 | `False` |
+| `--self-heal` | 开启内循环 II：遇静态解析盲区自动修复适配器、跑通单测并热更新 | `False` |
+| `--no-agentic` | 关闭内循环 I，退化为单轮快速生成模式 | `False` |
+| `--max-steps` | 内循环 I 最大调查与自检轮次 | `4` |
+| `--output` | 交付资产输出目录 | `<project>/output_cases` |
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+---
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+## 五、 交付产出物结构
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+运行完成后会在目标项目输出目录（默认 `output_cases/`）生成：
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```
+output_cases/
+├── README.md                 # 全系统汇总表（含规则数、用例数、实证置信度、Critic 通过率）
+├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含 agent_metadata 溯源信息）
+├── test_cases_matrix.csv     # 兼容 Excel 的测试用例矩阵（UTF-8 BOM 编码）
+└── features/                 # 按功能拆分的专属规格书与 JSON 文件
+    ├── 配置管理_-_项目工程类型.md
+    ├── 配置管理_-_项目工程类型.json
+    └── ...
+```
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+---
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+## 六、 运行测试
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+```bash
+python -m unittest discover -s case_builder/tests -v
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+---
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## 七、 扩展指南
 
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+1. **接入新前端技术栈（React / 小程序 / Flutter）**：继承 `case_builder.client.base.IClientAdapter`，实现 `discover_entries`、`extract_ui_rules`、`extract_network_calls` 三个方法，并通过 `ClientAdapterRegistry.register("react", ReactAdapter())` 注册。
+2. **接入新大模型或私有网关**：使用通用的 `UniversalOpenAICompatibleProvider` 配置 `base_url`、`api_key`、`model_name`，或实现 `case_builder.model.provider.IModelProvider`。

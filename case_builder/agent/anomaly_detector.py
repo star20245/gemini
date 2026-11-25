@@ -1,0 +1,110 @@
+import os
+import re
+from typing import List, Dict, Any
+from pydantic import BaseModel, Field
+
+from ..client.base import ClientEntry, UIRules, NetworkCall
+from ..graph.graph_slicer import BackendSlice
+
+
+class AnomalySignal(BaseModel):
+    """异常与盲区探测信号"""
+    code: str = Field(description="ANOMALY_ZERO_API | ANOMALY_ZERO_UI_RULES | ANOMALY_ORPHAN_BACKEND | ANOMALY_TRUNCATED_SLICE")
+    severity: str = Field(default="MEDIUM", description="HIGH | MEDIUM | LOW")
+    message: str = Field(description="具体异常描述")
+    target_file: str = Field(default="", description="触发异常的源码文件路径")
+    repair_target: str = Field(default="", description="Inner Loop II 建议修复的模块 (vue_adapter | path_normalizer | graph_slicer)")
+
+
+class AnomalyDetector:
+    """
+    确定性覆盖度与静默失效探测器
+    用于在进入大模型之前捕捉静态适配器漏抓、截断与孤立路由信号
+    """
+
+    @staticmethod
+    def inspect(
+        client_root: str,
+        entry: ClientEntry,
+        ui_rules: UIRules,
+        network_calls: List[NetworkCall],
+        backend_slices: List[BackendSlice],
+        registered_routes: List[Dict[str, Any]]
+    ) -> List[AnomalySignal]:
+        signals: List[AnomalySignal] = []
+        comp_full = os.path.join(client_root, entry.component_path)
+        if not os.path.isfile(comp_full):
+            return signals
+
+        try:
+            with open(comp_full, "r", encoding="utf-8", errors="ignore") as f:
+                comp_src = f.read()
+        except Exception:
+            comp_src = ""
+
+        comp_dir = os.path.dirname(comp_full)
+        combined_ui_src = comp_src
+        for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+            ep = os.path.join(comp_dir, extra)
+            if os.path.isfile(ep):
+                try:
+                    with open(ep, "r", encoding="utf-8", errors="ignore") as ef:
+                        combined_ui_src += "\n" + ef.read()
+                except Exception:
+                    pass
+
+        # 1. ANOMALY_ZERO_API: 脚本中明显有 API / 请求特征但提取出 0 条
+        has_api_hint = bool(re.search(r'@/api/|request\s*\(|axios\b|fetch\s*\(|store\.dispatch\s*\(|\$http\.', comp_src))
+        if has_api_hint and len(network_calls) == 0:
+            signals.append(AnomalySignal(
+                code="ANOMALY_ZERO_API",
+                severity="HIGH",
+                message=f"组件 {entry.component_path} 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+                target_file=entry.component_path,
+                repair_target="vue_adapter"
+            ))
+
+        # 2. ANOMALY_ZERO_UI_RULES: 源码中有校验/权限关键字但 UI 规则为空
+        has_rule_hint = bool(re.search(r'\brequired\s*[:=]|\bvalidate\s*:|\brules\s*:|v-permission\s*=|\$confirm\s*\(', combined_ui_src))
+        if has_rule_hint and not ui_rules.validation_rules and not ui_rules.state_controls:
+            signals.append(AnomalySignal(
+                code="ANOMALY_ZERO_UI_RULES",
+                severity="HIGH",
+                message=f"组件 {entry.component_path} (或同目录配置文件) 包含校验/权限关键字，但未提取到任何 UI 规则。",
+                target_file=entry.component_path,
+                repair_target="vue_adapter"
+            ))
+
+        # 3. ANOMALY_ORPHAN_BACKEND: 有调用且全部未命中本地路由，但后端明显有对应前缀的 Route
+        if network_calls and backend_slices and all(not s.matched for s in backend_slices):
+            route_prefixes = set()
+            for r in registered_routes:
+                segs = [seg for seg in r.get("path", "").strip("/").lower().split("/") if seg]
+                if segs:
+                    route_prefixes.add(segs[0])
+                    if len(segs) >= 2:
+                        route_prefixes.add(f"{segs[0]}/{segs[1]}")
+
+            for c in network_calls:
+                c_segs = [seg for seg in c.path.strip("/").lower().split("/") if seg]
+                if len(c_segs) >= 2 and f"{c_segs[0]}/{c_segs[1]}" in route_prefixes:
+                    signals.append(AnomalySignal(
+                        code="ANOMALY_ORPHAN_BACKEND",
+                        severity="MEDIUM",
+                        message=f"前端接口 {c.method} {c.path} 未命中本地切片，但后端图谱中存在同前缀 '{c_segs[0]}/{c_segs[1]}' 路由。",
+                        target_file=entry.component_path,
+                        repair_target="path_normalizer"
+                    ))
+                    break
+
+        # 4. ANOMALY_TRUNCATED_SLICE: 存在截断/省略标记，提示内循环按需补全
+        if any("已截断" in s for s in ui_rules.raw_snippets) or any("已截断" in s.markdown_context or "已省略" in s.markdown_context for s in backend_slices):
+            signals.append(AnomalySignal(
+                code="ANOMALY_TRUNCATED_SLICE",
+                severity="LOW",
+                message="部分源码或 SQL 切片存在截断/省略标记，若关键逻辑缺失可通过工具按行补读。",
+                target_file=entry.component_path,
+                repair_target=""
+            ))
+
+        return signals
