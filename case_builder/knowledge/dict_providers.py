@@ -8,7 +8,11 @@ from .base import (
     DictDefinition,
     DictItem,
     IDictProvider,
+    IMetadataProvider,
+    MenuNode,
+    RoleBinding,
     RuntimeConfigSpec,
+    RuntimeMetadataCatalog,
 )
 
 
@@ -53,11 +57,44 @@ class StaticRepoDictProvider(IDictProvider):
         return catalog
 
     @staticmethod
+    def _extract_sql_value_tuples(values_blob: str) -> List[str]:
+        """提取 SQL VALUES 后的每个顶层 (...) 元组，正确兼容 NOW()/CONCAT(...) 等嵌套括号与引号内括号"""
+        tuples: List[str] = []
+        in_quote: Optional[str] = None
+        depth = 0
+        start_idx = -1
+        i = 0
+        n = len(values_blob)
+        while i < n:
+            ch = values_blob[i]
+            if in_quote:
+                if ch == in_quote:
+                    if i + 1 < n and values_blob[i + 1] == in_quote:
+                        i += 2
+                        continue
+                    in_quote = None
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == "(":
+                    if depth == 0:
+                        start_idx = i + 1
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                    if depth == 0 and start_idx != -1:
+                        tuples.append(values_blob[start_idx:i])
+                        start_idx = -1
+            i += 1
+        return tuples
+
+    @staticmethod
     def _split_sql_values(tuple_text: str) -> List[str]:
-        """切分 SQL VALUES 括号内的字面量列表，保留引号内逗号"""
+        """切分 SQL VALUES 括号内的字面量列表，保留引号内及函数调用括号内的逗号"""
         vals: List[str] = []
         buf: List[str] = []
         in_quote: Optional[str] = None
+        paren_depth = 0
         i = 0
         while i < len(tuple_text):
             ch = tuple_text[i]
@@ -73,7 +110,13 @@ class StaticRepoDictProvider(IDictProvider):
             else:
                 if ch in ("'", '"'):
                     in_quote = ch
-                elif ch == ",":
+                elif ch == "(":
+                    paren_depth += 1
+                    buf.append(ch)
+                elif ch == ")" and paren_depth > 0:
+                    paren_depth -= 1
+                    buf.append(ch)
+                elif ch == "," and paren_depth == 0:
                     vals.append("".join(buf).strip())
                     buf = []
                 else:
@@ -90,57 +133,159 @@ class StaticRepoDictProvider(IDictProvider):
         except Exception:
             return
 
-        # 匹配 INSERT INTO <包含 dict 的表名> (col1, col2, ...) VALUES (...), (...);
+        # 通用解析任意 INSERT INTO <table> (col1, col2, ...) VALUES (...); — 靠列名语义自动识别字典/菜单/角色表
         insert_pat = re.compile(
-            r"INSERT\s+INTO\s+[`\"']?([A-Za-z0-9_]*dict[A-Za-z0-9_]*)[`\"']?\s*"
+            r"INSERT\s+INTO\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*"
             r"\(([^)]+)\)\s*VALUES\s*([\s\S]*?);",
             re.IGNORECASE
         )
         for m in insert_pat.finditer(content):
+            table_name = (m.group(1) or "").lower()
             cols = [c.strip(" `\"'\r\n\t").lower() for c in m.group(2).split(",")]
             values_blob = m.group(3)
-
-            code_idx = self._find_col_index(cols, ("dict_code", "dict_type", "type_code", "dic_code", "dict_eng"))
-            val_idx = self._find_col_index(cols, ("item_value", "dict_value", "code_value", "val", "value", "item_code"))
-            lbl_idx = self._find_col_index(cols, ("item_name", "dict_label", "item_label", "code_name", "label", "name"))
-            dname_idx = self._find_col_index(cols, ("dict_name", "dict_chn", "type_name"))
-
-            # 若是字典主表 (只有 dict_code 和 dict_name，无 item_value)
-            if code_idx is not None and val_idx is None and dname_idx is not None:
-                for row_m in re.finditer(r"\(([^()]+)\)", values_blob):
-                    vals = self._split_sql_values(row_m.group(1))
-                    if max(code_idx, dname_idx) < len(vals):
-                        dcode = vals[code_idx]
-                        dname = vals[dname_idx]
-                        if dcode and dcode.upper() != "NULL":
-                            existing = catalog.get(dcode)
-                            if existing:
-                                if not existing.dict_name:
-                                    existing.dict_name = dname
-                            else:
-                                catalog.dictionaries[dcode] = DictDefinition(
-                                    dict_code=dcode, dict_name=dname, items=[], source="REPO_STATIC"
-                                )
+            tuples = self._extract_sql_value_tuples(values_blob)
+            if not tuples:
                 continue
 
-            if code_idx is None or val_idx is None or lbl_idx is None:
-                continue
+            # 1. 字典语义识别
+            if "dict" in table_name or any(c in cols for c in ("dict_code", "dict_type", "dic_code", "dict_eng")):
+                self._ingest_sql_dict_rows(cols, tuples, catalog)
 
-            for row_m in re.finditer(r"\(([^()]+)\)", values_blob):
-                vals = self._split_sql_values(row_m.group(1))
-                if max(code_idx, val_idx, lbl_idx) >= len(vals):
+            # 2. 菜单树语义识别 (不绑表名: 具备 id + parent_id + name + url/code 列组合即自动识别)
+            self._ingest_sql_menu_rows(cols, tuples, catalog)
+
+            # 3. 角色语义识别 (不绑表名: 具备 role_name 列即自动识别)
+            self._ingest_sql_role_rows(cols, tuples, catalog)
+
+    def _ingest_sql_dict_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> None:
+        code_idx = self._find_col_index(cols, ("dict_code", "dict_type", "type_code", "dic_code", "dict_eng"))
+        val_idx = self._find_col_index(cols, ("item_value", "dict_value", "code_value", "val", "value", "item_code"))
+        lbl_idx = self._find_col_index(cols, ("item_name", "dict_label", "item_label", "code_name", "label", "name"))
+        dname_idx = self._find_col_index(cols, ("dict_name", "dict_chn", "type_name"))
+
+        # 若是字典主表 (只有 dict_code 和 dict_name，无 item_value)
+        if code_idx is not None and val_idx is None and dname_idx is not None:
+            for t in tuples:
+                vals = self._split_sql_values(t)
+                if max(code_idx, dname_idx) < len(vals):
+                    dcode = vals[code_idx]
+                    dname = vals[dname_idx]
+                    if dcode and dcode.upper() != "NULL":
+                        existing = catalog.get(dcode)
+                        if existing:
+                            if not existing.dict_name:
+                                existing.dict_name = dname
+                        else:
+                            catalog.dictionaries[dcode] = DictDefinition(
+                                dict_code=dcode, dict_name=dname, items=[], source="REPO_STATIC"
+                            )
+            return
+
+        if code_idx is None or val_idx is None or lbl_idx is None:
+            return
+
+        for t in tuples:
+            vals = self._split_sql_values(t)
+            if max(code_idx, val_idx, lbl_idx) >= len(vals):
+                continue
+            dcode = vals[code_idx]
+            ival = vals[val_idx]
+            ilbl = vals[lbl_idx]
+            if not dcode or dcode.upper() == "NULL" or not ival or ival.upper() == "NULL":
+                continue
+            defn = catalog.get(dcode)
+            if not defn:
+                defn = DictDefinition(dict_code=dcode, items=[], source="REPO_STATIC")
+                catalog.dictionaries[dcode] = defn
+            if not any(it.value == ival for it in defn.items):
+                defn.items.append(DictItem(value=ival, label=ilbl or ival))
+
+    def _ingest_sql_menu_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> None:
+        id_idx = self._find_col_index(cols, ("menu_id", "res_id", "resource_id", "nav_id", "id"))
+        parent_idx = self._find_col_index(cols, ("parent_id", "pid", "parent_menu_id", "p_id"))
+        name_idx = self._find_col_index(cols, ("menu_name", "res_name", "resource_name", "nav_name", "title", "label", "name"))
+        url_idx = self._find_col_index(cols, ("url", "route_path", "menu_url", "path", "component"))
+        code_idx = self._find_col_index(cols, ("menu_code", "res_code", "perms", "menu_key", "code"))
+        if id_idx is None or parent_idx is None or name_idx is None or (url_idx is None and code_idx is None):
+            return
+        # 避免把普通分类树表误判为系统菜单 (至少需具备菜单特征列之一)
+        if not any(c in cols for c in ("menu_id", "menu_name", "menu_code", "menu_url", "route_path", "component", "url", "perms")):
+            return
+
+        order_idx = self._find_col_index(cols, ("menu_order", "order_num", "sort_order", "sort", "seq"))
+        vis_idx = self._find_col_index(cols, ("display_flag", "is_visible", "visible"))
+        type_idx = self._find_col_index(cols, ("menu_type", "res_type"))
+
+        existing_ids = {m.menu_id for m in catalog.menus if m.menu_id}
+        for t in tuples:
+            vals = self._split_sql_values(t)
+            req_max = max(idx for idx in (id_idx, parent_idx, name_idx, url_idx, code_idx) if idx is not None)
+            if req_max >= len(vals):
+                continue
+            mid = vals[id_idx]
+            mname = vals[name_idx]
+            if not mid or mid.upper() == "NULL" or not mname or mname.upper() == "NULL":
+                continue
+            if mid in existing_ids:
+                continue
+            # 跳过纯按钮权限行 (如若依 menu_type = 'F')
+            if type_idx is not None and type_idx < len(vals):
+                if vals[type_idx].upper() in ("F", "BUTTON", "BTN"):
                     continue
-                dcode = vals[code_idx]
-                ival = vals[val_idx]
-                ilbl = vals[lbl_idx]
-                if not dcode or dcode.upper() == "NULL" or not ival or ival.upper() == "NULL":
-                    continue
-                defn = catalog.get(dcode)
-                if not defn:
-                    defn = DictDefinition(dict_code=dcode, items=[], source="REPO_STATIC")
-                    catalog.dictionaries[dcode] = defn
-                if not any(it.value == ival for it in defn.items):
-                    defn.items.append(DictItem(value=ival, label=ilbl or ival))
+
+            pid = vals[parent_idx] if vals[parent_idx].upper() != "NULL" else ""
+            murl = vals[url_idx] if (url_idx is not None and vals[url_idx].upper() != "NULL") else ""
+            mcode = vals[code_idx] if (code_idx is not None and vals[code_idx].upper() != "NULL") else ""
+
+            order_val = 0
+            if order_idx is not None and order_idx < len(vals):
+                try:
+                    order_val = int(vals[order_idx])
+                except ValueError:
+                    order_val = 0
+
+            visible = True
+            if vis_idx is not None and vis_idx < len(vals):
+                vraw = vals[vis_idx].strip().lower()
+                # display_flag='0' 表示隐藏，'1' 表示可见；若依 visible='0' 表示显示、'1' 表示隐藏
+                vis_col = cols[vis_idx]
+                if vis_col == "visible":
+                    visible = vraw not in ("1", "false", "n", "no")
+                else:
+                    visible = vraw not in ("0", "false", "n", "no")
+
+            existing_ids.add(mid)
+            catalog.menus.append(MenuNode(
+                menu_id=mid,
+                parent_id=pid,
+                menu_name=mname,
+                menu_code=mcode,
+                url=murl,
+                order=order_val,
+                visible=visible,
+                source="REPO_STATIC"
+            ))
+
+    def _ingest_sql_role_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> None:
+        rname_idx = self._find_col_index(cols, ("role_name", "rolename"))
+        if rname_idx is None:
+            return
+        rcode_idx = self._find_col_index(cols, ("role_code", "role_key", "code"))
+        existing = {r.role_name.lower() for r in catalog.roles}
+        for t in tuples:
+            vals = self._split_sql_values(t)
+            if rname_idx >= len(vals):
+                continue
+            rname = vals[rname_idx]
+            if not rname or rname.upper() == "NULL" or rname.lower() in existing:
+                continue
+            rcode = vals[rcode_idx] if (rcode_idx is not None and rcode_idx < len(vals) and vals[rcode_idx].upper() != "NULL") else ""
+            existing.add(rname.lower())
+            catalog.roles.append(RoleBinding(
+                role_name=rname,
+                role_code=rcode,
+                source="REPO_STATIC"
+            ))
 
     @staticmethod
     def _find_col_index(cols: List[str], candidates: Tuple[str, ...]) -> Optional[int]:
@@ -255,6 +400,10 @@ class SnapshotDictProvider(IDictProvider):
             for cfg in data.get("runtime_configs") or []:
                 if isinstance(cfg, dict) and cfg.get("key"):
                     catalog.runtime_configs.append(RuntimeConfigSpec.model_validate(cfg))
+            if data.get("menus"):
+                self._ingest_menus_payload(data["menus"], catalog)
+            if data.get("roles"):
+                self._ingest_roles_payload(data["roles"], catalog)
         else:
             # 即使传给 --dict-file 的文件包含顶层 dictionaries 包装，也兼容解析
             if isinstance(data, dict) and "dictionaries" in data and isinstance(data["dictionaries"], (dict, list)):
@@ -262,8 +411,78 @@ class SnapshotDictProvider(IDictProvider):
                 for cfg in data.get("runtime_configs") or []:
                     if isinstance(cfg, dict) and cfg.get("key"):
                         catalog.runtime_configs.append(RuntimeConfigSpec.model_validate(cfg))
+                if data.get("menus"):
+                    self._ingest_menus_payload(data["menus"], catalog)
+                if data.get("roles"):
+                    self._ingest_roles_payload(data["roles"], catalog)
             else:
                 self._ingest_dict_payload(data, catalog)
+
+    def _ingest_menus_payload(self, payload, catalog: DictCatalog, parent_id: str = "") -> None:
+        """支持扁平列表 [{id, parent_id, title, url, code}] 或嵌套树 [{title, url, children: [...]}]"""
+        if not isinstance(payload, list):
+            return
+        for idx, item in enumerate(payload, 1):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("menu_name") or item.get("title") or item.get("name") or "").strip()
+            if not title:
+                continue
+            mid = str(item.get("menu_id") or item.get("id") or f"ctx_{parent_id}_{idx}").strip()
+            pid = str(item.get("parent_id") if item.get("parent_id") is not None else parent_id).strip()
+            mcode = str(item.get("menu_code") or item.get("code") or "").strip()
+            murl = str(item.get("url") or item.get("path") or "").strip()
+            order_val = int(item.get("order", idx)) if str(item.get("order", "")).isdigit() else idx
+            visible = bool(item.get("visible", True))
+            catalog.menus.append(MenuNode(
+                menu_id=mid,
+                parent_id=pid,
+                menu_name=title,
+                menu_code=mcode,
+                url=murl,
+                order=order_val,
+                visible=visible,
+                source="CONTEXT_SNAPSHOT"
+            ))
+            if isinstance(item.get("children"), list) and item["children"]:
+                self._ingest_menus_payload(item["children"], catalog, parent_id=mid)
+
+    def _ingest_roles_payload(self, payload, catalog: DictCatalog) -> None:
+        """支持 {'/path_or_code': ['角色A']} 或 [{'role_name': '角色A', 'menus': [...]}]"""
+        if isinstance(payload, dict):
+            role_to_menus: Dict[str, List[str]] = {}
+            for target_menu, rlist in payload.items():
+                if isinstance(rlist, str):
+                    rlist = [rlist]
+                if not isinstance(rlist, list):
+                    continue
+                for rname in rlist:
+                    rn = str(rname).strip()
+                    if rn:
+                        role_to_menus.setdefault(rn, []).append(str(target_menu).strip())
+            for rname, menus in role_to_menus.items():
+                catalog.roles.append(RoleBinding(
+                    role_name=rname,
+                    target_menus=list(dict.fromkeys(menus)),
+                    source="CONTEXT_SNAPSHOT"
+                ))
+        elif isinstance(payload, list):
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                rname = str(item.get("role_name") or item.get("name") or "").strip()
+                if not rname:
+                    continue
+                rcode = str(item.get("role_code") or item.get("code") or "").strip()
+                tmenus = [str(x).strip() for x in (item.get("target_menus") or item.get("menus") or []) if str(x).strip()]
+                perms = [str(x).strip() for x in (item.get("permissions") or []) if str(x).strip()]
+                catalog.roles.append(RoleBinding(
+                    role_name=rname,
+                    role_code=rcode,
+                    target_menus=tmenus,
+                    permissions=perms,
+                    source="CONTEXT_SNAPSHOT"
+                ))
 
     def _ingest_dict_payload(self, payload, catalog: DictCatalog) -> None:
         if isinstance(payload, dict):

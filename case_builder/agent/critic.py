@@ -34,6 +34,9 @@ class CriticValidator:
     HALLUCINATED_ENUM_HINT_REGEX = re.compile(
         r'(?:如|例如|包括|可选值|枚举值|选项)\s*[：:]\s*[^，。；\n]{2,}'
     )
+    SPECULATIVE_ACTOR_REGEX = re.compile(
+        r'(?:业务专家|部门领导|科室负责人|普通工作人员|项目经理|审计/合规人员|合规人员|知识库管理员|配置管理员)'
+    )
 
     @classmethod
     def verify(
@@ -46,7 +49,8 @@ class CriticValidator:
         unresolved_dict_codes: Optional[List[str]] = None,
         field_label_to_dict: Optional[Dict[str, str]] = None,
         expected_field_labels: Optional[List[str]] = None,
-        expected_action_names: Optional[List[str]] = None
+        expected_action_names: Optional[List[str]] = None,
+        known_roles: Optional[List[str]] = None
     ) -> CriticReport:
         issues: List[str] = []
         warnings: List[str] = []
@@ -87,8 +91,12 @@ class CriticValidator:
                     f"请改为真实的用户交互触发条件（如点击提交按钮后的禁用状态检查）。"
                 )
 
-        # 3. 外部依赖切片未标注契约推演检查 (仅作 warning 或严格检查)
-        has_any_local_backend = any(s.matched for s in backend_slices)
+        # 3. 外部依赖切片未标注契约推演检查 (同时认可内循环 I 通过工具实证读取到的本地后端源码)
+        has_observed_backend = any(
+            obs.endswith((".java", ".kt", ".py", ".go", ".cs"))
+            for obs in observed_lower
+        )
+        has_any_local_backend = any(s.matched for s in backend_slices) or has_observed_backend
         if network_calls and not has_any_local_backend:
             for i, rule in enumerate(asset.business_rules, 1):
                 if rule.tier == "BACKEND_SERVICE" and re.search(r'\.(?:java|kt):\d+', rule.code_anchor or ""):
@@ -169,6 +177,20 @@ class CriticValidator:
                     warnings.append(
                         f"静态源码已识别以下操作按钮，但未在子用例按钮/流程说明中显式体现: {', '.join(missing_actions[:6])}"
                     )
+
+        # 7. 参与者角色防幻觉告警：未提供角色绑定快照时，禁止臆造具体岗位称谓
+        if asset.sub_use_cases and not known_roles:
+            flagged_actors: List[str] = []
+            for uc in asset.sub_use_cases:
+                if uc.actors:
+                    m = cls.SPECULATIVE_ACTOR_REGEX.search(uc.actors)
+                    if m and m.group(0) not in flagged_actors:
+                        flagged_actors.append(m.group(0))
+            if flagged_actors:
+                warnings.append(
+                    f"当前未提供角色-菜单绑定快照，但子用例参与者中出现了未经实证的具体岗位称谓: "
+                    f"{', '.join(flagged_actors)}；建议改写为“具备该菜单访问权限的已登录用户（具体角色由权限管理动态配置）”。"
+                )
 
         score = 1.0
         if total_file_anchors > 0:

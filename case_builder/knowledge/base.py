@@ -34,10 +34,36 @@ class RuntimeConfigSpec(BaseModel):
     source: str = Field(default="CONTEXT_SNAPSHOT", description="配置来源")
 
 
+class MenuNode(BaseModel):
+    """标准系统菜单节点模型 (与底层系统/表结构解耦)"""
+    menu_id: str = Field(description="菜单唯一标识")
+    parent_id: str = Field(default="", description="父级菜单标识 (根节点为空或 '0')")
+    menu_name: str = Field(description="菜单显示名称")
+    menu_code: str = Field(default="", description="菜单编码/权限标识")
+    url: str = Field(default="", description="绑定路由或页面路径")
+    order: int = Field(default=0, description="同级排序号")
+    visible: bool = Field(default=True, description="是否在侧边导航可见 (False 常为下挂子页/详情页)")
+    source: str = Field(default="REPO_STATIC", description="来源标识: REPO_STATIC | CONTEXT_SNAPSHOT")
+
+
+class RoleBinding(BaseModel):
+    """标准角色与菜单/权限绑定模型"""
+    role_name: str = Field(description="角色中文名称")
+    role_code: str = Field(default="", description="角色编码")
+    target_menus: List[str] = Field(
+        default_factory=list,
+        description="绑定的菜单编码、菜单名称或路由路径列表 (为空表示仅已知系统存在该角色，未绑定具体菜单)"
+    )
+    permissions: List[str] = Field(default_factory=list, description="关联权限码列表")
+    source: str = Field(default="REPO_STATIC", description="来源标识: REPO_STATIC | CONTEXT_SNAPSHOT")
+
+
 class DictCatalog(BaseModel):
-    """全局解析后的字典与先验配置目录"""
+    """全局解析后的运行时元数据目录 (统一承载字典、菜单树、角色权限与运行开关)"""
     dictionaries: Dict[str, DictDefinition] = Field(default_factory=dict)
     runtime_configs: List[RuntimeConfigSpec] = Field(default_factory=list)
+    menus: List[MenuNode] = Field(default_factory=list)
+    roles: List[RoleBinding] = Field(default_factory=list)
     unresolved_codes: Dict[str, List[str]] = Field(
         default_factory=dict,
         description="未命中编码 -> 引用它的功能名称列表"
@@ -81,6 +107,163 @@ class DictCatalog(BaseModel):
             else:
                 existing_cfg_keys[cfg.key] = len(self.runtime_configs)
                 self.runtime_configs.append(cfg)
+
+        existing_menu_keys = {
+            (m.menu_id or f"{m.parent_id}:{m.menu_name}:{m.url}"): idx
+            for idx, m in enumerate(self.menus)
+        }
+        for m in other.menus:
+            mkey = m.menu_id or f"{m.parent_id}:{m.menu_name}:{m.url}"
+            if mkey in existing_menu_keys:
+                self.menus[existing_menu_keys[mkey]] = m
+            else:
+                existing_menu_keys[mkey] = len(self.menus)
+                self.menus.append(m)
+
+        existing_role_keys = {
+            (r.role_name.strip().lower(), r.role_code.strip().lower()): idx
+            for idx, r in enumerate(self.roles)
+        }
+        for r in other.roles:
+            rkey = (r.role_name.strip().lower(), r.role_code.strip().lower())
+            if rkey in existing_role_keys:
+                prev = self.roles[existing_role_keys[rkey]]
+                merged_menus = list(dict.fromkeys(prev.target_menus + r.target_menus))
+                merged_perms = list(dict.fromkeys(prev.permissions + r.permissions))
+                self.roles[existing_role_keys[rkey]] = r.model_copy(
+                    update={"target_menus": merged_menus, "permissions": merged_perms}
+                )
+            else:
+                existing_role_keys[rkey] = len(self.roles)
+                self.roles.append(r)
+
+    @staticmethod
+    def _norm_route(path: str) -> str:
+        return (path or "").strip().strip("/").lower()
+
+    def match_menu_node(self, route_path: str, menu_code: str = "", entry_title: str = "") -> Optional[MenuNode]:
+        """将前端路由入口匹配到标准菜单树节点 (优先精确 URL -> menu_code/末段 -> 名称匹配)"""
+        if not self.menus:
+            return None
+        norm_r = self._norm_route(route_path)
+        tail_seg = norm_r.split("/")[-1] if norm_r else ""
+        code_l = (menu_code or "").strip().lower()
+        leaf_title = (entry_title or "").split("->")[-1].strip().lower()
+
+        # 1. URL 精确或后缀匹配 (忽略 '#')
+        if norm_r:
+            for m in self.menus:
+                mu = self._norm_route(m.url)
+                if mu and mu != "#" and (mu == norm_r or norm_r.endswith("/" + mu) or mu.endswith("/" + norm_r)):
+                    return m
+
+        # 2. menu_code 精确匹配 (优先 visible=True，再看全部)
+        candidates_by_code = []
+        for m in self.menus:
+            mc = (m.menu_code or "").strip().lower()
+            if mc and (mc == code_l or (tail_seg and mc == tail_seg)):
+                candidates_by_code.append(m)
+        if candidates_by_code:
+            candidates_by_code.sort(key=lambda x: (0 if x.visible else 1, x.order))
+            return candidates_by_code[0]
+
+        # 3. 菜单名称兜底匹配
+        if leaf_title:
+            for m in self.menus:
+                if (m.menu_name or "").strip().lower() == leaf_title:
+                    return m
+        return None
+
+    def resolve_menu_breadcrumb(self, route_path: str, menu_code: str = "", entry_title: str = "") -> str:
+        """向上追溯父级菜单，返回 '一级菜单 > 二级菜单 > 当前页' 面包屑；无匹配返回空串"""
+        node = self.match_menu_node(route_path, menu_code=menu_code, entry_title=entry_title)
+        if not node:
+            return ""
+        by_id = {m.menu_id: m for m in self.menus if m.menu_id}
+        chain: List[str] = []
+        cur: Optional[MenuNode] = node
+        visited = set()
+        while cur and cur.menu_id not in visited:
+            visited.add(cur.menu_id)
+            name = (cur.menu_name or "").strip()
+            if name and (not chain or chain[-1] != name):
+                chain.append(name)
+            pid = (cur.parent_id or "").strip()
+            if not pid or pid in ("0", "-1", "root", "ROOT", "NULL", "null"):
+                break
+            cur = by_id.get(pid)
+        chain.reverse()
+        return " > ".join(chain)
+
+    def build_menu_tree(self) -> List[Dict]:
+        """构建有序多级菜单树结构，供 README 总览与章节编排使用"""
+        if not self.menus:
+            return []
+        by_id = {m.menu_id: m for m in self.menus if m.menu_id}
+        children_map: Dict[str, List[MenuNode]] = {}
+        roots: List[MenuNode] = []
+        for m in self.menus:
+            pid = (m.parent_id or "").strip()
+            if not pid or pid in ("0", "-1", "root", "ROOT", "NULL", "null") or pid not in by_id or pid == m.menu_id:
+                roots.append(m)
+            else:
+                children_map.setdefault(pid, []).append(m)
+
+        def _build(node: MenuNode, visited: set) -> Dict:
+            visited = visited | {node.menu_id}
+            kids = sorted(children_map.get(node.menu_id, []), key=lambda x: (0 if x.visible else 1, x.order, x.menu_name))
+            return {
+                "node": node,
+                "children": [_build(k, visited) for k in kids if k.menu_id not in visited],
+            }
+
+        roots.sort(key=lambda x: (0 if x.visible else 1, x.order, x.menu_name))
+        return [_build(r, set()) for r in roots]
+
+    def resolve_roles_for_entry(self, route_path: str, menu_code: str = "", menu_name: str = "") -> List[str]:
+        """返回与当前菜单/路由存在明确绑定关系的角色名称列表"""
+        if not self.roles:
+            return []
+        norm_r = self._norm_route(route_path)
+        tail_seg = norm_r.split("/")[-1] if norm_r else ""
+        code_l = (menu_code or "").strip().lower()
+        name_l = (menu_name or "").strip().lower()
+
+        matched: List[str] = []
+        for rb in self.roles:
+            if not rb.target_menus:
+                continue
+            for tgt in rb.target_menus:
+                tl = self._norm_route(tgt)
+                if not tl:
+                    continue
+                if (
+                    (norm_r and (tl == norm_r or norm_r.endswith("/" + tl)))
+                    or (code_l and tl == code_l)
+                    or (tail_seg and tl == tail_seg)
+                    or (name_l and tl == name_l)
+                ):
+                    if rb.role_name not in matched:
+                        matched.append(rb.role_name)
+                    break
+        return matched
+
+    def format_roles_for_prompt(self, route_path: str, menu_code: str = "", menu_name: str = "") -> str:
+        """为 Prompt 生成参与者角色的实证约束说明"""
+        bound = self.resolve_roles_for_entry(route_path, menu_code=menu_code, menu_name=menu_name)
+        if bound:
+            return (
+                f"- 当前功能在权限快照中已明确绑定以下角色：{', '.join(bound)}。"
+                f"请在用例 `actors` 中优先使用上述实证角色，不要额外虚构未出现的岗位名称。"
+            )
+        leaf = (menu_name or "").split("->")[-1].strip() or "当前功能"
+        return (
+            f"- 当前未提供本页面的角色-菜单绑定快照（系统 RBAC 角色由数据库权限管理动态配置）。\n"
+            f"- **严禁凭空编造具体业务岗位名称**（如“业务专家”“部门领导”“普通工作人员”“审核员”等源码中未出现的称谓）。\n"
+            f"- 若源码中存在显式权限/角色标识（如 `@PreAuthorize` / `v-permission`），请直接引用该标识；"
+            f"若为免登录公开/分享页，请写 `匿名访客 / 免登录用户`；"
+            f"否则 `actors` 必须统一诚实填写：`具备「{leaf}」菜单访问权限的已登录用户（具体绑定角色由系统权限管理动态配置）`。"
+        )
 
     def format_for_prompt(
         self,
@@ -159,9 +342,14 @@ class DictCatalog(BaseModel):
 
 
 class IDictProvider(ABC):
-    """外部/静态字典元数据提供者 SPI"""
+    """外部/静态运行时元数据提供者 SPI (统一承载字典、菜单树、角色权限与运行开关)"""
 
     @abstractmethod
     def load(self, project_root: str) -> DictCatalog:
-        """从指定数据源加载并构建 DictCatalog"""
+        """从指定数据源加载并构建 RuntimeMetadataCatalog (DictCatalog)"""
         pass
+
+
+# 语义别名，向后兼容既有 IDictProvider / DictCatalog 引用
+RuntimeMetadataCatalog = DictCatalog
+IMetadataProvider = IDictProvider

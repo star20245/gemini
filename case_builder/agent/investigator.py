@@ -46,7 +46,7 @@ AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品�
        {
          "use_case_name": "子功能用例名称 (如 项目工程类型列表查询与管理 / 新增与编辑项目工程类型)",
          "description": "功能描述（业务语言）",
-         "actors": "参与者角色 (如 系统管理员、部门领导、普通工作人员)",
+         "actors": "参与者角色 (仅引用已实证的角色/权限标识；免登录公开页写'匿名访客 / 免登录用户'；若无角色绑定实证则统一写'具备「当前菜单」访问权限的已登录用户（具体绑定角色由系统权限管理动态配置）'，严禁臆造具体岗位名称)",
          "priority": "高 | 中 | 低",
          "pre_condition": "前置条件",
          "post_condition": "后置条件",
@@ -143,7 +143,8 @@ class AgenticInvestigator:
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
         dict_context_text: str = "",
         unresolved_dict_codes: Optional[List[str]] = None,
-        expected_action_names: Optional[List[str]] = None
+        expected_action_names: Optional[List[str]] = None,
+        known_roles: Optional[List[str]] = None
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
         tool_history: List[str] = []
@@ -238,7 +239,8 @@ class AgenticInvestigator:
                 unresolved_dict_codes=unresolved_dict_codes,
                 field_label_to_dict=field_label_to_dict,
                 expected_field_labels=expected_field_labels,
-                expected_action_names=expected_action_names
+                expected_action_names=expected_action_names,
+                known_roles=known_roles
             )
 
             if last_critic.passed or is_final_step:
@@ -258,7 +260,8 @@ class AgenticInvestigator:
                         unresolved_dict_codes=unresolved_dict_codes,
                         field_label_to_dict=field_label_to_dict,
                         expected_field_labels=expected_field_labels,
-                        expected_action_names=expected_action_names
+                        expected_action_names=expected_action_names,
+                        known_roles=known_roles
                     )
 
                 last_asset.agent_metadata = {

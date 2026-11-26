@@ -15,7 +15,7 @@ class VueAdapter(IClientAdapter):
     """
 
     def __init__(self):
-        pass
+        self._global_comp_cache: Dict[str, Dict[str, str]] = {}
 
     # ------------------------------------------------------------------
     # 通用平衡符号工具 (忽略字符串字面量)
@@ -96,8 +96,61 @@ class VueAdapter(IClientAdapter):
     # ------------------------------------------------------------------
     # 1. 业务入口 / 菜单发现 (Menu-First + 子组件聚合 + 孤立视图收敛)
     # ------------------------------------------------------------------
+    def _get_global_component_index(self, client_root: str) -> Dict[str, str]:
+        """懒加载构建全局/命名 Vue 组件索引 (component_name_lower -> rel_path)，用于穿透 <component is='xxx'> 壳组件"""
+        if client_root in self._global_comp_cache:
+            return self._global_comp_cache[client_root]
+        index: Dict[str, str] = {}
+        src_dir = os.path.join(client_root, "src")
+        scan_root = src_dir if os.path.isdir(src_dir) else client_root
+        ignore_dirs = {"node_modules", "dist", "build", ".git", ".codegraph", "assets"}
+        if os.path.isdir(scan_root):
+            for root, dirs, files in os.walk(scan_root):
+                dirs[:] = [d for d in dirs if d not in ignore_dirs]
+                for fname in files:
+                    full = os.path.join(root, fname)
+                    rel = os.path.relpath(full, client_root).replace("\\", "/")
+                    if fname.endswith(".vue"):
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                                txt = f.read(4096)
+                        except Exception:
+                            continue
+                        # 跳过仅含 <component is=...> 的薄壳自身，优先索引真实业务实现组件
+                        if "<component" in txt and "is=" in txt and len(txt) < 1200:
+                            continue
+                        nm = re.search(r'\bname\s*:\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]', txt)
+                        if nm:
+                            key = nm.group(1).strip().lower()
+                            if key not in index:
+                                index[key] = rel
+                        stem = os.path.splitext(fname)[0].lower()
+                        if stem != "index" and stem not in index:
+                            index[stem] = rel
+                        elif stem == "index":
+                            parent_dir = os.path.basename(root).lower()
+                            if parent_dir and parent_dir not in index:
+                                index[parent_dir] = rel
+                    elif fname.endswith((".js", ".ts")) and ("main" in fname.lower() or "component" in fname.lower() or "plugin" in rel.lower()):
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                                txt = f.read()
+                        except Exception:
+                            continue
+                        # 匹配 Vue.component('auditLog', () => import('@/views/...'))
+                        for vm in re.finditer(
+                            r'Vue\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*[^)]*[\'"`](@?/[^\'"`]+)[\'"`]',
+                            txt
+                        ):
+                            cname = vm.group(1).strip().lower()
+                            resolved = self._resolve_vue_module_path(client_root, root, vm.group(2).strip())
+                            if resolved:
+                                index[cname] = os.path.relpath(resolved, client_root).replace("\\", "/")
+        self._global_comp_cache[client_root] = index
+        return index
+
     def _collect_child_vue_components(self, client_root: str, comp_rel: str, max_depth: int = 2) -> List[str]:
-        """沿着 import 链追踪当前视图组件引用的局部业务子组件 (.vue)"""
+        """沿着 import 链及动态壳组件 <component is='...'> 追踪当前视图引用的真实业务子组件 (.vue)"""
         visited: Set[str] = {comp_rel}
         result: List[str] = []
         queue: List[Tuple[str, int]] = [(comp_rel, 0)]
@@ -116,7 +169,7 @@ class VueAdapter(IClientAdapter):
                 continue
 
             cur_dir = os.path.dirname(cur_full)
-            # 匹配静态 import X from '...' 与异步 () => import('...')
+            # 1. 匹配静态 import X from '...' 与异步 () => import('...')
             for m in re.finditer(r'(?:from\s+|import\s*\(\s*)[\'"`]([^\'"`]+)[\'"`]', content):
                 spec = m.group(1).strip()
                 if not (spec.startswith(".") or spec.startswith("@/")):
@@ -131,6 +184,21 @@ class VueAdapter(IClientAdapter):
                     visited.add(child_rel)
                     result.append(child_rel)
                     queue.append((child_rel, depth + 1))
+
+            # 2. 穿透低代码/动态壳组件: <component ... is="auditLog"> 或 :is="'homeIndex'"
+            dyn_names: List[str] = []
+            for dm in re.finditer(r'<component\b[^>]*?\bis\s*=\s*["\']([A-Za-z0-9_-]+)["\']', content):
+                dyn_names.append(dm.group(1).strip())
+            for dm in re.finditer(r'<component\b[^>]*?:is\s*=\s*"\'([A-Za-z0-9_-]+)\'"', content):
+                dyn_names.append(dm.group(1).strip())
+            if dyn_names:
+                gidx = self._get_global_component_index(client_root)
+                for dname in dyn_names:
+                    target_rel = gidx.get(dname.lower())
+                    if target_rel and target_rel not in visited:
+                        visited.add(target_rel)
+                        result.append(target_rel)
+                        queue.append((target_rel, depth + 1))
 
         return result
 
@@ -663,6 +731,8 @@ class VueAdapter(IClientAdapter):
                     url_m = re.search(r'url\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
                     method_m = re.search(r'method\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
                     url = url_m.group(1).strip() if url_m else ""
+                    if "${" in url:
+                        url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
                     method = method_m.group(1).upper() if method_m else "POST"
                     if url:
                         results.append(NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path))
@@ -671,6 +741,8 @@ class VueAdapter(IClientAdapter):
                     if m3:
                         method = m3.group(1).upper()
                         url = m3.group(2).strip()
+                        if "${" in url:
+                            url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
                         if url:
                             results.append(NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path))
                     else:

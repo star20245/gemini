@@ -37,10 +37,13 @@ class MarkdownExporter:
         for fd in asset.data_dictionary:
             if fd.dict_code and fd.label:
                 label_to_dict_code[fd.label.strip().lower()] = fd.dict_code
+        sec = (asset.section_no or "").strip() or "3.1"
         md: List[str] = []
-        md.append(f"## 3.1 {asset.feature_name}\n")
+        md.append(f"## {sec} {asset.feature_name}\n")
         if asset.summary:
             md.append(f"{asset.summary}\n")
+        if asset.menu_breadcrumb:
+            md.append(f"- **所属菜单层级**: `{asset.menu_breadcrumb}`")
         md.append(f"- **菜单路径**: `{asset.menu_path}`")
         meta = asset.agent_metadata or {}
         if meta and meta.get("grounding_score") is not None:
@@ -50,7 +53,7 @@ class MarkdownExporter:
 
         for idx, uc in enumerate(asset.sub_use_cases, 1):
             md.append("---\n")
-            md.append(f"### 3.1.{idx} {uc.use_case_name}\n")
+            md.append(f"### {sec}.{idx} {uc.use_case_name}\n")
             md.append("| 属性 | 内容 |")
             md.append("| :--- | :--- |")
             md.append(f"| **用例名称** | {cls._escape_cell(uc.use_case_name)} |")
@@ -441,8 +444,50 @@ class MarkdownExporter:
         md = []
         md.append("# 全系统端到端需求规格与测试资产总览\n")
         md.append(f"> 自动构建自代码拓扑图谱 (CodeGraph) 与智能体双闭环网关。共计包含 **{len(assets)}** 个功能入口。\n")
-        md.append("| 序号 | 功能入口名称 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 实证分 | Critic / 轮次 |")
-        md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+
+        # 若已解析到多级菜单树，在总览顶部输出树形功能菜单目录
+        if dict_catalog and dict_catalog.menus:
+            menu_tree = dict_catalog.build_menu_tree()
+            if menu_tree:
+                md.append("## 一、 系统功能菜单层级树\n")
+                md.append(f"> 已从运行时元数据（SQL / 快照）解析出 **{len(dict_catalog.menus)}** 个菜单节点（标记 `[子页/隐藏]` 表示非侧边栏直显的下挂页面）。\n")
+                asset_by_norm = {
+                    (a.menu_path or "").strip().strip("/").lower(): a
+                    for a in assets if a.menu_path
+                }
+                asset_by_tail = {
+                    (a.menu_path or "").strip().strip("/").lower().split("/")[-1]: a
+                    for a in assets if a.menu_path
+                }
+
+                def _render_tree(nodes: List[Dict], depth: int = 0) -> None:
+                    indent = "  " * depth
+                    for item in nodes:
+                        node = item["node"]
+                        nu = (node.url or "").strip().strip("/").lower()
+                        nc = (node.menu_code or "").strip().lower()
+                        matched_asset = None
+                        if nu and nu != "#":
+                            matched_asset = asset_by_norm.get(nu)
+                        if not matched_asset and nc:
+                            matched_asset = asset_by_tail.get(nc)
+                        vis_tag = "" if node.visible else " `[子页/隐藏]`"
+                        url_tag = f" (`{node.url}`)" if node.url and node.url != "#" else (f" (`code:{node.menu_code}`)" if node.menu_code else "")
+                        gen_tag = " — ✅ 已生成规格" if matched_asset else ""
+                        md.append(f"{indent}- **{MarkdownExporter._escape_cell(node.menu_name)}**{vis_tag}{url_tag}{gen_tag}")
+                        if item["children"]:
+                            _render_tree(item["children"], depth + 1)
+
+                _render_tree(menu_tree, 0)
+                md.append("\n## 二、 功能需求与测试资产明细\n")
+
+        has_breadcrumbs = any(a.menu_breadcrumb for a in assets)
+        if has_breadcrumbs:
+            md.append("| 序号 | 功能入口名称 | 所属菜单层级 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 实证分 | Critic / 轮次 |")
+            md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        else:
+            md.append("| 序号 | 功能入口名称 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 实证分 | Critic / 轮次 |")
+            md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
         total_fields = 0
         total_rules = 0
@@ -451,7 +496,24 @@ class MarkdownExporter:
         pass_cnt = 0
 
         for i, a in enumerate(assets, 1):
-            fcount = len(a.data_dictionary)
+            # 优先统计结构化 data_dictionary，若静态字段为空则兼容统计子用例中已实证的去重表单/列表字段数
+            if a.data_dictionary:
+                fcount = len(a.data_dictionary)
+            else:
+                uc_fields = {
+                    (ff.label or "").strip().lower()
+                    for uc in a.sub_use_cases
+                    for ff in uc.form_fields
+                    if (ff.label or "").strip()
+                }
+                if not uc_fields:
+                    uc_fields = {
+                        (lc.label or "").strip().lower()
+                        for uc in a.sub_use_cases
+                        for lc in uc.list_columns
+                        if (lc.label or "").strip()
+                    }
+                fcount = len(uc_fields)
             rcount = len(a.business_rules)
             tccount = len(a.test_cases)
             total_fields += fcount
@@ -479,7 +541,11 @@ class MarkdownExporter:
             fname = MarkdownExporter._escape_cell(a.feature_name)
             mpath = MarkdownExporter._escape_cell(a.menu_path)
             api = MarkdownExporter._escape_cell(a.api_endpoint)
-            md.append(f"| {i} | **{fname}** | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
+            if has_breadcrumbs:
+                bc = MarkdownExporter._escape_cell(a.menu_breadcrumb or "-")
+                md.append(f"| {i} | **{fname}** | {bc} | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
+            else:
+                md.append(f"| {i} | **{fname}** | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
 
         avg_score = f"{round(sum(scores) / len(scores), 2)}" if scores else "N/A"
         md.append(

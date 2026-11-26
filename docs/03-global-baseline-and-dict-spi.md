@@ -312,6 +312,14 @@ output_cases/
 - `case_builder/orchestrator.py`、`agent/toolkit.py`、`agent/critic.py`、`exporter/markdown_exporter.py`：实现 `scan` 零 LLM 懒加载、单页 Prompt 轻量化注入、基线锚点白名单放行、通用后缀清理与 `GLOBAL_BASELINE.md` 导出。
 
 ### Phase 3：先验上下文包与文档回写同步 — ✅ 已落地
-- `case_builder/cli.py` 与 `orchestrator.py`：支持 `--context-file` 加载 `dictionaries` 与 `runtime_configs`（自动渲染至 `GLOBAL_BASELINE.md`）；
+- `case_builder/cli.py` 与 `orchestrator.py`：支持 `--context-file` 加载 `dictionaries`、`runtime_configs`、`menus` 与 `roles`；
 - `case_builder/tests/test_dict_provider.py` 与 `test_project_baseline.py`：补齐 Phase 1~3 全链路单元测试；
 - 同步更新 [01-system-architecture-guide.md](01-system-architecture-guide.md)、本文档与 [README.md](../README.md)。
+
+### Phase 4：运行时元数据统一扩展（菜单树 + 角色防幻觉 + 低代码壳穿透）— ✅ 已落地
+- **标准内部模型解耦（`case_builder/knowledge/base.py`）**：在 `DictCatalog`（别名 `RuntimeMetadataCatalog`）中新增 `MenuNode` 与 `RoleBinding`，使下游 `Orchestrator`、`CriticValidator` 与 `MarkdownExporter` 与具体业务系统的表名/架构彻底解耦；
+- **双轨零侵入扩展（`case_builder/knowledge/dict_providers.py`）**：
+  - **轨道 A（外部快照）**：`--context-file` 平滑支持 `menus`（兼容扁平 `id/parent_id` 列表与嵌套 `children` 树）与 `roles`（兼容 `menu->roles` 映射与角色对象列表），对接任意第三方权限/门户系统零改码；
+  - **轨道 B（仓库零配置语义识别）**：`StaticRepoDictProvider` 升级平衡括号 SQL 元组解析器（兼容 `NOW()`/`CONCAT()` 等嵌套函数），不硬编码表名，依据列名语义自动识别菜单树表与角色表；
+- **角色防幻觉与 Critic 纠偏（`agent/investigator.py`、`agent/critic.py`）**：去除 `actors` 提示词中诱导编造岗位的示例，注入标准诚实兜底规则并新增 Critic 角色幻觉告警；同步修复 Critic #3 误杀内循环 I 已实证后端源码的问题；
+- **菜单层级交付与低代码壳穿透（`exporter/markdown_exporter.py`、`client/vue_adapter.py`）**：`README.md` 顶部自动渲染多级菜单层级树、单页文档输出 `所属菜单层级` 面包屑与动态章节号、修正总览表 `字段数` 兼容子用例统计；`VueAdapter` 支持 `<component is="...">` 全局组件穿透与模板字符串 URL 清洗。

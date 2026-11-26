@@ -134,6 +134,8 @@ class FeatureAsset(BaseModel):
     """功能点聚合资产 (支持需求规格说明书 SRS + 测试用例库)"""
     feature_name: str = Field(description="功能名称")
     menu_path: str = Field(description="菜单或访问路径")
+    menu_breadcrumb: str = Field(default="", description="完整多级菜单归属面包屑 (如 企业知识库 > 知识库 > 知识库列表)")
+    section_no: str = Field(default="", description="按菜单树自动编排的文档章节号 (如 3.1.2，空则默认 3.1)")
     api_endpoint: str = Field(description="绑定的 API 端点")
     summary: Optional[str] = Field(default="", description="功能概述")
 

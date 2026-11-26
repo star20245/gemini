@@ -249,7 +249,17 @@ class PipelineOrchestrator:
         backend_slice_text = self._format_backend_slices(backend_slices)
         net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
 
-        # Phase 1 前置融合：收集本页字典编码并构建轻量化字典上下文 + 预融合字段字典 (供 Stage 1 与 Stage 2 共享)
+        # Phase 1 前置融合：收集本页字典编码、菜单归属层级与角色约束
+        menu_code = str((entry.meta or {}).get("menu_code", "") or "")
+        menu_breadcrumb = self.dict_catalog.resolve_menu_breadcrumb(
+            entry.route_path, menu_code=menu_code, entry_title=entry.entry_title
+        )
+        known_roles = self.dict_catalog.resolve_roles_for_entry(
+            entry.route_path, menu_code=menu_code, menu_name=entry.entry_title
+        )
+        roles_context_text = self.dict_catalog.format_roles_for_prompt(
+            entry.route_path, menu_code=menu_code, menu_name=entry.entry_title
+        )
         referenced_dict_codes = self._collect_dict_codes(ui_rules)
         dict_context_text = self.dict_catalog.format_for_prompt(referenced_dict_codes) if referenced_dict_codes else ""
         prefused_fields = self._build_prefused_fields(ui_rules, self.dict_catalog)
@@ -265,6 +275,10 @@ class PipelineOrchestrator:
             client_snippets_text=client_snippets_text,
             backend_slice_text=backend_slice_text
         )
+        if menu_breadcrumb:
+            user_prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{menu_breadcrumb}`"
+        if roles_context_text:
+            user_prompt += f"\n\n【参与者角色实证约束】\n{roles_context_text}"
         if baseline_text:
             user_prompt += f"\n\n【工程全局基线提示 (前置守卫与通用契约摘要)】\n{baseline_text}"
         if dict_context_text:
@@ -309,7 +323,8 @@ class PipelineOrchestrator:
             prefused_data_dictionary=prefused_fields,
             dict_context_text=dict_context_text,
             unresolved_dict_codes=unresolved_dict_codes,
-            expected_action_names=expected_action_names
+            expected_action_names=expected_action_names,
+            known_roles=known_roles
         )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
@@ -319,6 +334,8 @@ class PipelineOrchestrator:
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
+        if menu_breadcrumb:
+            asset.menu_breadcrumb = menu_breadcrumb
         if network_calls:
             asset.api_endpoint = net_summary
         elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
@@ -637,7 +654,11 @@ class PipelineOrchestrator:
         workers = max(1, workers)
         mode_desc = f"MaxSteps={self.max_steps} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
-        print(f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | 已加载字典数: {len(self.dict_catalog.dictionaries)} | 总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}")
+        print(
+            f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | "
+            f"已加载字典: {len(self.dict_catalog.dictionaries)} / 菜单节点: {len(self.dict_catalog.menus)} / 角色: {len(self.dict_catalog.roles)} | "
+            f"总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}"
+        )
 
         if not pending_entries:
             all_assets = list(cumulative_dict.values())

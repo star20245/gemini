@@ -396,6 +396,147 @@ class TestDictProviderPhase1(unittest.TestCase):
             self.assertIn("关联规则", csv_text)
             self.assertIn("BR_001", csv_text)
 
+    def test_generic_sql_menu_role_semantics_and_context_file_spi(self):
+        """验证不绑表名的 SQL 语义列识别 (含 NOW() 嵌套括号) 与 --context-file 菜单/角色扩展"""
+        from case_builder.model.entities import FeatureAsset, SubUseCaseSpec, FormFieldSpec, BusinessRuleEntity
+        from case_builder.exporter.markdown_exporter import MarkdownExporter
+        with tempfile.TemporaryDirectory() as tmp:
+            sql_dir = os.path.join(tmp, "sql")
+            os.makedirs(sql_dir, exist_ok=True)
+            # 模拟第三方任意表名 (upms_nav_menu & upms_role) 且 VALUES 内含 NOW() 嵌套函数
+            with open(os.path.join(sql_dir, "init.sql"), "w", encoding="utf-8") as f:
+                f.write("""
+                INSERT INTO `upms_nav_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`, `CREATE_TIME`)
+                VALUES ('m-root', '知识库管理', '#', 1, 'kbRoot', '0', 1, NOW());
+                INSERT INTO `upms_nav_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`, `CREATE_TIME`)
+                VALUES ('m-list', '知识库列表', '/kb/list', 1, 'kbList', 'm-root', 1, NOW());
+                INSERT INTO `upms_nav_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`, `CREATE_TIME`)
+                VALUES ('m-detail', '知识库详情', '#', 2, 'kbDetail', 'm-list', 0, NOW());
+                INSERT INTO `upms_role` (`ROLE_ID`, `ROLE_NAME`, `ROLE_CODE`)
+                VALUES ('r-1', '平台管理员', 'ADMIN');
+                """)
+
+            cat = StaticRepoDictProvider().load(tmp)
+            self.assertEqual(len(cat.menus), 3)
+            self.assertEqual(cat.resolve_menu_breadcrumb("/kb/list"), "知识库管理 > 知识库列表")
+            self.assertEqual(cat.resolve_menu_breadcrumb("/kb/kbDetail", menu_code="kbDetail"), "知识库管理 > 知识库列表 > 知识库详情")
+            self.assertEqual(len(cat.roles), 1)
+            self.assertEqual(cat.roles[0].role_name, "平台管理员")
+
+            # 未绑定具体菜单时，roles prompt 必须禁止臆造岗位名
+            prompt_no_bind = cat.format_roles_for_prompt("/kb/list", menu_name="知识库列表")
+            self.assertIn("严禁凭空编造具体业务岗位名称", prompt_no_bind)
+
+            # 通过 --context-file 传入嵌套菜单树与角色绑定
+            ctx_path = os.path.join(tmp, "context.json")
+            with open(ctx_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "menus": [
+                        {
+                            "id": "ext-1",
+                            "title": "外部运营中心",
+                            "children": [
+                                {"id": "ext-2", "title": "评测任务", "url": "/eval/index", "code": "evalIndex"}
+                            ]
+                        }
+                    ],
+                    "roles": {
+                        "/eval/index": ["质量评测负责人"]
+                    }
+                }, f, ensure_ascii=False)
+            snap_cat = SnapshotDictProvider(context_file=ctx_path).load(tmp)
+            self.assertEqual(snap_cat.resolve_menu_breadcrumb("/eval/index"), "外部运营中心 > 评测任务")
+            self.assertEqual(snap_cat.resolve_roles_for_entry("/eval/index"), ["质量评测负责人"])
+
+            # 验证 README 渲染多级菜单树 + 单页渲染面包屑 + 字段数兼容子用例统计
+            asset = FeatureAsset(
+                feature_name="评测任务",
+                menu_path="/eval/index",
+                menu_breadcrumb="外部运营中心 > 评测任务",
+                section_no="3.2",
+                api_endpoint="POST /eval/list",
+                sub_use_cases=[
+                    SubUseCaseSpec(
+                        use_case_name="评测列表",
+                        scene_type="FORM",
+                        actors="质量评测负责人",
+                        form_fields=[FormFieldSpec(label="任务名称", widget_type="输入框")]
+                    )
+                ],
+                business_rules=[
+                    BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="EvalController.java:10", description="校验")
+                ]
+            )
+            feat_md = MarkdownExporter.render_feature_markdown(asset, dict_catalog=snap_cat)
+            self.assertIn("## 3.2 评测任务", feat_md)
+            self.assertIn("所属菜单层级", feat_md)
+            self.assertIn("外部运营中心 > 评测任务", feat_md)
+
+            readme_path = os.path.join(tmp, "README.md")
+            MarkdownExporter.export_summary_catalog([asset], readme_path, dict_catalog=snap_cat)
+            with open(readme_path, "r", encoding="utf-8") as f:
+                readme_txt = f.read()
+            self.assertIn("系统功能菜单层级树", readme_txt)
+            self.assertIn("外部运营中心", readme_txt)
+            self.assertIn("总计沉淀字段 **1** 个", readme_txt)
+
+    def test_critic_backend_observed_files_and_actor_hallucination_and_shell_penetration(self):
+        """验证 Critic 不误杀内循环 I 实证后端源码、对无实证臆造岗位发出告警，及 VueAdapter 壳组件穿透"""
+        from case_builder.agent.critic import CriticValidator
+        from case_builder.client.base import NetworkCall
+        from case_builder.client.vue_adapter import VueAdapter
+        from case_builder.graph.graph_slicer import BackendSlice
+        from case_builder.model.entities import FeatureAsset, SubUseCaseSpec, BusinessRuleEntity
+
+        asset = FeatureAsset(
+            feature_name="日志审计",
+            menu_path="/audit",
+            api_endpoint="POST /common/workflowCall/{param}",
+            sub_use_cases=[
+                SubUseCaseSpec(use_case_name="日志查询", actors="业务专家、部门领导", scene_type="LIST")
+            ],
+            business_rules=[
+                BusinessRuleEntity(
+                    rule_id="BR_001",
+                    rule_type="VALIDATION",
+                    tier="BACKEND_SERVICE",
+                    code_anchor="AuditLogQueryController.java:42",
+                    description="分页单页上限 200"
+                )
+            ]
+        )
+        # 静态切片全部 matched=False，但 observed_files 包含内循环 I 实证读取到的 .java 文件 -> 不应误杀
+        rep = CriticValidator.verify(
+            asset=asset,
+            observed_files={"index.vue", "backend/AuditLogQueryController.java"},
+            network_calls=[NetworkCall(method="POST", path="/common/workflowCall/{param}", callee_name="wf")],
+            backend_slices=[BackendSlice(route_method="POST", route_path="/common/workflowCall/{param}", matched=False)],
+            require_test_cases=False,
+            known_roles=[]
+        )
+        self.assertTrue(rep.passed, f"不应误杀已读取的本地后端源码: {rep.issues}")
+        self.assertEqual(rep.grounding_score, 1.0)
+        self.assertTrue(any("未经实证的具体岗位称谓" in w for w in rep.warnings))
+
+        # 验证 VueAdapter <component is="auditLog"> 壳组件穿透与模板字符串 URL 清洗
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "business", "auditLog"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "api", "common.js"), "w", encoding="utf-8") as f:
+                f.write("export const wfCall = (name) => request({ url: `/common/wf/${name.replace(/a/, '')}`, method: 'post' })\n")
+            with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><x-page><component is=\"auditLog\"></component></x-page></template><script>import { wfCall } from '@/api/common'; export default {}</script>")
+            with open(os.path.join(tmp, "src", "views", "business", "auditLog", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><el-button>导出</el-button></template><script>export default { name: 'auditLog' }</script>")
+
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/shell/index.vue")
+            self.assertIn("src/views/business/auditLog/index.vue", ui.aggregated_components)
+            self.assertTrue(any(a.name == "导出" for a in ui.actions))
+            calls = va.extract_network_calls(tmp, "src/views/shell/index.vue")
+            self.assertTrue(any(c.path == "/common/wf/{param}" for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
