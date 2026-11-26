@@ -1,7 +1,7 @@
 import os
 import re
 from typing import List, Dict, Any, Optional, Tuple, Set
-from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall, FieldSpec, UIActionSpec
+from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall, FieldSpec, UIActionSpec, BaselineSourceBundle
 
 
 class VueAdapter(IClientAdapter):
@@ -696,3 +696,77 @@ class VueAdapter(IClientAdapter):
             print(f"[VueAdapter] 解析 API 文件 {api_file_path} 出错: {e}")
 
         return results
+
+    # ------------------------------------------------------------------
+    # 4. 工程级静态全局基座源文件定位与状态动作索引提取 (Phase 0)
+    # ------------------------------------------------------------------
+    def discover_baseline_sources(self, client_root: str) -> BaselineSourceBundle:
+        bundle = BaselineSourceBundle()
+        src_dir = os.path.join(client_root, "src")
+        scan_root = src_dir if os.path.isdir(src_dir) else client_root
+        if not os.path.isdir(scan_root):
+            return bundle
+
+        ignore_dirs = {"node_modules", "dist", "build", ".git", ".codegraph", "assets", "views", "pages"}
+
+        for root, dirs, files in os.walk(scan_root):
+            dirs[:] = [d for d in dirs if d not in ignore_dirs]
+            rel_dir = os.path.relpath(root, client_root).replace("\\", "/").lower()
+
+            for fname in sorted(files):
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, client_root).replace("\\", "/")
+                fl = fname.lower()
+
+                # 1. 路由守卫 / 权限拦截器
+                if fl in ("permission.js", "permission.ts", "auth.js", "auth.ts") and (
+                    "plugin" in rel_dir or "router" in rel_dir or rel_dir == "src"
+                ):
+                    bundle.guard_and_router_files.append(rel)
+                    continue
+
+                # 2. 全局状态 Store 模块 (Vuex / Pinia)
+                if ("store/modules" in rel_dir or "stores" in rel_dir) and fl.endswith((".js", ".ts")) and fl != "index.js" and fl != "index.ts":
+                    bundle.store_files.append(rel)
+                    self._index_store_actions(full, rel, bundle.state_action_index)
+                    continue
+
+                # 3. 全局 HTTP 请求拦截器
+                if fl in ("request.js", "request.ts", "http.js", "http.ts") and (
+                    "utils" in rel_dir or "api" in rel_dir or "plugin" in rel_dir
+                ):
+                    bundle.http_interceptor_files.append(rel)
+                    continue
+
+                # 4. 全局配置
+                if ("config" in rel_dir and fl in ("index.js", "index.ts")) or fl in ("settings.js", "settings.ts"):
+                    bundle.global_config_files.append(rel)
+                    continue
+
+                # 5. 公共基础组件文档/默认契约 (优先 README.md，体积小且语义清晰)
+                if "components" in rel_dir and fl == "readme.md":
+                    if len(bundle.shared_component_files) < 8:
+                        bundle.shared_component_files.append(rel)
+
+        return bundle
+
+    @staticmethod
+    def _index_store_actions(store_abs_path: str, store_rel_path: str, index: dict) -> None:
+        """从 Vuex/Pinia 模块中确定性提取 action 名称 -> 源码路径索引"""
+        module_name = os.path.splitext(os.path.basename(store_abs_path))[0]
+        try:
+            with open(store_abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+        except Exception:
+            return
+
+        # 提取 actions 块内的方法名 (如 async Login({ commit }, ...){ 或 GenerateRoutes({ commit }, ...) {)
+        act_m = re.search(r"\bactions\s*[:=]\s*\{([\s\S]+)", content)
+        search_body = act_m.group(1) if act_m else content
+        for fm in re.finditer(r"(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{", search_body):
+            act_name = fm.group(1)
+            if act_name in ("if", "for", "while", "switch", "catch", "function", "constructor"):
+                continue
+            qualified = f"{module_name}/{act_name}"
+            if qualified not in index:
+                index[qualified] = store_rel_path

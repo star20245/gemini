@@ -2,7 +2,7 @@ import json
 from typing import List, Dict, Any, Tuple, Optional
 
 from ..model.provider import IModelProvider
-from ..model.entities import FeatureAsset, TestCaseEntity
+from ..model.entities import FeatureAsset, TestCaseEntity, FieldDictionaryEntity
 from ..model.prompts import TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..client.base import ClientEntry, NetworkCall
 from ..graph.graph_slicer import BackendSlice
@@ -139,7 +139,9 @@ class AgenticInvestigator:
         anomalies: List[AnomalySignal],
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
-        mode: str = "full"
+        mode: str = "full",
+        prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
+        dict_context_text: str = ""
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
         tool_history: List[str] = []
@@ -226,7 +228,11 @@ class AgenticInvestigator:
             if last_critic.passed or is_final_step:
                 # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），单独生成可追溯测试用例库
                 if mode == "full" and not last_asset.test_cases:
-                    self._generate_stage2_test_cases(last_asset)
+                    self._generate_stage2_test_cases(
+                        last_asset,
+                        prefused_data_dictionary=prefused_data_dictionary,
+                        dict_context_text=dict_context_text
+                    )
                     last_critic = CriticValidator.verify(
                         asset=last_asset,
                         observed_files=toolkit.get_observed_files(),
@@ -268,12 +274,30 @@ class AgenticInvestigator:
         }
         return last_asset, last_critic
 
-    def _generate_stage2_test_cases(self, asset: FeatureAsset):
-        """Stage 2: 基于已实证的 SRS 规格与业务规则，生成可追溯测试用例"""
+    def _generate_stage2_test_cases(
+        self,
+        asset: FeatureAsset,
+        prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
+        dict_context_text: str = ""
+    ):
+        """Stage 2: 基于已实证的 SRS 规格、预融合字段字典与业务规则，生成可追溯测试用例"""
+        merged_fields: List[FieldDictionaryEntity] = list(asset.data_dictionary)
+        if prefused_data_dictionary:
+            existing_keys = {(f.prop or f.label).lower() for f in merged_fields}
+            for pf in prefused_data_dictionary:
+                key = (pf.prop or pf.label).lower()
+                if key not in existing_keys:
+                    existing_keys.add(key)
+                    merged_fields.append(pf)
+
         dict_lines = [
             f"- {f.label} ({f.prop}) | 控件={f.widget_type} | 必填={f.required} | 约束={f.constraints_or_dict}"
-            for f in asset.data_dictionary
+            for f in merged_fields
         ]
+        data_dict_block = "\n".join(dict_lines) or "无结构化字段字典"
+        if dict_context_text:
+            data_dict_block += f"\n\n【系统字典枚举参考】\n{dict_context_text}"
+
         contract_lines = [
             f"- {c.endpoint} ({c.grounding_type}): {c.purpose} | 入参={c.request_params} | 异常={c.error_handling}"
             for c in asset.api_contracts
@@ -287,7 +311,7 @@ class AgenticInvestigator:
             menu_path=asset.menu_path,
             api_endpoint=asset.api_endpoint,
             summary=asset.summary or "",
-            data_dictionary_text="\n".join(dict_lines) or "无结构化字段字典",
+            data_dictionary_text=data_dict_block,
             api_contracts_text="\n".join(contract_lines) or asset.api_endpoint,
             business_rules_text="\n".join(rule_lines) or "无",
         )

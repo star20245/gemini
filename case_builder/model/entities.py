@@ -24,6 +24,7 @@ class FieldDictionaryEntity(BaseModel):
     prop: str = Field(default="", description="字段英文名/prop")
     widget_type: str = Field(default="", description="控件类型 (text/select/radio/tree/date等)")
     required: bool = Field(default=False, description="是否必填")
+    dict_code: str = Field(default="", description="关联系统字典编码 (如 VERSION_TYPE)")
     constraints_or_dict: str = Field(default="", description="长度/格式/字典码/枚举选项说明")
     display_scope: str = Field(default="", description="展示范围 (表单/列表/查询)")
 
@@ -98,6 +99,7 @@ class FormFieldSpec(BaseModel):
     """场景一：表单/详情字段说明"""
     label: str = Field(description="字段名称")
     widget_type: str = Field(default="", description="控件类型")
+    dict_code: str = Field(default="", description="关联系统字典编码 (如 VERSION_TYPE)")
     business_rule: str = Field(default="", description="填写、校验、显示、默认值规则及字典值")
 
 

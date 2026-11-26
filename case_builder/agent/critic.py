@@ -26,7 +26,7 @@ class CriticValidator:
     4. 关键网络端点覆盖度核查
     """
 
-    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|vue|js|ts|xml|sql))')
+    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|py|go|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))')
     PSEUDO_INPUT_REGEX = re.compile(
         r'(?:将|把|设置|输入)\s*(?:变量|字段)?\s*(?:width|show|loading|visible|dialogVisible)\s*(?:设置为|设为|改为|=|为)\s*(?:80|79|81|true|false)',
         re.IGNORECASE

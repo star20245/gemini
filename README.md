@@ -16,6 +16,8 @@
    阐述从“开环流水线”向“确定性快路径 + 双层自愈内循环”的演进：
    * **内循环 I（`Agent-as-Investigator`）**：基于 `Allow-Ask` 文本 JSON 协议的按需源码补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换（`reasoning_effort="none"` 快速探查 vs 深度思考推理）+ `CriticValidator` 实证校验门禁。
    * **内循环 II（`Agent-as-Maintainer`）**：异常探测（`ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES`）$\rightarrow$ 沙箱生成补丁与回归单测 $\rightarrow$ 全量 `unittest` 门禁 $\rightarrow$ `importlib.reload()` 进程内热更新并继续批量扫描。
+3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
+   阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
 
 ---
 
@@ -47,10 +49,12 @@
 code_to_requirements/
 ├── docs/
 │   ├── 01-system-architecture-guide.md          # 总体架构与领域模型设计书
-│   └── 02-agentic-self-healing-architecture.md  # 智能体双闭环自愈架构设计方案
+│   ├── 02-agentic-self-healing-architecture.md  # 智能体双闭环自愈架构设计方案
+│   └── 03-global-baseline-and-dict-spi.md       # 工程全局基座与外部先验字典 SPI 设计方案
 ├── case_builder/
 │   ├── agent/                 # 智能体双闭环核心 (探测器 / 工具箱 / 调查员 / Critic / 自进化维护者)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / Registry)
+│   ├── knowledge/             # Phase 0 工程全局基座浓缩器与多源字典 SPI (IDictProvider / BaselineDistiller)
 │   ├── normalizer/            # 网关与路由路径归一化器
 │   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器
 │   ├── model/                 # 统一大模型网关、Prompt 与 Pydantic 领域实体
@@ -118,6 +122,8 @@ python run_builder.py build \
 | `--self-heal` | 开启内循环 II：遇静态解析盲区自动修复适配器、跑通单测并热更新 | `False` |
 | `--no-agentic` | 关闭内循环 I，退化为单轮快速生成模式 | `False` |
 | `--max-steps` | 内循环 I 最大调查与自检轮次 | `4` |
+| `--dict-file` | 外部系统字典快照 JSON 文件路径（小字典内联展开，大字典生成全局附录） | `None` |
+| `--context-file` | 外部先验上下文包 JSON 文件路径（可同时包含 `dictionaries` 与 `runtime_configs`） | `None` |
 | `--output` | 交付资产输出目录 | `<project>/output_cases` |
 
 ---
@@ -128,7 +134,9 @@ python run_builder.py build \
 
 ```
 output_cases/
-├── README.md                 # 全系统汇总表（含规则数、用例数、实证置信度、Critic 通过率）
+├── README.md                 # 全系统汇总表（含规则数、用例数、实证置信度、Critic 通过率与全局基线/字典入口）
+├── GLOBAL_BASELINE.md        # 工程全局基座与通用规范（路由守卫、公共组件契约、状态索引、外部运行参数）
+├── DATA_DICTIONARY.md        # 全局数据字典全量附录（已解析枚举表、引用模块反查与未解析编码清单）
 ├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含 agent_metadata 溯源信息）
 ├── test_cases_matrix.csv     # 兼容 Excel 的测试用例矩阵（UTF-8 BOM 编码）
 └── features/                 # 按功能拆分的专属规格书与 JSON 文件

@@ -36,7 +36,8 @@ flowchart TD
 
     subgraph Orchestrator ["2. 核心调度微内核 (Pipeline Orchestrator)"]
         direction TB
-        Scanner["入口与菜单发现器"]:::core --> Normalizer["网络路径与网关归一化器"]:::core
+        Phase0["Phase 0: 全局基座 (ProjectBaseline) + 字典 SPI (IDictProvider)"]:::core --> Scanner["入口与菜单发现器"]:::core
+        Scanner --> Normalizer["网络路径与网关归一化器"]:::core
         Normalizer --> Bridge["前后端端点跨层对齐器"]:::core
     end
 
@@ -131,7 +132,17 @@ class IClientAdapter(ABC):
     def extract_network_calls(self, component_file: str) -> List[NetworkCall]:
         """提炼该页面组件触发的网络请求特征"""
         pass
+
+    def discover_baseline_sources(self, client_root: str) -> BaselineSourceBundle:
+        """可选：定位工程级路由守卫、全局状态、公共组件及配置文件 (详见 03 文档)"""
+        return BaselineSourceBundle()
+
+    def extract_project_baseline(self, client_root: str) -> ProjectBaseline:
+        """可选：确定性提取全局基线与 state_action_index 索引"""
+        ...
 ```
+
+> **全局基座与外部字典扩展**：除单页提取外，系统提供 Phase 0 工程全局基座（`BaselineDistiller` + 指纹缓存）与先验字典插件（`IDictProvider`：`StaticRepoDictProvider` / `SnapshotDictProvider` / `CompositeDictProvider`），支持产出 `GLOBAL_BASELINE.md` 与 `DATA_DICTIONARY.md`，详见 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)。
 
 ### 2.2 插件注册机制（微内核挂载）
 ```python

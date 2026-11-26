@@ -35,8 +35,12 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
     内置路径越权防护与 vendor 噪声过滤
     """
 
-    IGNORE_DIRS = {"node_modules", "dist", "target", ".git", ".codegraph", "backup-20260916"}
-    ALLOWED_EXTS = (".vue", ".js", ".ts", ".java", ".kt", ".xml", ".yml", ".properties", ".sql")
+    IGNORE_DIRS = {"node_modules", "dist", "target", ".git", ".codegraph", "__pycache__", ".venv", "venv"}
+    ALLOWED_EXTS = (
+        ".vue", ".js", ".ts", ".jsx", ".tsx",
+        ".java", ".kt", ".py", ".go",
+        ".xml", ".yml", ".yaml", ".properties", ".sql", ".json", ".md"
+    )
 
     def __init__(self, project_root: str, client_root: Optional[str] = None):
         self.project_root = os.path.abspath(project_root)

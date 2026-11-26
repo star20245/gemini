@@ -1,16 +1,12 @@
 import os
-from typing import List
+from typing import Dict, List, Optional
 from ..model.entities import FeatureAsset
+from ..client.base import ProjectBaseline
+from ..knowledge.base import DictCatalog
 
 
 class MarkdownExporter:
-    """Markdown 格式需求规格与测试资产导出器 (面向需求人员阅读动线)"""
-
-    _CN_NUMS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
-
-    @classmethod
-    def _sec_no(cls, idx: int) -> str:
-        return cls._CN_NUMS[idx - 1] if 1 <= idx <= len(cls._CN_NUMS) else str(idx)
+    """Markdown 格式需求规格与测试资产导出器 (统一功能用例模板 + 技术附录)"""
 
     @staticmethod
     def _escape_cell(value: str) -> str:
@@ -19,21 +15,28 @@ class MarkdownExporter:
         return value.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
 
     @staticmethod
-    def export_feature(asset: FeatureAsset, output_path: str):
+    def export_feature(
+        asset: FeatureAsset,
+        output_path: str,
+        dict_catalog: Optional[DictCatalog] = None
+    ):
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        content = MarkdownExporter.render_feature_markdown(asset)
+        content = MarkdownExporter.render_feature_markdown(asset, dict_catalog=dict_catalog)
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(content)
 
     @classmethod
-    def render_feature_markdown(cls, asset: FeatureAsset) -> str:
-        if asset.sub_use_cases:
-            return cls._render_use_case_template(asset)
-        return cls._render_legacy_srs_markdown(asset)
-
-    @classmethod
-    def _render_use_case_template(cls, asset: FeatureAsset) -> str:
+    def render_feature_markdown(
+        cls,
+        asset: FeatureAsset,
+        dict_catalog: Optional[DictCatalog] = None
+    ) -> str:
         """按需求团队标准功能用例模板渲染 (支持场景一~四 + 顺排 1,2,3,4 + 技术附录)"""
+        # 建立 字段中文名 -> dict_code 的映射，便于在统一用例模板中自动补齐来源标注与全局字典跳转链接
+        label_to_dict_code: Dict[str, str] = {}
+        for fd in asset.data_dictionary:
+            if fd.dict_code and fd.label:
+                label_to_dict_code[fd.label.strip().lower()] = fd.dict_code
         md: List[str] = []
         md.append(f"## 3.1 {asset.feature_name}\n")
         if asset.summary:
@@ -115,10 +118,16 @@ class MarkdownExporter:
                     md.append("| 序号 | 字段值 | 控件类型 | 业务规则 |")
                     md.append("| :--- | :--- | :--- | :--- |")
                     for i, ff in enumerate(uc.form_fields, 1):
+                        rule_text = ff.business_rule or "-"
+                        dcode = (ff.dict_code or label_to_dict_code.get((ff.label or "").strip().lower(), "")).strip()
+                        if dcode and dict_catalog is not None:
+                            annotation = dict_catalog.format_field_annotation(dcode)
+                            if annotation and f"`{dcode}`" not in rule_text and "DATA_DICTIONARY.md" not in rule_text:
+                                rule_text = f"{rule_text}；{annotation}" if rule_text != "-" else annotation
                         md.append(
                             f"| {i} | {cls._escape_cell(ff.label)} "
                             f"| {cls._escape_cell(ff.widget_type or '-')} "
-                            f"| {cls._escape_cell(ff.business_rule or '-')} |"
+                            f"| {cls._escape_cell(rule_text)} |"
                         )
                     md.append("")
 
@@ -216,209 +225,6 @@ class MarkdownExporter:
             md.append(f"- **运行期工具补查次数**: `{len(tool_calls)}` 次")
             for tc_str in tool_calls:
                 md.append(f"  * `{tc_str}`")
-            md.append("")
-
-        return "\n".join(md)
-
-    @classmethod
-    def _render_legacy_srs_markdown(cls, asset: FeatureAsset) -> str:
-        md = []
-        md.append(f"# 功能需求规格说明书：{asset.feature_name}\n")
-        md.append(f"- **菜单路径**: `{asset.menu_path}`")
-
-        meta = asset.agent_metadata or {}
-        if meta:
-            score = meta.get("grounding_score")
-            passed = meta.get("critic_passed")
-            if score is not None:
-                status_txt = "✅ 已实证" if passed else ("⚠️ 含推演" if passed is not None else "N/A")
-                md.append(f"- **可信度状态**: {status_txt}（实证置信度 `{score}`）")
-
-        md.append("\n---\n")
-        sec_idx = 0
-
-        # 一、功能定位与角色权限
-        sec_idx += 1
-        md.append(f"## {cls._sec_no(sec_idx)}、 功能定位与权限范围\n")
-        if asset.summary:
-            md.append(f"- **业务定位**: {asset.summary}")
-        if asset.access_control:
-            if asset.access_control.data_scope:
-                md.append(f"- **数据可见范围**: {asset.access_control.data_scope}")
-            if asset.access_control.roles_or_permissions:
-                md.append("- **角色与权限说明**:")
-                for rp in asset.access_control.roles_or_permissions:
-                    md.append(f"  * {rp}")
-        elif not asset.summary:
-            md.append("- 暂无功能定位与显式权限说明。")
-        md.append("")
-
-        # 二、页面结构与操作说明
-        if asset.ui_layout or asset.ui_actions:
-            sec_idx += 1
-            md.append("---\n")
-            md.append(f"## {cls._sec_no(sec_idx)}、 页面结构与操作说明\n")
-            if asset.ui_layout:
-                md.append(f"- **页面区域划分**: {' | '.join(asset.ui_layout)}\n")
-            if asset.ui_actions:
-                md.append("| 操作名称 | 所在区域 | 权限要求 | 交互与业务规则说明 | 关联规则 |")
-                md.append("| :--- | :--- | :--- | :--- | :--- |")
-                for act in asset.ui_actions:
-                    rules_str = ", ".join(f"`{r}`" for r in act.related_rules) if act.related_rules else "-"
-                    md.append(
-                        f"| **{cls._escape_cell(act.action_name)}** "
-                        f"| {cls._escape_cell(act.area)} "
-                        f"| {cls._escape_cell(act.permission_code or '无特殊限制')} "
-                        f"| {cls._escape_cell(act.trigger_and_guard or '-')} "
-                        f"| {rules_str} |"
-                    )
-                md.append("")
-
-        # 三、核心业务流程
-        if asset.business_flow_mermaid:
-            sec_idx += 1
-            md.append("---\n")
-            md.append(f"## {cls._sec_no(sec_idx)}、 核心业务流程\n")
-            flow_code = asset.business_flow_mermaid.strip()
-            if not flow_code.startswith("```"):
-                md.append("```mermaid")
-                md.append(flow_code)
-                md.append("```\n")
-            else:
-                md.append(flow_code + "\n")
-
-        # 四、业务字段字典 (仅保留用户可见/可操作字段)
-        if asset.data_dictionary:
-            sec_idx += 1
-            md.append("---\n")
-            md.append(f"## {cls._sec_no(sec_idx)}、 业务字段字典\n")
-            md.append("| 字段名称 | 字段标识 | 控件类型 | 必填 | 展示位置 | 业务约束 / 字典选项 |")
-            md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-            for f in asset.data_dictionary:
-                req_txt = "是" if f.required else "否"
-                md.append(
-                    f"| {cls._escape_cell(f.label)} "
-                    f"| `{cls._escape_cell(f.prop or '-')}` "
-                    f"| `{cls._escape_cell(f.widget_type or '-')}` "
-                    f"| {req_txt} "
-                    f"| {cls._escape_cell(f.display_scope or '-')} "
-                    f"| {cls._escape_cell(f.constraints_or_dict or '-')} |"
-                )
-            md.append("")
-
-        # 五、状态流转说明 (条件渲染，动态编号不跳号)
-        if asset.state_transitions:
-            sec_idx += 1
-            md.append("---\n")
-            md.append(f"## {cls._sec_no(sec_idx)}、 状态流转说明\n")
-            md.append("| 状态字段 | 前置状态 | 触发动作 | 目标状态 | 流转条件与说明 |")
-            md.append("| :--- | :--- | :--- | :--- | :--- |")
-            for st in asset.state_transitions:
-                md.append(
-                    f"| `{cls._escape_cell(st.state_field or '-')}` "
-                    f"| {cls._escape_cell(st.from_state)} "
-                    f"| {cls._escape_cell(st.event_or_action)} "
-                    f"| {cls._escape_cell(st.to_state)} "
-                    f"| {cls._escape_cell(st.guard_condition or '-')} |"
-                )
-            md.append("")
-
-        # 六、核心业务规则
-        sec_idx += 1
-        md.append("---\n")
-        md.append(f"## {cls._sec_no(sec_idx)}、 核心业务规则\n")
-        md.append("| 规则编号 | 关联操作 | 规则分类 | 生效层级 | 规则描述 | 源码依据 |")
-        md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-        for i, rule in enumerate(asset.business_rules, 1):
-            rid = cls._escape_cell(rule.rule_id or f"BR_{i:03d}")
-            raction = cls._escape_cell(rule.related_action or "-")
-            rtype = cls._escape_cell(rule.rule_type)
-            tier = "前端校验" if rule.tier == "CLIENT_UI" else ("后端逻辑" if rule.tier == "BACKEND_SERVICE" else cls._escape_cell(rule.tier))
-            anchor = cls._escape_cell(rule.code_anchor)
-            desc = cls._escape_cell(rule.description)
-            md.append(f"| **{rid}** | {raction} | `{rtype}` | {tier} | {desc} | `{anchor}` |")
-        md.append("")
-
-        # 七、关联模块与影响范围
-        if asset.dependencies:
-            sec_idx += 1
-            md.append("---\n")
-            md.append(f"## {cls._sec_no(sec_idx)}、 关联模块与影响范围\n")
-            md.append("| 关联对象 | 关联类型 | 业务影响与约束说明 |")
-            md.append("| :--- | :--- | :--- |")
-            for dep in asset.dependencies:
-                md.append(
-                    f"| `{cls._escape_cell(dep.target)}` "
-                    f"| {cls._escape_cell(dep.relation_type or '-')} "
-                    f"| {cls._escape_cell(dep.impact_description or '-')} |"
-                )
-            md.append("")
-
-        # ------------------------------------------------------------------
-        # 技术实现与验收附录 (不打断需求人员阅读正文)
-        # ------------------------------------------------------------------
-        if asset.api_contracts or asset.table_schemas:
-            md.append("---\n")
-            md.append("## 附录 A：接口契约与库表技术映射\n")
-            if asset.api_contracts:
-                md.append("### A.1 后端接口契约\n")
-                md.append("| 接口端点 | 用途说明 | 请求参数 | 响应结构 | 异常与事务 | 实证类型 |")
-                md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-                for api in asset.api_contracts:
-                    md.append(
-                        f"| `{cls._escape_cell(api.endpoint)}` "
-                        f"| {cls._escape_cell(api.purpose or '-')} "
-                        f"| {cls._escape_cell(api.request_params or '-')} "
-                        f"| {cls._escape_cell(api.response_schema or '-')} "
-                        f"| {cls._escape_cell(api.error_handling or '-')} "
-                        f"| `{cls._escape_cell(api.grounding_type)}` |"
-                    )
-                md.append("")
-            if asset.table_schemas:
-                md.append("### A.2 后端库表与实体映射\n")
-                md.append("| 数据表名 | 关联实体 | 主键 | 核心列 | 约束与审计 | 源码锚点 |")
-                md.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-                for t in asset.table_schemas:
-                    cols = ", ".join(t.key_columns[:12]) if t.key_columns else "-"
-                    md.append(
-                        f"| `{cls._escape_cell(t.table_name)}` "
-                        f"| `{cls._escape_cell(t.entity_name or '-')}` "
-                        f"| `{cls._escape_cell(t.primary_key or '-')}` "
-                        f"| {cls._escape_cell(cols)} "
-                        f"| {cls._escape_cell(t.constraints or '-')} "
-                        f"| `{cls._escape_cell(t.source_anchor or '-')}` |"
-                    )
-                md.append("")
-
-        if asset.test_cases:
-            md.append("---\n")
-            md.append("## 附录 B：功能与验收测试用例\n")
-            for i, tc in enumerate(asset.test_cases, 1):
-                cid = tc.case_id or f"TC_{i:03d}"
-                badge = "🟢" if tc.type == "POSITIVE" else "🔴" if tc.type == "NEGATIVE" else "🟡" if tc.type == "BOUNDARY" else "🛡️"
-                md.append(f"### {badge} [{cid}] {tc.title} (`{tc.type}`)\n")
-                if tc.related_rules:
-                    md.append(f"- **关联规则**: {', '.join(f'`{r}`' for r in tc.related_rules)}")
-                md.append(f"- **前置条件**: {tc.pre_condition}")
-                md.append(f"- **操作步骤与输入**: {tc.input_and_steps}")
-                md.append(f"- **前端界面预期表现**: {tc.expected_ui}")
-                md.append(f"- **后端状态与数据预期**: {tc.expected_db}")
-                md.append("")
-
-        if meta:
-            md.append("---\n")
-            md.append("## 附录 C：智能体实证与溯源报告\n")
-            contract_cnt = sum(
-                1 for r in asset.business_rules
-                if "契约推演" in (r.code_anchor or "") or "契约推演" in (r.description or "")
-            )
-            grounded_cnt = len(asset.business_rules) - contract_cnt
-            md.append(f"- **规则来源统计**: 源码实证 `{grounded_cnt}` 条 / 契约推演 `{contract_cnt}` 条")
-            md.append(f"- **生成模式与轮次**: 模式 `{meta.get('mode', 'full')}` | 迭代轮次 `{meta.get('steps_taken', 1)}`")
-            tool_calls = meta.get("tool_calls") or []
-            md.append(f"- **运行期工具补查次数**: `{len(tool_calls)}` 次")
-            for tc_str in tool_calls:
-                md.append(f"  * `{tc_str}`")
             anomalies = meta.get("anomalies_detected") or []
             if anomalies:
                 md.append("- **前置异常信号**:")
@@ -438,8 +244,198 @@ class MarkdownExporter:
 
         return "\n".join(md)
 
+    @classmethod
+    def _collect_dict_references(cls, assets: List[FeatureAsset]) -> Dict[str, List[str]]:
+        """跨全量 FeatureAsset 汇总每个 dict_code 的引用功能模块列表 (天然兼容 --resume)"""
+        refs: Dict[str, List[str]] = {}
+        canonical_map: Dict[str, str] = {}
+
+        def _add(raw_code: str, feat_name: str):
+            code = (raw_code or "").strip()
+            if not code:
+                return
+            upper = code.upper()
+            canon = canonical_map.setdefault(upper, code)
+            bucket = refs.setdefault(canon, [])
+            if feat_name and feat_name not in bucket:
+                bucket.append(feat_name)
+
+        for asset in assets:
+            fname = asset.feature_name or asset.menu_path or "未命名功能"
+            meta = asset.agent_metadata or {}
+            for c in meta.get("referenced_dict_codes") or []:
+                _add(str(c), fname)
+            for fd in asset.data_dictionary:
+                if fd.dict_code:
+                    _add(fd.dict_code, fname)
+            for uc in asset.sub_use_cases:
+                for ff in uc.form_fields:
+                    if ff.dict_code:
+                        _add(ff.dict_code, fname)
+
+        return refs
+
+    @classmethod
+    def export_data_dictionary(
+        cls,
+        assets: List[FeatureAsset],
+        dict_catalog: Optional[DictCatalog],
+        output_path: str
+    ) -> bool:
+        """生成全局数据字典全量附录 (DATA_DICTIONARY.md) 及未解析字典编码清单"""
+        catalog = dict_catalog or DictCatalog()
+        refs = cls._collect_dict_references(assets)
+        if not refs and not catalog.dictionaries:
+            return False
+
+        resolved_codes: List[str] = []
+        unresolved: Dict[str, List[str]] = {}
+
+        seen_upper = set()
+        for code, feat_list in refs.items():
+            seen_upper.add(code.upper())
+            defn = catalog.get(code)
+            if defn and defn.items:
+                resolved_codes.append(defn.dict_code)
+            else:
+                unresolved[code] = feat_list
+
+        # 补充快照/仓库中存在但暂未被已扫描页面引用的字典
+        for code, defn in catalog.dictionaries.items():
+            if code.upper() not in seen_upper and defn.items:
+                resolved_codes.append(defn.dict_code)
+
+        catalog.unresolved_codes = dict(unresolved)
+
+        md: List[str] = []
+        md.append("# 全局数据字典附录 (Data Dictionary)\n")
+        md.append(
+            f"> 共检测到 **{len(refs)}** 个页面引用字典编码；已解析 **{len(resolved_codes)}** 个字典"
+            f"，未解析（待补录） **{len(unresolved)}** 个。\n"
+        )
+
+        if resolved_codes:
+            md.append("## 一、 已解析业务字典明细\n")
+            for code in resolved_codes:
+                defn = catalog.get(code)
+                if not defn:
+                    continue
+                ref_pages = []
+                for rc, flist in refs.items():
+                    if rc.upper() == code.upper():
+                        ref_pages = flist
+                        break
+                slug = DictCatalog.anchor_slug(defn.dict_code)
+                title_suffix = f"（{defn.dict_name}）" if defn.dict_name else ""
+                md.append(f"<a id=\"{slug}\"></a>")
+                md.append(f"### `{defn.dict_code}`{title_suffix}\n")
+                md.append(f"- **来源**: `{defn.source_tag()}` (`{defn.source}`)")
+                md.append(f"- **条目数**: `{len(defn.items)}`")
+                md.append(f"- **引用功能**: {', '.join(ref_pages) if ref_pages else '未在本次扫描入口中直接引用'}\n")
+                md.append("| 存储值 | 业务展示名称 |")
+                md.append("| :--- | :--- |")
+                for it in defn.items:
+                    md.append(f"| `{cls._escape_cell(it.value)}` | {cls._escape_cell(it.label)} |")
+                md.append("")
+
+        if unresolved:
+            md.append("---\n")
+            md.append("## 二、 未解析字典编码清单（待补录）\n")
+            md.append("以下字典编码在前端/业务源码中被引用，但仓库静态扫描与外部快照中均未提供枚举明细；为避免大模型幻觉，单页文档已诚实留白，请通过 `--dict-file` 补充快照后重新构建：\n")
+            md.append("| 字典编码 | 引用功能模块 | 状态 |")
+            md.append("| :--- | :--- | :--- |")
+            for code, flist in unresolved.items():
+                md.append(f"| `{cls._escape_cell(code)}` | {cls._escape_cell('、'.join(flist))} | `待补录字典` |")
+            md.append("")
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(md))
+        return True
+
+    @classmethod
+    def export_global_baseline(
+        cls,
+        baseline: Optional[ProjectBaseline],
+        dict_catalog: Optional[DictCatalog],
+        output_path: str
+    ) -> bool:
+        """生成工程全局基座与通用规范文档 (GLOBAL_BASELINE.md)"""
+        has_baseline = baseline is not None and not baseline.is_empty()
+        runtime_configs = dict_catalog.runtime_configs if dict_catalog else []
+        if not has_baseline and not runtime_configs:
+            return False
+
+        md: List[str] = []
+        md.append("# 工程全局基座与通用规范 (Global Baseline)\n")
+        if baseline and baseline.summary_for_prompt:
+            md.append(f"> {baseline.summary_for_prompt.strip()}\n")
+
+        if baseline and baseline.global_auth_and_guards:
+            md.append("## 一、 全局鉴权与路由守卫\n")
+            md.append("| 机制名称 | 作用范围 | 业务流转与阻断规则 | 源码依据 |")
+            md.append("| :--- | :--- | :--- | :--- |")
+            for g in baseline.global_auth_and_guards:
+                md.append(
+                    f"| **{cls._escape_cell(g.name)}** "
+                    f"| {cls._escape_cell(g.trigger_scope)} "
+                    f"| {cls._escape_cell(g.behavior)} "
+                    f"| `{cls._escape_cell(g.source_anchor or '-')}` |"
+                )
+            md.append("")
+
+        if baseline and baseline.shared_widget_defaults:
+            md.append("## 二、 公共基础组件默认契约\n")
+            md.append("| 组件角色 | 默认行为契约 | 源码/文档依据 |")
+            md.append("| :--- | :--- | :--- |")
+            for w in baseline.shared_widget_defaults:
+                behaviors = "；".join(w.default_behaviors) if w.default_behaviors else "-"
+                md.append(
+                    f"| **{cls._escape_cell(w.widget_role)}** "
+                    f"| {cls._escape_cell(behaviors)} "
+                    f"| `{cls._escape_cell(w.source_anchor or '-')}` |"
+                )
+            md.append("")
+
+        if baseline and baseline.global_http_contracts:
+            md.append("## 三、 全局请求与响应拦截契约\n")
+            for c in baseline.global_http_contracts:
+                md.append(f"- {c}")
+            md.append("")
+
+        if baseline and baseline.state_action_index:
+            md.append("## 四、 全局状态动作索引\n")
+            md.append("| 状态动作标识 | 源码路径 |")
+            md.append("| :--- | :--- |")
+            for act, fpath in sorted(baseline.state_action_index.items()):
+                md.append(f"| `{cls._escape_cell(act)}` | `{cls._escape_cell(fpath)}` |")
+            md.append("")
+
+        if runtime_configs:
+            md.append("## 五、 外部部署参数与运行开关\n")
+            md.append("| 配置键 | 说明 | 默认值/当前值 | 来源 |")
+            md.append("| :--- | :--- | :--- | :--- |")
+            for cfg in runtime_configs:
+                md.append(
+                    f"| `{cls._escape_cell(cfg.key)}` "
+                    f"| {cls._escape_cell(cfg.description or '-')} "
+                    f"| `{cls._escape_cell(cfg.default_or_value or '-')}` "
+                    f"| `{cls._escape_cell(cfg.source)}` |"
+                )
+            md.append("")
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(md))
+        return True
+
     @staticmethod
-    def export_summary_catalog(assets: List[FeatureAsset], output_path: str):
+    def export_summary_catalog(
+        assets: List[FeatureAsset],
+        output_path: str,
+        dict_catalog: Optional[DictCatalog] = None,
+        project_baseline: Optional[ProjectBaseline] = None
+    ):
         """生成全项目功能需求与用例资产汇总目录"""
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         md = []
@@ -490,6 +486,26 @@ class MarkdownExporter:
             f"\n**汇总统计**: 总计沉淀字段 **{total_fields}** 个、业务规则 **{total_rules}** 条、测试用例 **{total_cases}** 条 | "
             f"平均实证分 **`{avg_score}`** | Critic 通过 **`{pass_cnt}/{len(scores) if scores else len(assets)}`**。\n"
         )
+
+        if project_baseline and not project_baseline.is_empty():
+            md.append(
+                f"**工程全局基座**: 已提取守卫 **{len(project_baseline.global_auth_and_guards)}** 条、"
+                f"公共组件契约 **{len(project_baseline.shared_widget_defaults)}** 项、"
+                f"状态动作索引 **{len(project_baseline.state_action_index)}** 个，"
+                f"详见 [GLOBAL_BASELINE.md](GLOBAL_BASELINE.md)。\n"
+            )
+
+        refs = MarkdownExporter._collect_dict_references(assets)
+        if refs or (dict_catalog and dict_catalog.dictionaries):
+            resolved_ref_cnt = sum(
+                1 for code in refs
+                if dict_catalog and dict_catalog.get(code) and dict_catalog.get(code).items
+            )
+            missing_cnt = len(refs) - resolved_ref_cnt
+            md.append(
+                f"**全局数据字典**: 引用编码 **{len(refs)}** 个（已解析 `{resolved_ref_cnt}` / 待补录 `{missing_cnt}`），"
+                f"详见 [DATA_DICTIONARY.md](DATA_DICTIONARY.md)。\n"
+            )
 
         with open(output_path, "w", encoding="utf-8") as f:
             f.write("\n".join(md))

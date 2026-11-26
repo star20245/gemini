@@ -158,8 +158,20 @@ class TestSrsUpgrade(unittest.TestCase):
             "menu_path": "/dept",
             "api_endpoint": "POST /sys/dept/save.do",
             "summary": "维护组织架构部门树。",
-            "ui_layout": ["工具栏", "部门树", "编辑弹窗"],
-            "business_flow_mermaid": "flowchart LR\n  A[打开页面] --> B[保存部门]",
+            "sub_use_cases": [
+                {
+                    "use_case_name": "新增与编辑部门",
+                    "description": "维护部门树节点信息",
+                    "actors": "系统管理员",
+                    "priority": "高",
+                    "need_flowchart": True,
+                    "flow_mermaid": "flowchart LR\n  A[打开页面] --> B[保存部门]",
+                    "scene_type": "FORM",
+                    "form_fields": [
+                        {"label": "部门名称", "widget_type": "文本输入框", "business_rule": "必填"}
+                    ],
+                }
+            ],
             "business_rules": [
                 {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "index.vue:1", "description": "部门名称必填"}
             ],
@@ -189,11 +201,11 @@ class TestSrsUpgrade(unittest.TestCase):
         self.assertEqual(asset_full.test_cases[0].related_rules, ["BR_001"])
 
         md = MarkdownExporter.render_feature_markdown(asset_full)
-        self.assertIn("功能需求规格说明书：部门管理", md)
-        self.assertIn("核心业务流程", md)
+        self.assertIn("## 3.1 部门管理", md)
+        self.assertIn("### 3.1.1 新增与编辑部门", md)
         self.assertIn("```mermaid", md)
         self.assertIn("关联规则", md)
-        self.assertNotIn("状态流转说明", md)  # 空状态机不渲染
+        self.assertIn("附录 B：源码实证规则与验收用例", md)
 
         # 2. srs 模式: 仅执行 Stage 1，Critic 允许无测试用例通过
         mock_srs = _MockTwoStageProvider([dict(srs_resp)])

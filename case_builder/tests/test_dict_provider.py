@@ -1,0 +1,327 @@
+import json
+import os
+import tempfile
+import unittest
+from typing import Any, Dict, List, Optional
+
+from case_builder.cli import build_parser
+from case_builder.exporter.markdown_exporter import MarkdownExporter
+from case_builder.knowledge import (
+    CompositeDictProvider,
+    DictCatalog,
+    DictDefinition,
+    DictItem,
+    SnapshotDictProvider,
+    StaticRepoDictProvider,
+)
+from case_builder.model.entities import FeatureAsset
+from case_builder.model.provider import IModelProvider
+from case_builder.orchestrator import PipelineOrchestrator
+
+
+class _RecordingTwoStageProvider(IModelProvider):
+    """记录每次 Stage 1 / Stage 2 Prompt 并返回预设 JSON 的模拟模型提供者"""
+
+    def __init__(self, responses: List[Dict[str, Any]]):
+        self.responses = list(responses)
+        self.prompts: List[str] = []
+
+    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
+        return json.dumps(self.complete_json(system_prompt, user_prompt))
+
+    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+        self.prompts.append(user_prompt)
+        if not self.responses:
+            raise RuntimeError("No more mock responses")
+        return self.responses.pop(0)
+
+    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
+        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
+
+
+class TestDictProviderPhase1(unittest.TestCase):
+    def test_static_repo_dict_provider_scans_sql_enum_and_js(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "docs", "sql"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "main", "java", "com", "demo"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "web", "src", "constants"), exist_ok=True)
+
+            # 1. SQL 字典主表 + 明细表 (含多行 VALUES)
+            with open(os.path.join(tmp, "docs", "sql", "dict_init.sql"), "w", encoding="utf-8") as f:
+                f.write("""
+                INSERT INTO bw_dict (id, dict_code, dict_name) VALUES ('1', 'VERSION_TYPE', '版本类型');
+                INSERT INTO bw_dict_item (id, dict_code, item_value, item_name) VALUES
+                    ('10', 'VERSION_TYPE', '1', '送审版'),
+                    ('11', 'VERSION_TYPE', '2', '审定版');
+                """)
+
+            # 2. Java Enum
+            with open(os.path.join(tmp, "src", "main", "java", "com", "demo", "OrderStatusEnum.java"), "w", encoding="utf-8") as f:
+                f.write("""
+                public enum OrderStatusEnum {
+                    DRAFT("0", "草稿"),
+                    APPROVED("1", "已审核");
+                }
+                """)
+
+            # 3. Frontend JS dict constants
+            with open(os.path.join(tmp, "web", "src", "constants", "dictOptions.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                export const YES_NO = [
+                  { value: '1', label: '是' },
+                  { value: '0', label: '否' }
+                ];
+                """)
+
+            catalog = StaticRepoDictProvider().load(tmp)
+            vt = catalog.get("VERSION_TYPE")
+            self.assertIsNotNone(vt)
+            self.assertEqual(vt.dict_name, "版本类型")
+            self.assertEqual([i.label for i in vt.items], ["送审版", "审定版"])
+            self.assertEqual(vt.source, "REPO_STATIC")
+
+            os_def = catalog.get("ORDER_STATUS")
+            self.assertIsNotNone(os_def)
+            self.assertEqual([(i.value, i.label) for i in os_def.items], [("0", "草稿"), ("1", "已审核")])
+
+            yn = catalog.get("YES_NO")
+            self.assertIsNotNone(yn)
+            self.assertEqual(len(yn.items), 2)
+
+    def test_snapshot_provider_formats_and_composite_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 仓库静态枚举 (低优先级)
+            os.makedirs(os.path.join(tmp, "sql"), exist_ok=True)
+            with open(os.path.join(tmp, "sql", "seed.sql"), "w", encoding="utf-8") as f:
+                f.write("INSERT INTO sys_dict_data (dict_type, dict_value, dict_label) VALUES ('VERSION_TYPE', '1', '旧标签');")
+
+            # 标准对象快照 (高优先级，覆盖 VERSION_TYPE，并包含大字典 FILE_SUFFIX)
+            snap_path = os.path.join(tmp, "dict_snapshot.json")
+            suffix_items = [{"value": f".ext{i}", "label": f".ext{i}"} for i in range(1, 13)]
+            with open(snap_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "VERSION_TYPE": {
+                        "dict_name": "版本类型",
+                        "items": [
+                            {"value": "1", "label": "送审版"},
+                            {"value": "2", "label": "审定版"},
+                        ]
+                    },
+                    "FILE_SUFFIX": {
+                        "dict_name": "允许文件后缀",
+                        "items": suffix_items
+                    }
+                }, f, ensure_ascii=False)
+
+            # 扁平数组快照也应被兼容解析
+            flat_path = os.path.join(tmp, "flat_dict.json")
+            with open(flat_path, "w", encoding="utf-8") as f:
+                json.dump([
+                    {"dictCode": "CONFIG_OPTION", "dictName": "配置选项", "itemValue": "ky", "itemName": "可研估算"},
+                    {"dictCode": "CONFIG_OPTION", "dictName": "配置选项", "itemValue": "cs", "itemName": "初设概算"},
+                ], f, ensure_ascii=False)
+
+            composite = CompositeDictProvider([
+                StaticRepoDictProvider(),
+                SnapshotDictProvider(dict_file=snap_path),
+                SnapshotDictProvider(dict_file=flat_path),
+            ])
+            catalog = composite.load(tmp)
+
+            vt = catalog.get("VERSION_TYPE")
+            self.assertEqual(vt.source, "DICT_SNAPSHOT")
+            self.assertEqual([i.label for i in vt.items], ["送审版", "审定版"])
+            self.assertEqual(len(catalog.get("FILE_SUFFIX").items), 12)
+            self.assertEqual(len(catalog.get("CONFIG_OPTION").items), 2)
+
+            # 验证小字典全量、大字典代表项、未解析编码防幻觉提示
+            prompt_text = catalog.format_for_prompt(["VERSION_TYPE", "FILE_SUFFIX", "UNKNOWN_CODE"])
+            self.assertIn("送审版(1)", prompt_text)
+            self.assertIn("共 12 项", prompt_text)
+            self.assertNotIn(".ext12", prompt_text)
+            self.assertIn("UNKNOWN_CODE", prompt_text)
+            self.assertIn("严禁推测或编造", prompt_text)
+
+            # 验证单页字段注解
+            ann_small = catalog.format_field_annotation("VERSION_TYPE")
+            ann_large = catalog.format_field_annotation("FILE_SUFFIX")
+            ann_missing = catalog.format_field_annotation("UNKNOWN_CODE")
+            self.assertIn("[字典快照]", ann_small)
+            self.assertIn("送审版(1)", ann_small)
+            self.assertIn("../DATA_DICTIONARY.md#file_suffix", ann_large)
+            self.assertIn("待补录字典", ann_missing)
+
+    def test_orchestrator_prefuses_stage2_exports_data_dictionary_and_survives_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "zlsj"), exist_ok=True)
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                const routes = [
+                  { path: '/pzgl/zlsj', meta: { title: '资料收集配置' }, component: () => import('@/views/zlsj/index.vue') }
+                ]
+                export default routes
+                """)
+            with open(os.path.join(tmp, "src", "views", "zlsj", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><bw-form :cols='formCols' /></template><script>import { formCols } from './custom.js'</script>")
+            with open(os.path.join(tmp, "src", "views", "zlsj", "custom.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                export const formCols = [
+                  { label: '版本类型', prop: 'versionDict', type: 'select', required: true, dicCode: 'VERSION_TYPE' },
+                  { label: '允许后缀', prop: 'allowSuffix', type: 'multSelect', dicCode: 'FILE_SUFFIX' },
+                  { label: '表头设置', prop: 'headerDict', type: 'select', dicCode: 'HEADER_SETTING' }
+                ]
+                """)
+
+            snap_path = os.path.join(tmp, "dicts.json")
+            with open(snap_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "VERSION_TYPE": {
+                        "dict_name": "版本类型",
+                        "items": [{"value": "1", "label": "送审版"}, {"value": "2", "label": "审定版"}]
+                    },
+                    "FILE_SUFFIX": {
+                        "dict_name": "文件后缀",
+                        "items": [{"value": f".f{i}", "label": f".f{i}"} for i in range(1, 11)]
+                    }
+                }, f, ensure_ascii=False)
+
+            stage1_resp = {
+                "status": "READY",
+                "feature_name": "资料收集配置",
+                "menu_path": "/pzgl/zlsj",
+                "api_endpoint": "无显式网络调用",
+                "summary": "配置资料收集项的版本类型与允许后缀。",
+                "sub_use_cases": [
+                    {
+                        "use_case_name": "新增与编辑资料项",
+                        "scene_type": "FORM",
+                        "form_fields": [
+                            {"label": "版本类型", "widget_type": "下拉框", "business_rule": "必填"},
+                            {"label": "允许后缀", "widget_type": "多选下拉框", "business_rule": "可多选"},
+                            {"label": "表头设置", "widget_type": "下拉框", "business_rule": "选填"}
+                        ]
+                    }
+                ],
+                "business_rules": [
+                    {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "custom.js:3", "description": "版本类型必填"}
+                ]
+            }
+            stage2_resp = {
+                "test_cases": [
+                    {
+                        "case_id": "TC_001",
+                        "type": "POSITIVE",
+                        "title": "选择送审版保存成功",
+                        "pre_condition": "已登录",
+                        "input_and_steps": "选择版本类型=送审版，允许后缀=.f1",
+                        "expected_ui": "提示保存成功",
+                        "expected_db": "数据入库",
+                        "related_rules": ["BR_001"]
+                    }
+                ]
+            }
+
+            out_dir = os.path.join(tmp, "out")
+            provider = _RecordingTwoStageProvider([stage1_resp, stage2_resp])
+            orch = PipelineOrchestrator(
+                project_root=tmp,
+                model_provider=provider,
+                output_dir=out_dir,
+                auto_index=False,
+                agentic=True,
+                mode="full",
+                dict_file=snap_path
+            )
+            orch.run_pipeline(workers=1)
+
+            # 1. Stage 1 与 Stage 2 Prompt 都必须提前拿到字典枚举与防幻觉提示
+            self.assertEqual(len(provider.prompts), 2)
+            self.assertIn("送审版(1)", provider.prompts[0])
+            self.assertIn("HEADER_SETTING", provider.prompts[0])
+            self.assertIn("送审版(1)", provider.prompts[1])
+            self.assertIn("versionDict", provider.prompts[1])
+
+            # 2. 单页统一模板应自动附加小字典展开、大字典跳转链接与待补录标签
+            feat_md_path = os.path.join(out_dir, "features", "资料收集配置.md")
+            with open(feat_md_path, "r", encoding="utf-8") as f:
+                feat_md = f.read()
+            self.assertIn("[字典快照] 字典 `VERSION_TYPE`：送审版(1) / 审定版(2)", feat_md)
+            self.assertIn("../DATA_DICTIONARY.md#file_suffix", feat_md)
+            self.assertIn("[待补录字典: `HEADER_SETTING`]", feat_md)
+
+            # 3. 全局 DATA_DICTIONARY.md 与 README.md 汇总链接存在且包含缺失清单
+            dd_path = os.path.join(out_dir, "DATA_DICTIONARY.md")
+            self.assertTrue(os.path.isfile(dd_path))
+            with open(dd_path, "r", encoding="utf-8") as f:
+                dd_md = f.read()
+            self.assertIn("### `VERSION_TYPE`（版本类型）", dd_md)
+            self.assertIn("`.f10`", dd_md)
+            self.assertIn("未解析字典编码清单", dd_md)
+            self.assertIn("`HEADER_SETTING`", dd_md)
+
+            with open(os.path.join(out_dir, "README.md"), "r", encoding="utf-8") as f:
+                readme_md = f.read()
+            self.assertIn("DATA_DICTIONARY.md", readme_md)
+
+            # 4. 删除 DATA_DICTIONARY.md 后以 --resume 重跑，应仍能从持久化资产完整恢复字典统计
+            os.remove(dd_path)
+            orch_resume = PipelineOrchestrator(
+                project_root=tmp,
+                model_provider=_RecordingTwoStageProvider([]),
+                output_dir=out_dir,
+                auto_index=False,
+                agentic=True,
+                mode="full",
+                dict_file=snap_path
+            )
+            orch_resume.run_pipeline(resume=True, workers=1)
+            self.assertTrue(os.path.isfile(dd_path))
+            with open(dd_path, "r", encoding="utf-8") as f:
+                dd_resumed = f.read()
+            self.assertIn("`HEADER_SETTING`", dd_resumed)
+            self.assertIn("资料收集配置", dd_resumed)
+
+    def test_cli_dict_file_flag_before_and_after_subcommand(self):
+        p = build_parser()
+        a1 = p.parse_args(["--dict-file", "dicts.json", "--context-file", "ctx.json", "build", "--entry", "zlsj"])
+        a2 = p.parse_args(["all", "--dict-file", "snap/d.json", "--context-file", "snap/c.json"])
+        self.assertEqual(a1.dict_file, "dicts.json")
+        self.assertEqual(a1.context_file, "ctx.json")
+        self.assertEqual(a2.dict_file, "snap/d.json")
+        self.assertEqual(a2.context_file, "snap/c.json")
+
+    def test_context_file_loads_runtime_configs_into_global_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx_path = os.path.join(tmp, "project_context.json")
+            with open(ctx_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "dictionaries": {
+                        "YES_NO": {"dict_name": "是否", "items": [{"value": "1", "label": "是"}, {"value": "0", "label": "否"}]}
+                    },
+                    "runtime_configs": [
+                        {
+                            "key": "login.validatecode.enabled",
+                            "description": "登录是否启用图形验证码",
+                            "default_or_value": "true"
+                        }
+                    ]
+                }, f, ensure_ascii=False)
+
+            catalog = SnapshotDictProvider(context_file=ctx_path).load(tmp)
+            self.assertIsNotNone(catalog.get("YES_NO"))
+            self.assertEqual(len(catalog.runtime_configs), 1)
+
+            gb_path = os.path.join(tmp, "GLOBAL_BASELINE.md")
+            written = MarkdownExporter.export_global_baseline(None, catalog, gb_path)
+            self.assertTrue(written)
+            with open(gb_path, "r", encoding="utf-8") as f:
+                gb_md = f.read()
+            self.assertIn("login.validatecode.enabled", gb_md)
+            self.assertIn("登录是否启用图形验证码", gb_md)
+
+
+if __name__ == "__main__":
+    unittest.main()

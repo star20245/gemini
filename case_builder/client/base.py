@@ -60,10 +60,96 @@ class NetworkCall(BaseModel):
     params: List[str] = Field(default_factory=list, description="传递的关键参数列表")
 
 
+class GuardRuleSpec(BaseModel):
+    """全局前置守卫与鉴权流程契约"""
+    name: str = Field(description="守卫或拦截机制名称 (如 路由鉴权守卫 / 首次改密拦截)")
+    trigger_scope: str = Field(default="全局", description="作用范围 (全局受保护路由 / 登录态 / 所有请求)")
+    behavior: str = Field(description="业务语言描述的流转条件、放行规则与阻断跳转行为")
+    source_anchor: str = Field(default="", description="源码文件路径或符号锚点")
+
+
+class SharedWidgetDefaultSpec(BaseModel):
+    """公共基础组件的隐式默认行为契约"""
+    widget_role: str = Field(description="组件业务角色 (如 数据表格 / 查询栏 / 文件上传 / 确认弹窗)")
+    default_behaviors: List[str] = Field(default_factory=list, description="影响需求与测试的默认行为")
+    source_anchor: str = Field(default="", description="公共组件或文档锚点")
+
+
+class BaselineSourceBundle(BaseModel):
+    """适配器定位出的工程级基线源码清单"""
+    guard_and_router_files: List[str] = Field(default_factory=list)
+    store_files: List[str] = Field(default_factory=list)
+    http_interceptor_files: List[str] = Field(default_factory=list)
+    shared_component_files: List[str] = Field(default_factory=list)
+    global_config_files: List[str] = Field(default_factory=list)
+    state_action_index: Dict[str, str] = Field(default_factory=dict)
+
+    def all_files(self) -> List[str]:
+        seen = set()
+        ordered: List[str] = []
+        for group in (
+            self.guard_and_router_files,
+            self.store_files,
+            self.http_interceptor_files,
+            self.shared_component_files,
+            self.global_config_files,
+        ):
+            for f in group:
+                norm = f.replace("\\", "/")
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    ordered.append(norm)
+        return ordered
+
+    def is_empty(self) -> bool:
+        return not self.all_files() and not self.state_action_index
+
+
+class ProjectBaseline(BaseModel):
+    """工程级静态全局基座"""
+    fingerprint: str = Field(default="", description="用于缓存校验的基线源文件哈希指纹")
+    global_auth_and_guards: List[GuardRuleSpec] = Field(default_factory=list)
+    shared_widget_defaults: List[SharedWidgetDefaultSpec] = Field(default_factory=list)
+    global_http_contracts: List[str] = Field(default_factory=list, description="全局请求/响应拦截契约")
+    state_action_index: Dict[str, str] = Field(default_factory=dict, description="全局状态动作/Store名到源码路径索引")
+    source_files: List[str] = Field(default_factory=list, description="本次基线实际读取的工程源文件列表")
+    summary_for_prompt: str = Field(default="", description="注入单页推理 Prompt 的浓缩基线摘要 (<= 500 字)")
+
+    def is_empty(self) -> bool:
+        return (
+            not self.summary_for_prompt
+            and not self.global_auth_and_guards
+            and not self.shared_widget_defaults
+            and not self.global_http_contracts
+            and not self.state_action_index
+        )
+
+    def format_for_prompt(self, snippet_text: str = "") -> str:
+        """构建注入单页 Prompt 的轻量化全局基线提示 (受控长度，不稀释单页规则)"""
+        parts: List[str] = []
+        if self.summary_for_prompt:
+            summary = self.summary_for_prompt.strip()
+            if len(summary) > 600:
+                summary = summary[:600] + "..."
+            parts.append(summary)
+
+        if self.state_action_index and snippet_text:
+            matched_actions = [
+                f"`{act}` -> `{fpath}`"
+                for act, fpath in self.state_action_index.items()
+                if act in snippet_text
+            ][:8]
+            if matched_actions:
+                parts.append("本页命中的全局状态动作定位提示: " + "；".join(matched_actions))
+
+        return "\n".join(parts)
+
+
 class IClientAdapter(ABC):
     """
     客户端适配器顶层 SPI 接口
-    任何前端/客户端框架 (Vue, React, Flutter, 小程序, 原生App) 只需实现此 3 个方法即可接入
+    任何前端/客户端框架 (Vue, React, Flutter, 小程序, 原生App) 只需实现核心 3 个方法即可接入，
+    可选覆盖 discover_baseline_sources / extract_project_baseline 以启用工程全局基座能力。
     """
 
     @abstractmethod
@@ -80,3 +166,15 @@ class IClientAdapter(ABC):
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         """提炼该页面组件触发的网络请求特征"""
         pass
+
+    def discover_baseline_sources(self, client_root: str) -> BaselineSourceBundle:
+        """可选：定位工程内路由守卫、全局状态、公共组件及配置文件"""
+        return BaselineSourceBundle()
+
+    def extract_project_baseline(self, client_root: str) -> ProjectBaseline:
+        """可选：确定性提取部分全局基线与状态索引"""
+        bundle = self.discover_baseline_sources(client_root)
+        return ProjectBaseline(
+            state_action_index=dict(bundle.state_action_index),
+            source_files=bundle.all_files()
+        )

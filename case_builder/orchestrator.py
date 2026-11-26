@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Dict
 
-from .client.base import ClientEntry, UIRules, NetworkCall
+from .client.base import ClientEntry, UIRules, NetworkCall, ProjectBaseline
 from .client.registry import ClientAdapterRegistry
 from .normalizer.path_normalizer import PathNormalizer
 from .graph.graph_slicer import GraphSlicer, BackendSlice
@@ -27,6 +27,14 @@ from .agent.toolkit import LocalCodeGraphToolkit
 from .agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from .agent.investigator import AgenticInvestigator
 from .agent.maintainer import AdapterMaintainer
+from .knowledge import (
+    DictCatalog,
+    IDictProvider,
+    StaticRepoDictProvider,
+    SnapshotDictProvider,
+    CompositeDictProvider,
+    BaselineDistiller,
+)
 
 
 class PipelineOrchestrator:
@@ -37,6 +45,10 @@ class PipelineOrchestrator:
     - 内循环 II (异常自进化与热更新，带并发互斥锁)
     - 断点续跑 (resume) + 增量实时落盘 + ThreadPoolExecutor 并发加速 (workers)
     """
+
+    NOISE_BACKEND_SYMBOLS = frozenset({
+        "BwResult", "success", "fail", "getNamespace", "getSqlMapClientTemplate"
+    })
 
     def __init__(
         self,
@@ -51,7 +63,10 @@ class PipelineOrchestrator:
         max_steps: int = 4,
         repo_root: Optional[str] = None,
         mode: str = "full",
-        include_standalone: bool = False
+        include_standalone: bool = False,
+        dict_file: Optional[str] = None,
+        context_file: Optional[str] = None,
+        dict_provider: Optional[IDictProvider] = None
     ):
         self.project_root = self._resolve_project_root(os.path.abspath(project_root))
         self.model_provider = model_provider
@@ -63,9 +78,13 @@ class PipelineOrchestrator:
         self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.mode = mode if mode in ("full", "srs") else "full"
         self.include_standalone = include_standalone
+        self.dict_file = dict_file
+        self.context_file = context_file
 
         self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
+        self._baseline_lock = threading.Lock()
+        self.project_baseline: Optional[ProjectBaseline] = None
 
         # 1. 探测或绑定客户端前端根目录
         self.client_root = self._resolve_client_root(client_dir)
@@ -79,8 +98,13 @@ class PipelineOrchestrator:
         self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=max_steps) if agentic else None
         self.maintainer = AdapterMaintainer(repo_root=self.repo_root, model_provider=model_provider) if self_heal else None
 
-        # 4. 预先拉取后端所有 Route 节点
+        # 4. 预先拉取后端所有 Route 节点与静态/快照字典目录 (纯本地离线，不触发 LLM)
         self.registered_routes = self.slicer.get_all_routes()
+        provider_chain = dict_provider or CompositeDictProvider([
+            StaticRepoDictProvider(),
+            SnapshotDictProvider(dict_file=dict_file, context_file=context_file),
+        ])
+        self.dict_catalog: DictCatalog = provider_chain.load(self.project_root)
 
     @staticmethod
     def _resolve_project_root(raw_root: str) -> str:
@@ -228,6 +252,13 @@ class PipelineOrchestrator:
         backend_slice_text = self._format_backend_slices(backend_slices)
         net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
 
+        # Phase 1 前置融合：收集本页字典编码并构建轻量化字典上下文 + 预融合字段字典 (供 Stage 1 与 Stage 2 共享)
+        referenced_dict_codes = self._collect_dict_codes(ui_rules)
+        dict_context_text = self.dict_catalog.format_for_prompt(referenced_dict_codes) if referenced_dict_codes else ""
+        prefused_fields = self._build_prefused_fields(ui_rules, self.dict_catalog)
+        baseline = self._ensure_project_baseline()
+        baseline_text = baseline.format_for_prompt(client_snippets_text) if not baseline.is_empty() else ""
+
         user_prompt = USER_PROMPT_TEMPLATE.format(
             feature_title=entry.entry_title,
             menu_path=entry.route_path,
@@ -237,10 +268,16 @@ class PipelineOrchestrator:
             client_snippets_text=client_snippets_text,
             backend_slice_text=backend_slice_text
         )
+        if baseline_text:
+            user_prompt += f"\n\n【工程全局基线提示 (前置守卫与通用契约摘要)】\n{baseline_text}"
+        if dict_context_text:
+            user_prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{dict_context_text}"
 
         if self.agentic and self.investigator is not None:
             toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
             toolkit.register_observed_file(entry.component_path)
+            for bfile in baseline.source_files:
+                toolkit.register_observed_file(bfile)
             for agg_comp in ui_rules.aggregated_components:
                 toolkit.register_observed_file(agg_comp)
             comp_dir = os.path.dirname(entry.component_path)
@@ -263,7 +300,9 @@ class PipelineOrchestrator:
                 anomalies=anomalies,
                 network_calls=network_calls,
                 backend_slices=backend_slices,
-                mode=self.mode
+                mode=self.mode,
+                prefused_data_dictionary=prefused_fields,
+                dict_context_text=dict_context_text
             )
             steps = asset.agent_metadata.get("steps_taken", 1)
             tools_used = len(asset.agent_metadata.get("tool_calls", []))
@@ -280,16 +319,89 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
             asset.api_endpoint = net_summary
 
-        self._merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices)
+        self._merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices, dict_catalog=self.dict_catalog)
+        asset.agent_metadata["baseline_used"] = not baseline.is_empty()
+        if referenced_dict_codes:
+            asset.agent_metadata["referenced_dict_codes"] = referenced_dict_codes
+            asset.agent_metadata["dict_sources"] = {
+                code: (self.dict_catalog.get(code).source if self.dict_catalog.get(code) else "UNRESOLVED")
+                for code in referenced_dict_codes
+            }
 
         return asset
+
+    def _ensure_project_baseline(self) -> ProjectBaseline:
+        """懒加载工程全局基座 (仅在需要推理时触发一次，不阻塞 cli.py scan)"""
+        if self.project_baseline is not None:
+            return self.project_baseline
+        with self._baseline_lock:
+            if self.project_baseline is None:
+                self.project_baseline = BaselineDistiller.build_or_load(
+                    project_root=self.project_root,
+                    client_root=self.client_root,
+                    adapter=self.client_adapter,
+                    model_provider=self.model_provider,
+                    use_llm=self.agentic
+                )
+        return self.project_baseline
+
+    @staticmethod
+    def _collect_dict_codes(ui_rules: UIRules) -> List[str]:
+        seen = set()
+        codes: List[str] = []
+        for f in ui_rules.fields:
+            code = (f.dict_code or "").strip()
+            if code and code.upper() not in seen:
+                seen.add(code.upper())
+                codes.append(code)
+        return codes
+
+    @staticmethod
+    def _build_prefused_fields(
+        ui_rules: UIRules,
+        dict_catalog: Optional[DictCatalog] = None
+    ) -> List[FieldDictionaryEntity]:
+        fields: List[FieldDictionaryEntity] = []
+        seen = set()
+        for f in ui_rules.fields:
+            if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
+                continue
+            key = (f.prop or f.label).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            extra_parts = []
+            if f.constraints:
+                extra_parts.append(f.constraints)
+            if f.dict_code:
+                if dict_catalog:
+                    extra_parts.append(dict_catalog.format_field_annotation(f.dict_code))
+                else:
+                    extra_parts.append(f"字典:{f.dict_code}")
+            if f.options:
+                extra_parts.append(f"选项:[{', '.join(f.options)}]")
+            if f.show_if:
+                extra_parts.append(f"显隐:{f.show_if}")
+            if f.disabled:
+                extra_parts.append(f.disabled)
+            fields.append(FieldDictionaryEntity(
+                label=f.label,
+                prop=f.prop,
+                widget_type=f.widget_type,
+                required=f.required,
+                dict_code=f.dict_code,
+                constraints_or_dict="；".join(extra_parts),
+                display_scope=f.source_section
+            ))
+        return fields
 
     @staticmethod
     def _merge_deterministic_srs(
         asset: FeatureAsset,
         ui_rules: UIRules,
         network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice]
+        backend_slices: List[BackendSlice],
+        dict_catalog: Optional[DictCatalog] = None
     ):
         """将静态/图谱确定性提取的结构化要素直通补全到 FeatureAsset"""
         # 1. 权限标识
@@ -326,7 +438,10 @@ class PipelineOrchestrator:
                 )
             ]
             existing_props = {(f.prop or f.label).lower() for f in asset.data_dictionary}
+            label_to_dict_code: Dict[str, str] = {}
             for f in ui_rules.fields:
+                if f.dict_code and f.label:
+                    label_to_dict_code[f.label.strip().lower()] = f.dict_code
                 if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
                     continue
                 key = (f.prop or f.label).lower()
@@ -336,7 +451,10 @@ class PipelineOrchestrator:
                     if f.constraints:
                         extra_parts.append(f.constraints)
                     if f.dict_code:
-                        extra_parts.append(f"字典:{f.dict_code}")
+                        if dict_catalog:
+                            extra_parts.append(dict_catalog.format_field_annotation(f.dict_code))
+                        else:
+                            extra_parts.append(f"字典:{f.dict_code}")
                     if f.options:
                         extra_parts.append(f"选项:[{', '.join(f.options)}]")
                     if f.show_if:
@@ -348,9 +466,19 @@ class PipelineOrchestrator:
                         prop=f.prop,
                         widget_type=f.widget_type,
                         required=f.required,
+                        dict_code=f.dict_code,
                         constraints_or_dict="；".join(extra_parts),
                         display_scope=f.source_section
                     ))
+
+            # 将静态识别出的 dict_code 同步回填到统一用例模板的 form_fields 中
+            if label_to_dict_code:
+                for uc in asset.sub_use_cases:
+                    for ff in uc.form_fields:
+                        if not ff.dict_code and ff.label:
+                            matched_code = label_to_dict_code.get(ff.label.strip().lower(), "")
+                            if matched_code:
+                                ff.dict_code = matched_code
 
         # 4. 后端库表模型 (按 table_name 差集补齐)
         seen_tables = {t.table_name.lower() for t in asset.table_schemas if t.table_name}
@@ -425,22 +553,27 @@ class PipelineOrchestrator:
         cumulative_dict: Dict[str, FeatureAsset],
         catalog_path: str,
         all_json_path: str,
-        csv_path: str
+        csv_path: str,
+        data_dict_path: Optional[str] = None
     ):
         with self._export_lock:
             safe_name = self._safe_filename(entry.entry_title)
             md_path = os.path.join(feature_dir, f"{safe_name}.md")
             json_path = os.path.join(feature_dir, f"{safe_name}.json")
-            MarkdownExporter.export_feature(asset, md_path)
+            MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
             JsonExporter.export_feature(asset, json_path)
 
             key = asset.menu_path or asset.feature_name
             cumulative_dict[key] = asset
             all_assets = list(cumulative_dict.values())
 
-            MarkdownExporter.export_summary_catalog(all_assets, catalog_path)
+            MarkdownExporter.export_summary_catalog(
+                all_assets, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline
+            )
             JsonExporter.export_all(all_assets, all_json_path)
             CsvExporter.export_test_cases(all_assets, csv_path)
+            if data_dict_path:
+                MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
 
     def run_pipeline(
         self,
@@ -473,6 +606,8 @@ class PipelineOrchestrator:
         catalog_path = os.path.join(self.output_dir, "README.md")
         all_json_path = os.path.join(self.output_dir, "all_test_cases.json")
         csv_path = os.path.join(self.output_dir, "test_cases_matrix.csv")
+        data_dict_path = os.path.join(self.output_dir, "DATA_DICTIONARY.md")
+        global_baseline_path = os.path.join(self.output_dir, "GLOBAL_BASELINE.md")
 
         cumulative_dict = self._load_cumulative_assets(all_json_path)
 
@@ -493,11 +628,20 @@ class PipelineOrchestrator:
         workers = max(1, workers)
         mode_desc = f"Agentic={'ON' if self.agentic else 'OFF'} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
-        print(f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | 总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}")
+        print(f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | 已加载字典数: {len(self.dict_catalog.dictionaries)} | 总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}")
 
         if not pending_entries:
+            all_assets = list(cumulative_dict.values())
+            MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
+            if self.project_baseline and not self.project_baseline.is_empty():
+                MarkdownExporter.export_global_baseline(self.project_baseline, self.dict_catalog, global_baseline_path)
             print("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
-            return list(cumulative_dict.values())
+            return all_assets
+
+        # Phase 0 懒加载：存在待处理入口时，在并发处理前构建/加载一次工程全局基座
+        baseline = self._ensure_project_baseline()
+        if not baseline.is_empty() or self.dict_catalog.runtime_configs:
+            MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
 
         generated_assets: List[FeatureAsset] = []
         failed_entries: List[str] = []
@@ -506,7 +650,7 @@ class PipelineOrchestrator:
             print(f"\n[{idx}/{len(pending_entries)}] 正在分析: {entry.entry_title} ({entry.route_path})...")
             asset = self.build_feature(entry)
             self._persist_asset_incremental(
-                entry, asset, feature_dir, cumulative_dict, catalog_path, all_json_path, csv_path
+                entry, asset, feature_dir, cumulative_dict, catalog_path, all_json_path, csv_path, data_dict_path
             )
             print(f"  ✓ [{entry.entry_title}] 完成: {len(asset.business_rules)} 条规则, {len(asset.test_cases)} 条测试用例")
             return asset
@@ -535,6 +679,10 @@ class PipelineOrchestrator:
         print(f"\n==========================================")
         print(f"🎉 处理完成！本次成功 {len(generated_assets)} 个，失败 {len(failed_entries)} 个，累计总计 {len(cumulative_dict)} 个功能导出至: {self.output_dir}")
         print(f"  - 总览文档: {catalog_path}")
+        if os.path.isfile(global_baseline_path):
+            print(f"  - 全局基线: {global_baseline_path}")
+        if os.path.isfile(data_dict_path):
+            print(f"  - 全局字典: {data_dict_path}")
         print(f"  - 完整 JSON: {all_json_path}")
         print(f"  - Excel/CSV: {csv_path}")
         if failed_entries:
@@ -575,7 +723,7 @@ class PipelineOrchestrator:
             if s.notes:
                 summary_lines.append(f"  * {s.notes}")
             for item in s.call_tree:
-                if item.name in ("BwResult", "success", "fail", "getNamespace", "getSqlMapClientTemplate"):
+                if item.name in self.NOISE_BACKEND_SYMBOLS:
                     continue
                 if "/dto/" in item.file_path.lower() and item.kind == "method":
                     continue

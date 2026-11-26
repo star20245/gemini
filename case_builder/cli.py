@@ -27,6 +27,8 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--model", default=d_model, help="大模型模型名称")
     p.add_argument("--api-key", default=d_key, help="大模型 API Key")
     p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
+    p.add_argument("--dict-file", default=d_none, help="外部系统字典快照 JSON 文件路径 (可选)")
+    p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典与运行开关 (可选)")
     p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
     p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
@@ -85,7 +87,9 @@ def main(argv: Optional[Sequence[str]] = None):
         self_heal=args.self_heal,
         max_steps=args.max_steps,
         mode=args.mode,
-        include_standalone=args.include_standalone
+        include_standalone=args.include_standalone,
+        dict_file=args.dict_file,
+        context_file=args.context_file
     )
 
     if args.command == "scan":
