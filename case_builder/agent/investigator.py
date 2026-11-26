@@ -142,7 +142,8 @@ class AgenticInvestigator:
         mode: str = "full",
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
         dict_context_text: str = "",
-        unresolved_dict_codes: Optional[List[str]] = None
+        unresolved_dict_codes: Optional[List[str]] = None,
+        expected_action_names: Optional[List[str]] = None
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
         tool_history: List[str] = []
@@ -223,6 +224,11 @@ class AgenticInvestigator:
                 for f in (prefused_data_dictionary or [])
                 if f.label and f.dict_code
             }
+            expected_field_labels = [
+                f.label.strip()
+                for f in (prefused_data_dictionary or [])
+                if f.label and (f.required or f.dict_code)
+            ]
             last_critic = CriticValidator.verify(
                 asset=last_asset,
                 observed_files=toolkit.get_observed_files(),
@@ -230,7 +236,9 @@ class AgenticInvestigator:
                 backend_slices=backend_slices,
                 require_test_cases=stage1_require_cases,
                 unresolved_dict_codes=unresolved_dict_codes,
-                field_label_to_dict=field_label_to_dict
+                field_label_to_dict=field_label_to_dict,
+                expected_field_labels=expected_field_labels,
+                expected_action_names=expected_action_names
             )
 
             if last_critic.passed or is_final_step:
@@ -248,7 +256,9 @@ class AgenticInvestigator:
                         backend_slices=backend_slices,
                         require_test_cases=True,
                         unresolved_dict_codes=unresolved_dict_codes,
-                        field_label_to_dict=field_label_to_dict
+                        field_label_to_dict=field_label_to_dict,
+                        expected_field_labels=expected_field_labels,
+                        expected_action_names=expected_action_names
                     )
 
                 last_asset.agent_metadata = {

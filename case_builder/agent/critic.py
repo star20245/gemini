@@ -44,7 +44,9 @@ class CriticValidator:
         backend_slices: List[BackendSlice],
         require_test_cases: bool = True,
         unresolved_dict_codes: Optional[List[str]] = None,
-        field_label_to_dict: Optional[Dict[str, str]] = None
+        field_label_to_dict: Optional[Dict[str, str]] = None,
+        expected_field_labels: Optional[List[str]] = None,
+        expected_action_names: Optional[List[str]] = None
     ) -> CriticReport:
         issues: List[str] = []
         warnings: List[str] = []
@@ -125,6 +127,48 @@ class CriticValidator:
                             warnings.append(
                                 f"字段 '{ff.label}' 关联未解析字典 '{dcode}'，但业务规则描述中疑似包含未经快照实证的示例枚举，请核查避免幻觉。"
                             )
+
+        # 6. 静态要素召回率门禁 (Recall Gate)：检查静态已实证的关键表单字段与操作按钮是否被 SRS 遗漏
+        if asset.sub_use_cases and (expected_field_labels or expected_action_names):
+            srs_corpus = " ".join([
+                asset.summary or "",
+                " ".join(
+                    " ".join([
+                        uc.use_case_name,
+                        uc.description,
+                        uc.case_business_rules,
+                        " ".join(ff.label + " " + ff.business_rule for ff in uc.form_fields),
+                        " ".join(lc.label + " " + lc.display_rule for lc in uc.list_columns),
+                        " ".join(fl.label + " " + fl.description for fl in uc.filters),
+                        " ".join(pe.element + " " + pe.description for pe in uc.page_elements),
+                        " ".join(bt.name + " " + bt.logic for bt in uc.buttons),
+                        " ".join(st.system_behavior + " " + st.business_rule for st in uc.flow_steps),
+                    ])
+                    for uc in asset.sub_use_cases
+                )
+            ]).lower()
+
+            if expected_field_labels:
+                missing_fields = [
+                    lbl for lbl in expected_field_labels
+                    if lbl and lbl.strip().lower() not in srs_corpus
+                ]
+                if len(missing_fields) >= 2:
+                    issues.append(
+                        f"静态源码已实证存在以下关键字段，但生成的子用例规格中完全遗漏: {', '.join(missing_fields[:6])}。请补充至对应表单/列表说明。"
+                    )
+                elif len(missing_fields) == 1:
+                    warnings.append(f"静态源码关键字段 '{missing_fields[0]}' 未在子用例规格中显式提及。")
+
+            if expected_action_names:
+                missing_actions = [
+                    act for act in expected_action_names
+                    if act and act.strip().lower() not in srs_corpus
+                ]
+                if missing_actions:
+                    warnings.append(
+                        f"静态源码已识别以下操作按钮，但未在子用例按钮/流程说明中显式体现: {', '.join(missing_actions[:6])}"
+                    )
 
         score = 1.0
         if total_file_anchors > 0:

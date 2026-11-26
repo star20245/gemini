@@ -156,11 +156,13 @@ sequenceDiagram
     Orch->>Orch: 导出 MD / JSON / CSV
 ```
 
-**Critic 的 4 条硬性核查清单（`CriticValidator.verify`）**：
-1. **代码锚点真实性核查（程序化校验，零成本）**：检查每条 `business_rule.code_anchor` 中声明的文件名（`.java`/`.kt`/`.vue`/`.js`/`.ts`/`.xml`/`.sql`），是否在已读取/已检索的 `observed_files` 中真实存在。
-2. **伪用例拦截**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
-3. **无本地源码诚实性核查**：当所有接口均无本地后端源码切片（`matched=False`）时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
-4. **关键写操作/认证接口覆盖提示**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），若未在规则与用例中体现则记录 `warnings`（在 `--mode full` 下检查）。
+**Critic 的 6 条硬性核查与召回门禁（`CriticValidator.verify`，兼顾 Precision 防幻觉与 Recall 防遗漏）**：
+1. **代码锚点真实性核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名，是否在已读取/已检索的 `observed_files`（含 Phase 0 基线源文件）中真实存在。
+2. **伪用例拦截（Precision）**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
+3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
+4. **关键写操作/认证接口覆盖提示（Recall）**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），若未在规则与用例中体现则记录 `warnings`（在 `--mode full` 下检查）。
+5. **未解析字典防幻觉告警（Precision）**：当表单字段关联未提供快照的 `dict_code` 时，若业务规则中疑似臆造具体枚举示例，输出 `warnings` 提示复核。
+6. **静态要素召回率门禁（Recall Gate）**：对照静态提取已实证的关键字段（必填或带 `dict_code`）与操作按钮，若 `sub_use_cases` 遗漏 `>= 2` 个关键字段则直接**驳回要求补齐**，遗漏单个关键字段或静态按钮则记录 `warnings`。
 
 ---
 
@@ -176,6 +178,8 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `ANOMALY_ZERO_API` | 组件脚本出现 `axios`/`request`/`fetch`/`dispatch` 或 `@/api` 导入，但 `extract_network_calls()` 返回 0 条 | 遇到了未支持的新 API 封装写法（如 `this.$api.post`、新别名形式） |
 | `ANOMALY_ZERO_UI_RULES` | 组件或同级配置文件出现 `required`/`rules`/`validate`/`v-permission` 关键字，但 `extract_ui_rules()` 返回空 | 遇到了未支持的表单定义风格（如 `el-form :rules="rules"` 对象形式、TS 装饰器） |
+| `ANOMALY_PARTIAL_DICT_LOSS` | 源码守恒对账：去注释后的源码声明了多个 `dicCode`/`dictCode`/`dictType`，但结构化提取丢失了部分编码 | 遇到了同名字段去重覆盖或新型字典声明写法（可触发内循环 II 自愈） |
+| `ANOMALY_PARTIAL_RULE_LOSS` | 源码守恒对账：源码中 `required: true` 数量 (`>=2`) 高于结构化提取捕获数 | 遇到了部分表单配置块未被适配器完整解析（可触发内循环 II 自愈） |
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 

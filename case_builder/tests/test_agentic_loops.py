@@ -73,6 +73,64 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertIn("ANOMALY_ZERO_API", codes)
         self.assertIn("ANOMALY_TRUNCATED_SLICE", codes)
 
+    def test_anomaly_detector_partial_dict_and_rule_loss_conservation(self):
+        from case_builder.client.base import FieldSpec
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views", "cfg"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "cfg", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>export default {}</script>")
+            with open(os.path.join(tmp, "src", "views", "cfg", "custom.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                // dicCode: 'COMMENTED_OUT'
+                export const formCols = [
+                  { label: '类型', prop: 'a', required: true, dicCode: 'DICT_A' },
+                  { label: '后缀', prop: 'b', required: true, dicCode: 'DICT_B' }
+                ]
+                """)
+            entry = ClientEntry(entry_id="1", entry_title="配置", route_path="/cfg", component_path="src/views/cfg/index.vue")
+            partial_ui = UIRules(
+                validation_rules=["[custom.js] 字段 '类型' (a) 为必填项 (required: true)"],
+                fields=[FieldSpec(label="类型", prop="a", required=True, dict_code="DICT_A")]
+            )
+            signals = AnomalyDetector.inspect(tmp, entry, partial_ui, [], [], [])
+            sig_map = {s.code: s for s in signals}
+            self.assertIn("ANOMALY_PARTIAL_DICT_LOSS", sig_map)
+            self.assertIn("DICT_B", sig_map["ANOMALY_PARTIAL_DICT_LOSS"].message)
+            self.assertNotIn("COMMENTED_OUT", sig_map["ANOMALY_PARTIAL_DICT_LOSS"].message)
+            self.assertEqual(sig_map["ANOMALY_PARTIAL_DICT_LOSS"].repair_target, "vue_adapter")
+            self.assertIn("ANOMALY_PARTIAL_RULE_LOSS", sig_map)
+
+    def test_critic_recall_gate_rejects_missing_critical_fields_and_warns_missing_button(self):
+        from case_builder.model.entities import SubUseCaseSpec, FormFieldSpec, BusinessRuleEntity
+        asset = FeatureAsset(
+            feature_name="资料配置",
+            menu_path="/zlsj",
+            api_endpoint="POST /zlsj/save.do",
+            sub_use_cases=[
+                SubUseCaseSpec(
+                    use_case_name="新增资料",
+                    scene_type="FORM",
+                    form_fields=[FormFieldSpec(label="资料名称", widget_type="文本输入框", business_rule="必填")]
+                )
+            ],
+            business_rules=[
+                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="资料名称必填")
+            ],
+            test_cases=[]
+        )
+        rep = CriticValidator.verify(
+            asset=asset,
+            observed_files={"index.vue"},
+            network_calls=[],
+            backend_slices=[],
+            require_test_cases=False,
+            expected_field_labels=["资料名称", "对应系统文件类型", "版本类型字典值"],
+            expected_action_names=["返回"]
+        )
+        self.assertFalse(rep.passed)
+        self.assertTrue(any("对应系统文件类型" in iss and "版本类型字典值" in iss for iss in rep.issues))
+        self.assertTrue(any("返回" in w for w in rep.warnings))
+
     def test_critic_rejects_hallucinated_anchor_and_pseudo_input(self):
         asset = FeatureAsset(
             feature_name="Login",

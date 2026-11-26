@@ -294,6 +294,10 @@ class PipelineOrchestrator:
                 if node.file_path:
                     toolkit.register_observed_file(node.file_path)
 
+        expected_action_names = list(dict.fromkeys(
+            a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
+        ))
+
         asset, critic_report = self.investigator.investigate_and_build(
             base_user_prompt=user_prompt,
             entry=entry,
@@ -304,7 +308,8 @@ class PipelineOrchestrator:
             mode=self.mode,
             prefused_data_dictionary=prefused_fields,
             dict_context_text=dict_context_text,
-            unresolved_dict_codes=unresolved_dict_codes
+            unresolved_dict_codes=unresolved_dict_codes,
+            expected_action_names=expected_action_names
         )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
