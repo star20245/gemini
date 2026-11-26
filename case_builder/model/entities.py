@@ -8,16 +8,6 @@ class AccessControlSpec(BaseModel):
     data_scope: str = Field(default="", description="数据权限范围 (如全量/按机构部门隔离)")
 
 
-class UIActionEntity(BaseModel):
-    """页面交互动作与按钮矩阵"""
-    action_name: str = Field(description="操作/按钮名称 (如 新增、编辑、删除、查询)")
-    area: str = Field(default="", description="所在页面区域 (工具栏/行操作/查询区/弹窗)")
-    permission_code: str = Field(default="", description="关联权限码 (如 v-permission)")
-    trigger_and_guard: str = Field(default="", description="触发条件、显隐/置灰逻辑或二次确认")
-    api_ref: str = Field(default="", description="关联后端接口")
-    related_rules: List[str] = Field(default_factory=list, description="关联业务规则编号 (如 ['BR_001'])")
-
-
 class FieldDictionaryEntity(BaseModel):
     """前端表单/列表字段字典"""
     label: str = Field(description="字段中文名")
@@ -39,15 +29,6 @@ class TableSchemaEntity(BaseModel):
     source_anchor: str = Field(default="", description="源码锚点 (XML/Entity 文件)")
 
 
-class StateTransitionEntity(BaseModel):
-    """状态流转与生命周期"""
-    state_field: str = Field(default="", description="状态字段名")
-    from_state: str = Field(default="", description="前置状态")
-    event_or_action: str = Field(default="", description="触发动作/事件")
-    to_state: str = Field(default="", description="目标状态")
-    guard_condition: str = Field(default="", description="流转前置条件或副作用")
-
-
 class ApiContractEntity(BaseModel):
     """接口契约明细"""
     endpoint: str = Field(description="HTTP 方法与路径 (如 POST /sys/dept/save.do)")
@@ -56,13 +37,6 @@ class ApiContractEntity(BaseModel):
     response_schema: str = Field(default="", description="响应结构说明")
     error_handling: str = Field(default="", description="异常码、校验失败或事务边界")
     grounding_type: str = Field(default="源码实证", description="源码实证 | 契约推演")
-
-
-class DependencyEntity(BaseModel):
-    """上下游依赖与关联影响"""
-    target: str = Field(description="依赖目标 (关联表/字典/公共组件/外部服务)")
-    relation_type: str = Field(default="", description="依赖类型 (数据字典/级联引用/公共组件/外部服务)")
-    impact_description: str = Field(default="", description="依赖说明或删除/变更影响")
 
 
 class BusinessRuleEntity(BaseModel):
@@ -163,17 +137,12 @@ class FeatureAsset(BaseModel):
     api_endpoint: str = Field(description="绑定的 API 端点")
     summary: Optional[str] = Field(default="", description="功能概述")
 
-    # 需求资产核心要素 (SRS + 需求团队标准功能用例)
+    # 需求资产核心要素 (统一功能用例模板 + 技术映射)
     sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例列表")
     access_control: Optional[AccessControlSpec] = Field(default=None, description="角色权限与数据范围")
-    ui_layout: List[str] = Field(default_factory=list, description="页面结构区域划分")
-    ui_actions: List[UIActionEntity] = Field(default_factory=list, description="页面操作按钮矩阵")
-    business_flow_mermaid: str = Field(default="", description="端到端核心业务流程 Mermaid 图")
     data_dictionary: List[FieldDictionaryEntity] = Field(default_factory=list, description="前端表单与列表字段字典")
     table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="后端库表与实体映射")
-    state_transitions: List[StateTransitionEntity] = Field(default_factory=list, description="状态流转矩阵")
     api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="接口契约明细")
-    dependencies: List[DependencyEntity] = Field(default_factory=list, description="上下游依赖与关联影响")
 
     # 核心规则与测试用例
     business_rules: List[BusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")

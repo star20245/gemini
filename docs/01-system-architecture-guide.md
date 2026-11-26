@@ -124,12 +124,12 @@ class IClientAdapter(ABC):
         pass
 
     @abstractmethod
-    def extract_ui_rules(self, component_file: str) -> UIRules:
+    def extract_ui_rules(self, client_root: str, component_path: str) -> UIRules:
         """从具体的视图组件代码中提炼界面约束与显性规则"""
         pass
 
     @abstractmethod
-    def extract_network_calls(self, component_file: str) -> List[NetworkCall]:
+    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         """提炼该页面组件触发的网络请求特征"""
         pass
 

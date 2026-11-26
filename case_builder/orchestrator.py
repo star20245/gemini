@@ -14,12 +14,11 @@ from .model.provider import IModelProvider
 from .model.entities import (
     FeatureAsset,
     AccessControlSpec,
-    UIActionEntity,
     FieldDictionaryEntity,
     TableSchemaEntity,
     ApiContractEntity,
 )
-from .model.prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
+from .model.prompts import USER_PROMPT_TEMPLATE
 from .exporter.markdown_exporter import MarkdownExporter
 from .exporter.json_exporter import JsonExporter
 from .exporter.csv_exporter import CsvExporter
@@ -58,7 +57,6 @@ class PipelineOrchestrator:
         framework: str = "vue",
         output_dir: Optional[str] = None,
         auto_index: bool = True,
-        agentic: bool = True,
         self_heal: bool = False,
         max_steps: int = 4,
         repo_root: Optional[str] = None,
@@ -72,9 +70,8 @@ class PipelineOrchestrator:
         self.model_provider = model_provider
         self.framework = framework
         self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
-        self.agentic = agentic
         self.self_heal = self_heal
-        self.max_steps = max_steps
+        self.max_steps = max(1, max_steps)
         self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.mode = mode if mode in ("full", "srs") else "full"
         self.include_standalone = include_standalone
@@ -94,8 +91,8 @@ class PipelineOrchestrator:
         self.normalizer = PathNormalizer()
         self.slicer = GraphSlicer(self.project_root, auto_index=auto_index)
 
-        # 3. 初始化智能体引擎
-        self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=max_steps) if agentic else None
+        # 3. 初始化智能体引擎 (统一走 AgenticInvestigator，max_steps=1 即单轮快速直出)
+        self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=self.max_steps)
         self.maintainer = AdapterMaintainer(repo_root=self.repo_root, model_provider=model_provider) if self_heal else None
 
         # 4. 预先拉取后端所有 Route 节点与静态/快照字典目录 (纯本地离线，不触发 LLM)
@@ -273,42 +270,45 @@ class PipelineOrchestrator:
         if dict_context_text:
             user_prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{dict_context_text}"
 
-        if self.agentic and self.investigator is not None:
-            toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
-            toolkit.register_observed_file(entry.component_path)
-            for bfile in baseline.source_files:
-                toolkit.register_observed_file(bfile)
-            for agg_comp in ui_rules.aggregated_components:
-                toolkit.register_observed_file(agg_comp)
-            comp_dir = os.path.dirname(entry.component_path)
-            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-                toolkit.register_observed_file(os.path.join(comp_dir, extra))
-            for call in network_calls:
-                if call.api_file:
-                    toolkit.register_observed_file(call.api_file)
-            for bs in backend_slices:
-                if bs.controller_file:
-                    toolkit.register_observed_file(bs.controller_file)
-                for node in bs.call_tree:
-                    if node.file_path:
-                        toolkit.register_observed_file(node.file_path)
+        unresolved_dict_codes = [
+            code for code in referenced_dict_codes
+            if not (self.dict_catalog.get(code) and self.dict_catalog.get(code).items)
+        ]
 
-            asset, critic_report = self.investigator.investigate_and_build(
-                base_user_prompt=user_prompt,
-                entry=entry,
-                toolkit=toolkit,
-                anomalies=anomalies,
-                network_calls=network_calls,
-                backend_slices=backend_slices,
-                mode=self.mode,
-                prefused_data_dictionary=prefused_fields,
-                dict_context_text=dict_context_text
-            )
-            steps = asset.agent_metadata.get("steps_taken", 1)
-            tools_used = len(asset.agent_metadata.get("tool_calls", []))
-            print(f"  [{entry.entry_title}] InnerLoop I: 轮次={steps} | 补查={tools_used} | Critic={'PASS' if critic_report.passed else 'WARN'} (实证分={critic_report.grounding_score})")
-        else:
-            asset = self.model_provider.generate_feature_asset(SYSTEM_PROMPT, user_prompt)
+        toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
+        toolkit.register_observed_file(entry.component_path)
+        for bfile in baseline.source_files:
+            toolkit.register_observed_file(bfile)
+        for agg_comp in ui_rules.aggregated_components:
+            toolkit.register_observed_file(agg_comp)
+        comp_dir = os.path.dirname(entry.component_path)
+        for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+            toolkit.register_observed_file(os.path.join(comp_dir, extra))
+        for call in network_calls:
+            if call.api_file:
+                toolkit.register_observed_file(call.api_file)
+        for bs in backend_slices:
+            if bs.controller_file:
+                toolkit.register_observed_file(bs.controller_file)
+            for node in bs.call_tree:
+                if node.file_path:
+                    toolkit.register_observed_file(node.file_path)
+
+        asset, critic_report = self.investigator.investigate_and_build(
+            base_user_prompt=user_prompt,
+            entry=entry,
+            toolkit=toolkit,
+            anomalies=anomalies,
+            network_calls=network_calls,
+            backend_slices=backend_slices,
+            mode=self.mode,
+            prefused_data_dictionary=prefused_fields,
+            dict_context_text=dict_context_text,
+            unresolved_dict_codes=unresolved_dict_codes
+        )
+        steps = asset.agent_metadata.get("steps_taken", 1)
+        tools_used = len(asset.agent_metadata.get("tool_calls", []))
+        print(f"  [{entry.entry_title}] InnerLoop I: 轮次={steps} | 补查={tools_used} | Critic={'PASS' if critic_report.passed else 'WARN'} (实证分={critic_report.grounding_score})")
 
         # 确定性元信息与 SRS 骨架直通回填
         if not asset.feature_name or asset.feature_name == "功能名称":
@@ -341,7 +341,7 @@ class PipelineOrchestrator:
                     client_root=self.client_root,
                     adapter=self.client_adapter,
                     model_provider=self.model_provider,
-                    use_llm=self.agentic
+                    use_llm=True
                 )
         return self.project_baseline
 
@@ -414,18 +414,7 @@ class PipelineOrchestrator:
                     if p not in existing_perms:
                         asset.access_control.roles_or_permissions.append(p)
 
-        # 2. 操作按钮矩阵 (仅当模型未输出 ui_actions 时才用静态按钮兜底，避免产生无说明的 '-' 噪音行)
-        if ui_rules.actions and not asset.ui_actions:
-            for a in ui_rules.actions:
-                asset.ui_actions.append(UIActionEntity(
-                    action_name=a.name,
-                    area="页面操作",
-                    permission_code=a.permission,
-                    trigger_and_guard=a.trigger_condition,
-                    api_ref=a.api_ref or a.handler,
-                ))
-
-        # 3. 业务字段字典 (按 prop/label 差集补齐，过滤纯隐藏技术字段与操作列)
+        # 2. 业务字段字典 (按 prop/label 差集补齐，过滤纯隐藏技术字段与操作列)
         if ui_rules.fields:
             # 过滤 LLM 误放进业务字段表的纯隐藏/后端技术字段或表格操作列
             asset.data_dictionary = [
@@ -626,7 +615,7 @@ class PipelineOrchestrator:
             pending_entries.append(e)
 
         workers = max(1, workers)
-        mode_desc = f"Agentic={'ON' if self.agentic else 'OFF'} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
+        mode_desc = f"MaxSteps={self.max_steps} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
         print(f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | 已加载字典数: {len(self.dict_catalog.dictionaries)} | 总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}")
 

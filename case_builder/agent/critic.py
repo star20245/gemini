@@ -1,6 +1,6 @@
 import os
 import re
-from typing import List, Set
+from typing import Dict, List, Optional, Set
 from pydantic import BaseModel, Field
 
 from ..model.entities import FeatureAsset
@@ -31,6 +31,9 @@ class CriticValidator:
         r'(?:将|把|设置|输入)\s*(?:变量|字段)?\s*(?:width|show|loading|visible|dialogVisible)\s*(?:设置为|设为|改为|=|为)\s*(?:80|79|81|true|false)',
         re.IGNORECASE
     )
+    HALLUCINATED_ENUM_HINT_REGEX = re.compile(
+        r'(?:如|例如|包括|可选值|枚举值|选项)\s*[：:]\s*[^，。；\n]{2,}'
+    )
 
     @classmethod
     def verify(
@@ -39,7 +42,9 @@ class CriticValidator:
         observed_files: Set[str],
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
-        require_test_cases: bool = True
+        require_test_cases: bool = True,
+        unresolved_dict_codes: Optional[List[str]] = None,
+        field_label_to_dict: Optional[Dict[str, str]] = None
     ) -> CriticReport:
         issues: List[str] = []
         warnings: List[str] = []
@@ -107,6 +112,19 @@ class CriticValidator:
 
             if missing_critical:
                 warnings.append(f"以下关键变更/认证接口未在用例描述中显式体现: {', '.join(missing_critical)}")
+
+        # 5. 未解析字典防幻觉告警：禁止对未提供快照的字典编码臆造具体枚举示例
+        if unresolved_dict_codes:
+            unresolved_upper = {c.strip().upper() for c in unresolved_dict_codes if c and c.strip()}
+            label_map = {k.strip().lower(): v for k, v in (field_label_to_dict or {}).items()}
+            for uc in asset.sub_use_cases:
+                for ff in uc.form_fields:
+                    dcode = (ff.dict_code or label_map.get((ff.label or "").strip().lower(), "")).strip()
+                    if dcode and dcode.upper() in unresolved_upper:
+                        if cls.HALLUCINATED_ENUM_HINT_REGEX.search(ff.business_rule or ""):
+                            warnings.append(
+                                f"字段 '{ff.label}' 关联未解析字典 '{dcode}'，但业务规则描述中疑似包含未经快照实证的示例枚举，请核查避免幻觉。"
+                            )
 
         score = 1.0
         if total_file_anchors > 0:

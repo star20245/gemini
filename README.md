@@ -112,16 +112,15 @@ python run_builder.py build \
 
 | 参数 | 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `--project` | 待分析的目标全栈工程根目录（支持自动向下探测子工程与 `*-vue` 前端目录） | 内置默认验证路径 |
+| `--project` | 待分析的目标全栈工程根目录（默认当前目录，可用 `CODEGRAPH_PROJECT` 覆盖） | `.` |
 | `--framework` | 客户端适配器标识（`vue` / `vue2` / `vue3` / `generic`） | `vue` |
-| `--model` | OpenAI 兼容大模型名称 | `Qoder-dsf4.1` |
+| `--model` | OpenAI 兼容大模型名称（可用 `CODEGRAPH_LLM_MODEL` / `OPENAI_MODEL` 覆盖） | `Qoder-dsf4.1` |
 | `--mode` | 生成模式：`full`（标准功能用例规格 + 附录 + 验收测试用例）或 `srs`（仅沉淀需求规格资产，两阶段加速） | `full` |
 | `--include-standalone` | 扫描并包含未被路由引用的独立顶层视图（已归属子组件与 demo 仍自动过滤） | `False` |
 | `--workers` | 批量构建并发线程数 | `3` |
 | `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已成功生成的模块 | `False` |
 | `--self-heal` | 开启内循环 II：遇静态解析盲区自动修复适配器、跑通单测并热更新 | `False` |
-| `--no-agentic` | 关闭内循环 I，退化为单轮快速生成模式 | `False` |
-| `--max-steps` | 内循环 I 最大调查与自检轮次 | `4` |
+| `--max-steps` | 内循环 I 最大调查与自检轮次（设为 `1` 即单轮快速直出） | `4` |
 | `--dict-file` | 外部系统字典快照 JSON 文件路径（小字典内联展开，大字典生成全局附录） | `None` |
 | `--context-file` | 外部先验上下文包 JSON 文件路径（可同时包含 `dictionaries` 与 `runtime_configs`） | `None` |
 | `--output` | 交付资产输出目录 | `<project>/output_cases` |

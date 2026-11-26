@@ -141,7 +141,8 @@ class AgenticInvestigator:
         backend_slices: List[BackendSlice],
         mode: str = "full",
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
-        dict_context_text: str = ""
+        dict_context_text: str = "",
+        unresolved_dict_codes: Optional[List[str]] = None
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
         tool_history: List[str] = []
@@ -217,12 +218,19 @@ class AgenticInvestigator:
 
             # Stage 1: 若处于 srs 模式，或尚未生成 test_cases（两阶段模式），先校验 SRS 与业务规则
             stage1_require_cases = (mode == "full" and len(last_asset.test_cases) > 0)
+            field_label_to_dict = {
+                f.label.strip().lower(): f.dict_code
+                for f in (prefused_data_dictionary or [])
+                if f.label and f.dict_code
+            }
             last_critic = CriticValidator.verify(
                 asset=last_asset,
                 observed_files=toolkit.get_observed_files(),
                 network_calls=network_calls,
                 backend_slices=backend_slices,
-                require_test_cases=stage1_require_cases
+                require_test_cases=stage1_require_cases,
+                unresolved_dict_codes=unresolved_dict_codes,
+                field_label_to_dict=field_label_to_dict
             )
 
             if last_critic.passed or is_final_step:
@@ -238,7 +246,9 @@ class AgenticInvestigator:
                         observed_files=toolkit.get_observed_files(),
                         network_calls=network_calls,
                         backend_slices=backend_slices,
-                        require_test_cases=True
+                        require_test_cases=True,
+                        unresolved_dict_codes=unresolved_dict_codes,
+                        field_label_to_dict=field_label_to_dict
                     )
 
                 last_asset.agent_metadata = {

@@ -1,40 +1,49 @@
 import argparse
+import os
 from typing import Optional, Sequence
 
 from .orchestrator import PipelineOrchestrator
 from .model.provider import UniversalOpenAICompatibleProvider
 
-DEFAULT_PROJECT = r"C:\Users\BW\Documents\trae_projects\claude_code_007"
+DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 
 
 def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
     d_none = None if with_defaults else argparse.SUPPRESS
     d_fw = "vue" if with_defaults else argparse.SUPPRESS
-    d_url = "http://10.1.20.30:8777/v1" if with_defaults else argparse.SUPPRESS
-    d_model = "Qoder-dsf4.1" if with_defaults else argparse.SUPPRESS
-    d_key = "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd" if with_defaults else argparse.SUPPRESS
+    d_url = (
+        os.environ.get("CODEGRAPH_LLM_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    ) if with_defaults else argparse.SUPPRESS
+    d_model = (
+        os.environ.get("CODEGRAPH_LLM_MODEL")
+        or os.environ.get("OPENAI_MODEL", "Qoder-dsf4.1")
+    ) if with_defaults else argparse.SUPPRESS
+    d_key = (
+        os.environ.get("CODEGRAPH_LLM_API_KEY")
+        or os.environ.get("OPENAI_API_KEY", "")
+    ) if with_defaults else argparse.SUPPRESS
     d_false = False if with_defaults else argparse.SUPPRESS
     d_steps = 4 if with_defaults else argparse.SUPPRESS
     d_workers = 3 if with_defaults else argparse.SUPPRESS
     d_mode = "full" if with_defaults else argparse.SUPPRESS
 
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录")
+    p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录 (默认当前目录，可用 CODEGRAPH_PROJECT 覆盖)")
     p.add_argument("--client-dir", default=d_none, help="前端客户端子目录相对路径 (默认自动探测)")
     p.add_argument("--framework", default=d_fw, help="客户端技术栈 (vue / generic 等，默认 vue)")
-    p.add_argument("--base-url", default=d_url, help="大模型网关基础 URL")
-    p.add_argument("--model", default=d_model, help="大模型模型名称")
-    p.add_argument("--api-key", default=d_key, help="大模型 API Key")
+    p.add_argument("--base-url", default=d_url, help="大模型网关基础 URL (默认读 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL)")
+    p.add_argument("--model", default=d_model, help="大模型模型名称 (默认读 CODEGRAPH_LLM_MODEL / OPENAI_MODEL)")
+    p.add_argument("--api-key", default=d_key, help="大模型 API Key (默认读 CODEGRAPH_LLM_API_KEY / OPENAI_API_KEY)")
     p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
     p.add_argument("--dict-file", default=d_none, help="外部系统字典快照 JSON 文件路径 (可选)")
     p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典与运行开关 (可选)")
     p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
     p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
-    p.add_argument("--no-agentic", action="store_true", default=d_false, help="关闭内循环 I (Allow-Ask 按需补查与 Critic 自检)")
     p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁、跑单测并热更新)")
-    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4)")
+    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4；设为 1 即单轮快速直出)")
     p.add_argument("--resume", action="store_true", default=d_false, help="断点续跑：跳过已成功生成的模块")
     p.add_argument("--workers", type=int, default=d_workers, help="批量扫描并发线程数 (默认 3)")
     return p
@@ -83,7 +92,6 @@ def main(argv: Optional[Sequence[str]] = None):
         framework=args.framework,
         output_dir=args.output,
         auto_index=not args.no_auto_index,
-        agentic=not args.no_agentic,
         self_heal=args.self_heal,
         max_steps=args.max_steps,
         mode=args.mode,

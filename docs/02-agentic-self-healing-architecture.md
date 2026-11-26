@@ -242,8 +242,8 @@ classDiagram
     class AgenticInvestigator {
         +IModelProvider model_provider
         +int max_steps
-        +investigate_and_build(base_user_prompt, entry, toolkit, anomalies, network_calls, backend_slices, mode) Tuple
-        -_generate_stage2_test_cases(asset)
+        +investigate_and_build(base_user_prompt, entry, toolkit, anomalies, network_calls, backend_slices, mode, prefused_data_dictionary, dict_context_text, unresolved_dict_codes) Tuple
+        -_generate_stage2_test_cases(asset, prefused_data_dictionary, dict_context_text)
     }
 
     class IInvestigationToolkit {
@@ -273,7 +273,7 @@ classDiagram
 
 ## 六、 落地实现状态与当前默认策略
 
-上述双闭环自愈架构及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全部 23 项单元测试）：
+上述双闭环自愈架构及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
 
 ### 各阶段落地状态
 1. **Phase 1（内循环 I 原型）— ✅ 已落地**：
@@ -286,6 +286,6 @@ classDiagram
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 
 ### 当前代码采用的默认运行策略
-1. **运行期延迟 vs 准确率策略**：默认开启内循环 I（`agentic=True`，可用 `--no-agentic` 关闭），但仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
+1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可，已移除旧版 `--no-agentic` 双分支），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
 2. **内循环 II 自改代码权限策略**：默认关闭（`--self-heal` 默认 `False`）；显式传入 `--self-heal` 时，仅在通过**白名单路径限制 + 全量 `unittest` + 热加载复验**全部门禁后才直接热更新并保留修改，任一环节失败立即原子回滚并熔断降级。
 3. **模型路由与容错策略**：当前默认使用 `Qoder-dsf4.1` 单模型双模态运行（`reasoning_effort="none"` 快速探查 + 默认深度思考推理），并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。

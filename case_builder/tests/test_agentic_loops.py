@@ -253,7 +253,7 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
                         "test_cases": [{"case_id": "TC_1", "type": "POSITIVE", "title": "t", "pre_condition": "p", "input_and_steps": "s", "expected_ui": "u", "expected_db": "d"}]
                     }
 
-            orch = PipelineOrchestrator(tmp, CountingMock([]), client_dir=tmp, auto_index=False, agentic=True)
+            orch = PipelineOrchestrator(tmp, CountingMock([]), client_dir=tmp, auto_index=False)
             assets1 = orch.run_pipeline(workers=2, resume=False)
             self.assertEqual(len(assets1), 2)
             self.assertEqual(calls_count, 2)

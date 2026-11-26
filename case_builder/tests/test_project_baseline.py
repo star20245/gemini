@@ -151,7 +151,6 @@ class TestProjectBaselinePhase2(unittest.TestCase):
                 project_root=tmp,
                 model_provider=scan_provider,
                 auto_index=False,
-                agentic=True,
                 mode="srs"
             )
             entries = orch_scan.scan_entries()
@@ -212,7 +211,6 @@ class TestProjectBaselinePhase2(unittest.TestCase):
                 model_provider=run_provider,
                 output_dir=out_dir,
                 auto_index=False,
-                agentic=True,
                 mode="srs"
             )
             assets = orch.run_pipeline(workers=1)

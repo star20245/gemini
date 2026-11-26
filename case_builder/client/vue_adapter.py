@@ -209,9 +209,8 @@ class VueAdapter(IClientAdapter):
         entries: List[ClientEntry] = []
         cleaned = self._strip_js_comments(content)
 
-        # 找到顶层数组中的路由树并递归遍历
-        # 如果文件直接导出数组或定义了 const xxx = [ ... ]
-        for arr_m in re.finditer(r'=\s*\[', cleaned):
+        # 找到顶层数组中的路由树并递归遍历 (兼容 const routes = [...] 与 export default [...])
+        for arr_m in re.finditer(r'(?:=|export\s+default)\s*\[', cleaned):
             bracket_idx = arr_m.end() - 1
             end_idx = self._find_matching_delimiter(cleaned, bracket_idx, "[", "]")
             if end_idx != -1:

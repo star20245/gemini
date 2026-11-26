@@ -46,6 +46,10 @@ class StaticRepoDictProvider(IDictProvider):
                 elif lower.endswith((".js", ".ts")) and any(k in lower for k in ("dict", "enum", "constant")):
                     self._scan_js_dict_file(fpath, catalog)
 
+        # 全仓库扫描完毕后再清理没有 items 的字典主表空占位 (避免跨 SQL 文件丢失 dict_name)
+        catalog.dictionaries = {
+            k: v for k, v in catalog.dictionaries.items() if v.items
+        }
         return catalog
 
     @staticmethod
@@ -137,11 +141,6 @@ class StaticRepoDictProvider(IDictProvider):
                     catalog.dictionaries[dcode] = defn
                 if not any(it.value == ival for it in defn.items):
                     defn.items.append(DictItem(value=ival, label=ilbl or ival))
-
-        # 清理没有 items 的空字典主表占位
-        catalog.dictionaries = {
-            k: v for k, v in catalog.dictionaries.items() if v.items
-        }
 
     @staticmethod
     def _find_col_index(cols: List[str], candidates: Tuple[str, ...]) -> Optional[int]:

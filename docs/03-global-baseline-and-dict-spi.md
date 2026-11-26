@@ -299,7 +299,7 @@ output_cases/
 
 ## 六、 落地实现状态与验收清单
 
-上述三阶段改造均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全部 30 项单元测试）：
+上述三阶段改造均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
 
 ### Phase 1：外部与静态字典闭环 — ✅ 已落地
 - `case_builder/knowledge/base.py` 与 `dict_providers.py`：实现 `DictItem`、`DictDefinition`、`RuntimeConfigSpec`、`DictCatalog`、`IDictProvider`、`StaticRepoDictProvider`、`SnapshotDictProvider` 与 `CompositeDictProvider`；

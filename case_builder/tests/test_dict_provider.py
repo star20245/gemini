@@ -231,7 +231,6 @@ class TestDictProviderPhase1(unittest.TestCase):
                 model_provider=provider,
                 output_dir=out_dir,
                 auto_index=False,
-                agentic=True,
                 mode="full",
                 dict_file=snap_path
             )
@@ -273,7 +272,6 @@ class TestDictProviderPhase1(unittest.TestCase):
                 model_provider=_RecordingTwoStageProvider([]),
                 output_dir=out_dir,
                 auto_index=False,
-                agentic=True,
                 mode="full",
                 dict_file=snap_path
             )
@@ -321,6 +319,78 @@ class TestDictProviderPhase1(unittest.TestCase):
                 gb_md = f.read()
             self.assertIn("login.validatecode.enabled", gb_md)
             self.assertIn("登录是否启用图形验证码", gb_md)
+
+    def test_cross_file_sql_master_item_critic_dict_warning_export_default_router_and_csv_rules(self):
+        from case_builder.agent.critic import CriticValidator
+        from case_builder.client.vue_adapter import VueAdapter
+        from case_builder.exporter.csv_exporter import CsvExporter
+        from case_builder.model.entities import BusinessRuleEntity, FormFieldSpec, SubUseCaseSpec, TestCaseEntity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 跨 SQL 文件字典主表 + 明细表
+            os.makedirs(os.path.join(tmp, "sql"), exist_ok=True)
+            with open(os.path.join(tmp, "sql", "01_master.sql"), "w", encoding="utf-8") as f:
+                f.write("INSERT INTO bw_dict (id, dict_code, dict_name) VALUES ('1', 'STAGE_TYPE', '阶段类型');")
+            with open(os.path.join(tmp, "sql", "02_items.sql"), "w", encoding="utf-8") as f:
+                f.write("INSERT INTO bw_dict_item (id, dict_code, item_value, item_name) VALUES ('2', 'STAGE_TYPE', 'ky', '可研');")
+            cat = StaticRepoDictProvider().load(tmp)
+            st = cat.get("STAGE_TYPE")
+            self.assertIsNotNone(st)
+            self.assertEqual(st.dict_name, "阶段类型")
+            self.assertEqual([i.label for i in st.items], ["可研"])
+
+            # 2. VueAdapter 兼容 export default [...] 路由写法
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "demo"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "demo", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template>")
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("export default [{ path: '/demo', meta: { title: '演示页' }, component: () => import('@/views/demo/index.vue') }]")
+            entries = VueAdapter().discover_entries(tmp)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0].entry_title, "演示页")
+
+            # 3. Critic 对未解析字典臆造枚举发出告警
+            asset = FeatureAsset(
+                feature_name="测试",
+                menu_path="/demo",
+                api_endpoint="POST /demo",
+                sub_use_cases=[
+                    SubUseCaseSpec(
+                        use_case_name="表单",
+                        scene_type="FORM",
+                        form_fields=[
+                            FormFieldSpec(label="表头设置", dict_code="HEADER_SETTING", business_rule="可选值：标准表头、简化表头")
+                        ]
+                    )
+                ],
+                business_rules=[
+                    BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="规则")
+                ],
+                test_cases=[
+                    TestCaseEntity(
+                        case_id="TC_001", type="POSITIVE", title="成功", pre_condition="p",
+                        input_and_steps="s", expected_ui="u", expected_db="d", related_rules=["BR_001"]
+                    )
+                ]
+            )
+            rep = CriticValidator.verify(
+                asset=asset,
+                observed_files={"index.vue"},
+                network_calls=[],
+                backend_slices=[],
+                require_test_cases=True,
+                unresolved_dict_codes=["HEADER_SETTING"]
+            )
+            self.assertTrue(any("HEADER_SETTING" in w for w in rep.warnings))
+
+            # 4. CsvExporter 导出关联规则列
+            csv_path = os.path.join(tmp, "cases.csv")
+            CsvExporter.export_test_cases([asset], csv_path)
+            with open(csv_path, "r", encoding="utf-8-sig") as f:
+                csv_text = f.read()
+            self.assertIn("关联规则", csv_text)
+            self.assertIn("BR_001", csv_text)
 
 
 if __name__ == "__main__":
