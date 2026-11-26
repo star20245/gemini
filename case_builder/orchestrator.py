@@ -586,6 +586,7 @@ class PipelineOrchestrator:
             safe_name = self._safe_filename(entry.entry_title)
             md_path = os.path.join(feature_dir, f"{safe_name}.md")
             json_path = os.path.join(feature_dir, f"{safe_name}.json")
+            asset.agent_metadata["feature_file"] = f"features/{safe_name}.md"
             MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
             JsonExporter.export_feature(asset, json_path)
 

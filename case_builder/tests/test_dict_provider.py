@@ -473,11 +473,13 @@ class TestDictProviderPhase1(unittest.TestCase):
             self.assertIn("外部运营中心 > 评测任务", feat_md)
 
             readme_path = os.path.join(tmp, "README.md")
+            asset.agent_metadata["feature_file"] = "features/评测任务.md"
             MarkdownExporter.export_summary_catalog([asset], readme_path, dict_catalog=snap_cat)
             with open(readme_path, "r", encoding="utf-8") as f:
                 readme_txt = f.read()
             self.assertIn("系统功能菜单层级树", readme_txt)
             self.assertIn("外部运营中心", readme_txt)
+            self.assertIn("[**评测任务**](features/评测任务.md)", readme_txt)
             self.assertIn("总计沉淀字段 **1** 个", readme_txt)
 
     def test_critic_backend_observed_files_and_actor_hallucination_and_shell_penetration(self):

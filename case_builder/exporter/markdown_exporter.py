@@ -437,20 +437,40 @@ class MarkdownExporter:
         assets: List[FeatureAsset],
         output_path: str,
         dict_catalog: Optional[DictCatalog] = None,
-        project_baseline: Optional[ProjectBaseline] = None
+        project_baseline: Optional[ProjectBaseline] = None,
+        feature_links: Optional[Dict[str, str]] = None
     ):
-        """生成全项目功能需求与用例资产汇总目录"""
+        """生成全项目功能需求与用例资产汇总目录 (含统一可点击多级菜单导航树)"""
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+        def _get_link(a: FeatureAsset) -> str:
+            if feature_links:
+                lk = feature_links.get(a.menu_path) or feature_links.get(a.feature_name)
+                if lk:
+                    return lk.replace("\\", "/")
+            meta_lk = (a.agent_metadata or {}).get("feature_file", "")
+            return str(meta_lk).replace("\\", "/") if meta_lk else ""
+
+        def _status_badge(a: FeatureAsset) -> str:
+            meta = a.agent_metadata or {}
+            passed = meta.get("critic_passed")
+            score = meta.get("grounding_score")
+            if passed is True:
+                return f"✅ PASS (`{score}`)" if score is not None else "✅ PASS"
+            if passed is False:
+                return f"⚠️ WARN (`{score}`)" if score is not None else "⚠️ WARN"
+            return "✅ 已生成"
+
         md = []
         md.append("# 全系统端到端需求规格与测试资产总览\n")
         md.append(f"> 自动构建自代码拓扑图谱 (CodeGraph) 与智能体双闭环网关。共计包含 **{len(assets)}** 个功能入口。\n")
 
-        # 若已解析到多级菜单树，在总览顶部输出树形功能菜单目录
+        # 若已解析到多级菜单树，在总览顶部输出统一可点击的树形功能菜单导航
         if dict_catalog and dict_catalog.menus:
             menu_tree = dict_catalog.build_menu_tree()
             if menu_tree:
-                md.append("## 一、 系统功能菜单层级树\n")
-                md.append(f"> 已从运行时元数据（SQL / 快照）解析出 **{len(dict_catalog.menus)}** 个菜单节点（标记 `[子页/隐藏]` 表示非侧边栏直显的下挂页面）。\n")
+                md.append("## 一、 系统功能菜单层级树（统一导航）\n")
+                md.append(f"> 已从运行时元数据（SQL / 快照）解析出 **{len(dict_catalog.menus)}** 个菜单节点（标记 `[子页/隐藏]` 表示非侧边栏直显的下挂页面，点击节点名称可直达对应需求文档）。\n")
                 asset_by_norm = {
                     (a.menu_path or "").strip().strip("/").lower(): a
                     for a in assets if a.menu_path
@@ -459,6 +479,7 @@ class MarkdownExporter:
                     (a.menu_path or "").strip().strip("/").lower().split("/")[-1]: a
                     for a in assets if a.menu_path
                 }
+                linked_asset_ids = set()
 
                 def _render_tree(nodes: List[Dict], depth: int = 0) -> None:
                     indent = "  " * depth
@@ -473,12 +494,30 @@ class MarkdownExporter:
                             matched_asset = asset_by_tail.get(nc)
                         vis_tag = "" if node.visible else " `[子页/隐藏]`"
                         url_tag = f" (`{node.url}`)" if node.url and node.url != "#" else (f" (`code:{node.menu_code}`)" if node.menu_code else "")
-                        gen_tag = " — ✅ 已生成规格" if matched_asset else ""
-                        md.append(f"{indent}- **{MarkdownExporter._escape_cell(node.menu_name)}**{vis_tag}{url_tag}{gen_tag}")
+                        title_txt = MarkdownExporter._escape_cell(node.menu_name)
+                        if matched_asset:
+                            linked_asset_ids.add(id(matched_asset))
+                            lk = _get_link(matched_asset)
+                            label = f"[**{title_txt}**]({lk})" if lk else f"**{title_txt}**"
+                            gen_tag = f" — {_status_badge(matched_asset)}"
+                        else:
+                            label = f"**{title_txt}**"
+                            gen_tag = ""
+                        md.append(f"{indent}- {label}{vis_tag}{url_tag}{gen_tag}")
                         if item["children"]:
                             _render_tree(item["children"], depth + 1)
 
                 _render_tree(menu_tree, 0)
+
+                unlinked_assets = [a for a in assets if id(a) not in linked_asset_ids]
+                if unlinked_assets:
+                    md.append("- **其他独立入口（未挂入导航菜单树）**")
+                    for ua in unlinked_assets:
+                        lk = _get_link(ua)
+                        utitle = MarkdownExporter._escape_cell(ua.feature_name)
+                        label = f"[**{utitle}**]({lk})" if lk else f"**{utitle}**"
+                        md.append(f"  - {label} (`{MarkdownExporter._escape_cell(ua.menu_path)}`) — {_status_badge(ua)}")
+
                 md.append("\n## 二、 功能需求与测试资产明细\n")
 
         has_breadcrumbs = any(a.menu_breadcrumb for a in assets)
@@ -539,13 +578,15 @@ class MarkdownExporter:
                 critic_str = "-"
 
             fname = MarkdownExporter._escape_cell(a.feature_name)
+            flk = _get_link(a)
+            fname_cell = f"[**{fname}**]({flk})" if flk else f"**{fname}**"
             mpath = MarkdownExporter._escape_cell(a.menu_path)
             api = MarkdownExporter._escape_cell(a.api_endpoint)
             if has_breadcrumbs:
                 bc = MarkdownExporter._escape_cell(a.menu_breadcrumb or "-")
-                md.append(f"| {i} | **{fname}** | {bc} | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
+                md.append(f"| {i} | {fname_cell} | {bc} | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
             else:
-                md.append(f"| {i} | **{fname}** | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
+                md.append(f"| {i} | {fname_cell} | `{mpath}` | `{api}` | {fcount} | {rcount} | {tccount} | {score_str} | {critic_str} |")
 
         avg_score = f"{round(sum(scores) / len(scores), 2)}" if scores else "N/A"
         md.append(
