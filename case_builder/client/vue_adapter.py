@@ -354,12 +354,12 @@ class VueAdapter(IClientAdapter):
     @staticmethod
     def _classify_section(var_name: str) -> str:
         vl = var_name.lower()
-        if "search" in vl:
+        if "search" in vl or "filter" in vl:
             return "查询区"
-        if "table" in vl or "cols" in vl or "column" in vl:
-            return "列表"
         if "form" in vl:
             return "表单"
+        if "table" in vl or "cols" in vl or "column" in vl:
+            return "列表"
         return var_name
 
     def _extract_rules_from_text(

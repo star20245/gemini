@@ -168,6 +168,10 @@ class TestDictProviderPhase1(unittest.TestCase):
                 f.write("<template><bw-form :cols='formCols' /></template><script>import { formCols } from './custom.js'</script>")
             with open(os.path.join(tmp, "src", "views", "zlsj", "custom.js"), "w", encoding="utf-8") as f:
                 f.write("""
+                export const tableCols = [
+                  { label: '允许后缀', prop: 'allowSuffix', type: 'text' },
+                  { label: '版本类型', prop: 'versionDict', type: 'text' }
+                ]
                 export const formCols = [
                   { label: '版本类型', prop: 'versionDict', type: 'select', required: true, dicCode: 'VERSION_TYPE' },
                   { label: '允许后缀', prop: 'allowSuffix', type: 'multSelect', dicCode: 'FILE_SUFFIX' },

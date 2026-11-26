@@ -50,8 +50,10 @@ class BaselineDistiller:
     """
 
     CACHE_FILENAME = "baseline_cache.json"
-    MAX_TOTAL_CHARS = 14000
-    MAX_PER_FILE_CHARS = 2500
+    MAX_TOTAL_CHARS = 18000
+    MAX_PER_FILE_CHARS = 2200
+    MAX_WIDGET_DOC_CHARS = 1200
+    HIGH_PRIORITY_WIDGET_HINTS = ("table", "grid", "search", "filter", "form", "upload", "popup", "dialog", "modal")
 
     @staticmethod
     def compute_fingerprint(client_root: str, rel_files: List[str]) -> str:
@@ -99,18 +101,28 @@ class BaselineDistiller:
             print(f"[BaselineDistiller] 警告: 写入基线缓存失败 ({cpath}): {e}")
 
     @classmethod
+    def _prioritize_widgets(cls, rel_list: List[str]) -> List[str]:
+        def _rank(path: str):
+            pl = path.lower()
+            for idx, hint in enumerate(cls.HIGH_PRIORITY_WIDGET_HINTS):
+                if hint in pl:
+                    return (0, idx, pl)
+            return (1, 0, pl)
+        return sorted(rel_list, key=_rank)
+
+    @classmethod
     def _build_distill_prompt(cls, client_root: str, bundle: BaselineSourceBundle) -> str:
         sections = [
-            ("一、路由守卫与全局鉴权", bundle.guard_and_router_files),
-            ("二、全局网络请求/响应拦截器", bundle.http_interceptor_files),
-            ("三、全局配置文件", bundle.global_config_files),
-            ("四、公共基础组件契约与文档", bundle.shared_component_files),
-            ("五、全局状态管理模块", bundle.store_files),
+            ("一、路由守卫与全局鉴权", bundle.guard_and_router_files, cls.MAX_PER_FILE_CHARS),
+            ("二、全局网络请求/响应拦截器", bundle.http_interceptor_files, cls.MAX_PER_FILE_CHARS),
+            ("三、公共基础组件契约与文档", cls._prioritize_widgets(bundle.shared_component_files), cls.MAX_WIDGET_DOC_CHARS),
+            ("四、全局配置文件", bundle.global_config_files, cls.MAX_PER_FILE_CHARS),
+            ("五、全局状态管理模块", bundle.store_files, cls.MAX_WIDGET_DOC_CHARS),
         ]
         blocks: List[str] = []
         total_chars = 0
 
-        for title, rel_list in sections:
+        for title, rel_list, per_file_limit in sections:
             if not rel_list or total_chars >= cls.MAX_TOTAL_CHARS:
                 continue
             sec_parts: List[str] = []
@@ -127,8 +139,8 @@ class BaselineDistiller:
                     continue
                 if not content:
                     continue
-                if len(content) > cls.MAX_PER_FILE_CHARS:
-                    content = content[:cls.MAX_PER_FILE_CHARS] + "\n// ... (已截断)"
+                if len(content) > per_file_limit:
+                    content = content[:per_file_limit] + "\n// ... (已截断)"
                 block = f"#### 文件: `{rel}`\n```\n{content}\n```"
                 sec_parts.append(block)
                 total_chars += len(block)

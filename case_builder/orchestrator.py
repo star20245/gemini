@@ -362,14 +362,11 @@ class PipelineOrchestrator:
         dict_catalog: Optional[DictCatalog] = None
     ) -> List[FieldDictionaryEntity]:
         fields: List[FieldDictionaryEntity] = []
-        seen = set()
+        by_key: Dict[str, FieldDictionaryEntity] = {}
         for f in ui_rules.fields:
             if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
                 continue
             key = (f.prop or f.label).lower()
-            if key in seen:
-                continue
-            seen.add(key)
             extra_parts = []
             if f.constraints:
                 extra_parts.append(f.constraints)
@@ -384,7 +381,23 @@ class PipelineOrchestrator:
                 extra_parts.append(f"显隐:{f.show_if}")
             if f.disabled:
                 extra_parts.append(f.disabled)
-            fields.append(FieldDictionaryEntity(
+
+            if key in by_key:
+                # 同名字段在列表与表单均出现时，保留更丰富的表单约束与 dict_code
+                prev = by_key[key]
+                if f.dict_code and not prev.dict_code:
+                    prev.dict_code = f.dict_code
+                if f.required and not prev.required:
+                    prev.required = True
+                if extra_parts:
+                    merged_extra = "；".join(extra_parts)
+                    if merged_extra not in (prev.constraints_or_dict or ""):
+                        prev.constraints_or_dict = (
+                            f"{prev.constraints_or_dict}；{merged_extra}" if prev.constraints_or_dict else merged_extra
+                        )
+                continue
+
+            entity = FieldDictionaryEntity(
                 label=f.label,
                 prop=f.prop,
                 widget_type=f.widget_type,
@@ -392,7 +405,9 @@ class PipelineOrchestrator:
                 dict_code=f.dict_code,
                 constraints_or_dict="；".join(extra_parts),
                 display_scope=f.source_section
-            ))
+            )
+            by_key[key] = entity
+            fields.append(entity)
         return fields
 
     @staticmethod
