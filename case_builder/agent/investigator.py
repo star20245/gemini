@@ -127,6 +127,8 @@ class AgenticInvestigator:
     利用单模型双模态切换 (reasoning_effort="none" 用于快速调查决策，默认深度思考用于最终规则推理)
     """
 
+    MAX_TOOL_OUTPUT_CHARS = 8000
+
     def __init__(self, model_provider: IModelProvider, max_steps: int = 4):
         self.model_provider = model_provider
         self.max_steps = max(1, max_steps)
@@ -144,9 +146,12 @@ class AgenticInvestigator:
         dict_context_text: str = "",
         unresolved_dict_codes: Optional[List[str]] = None,
         expected_action_names: Optional[List[str]] = None,
-        known_roles: Optional[List[str]] = None
+        known_roles: Optional[List[str]] = None,
+        source_corpus: Optional[str] = None
     ) -> Tuple[FeatureAsset, CriticReport]:
         evidence_blocks: List[str] = []
+        # 仅收录真实源码切片与工具查证返回，排除系统提示/反面示例/Critic反馈，防止污染角色反向核查
+        observed_corpus_parts: List[str] = [source_corpus] if source_corpus is not None else []
         tool_history: List[str] = []
         seen_calls = set()
 
@@ -204,8 +209,9 @@ class AgenticInvestigator:
                     tool_history.append(f"Step{step}:{tname}({req})")
 
                     res_text = self._execute_tool(toolkit, tname, req)
-                    if len(res_text) > 2000:
-                        res_text = res_text[:2000] + "\n... (工具输出过长已截断)"
+                    if len(res_text) > self.MAX_TOOL_OUTPUT_CHARS:
+                        res_text = res_text[:self.MAX_TOOL_OUTPUT_CHARS] + "\n... (工具输出过长已截断)"
+                    observed_corpus_parts.append(res_text)
                     new_evidence.append(f"#### 工具返回: `{tname}`\n```\n{res_text}\n```")
 
                 if not new_evidence:
@@ -214,9 +220,18 @@ class AgenticInvestigator:
                     evidence_blocks.extend(new_evidence)
                 continue
 
-            # 解析 READY 资产并过 Critic 门禁
+            # 解析 READY 资产并过 Critic 门禁 (Pydantic 校验异常可在未达末轮时回喂模型自修正)
             asset_payload = {k: v for k, v in resp_dict.items() if k != "status"}
-            last_asset = FeatureAsset.model_validate(asset_payload)
+            try:
+                last_asset = FeatureAsset.model_validate(asset_payload)
+            except Exception as val_err:
+                if is_final_step:
+                    raise
+                print(f"    [Schema 校验驳回 第 {step}/{self.max_steps} 轮] 字段契约不符合 Pydantic 定义，要求修正...")
+                evidence_blocks.append(
+                    f"### [JSON Schema 校验失败 - 请修正字段类型与结构]\n{str(val_err)[:1000]}"
+                )
+                continue
 
             # Stage 1: 若处于 srs 模式，或尚未生成 test_cases（两阶段模式），先校验 SRS 与业务规则
             stage1_require_cases = (mode == "full" and len(last_asset.test_cases) > 0)
@@ -230,6 +245,7 @@ class AgenticInvestigator:
                 for f in (prefused_data_dictionary or [])
                 if f.label and (f.required or f.dict_code)
             ]
+            clean_corpus = "\n".join(p for p in observed_corpus_parts if p)
             last_critic = CriticValidator.verify(
                 asset=last_asset,
                 observed_files=toolkit.get_observed_files(),
@@ -241,30 +257,42 @@ class AgenticInvestigator:
                 expected_field_labels=expected_field_labels,
                 expected_action_names=expected_action_names,
                 known_roles=known_roles,
-                source_corpus=turn_prompt
+                source_corpus=clean_corpus
             )
 
             if last_critic.passed or is_final_step:
-                # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），单独生成可追溯测试用例库
+                # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），生成可追溯测试用例并纳入 Critic 纠错闭环
                 if mode == "full" and not last_asset.test_cases:
-                    self._generate_stage2_test_cases(
-                        last_asset,
-                        prefused_data_dictionary=prefused_data_dictionary,
-                        dict_context_text=dict_context_text
-                    )
-                    last_critic = CriticValidator.verify(
-                        asset=last_asset,
-                        observed_files=toolkit.get_observed_files(),
-                        network_calls=network_calls,
-                        backend_slices=backend_slices,
-                        require_test_cases=True,
-                        unresolved_dict_codes=unresolved_dict_codes,
-                        field_label_to_dict=field_label_to_dict,
-                        expected_field_labels=expected_field_labels,
-                        expected_action_names=expected_action_names,
-                        known_roles=known_roles,
-                        source_corpus=turn_prompt
-                    )
+                    stage2_feedback = ""
+                    for s2_attempt in range(1, 3):
+                        self._generate_stage2_test_cases(
+                            last_asset,
+                            prefused_data_dictionary=prefused_data_dictionary,
+                            dict_context_text=dict_context_text,
+                            critic_feedback=stage2_feedback
+                        )
+                        last_critic = CriticValidator.verify(
+                            asset=last_asset,
+                            observed_files=toolkit.get_observed_files(),
+                            network_calls=network_calls,
+                            backend_slices=backend_slices,
+                            require_test_cases=True,
+                            unresolved_dict_codes=unresolved_dict_codes,
+                            field_label_to_dict=field_label_to_dict,
+                            expected_field_labels=expected_field_labels,
+                            expected_action_names=expected_action_names,
+                            known_roles=known_roles,
+                            source_corpus=clean_corpus
+                        )
+                        # 检查是否有仅由 Stage 2 导致的硬性问题（空用例或伪状态变量）
+                        s2_issues = [
+                            iss for iss in last_critic.issues
+                            if "test_cases" in iss or "测试用例" in iss
+                        ]
+                        if not s2_issues or s2_attempt >= 2:
+                            break
+                        print(f"    [Stage 2 Critic 驳回 第 {s2_attempt}/2 次] 发现 {len(s2_issues)} 个用例问题，自动重写...")
+                        stage2_feedback = "\n".join(f"- {iss}" for iss in s2_issues)
 
                 last_asset.agent_metadata = {
                     "mode": mode,
@@ -299,13 +327,46 @@ class AgenticInvestigator:
         }
         return last_asset, last_critic
 
+    @staticmethod
+    def _summarize_sub_use_cases(asset: FeatureAsset) -> str:
+        """浓缩 Stage 1 的 sub_use_cases 供 Stage 2 构造高保真、可执行级测试用例"""
+        if not asset.sub_use_cases:
+            return "无细分功能子用例"
+        blocks: List[str] = []
+        for idx, uc in enumerate(asset.sub_use_cases, 1):
+            lines = [f"{idx}. [{uc.scene_type}] {uc.use_case_name} (参与者: {uc.actors or '-'})"]
+            if uc.pre_condition:
+                lines.append(f"   - 前置: {uc.pre_condition}")
+            if uc.form_fields:
+                ff_str = "；".join(
+                    f"{ff.label}({ff.widget_type or '-'}): {ff.business_rule}"
+                    for ff in uc.form_fields[:15]
+                )
+                lines.append(f"   - 表单字段: {ff_str}")
+            if uc.list_columns:
+                lines.append("   - 列表列: " + "、".join(c.label for c in uc.list_columns[:15]))
+            if uc.filters:
+                flt_str = "；".join(f"{fl.label}({fl.widget_type or '-'}): {fl.description}" for fl in uc.filters[:10])
+                lines.append(f"   - 筛选条件: {flt_str}")
+            if uc.buttons:
+                btn_str = "；".join(f"{b.name}->{b.logic}" for b in uc.buttons[:12])
+                lines.append(f"   - 按钮操作: {btn_str}")
+            if uc.case_business_rules:
+                lines.append(f"   - 用例规则: {uc.case_business_rules}")
+            if uc.permissions and uc.permissions != "无":
+                lines.append(f"   - 权限约束: {uc.permissions}")
+            blocks.append("\n".join(lines))
+        text = "\n".join(blocks)
+        return text[:4500] + ("\n... (子用例摘要已截断)" if len(text) > 4500 else "")
+
     def _generate_stage2_test_cases(
         self,
         asset: FeatureAsset,
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
-        dict_context_text: str = ""
+        dict_context_text: str = "",
+        critic_feedback: str = ""
     ):
-        """Stage 2: 基于已实证的 SRS 规格、预融合字段字典与业务规则，生成可追溯测试用例"""
+        """Stage 2: 基于已实证的 SRS 子用例、预融合字段字典与业务规则，生成可追溯测试用例"""
         merged_fields: List[FieldDictionaryEntity] = list(asset.data_dictionary)
         if prefused_data_dictionary:
             existing_keys = {(f.prop or f.label).lower() for f in merged_fields}
@@ -319,7 +380,7 @@ class AgenticInvestigator:
             f"- {f.label} ({f.prop}) | 控件={f.widget_type} | 必填={f.required} | 约束={f.constraints_or_dict}"
             for f in merged_fields
         ]
-        data_dict_block = "\n".join(dict_lines) or "无结构化字段字典"
+        data_dict_block = "\n".join(dict_lines) or "无结构化字段字典（请参考上方功能子用例中的表单/列表字段）"
         if dict_context_text:
             data_dict_block += f"\n\n【系统字典枚举参考】\n{dict_context_text}"
 
@@ -336,10 +397,13 @@ class AgenticInvestigator:
             menu_path=asset.menu_path,
             api_endpoint=asset.api_endpoint,
             summary=asset.summary or "",
+            sub_use_cases_text=self._summarize_sub_use_cases(asset),
             data_dictionary_text=data_dict_block,
             api_contracts_text="\n".join(contract_lines) or asset.api_endpoint,
             business_rules_text="\n".join(rule_lines) or "无",
         )
+        if critic_feedback:
+            tc_prompt += f"\n\n【上次用例生成被 Critic 驳回，请逐项修正】\n{critic_feedback}"
         try:
             tc_resp = self.model_provider.complete_json(TESTCASE_SYSTEM_PROMPT, tc_prompt)
             raw_cases = tc_resp.get("test_cases") or []

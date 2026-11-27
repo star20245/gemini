@@ -117,9 +117,12 @@ python run_builder.py build \
 | `--model` | OpenAI 兼容大模型名称（可用 `CODEGRAPH_LLM_MODEL` / `OPENAI_MODEL` 覆盖） | `Qoder-dsf4.1` |
 | `--mode` | 生成模式：`full`（标准功能用例规格 + 附录 + 验收测试用例）或 `srs`（仅沉淀需求规格资产，两阶段加速） | `full` |
 | `--include-standalone` | 扫描并包含未被路由引用的独立顶层视图（已归属子组件与 demo 仍自动过滤） | `False` |
+| `--include` / `--exclude` | 按路径或标题关键字过滤业务入口（逗号分隔）；可叠加 `--only-menu` 仅保留菜单树节点 | `None` |
+| `--changed-since` | 增量变更筛选：仅扫描/重跑相对指定 Git 引用（如 `HEAD~1`）有代码变更影响的入口 | `None` |
 | `--workers` | 批量构建并发线程数 | `3` |
-| `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已成功生成的模块 | `False` |
-| `--self-heal` | 开启内循环 II：遇静态解析盲区自动修复适配器、跑通单测并热更新 | `False` |
+| `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已通过 Critic 且文件完整的模块 | `False` |
+| `--self-heal` | 开启内循环 II：遇静态解析盲区自动生成补丁、AST 安全审计并跑通单测 | `False` |
+| `--self-heal-mode` | 内循环 II 应用策略：`patch`（默认，导出 `.patch` 审阅文件不污染主仓）或 `apply`（直接热重载） | `patch` |
 | `--max-steps` | 内循环 I 最大调查与自检轮次（设为 `1` 即单轮快速直出） | `4` |
 | `--dict-file` | 外部系统字典快照 JSON 文件路径（小字典内联展开，大字典生成全局附录） | `None` |
 | `--context-file` | 外部先验上下文包 JSON 文件路径（可同时包含 `dictionaries` 与 `runtime_configs`） | `None` |

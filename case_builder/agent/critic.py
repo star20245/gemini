@@ -26,9 +26,11 @@ class CriticValidator:
     4. 关键网络端点覆盖度核查
     """
 
-    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|py|go|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))')
+    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))')
     PSEUDO_INPUT_REGEX = re.compile(
-        r'(?:将|把|设置|输入)\s*(?:变量|字段)?\s*(?:width|show|loading|visible|dialogVisible)\s*(?:设置为|设为|改为|=|为)\s*(?:80|79|81|true|false)',
+        r'(?:将|把|设置|输入)\s*(?:变量|字段|属性)?\s*'
+        r'(?:width|height|show|loading|isLoading|spinning|visible|dialogVisible|modalVisible|drawerVisible|collapsed|activeTab|isEdit|showModal|showDialog|openModal)'
+        r'\s*(?:设置为|设为|改为|=|为)\s*(?:\d+|true|false|null|空)',
         re.IGNORECASE
     )
     HALLUCINATED_ENUM_HINT_REGEX = re.compile(
@@ -38,6 +40,11 @@ class CriticValidator:
         "已登录用户", "登录用户", "匿名", "免登录", "访客", "所有用户", "普通用户",
         "权限管理动态配置", "访问权限", "系统", "定时任务", "后台任务", "调用方", "外部应用", "第三方"
     )
+    CRITICAL_ENDPOINT_STEMS = frozenset({
+        "save", "delete", "update", "dologin", "login",
+        "add", "create", "remove", "deletebatch", "batchdelete",
+        "submit", "publish", "approve", "reject", "export", "import", "upload", "saveorupdate", "edit"
+    })
 
     @classmethod
     def verify(
@@ -106,24 +113,38 @@ class CriticValidator:
                         f"规则 {rule.rule_id} 声称存在本地后端源码行号 ({rule.code_anchor})，但当前后端无本地源码匹配，请修正。"
                     )
 
-        # 4. 关键写操作端点覆盖检查 (仅在需要测试用例时核查)
+        # 4. 关键写操作端点覆盖检查 & 测试用例 related_rules 引用一致性检查 (仅核查规则与用例正文，不被 api_endpoint 摘要掩盖)
         if require_test_cases:
             full_text = (
-                asset.api_endpoint + " "
-                + " ".join(r.description + " " + r.code_anchor for r in asset.business_rules) + " "
+                " ".join(r.description + " " + r.code_anchor for r in asset.business_rules) + " "
                 + " ".join(tc.title + " " + tc.input_and_steps + " " + tc.expected_db for tc in asset.test_cases)
             ).lower()
 
             missing_critical = []
             for c in network_calls:
-                tail = c.path.strip("/").split("/")[-1].lower()
-                stem = tail[:-3] if tail.endswith(".do") else tail
-                if stem in ("save", "delete", "update", "dologin", "login"):
-                    if stem not in full_text and c.path.lower() not in full_text:
+                segs = [s for s in c.path.strip("/").lower().split("/") if s and not s.startswith("{")]
+                tail = segs[-1] if segs else ""
+                stem = tail[:-3] if tail.endswith(".do") else (tail[:-7] if tail.endswith(".action") else tail)
+                is_write_verb = (c.method or "").upper() in ("PUT", "DELETE", "PATCH")
+                if stem in cls.CRITICAL_ENDPOINT_STEMS or is_write_verb:
+                    if (not stem or stem not in full_text) and c.path.lower() not in full_text:
                         missing_critical.append(f"{c.method} {c.path}")
 
             if missing_critical:
                 warnings.append(f"以下关键变更/认证接口未在用例描述中显式体现: {', '.join(missing_critical)}")
+
+            valid_rule_ids = {
+                (r.rule_id or f"BR_{idx:03d}").strip().upper()
+                for idx, r in enumerate(asset.business_rules, 1)
+            }
+            dangling_refs: List[str] = []
+            for tc in asset.test_cases:
+                for rid in tc.related_rules or []:
+                    rnorm = (rid or "").strip().upper()
+                    if rnorm and valid_rule_ids and rnorm not in valid_rule_ids and rnorm not in dangling_refs:
+                        dangling_refs.append(rid)
+            if dangling_refs:
+                warnings.append(f"测试用例关联了不存在的业务规则编号: {', '.join(dangling_refs[:6])}")
 
         # 5. 未解析字典防幻觉告警：禁止对未提供快照的字典编码臆造具体枚举示例
         if unresolved_dict_codes:
@@ -180,15 +201,14 @@ class CriticValidator:
                         f"静态源码已识别以下操作按钮，但未在子用例按钮/流程说明中显式体现: {', '.join(missing_actions[:6])}"
                     )
 
-        # 7. 参与者角色反向实证核查：未提供角色绑定快照时，凡既非通用兜底措辞、又未在源码语料中出现的具体角色称谓均告警
-        if asset.sub_use_cases and not known_roles:
+        # 7. 参与者角色反向实证核查：逐个拆词检查，既防无快照臆造岗位，也防有快照时额外编造角色
+        if asset.sub_use_cases:
             corpus_lower = (source_corpus or "").lower()
+            known_lower = [r.strip().lower() for r in (known_roles or []) if r and r.strip()]
             flagged_actors: List[str] = []
             for uc in asset.sub_use_cases:
                 raw_actors = (uc.actors or "").strip()
                 if not raw_actors or raw_actors in ("-", "无", "用户"):
-                    continue
-                if any(h in raw_actors for h in cls.GENERIC_ACTOR_HINTS):
                     continue
                 for part in re.split(r"[、,，;；/]+", raw_actors):
                     token = re.sub(r"[（(][^）)]*[）)]", "", part).strip()
@@ -199,16 +219,26 @@ class CriticValidator:
                     # 含显式权限/角色码 (如 ROLE_ADMIN / sys:user:edit) 放行
                     if re.search(r"[A-Za-z0-9_]+[:_][A-Za-z0-9_]+", token):
                         continue
-                    # 若该角色称谓在当前源码语料中真实存在则放行
-                    if corpus_lower and token.lower() in corpus_lower:
+                    # 若命中已知角色绑定快照则放行
+                    tl = token.lower()
+                    if known_lower and any(kr == tl or kr in tl or tl in kr for kr in known_lower):
+                        continue
+                    # 若该角色称谓在真实源码语料中出现过则放行
+                    if corpus_lower and tl in corpus_lower:
                         continue
                     if token not in flagged_actors:
                         flagged_actors.append(token)
             if flagged_actors:
-                warnings.append(
-                    f"当前未提供角色-菜单绑定快照，且源码中未出现以下具体岗位称谓: "
-                    f"{', '.join(flagged_actors[:6])}；建议改写为“具备该菜单访问权限的已登录用户（具体角色由权限管理动态配置）”。"
-                )
+                if known_lower:
+                    warnings.append(
+                        f"参与者包含超出已知权限快照且未在源码出现的具体岗位称谓: "
+                        f"{', '.join(flagged_actors[:6])}（已实证角色: {', '.join(known_roles or [])}）。"
+                    )
+                else:
+                    warnings.append(
+                        f"当前未提供角色-菜单绑定快照，且源码中未出现以下具体岗位称谓: "
+                        f"{', '.join(flagged_actors[:6])}；建议改写为“具备该菜单访问权限的已登录用户（具体角色由权限管理动态配置）”。"
+                    )
 
         score = 1.0
         if total_file_anchors > 0:

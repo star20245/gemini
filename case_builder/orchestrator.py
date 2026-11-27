@@ -2,9 +2,10 @@ import os
 import re
 import json
 import inspect
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Set
 
 from .client.base import ClientEntry, UIRules, NetworkCall, ProjectBaseline
 from .client.registry import ClientAdapterRegistry
@@ -46,7 +47,7 @@ class PipelineOrchestrator:
     """
 
     NOISE_BACKEND_SYMBOLS = frozenset({
-        "BwResult", "success", "fail", "getNamespace", "getSqlMapClientTemplate"
+        "success", "fail", "getNamespace", "getSqlMapClientTemplate"
     })
 
     def __init__(
@@ -58,6 +59,7 @@ class PipelineOrchestrator:
         output_dir: Optional[str] = None,
         auto_index: bool = True,
         self_heal: bool = False,
+        self_heal_mode: str = "patch",
         max_steps: int = 4,
         repo_root: Optional[str] = None,
         mode: str = "full",
@@ -67,13 +69,16 @@ class PipelineOrchestrator:
         dict_provider: Optional[IDictProvider] = None,
         include_patterns: Optional[List[str]] = None,
         exclude_patterns: Optional[List[str]] = None,
-        only_menu: bool = False
+        only_menu: bool = False,
+        changed_since: Optional[str] = None,
+        noise_backend_symbols: Optional[List[str]] = None
     ):
         self.project_root = self._resolve_project_root(os.path.abspath(project_root))
         self.model_provider = model_provider
         self.framework = framework
         self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
         self.self_heal = self_heal
+        self.self_heal_mode = self_heal_mode if self_heal_mode in ("patch", "apply") else "patch"
         self.max_steps = max(1, max_steps)
         self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.mode = mode if mode in ("full", "srs") else "full"
@@ -83,6 +88,10 @@ class PipelineOrchestrator:
         self.include_patterns = [p.strip() for p in (include_patterns or []) if p and p.strip()]
         self.exclude_patterns = [p.strip() for p in (exclude_patterns or []) if p and p.strip()]
         self.only_menu = only_menu
+        self.changed_since = (changed_since or "").strip() or None
+        self.noise_backend_symbols = (
+            frozenset(noise_backend_symbols) if noise_backend_symbols is not None else self.NOISE_BACKEND_SYMBOLS
+        )
 
         self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
@@ -94,12 +103,20 @@ class PipelineOrchestrator:
 
         # 2. 初始化核心组件
         self.client_adapter = ClientAdapterRegistry.get(framework)
-        self.normalizer = PathNormalizer()
+        self.normalizer = PathNormalizer.from_project(self.project_root, self.client_root)
         self.slicer = GraphSlicer(self.project_root, auto_index=auto_index)
 
         # 3. 初始化智能体引擎 (统一走 AgenticInvestigator，max_steps=1 即单轮快速直出)
         self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=self.max_steps)
-        self.maintainer = AdapterMaintainer(repo_root=self.repo_root, model_provider=model_provider) if self_heal else None
+        self.maintainer = (
+            AdapterMaintainer(
+                repo_root=self.repo_root,
+                model_provider=model_provider,
+                apply_mode=self.self_heal_mode,
+                patch_output_dir=os.path.join(self.output_dir, "self_heal_patches")
+            )
+            if self_heal else None
+        )
 
         # 4. 预先拉取后端所有 Route 节点与静态/快照字典目录 (纯本地离线，不触发 LLM)
         self.registered_routes = self.slicer.get_all_routes()
@@ -165,7 +182,10 @@ class PipelineOrchestrator:
                 e for e in entries
                 if not any(p in e.route_path or p in e.entry_title for p in self.exclude_patterns)
             ]
-        if self.only_menu and self.dict_catalog.menus:
+        if self.only_menu:
+            if not self.dict_catalog.menus:
+                print("[Orchestrator] 警告: 已指定 --only-menu，但当前未从 SQL 或 --context-file 解析到任何系统菜单节点，返回空列表。")
+                return []
             entries = [
                 e for e in entries
                 if self.dict_catalog.match_menu_node(
@@ -174,7 +194,83 @@ class PipelineOrchestrator:
                     entry_title=e.entry_title
                 ) is not None
             ]
+        if self.changed_since:
+            entries = self._filter_entries_by_git_changes(entries, self.changed_since)
         return entries
+
+    def _get_git_changed_files(self, git_ref: str) -> Set[str]:
+        """获取相对指定 git_ref（及未提交工作区）变更的工程相对路径集合"""
+        changed: Set[str] = set()
+        for cmd in (
+            ["git", "diff", "--name-only", git_ref],
+            ["git", "status", "--porcelain"],
+        ):
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=self.project_root, capture_output=True, text=True, timeout=15
+                )
+                if proc.returncode != 0:
+                    continue
+                for line in (proc.stdout or "").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if cmd[1] == "status":
+                        s = s[3:].strip()
+                        if " -> " in s:
+                            s = s.split(" -> ", 1)[1].strip()
+                    changed.add(s.replace("\\", "/").lstrip("./"))
+            except Exception:
+                continue
+        return changed
+
+    def _filter_entries_by_git_changes(self, entries: List[ClientEntry], git_ref: str) -> List[ClientEntry]:
+        """结合前端组件/子组件/API 文件及后端调用链切片，筛选受 Git 代码变更影响的功能入口"""
+        changed_files = self._get_git_changed_files(git_ref)
+        if not changed_files:
+            print(f"[Orchestrator] 提示: 相对 `{git_ref}` 未检测到变更文件。")
+            return []
+
+        client_prefix = os.path.relpath(self.client_root, self.project_root).replace("\\", "/")
+        client_prefix = "" if client_prefix in (".", "") else client_prefix.strip("/") + "/"
+
+        def _norm_client_path(rel: str) -> Set[str]:
+            r = (rel or "").replace("\\", "/").lstrip("./")
+            return {r, f"{client_prefix}{r}"} if client_prefix else {r}
+
+        affected: List[ClientEntry] = []
+        for entry in entries:
+            entry_files: Set[str] = set()
+            entry_files.update(_norm_client_path(entry.component_path))
+            for c in entry.consumed_components:
+                entry_files.update(_norm_client_path(c))
+            # 检查同目录配置文件与引用的 API / 后端切片文件
+            comp_dir = os.path.dirname(entry.component_path)
+            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+                entry_files.update(_norm_client_path(os.path.join(comp_dir, extra)))
+            try:
+                calls = self.client_adapter.extract_network_calls(self.client_root, entry.component_path)
+                for call in calls:
+                    if call.api_file:
+                        entry_files.update(_norm_client_path(call.api_file))
+                    bs = self._match_and_slice_call(call.path, call.method, fallback_external=False)
+                    if bs:
+                        if bs.controller_file:
+                            entry_files.add(bs.controller_file.replace("\\", "/"))
+                        for node in bs.call_tree:
+                            if node.file_path:
+                                entry_files.add(node.file_path.replace("\\", "/"))
+            except Exception:
+                pass
+
+            if any(
+                cf in entry_files or any(cf.endswith("/" + ef) or ef.endswith("/" + cf) for ef in entry_files if ef)
+                for cf in changed_files
+            ):
+                affected.append(entry)
+
+        print(f"[Orchestrator] 增量变更筛选 (`{git_ref}`): 变更文件 {len(changed_files)} 个 -> 受影响入口 {len(affected)}/{len(entries)} 个")
+        return affected
 
     def _extract_and_slice(self, entry: ClientEntry):
         adapter = ClientAdapterRegistry.get(self.framework)
@@ -250,13 +346,19 @@ class PipelineOrchestrator:
 
                 def reverify() -> bool:
                     nonlocal reloaded_tuple
+                    # 热更新后同步刷新 PathNormalizer 实例，确保 path_normalizer 补丁立即生效
+                    import case_builder.normalizer.path_normalizer as pn_mod
+                    self.normalizer = pn_mod.PathNormalizer.from_project(self.project_root, self.client_root)
                     new_ui, new_calls, new_slices, new_anoms = self._extract_and_slice(entry)
                     reloaded_tuple = (new_ui, new_calls, new_slices, new_anoms)
                     return all(na.code != sig.code for na in new_anoms)
 
                 res = self.maintainer.evolve_and_hot_reload(sig, sample_src, reverify_fn=reverify)
-                if res.success and reloaded_tuple is not None:
-                    self.client_adapter = ClientAdapterRegistry.get(self.framework)
+                # 无论成功还是 patch 审阅模式回滚，均同步回最新模块实例
+                import case_builder.normalizer.path_normalizer as pn_mod
+                self.normalizer = pn_mod.PathNormalizer.from_project(self.project_root, self.client_root)
+                self.client_adapter = ClientAdapterRegistry.get(self.framework)
+                if res.success and res.applied_live and reloaded_tuple is not None:
                     return reloaded_tuple
 
         return None
@@ -325,7 +427,9 @@ class PipelineOrchestrator:
             toolkit.register_observed_file(agg_comp)
         comp_dir = os.path.dirname(entry.component_path)
         for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-            toolkit.register_observed_file(os.path.join(comp_dir, extra))
+            extra_rel = os.path.join(comp_dir, extra)
+            if os.path.isfile(os.path.join(self.client_root, extra_rel)):
+                toolkit.register_observed_file(extra_rel)
         for call in network_calls:
             if call.api_file:
                 toolkit.register_observed_file(call.api_file)
@@ -340,6 +444,8 @@ class PipelineOrchestrator:
             a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
         ))
 
+        raw_source_corpus = "\n\n".join(filter(None, [client_rules_text, client_snippets_text, backend_slice_text]))
+
         asset, critic_report = self.investigator.investigate_and_build(
             base_user_prompt=user_prompt,
             entry=entry,
@@ -352,7 +458,8 @@ class PipelineOrchestrator:
             dict_context_text=dict_context_text,
             unresolved_dict_codes=unresolved_dict_codes,
             expected_action_names=expected_action_names,
-            known_roles=known_roles
+            known_roles=known_roles,
+            source_corpus=raw_source_corpus
         )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
@@ -371,6 +478,8 @@ class PipelineOrchestrator:
 
         self._merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices, dict_catalog=self.dict_catalog)
         asset.agent_metadata["baseline_used"] = not baseline.is_empty()
+        if menu_code:
+            asset.agent_metadata["menu_code"] = menu_code
         if referenced_dict_codes:
             asset.agent_metadata["referenced_dict_codes"] = referenced_dict_codes
             asset.agent_metadata["dict_sources"] = {
@@ -570,7 +679,7 @@ class PipelineOrchestrator:
             registered_routes=self.registered_routes
         )
         if matched_route:
-            return self.slicer.slice_by_route(matched_route, max_depth=3)
+            return self.slicer.slice_by_route(matched_route, max_depth=4)
 
         inherited_slice = self.slicer.match_inherited_controller_route(
             raw_path=raw_path,
@@ -611,6 +720,46 @@ class PipelineOrchestrator:
             return text
         return re.sub(r'\$\{[^;}\s]*\}?', '{param}', text)
 
+    @classmethod
+    def _allocate_unique_feature_file(
+        cls,
+        title: str,
+        route_path: str,
+        entry_id: str,
+        used_files: set
+    ) -> str:
+        """为功能单页分配全局唯一的 features/*.md 相对路径，支持多级路径段与序号兜底防覆盖"""
+        base = cls._safe_filename(title)
+        cand = f"features/{base}.md"
+        if cand not in used_files:
+            used_files.add(cand)
+            return cand
+
+        segs = [cls._safe_filename(s) for s in (route_path or "").strip("/").split("/") if s and s.strip()]
+        if segs:
+            for k in (1, 2):
+                suffix = "_".join(segs[-k:])
+                if suffix and suffix.lower() not in base.lower():
+                    cand2 = f"features/{base}_{suffix}.md"
+                    if cand2 not in used_files:
+                        used_files.add(cand2)
+                        return cand2
+
+        eid_safe = cls._safe_filename(entry_id)
+        if eid_safe and eid_safe.lower() not in base.lower():
+            cand3 = f"features/{base}_{eid_safe}.md"
+            if cand3 not in used_files:
+                used_files.add(cand3)
+                return cand3
+
+        idx = 2
+        while True:
+            cand_n = f"features/{base}_{idx}.md"
+            if cand_n not in used_files:
+                used_files.add(cand_n)
+                return cand_n
+            idx += 1
+
     def reexport_assets(self) -> List[FeatureAsset]:
         """纯离线重新导出：不调用大模型，基于最新菜单树/字典/导出模板批量刷新所有已生成文档、章节号与统一导航"""
         feature_dir = os.path.join(self.output_dir, "features")
@@ -642,18 +791,22 @@ class PipelineOrchestrator:
 
         all_assets = list(cumulative_dict.values())
 
-        # 1. 按最新菜单树自动编排 section_no 与 menu_breadcrumb，并清洗 URL 噪音
+        # 1. 按最新菜单树自动编排 section_no 与 menu_breadcrumb，并清洗 URL 噪音与防重名覆盖
         self.dict_catalog.assign_section_numbers(all_assets)
+        used_files: set = set()
         for a in all_assets:
-            bc = self.dict_catalog.resolve_menu_breadcrumb(a.menu_path, entry_title=a.feature_name)
+            mcode = str((a.agent_metadata or {}).get("menu_code", "") or "")
+            bc = self.dict_catalog.resolve_menu_breadcrumb(a.menu_path, menu_code=mcode, entry_title=a.feature_name)
             if bc:
                 a.menu_breadcrumb = bc
             a.api_endpoint = self._sanitize_template_url_noise(a.api_endpoint)
             for c in a.api_contracts:
                 c.endpoint = self._sanitize_template_url_noise(c.endpoint)
             rel_md = path_to_rel_md.get(a.menu_path) or a.agent_metadata.get("feature_file")
-            if not rel_md:
-                rel_md = f"features/{self._safe_filename(a.feature_name)}.md"
+            if rel_md and rel_md not in used_files:
+                used_files.add(rel_md)
+            else:
+                rel_md = self._allocate_unique_feature_file(a.feature_name, a.menu_path, a.menu_path, used_files)
             a.agent_metadata["feature_file"] = rel_md
 
         # 2. 重新渲染所有单页 Markdown + JSON 与汇总交付物
@@ -698,20 +851,22 @@ class PipelineOrchestrator:
         data_dict_path: Optional[str] = None
     ):
         with self._export_lock:
-            safe_name = self._safe_filename(entry.entry_title)
-            # 文件名冲突防护：若不同 menu_path 共享相同标题，自动附加路由末段作为唯一后缀
-            cand_rel = f"features/{safe_name}.md"
             key = asset.menu_path or asset.feature_name
-            for other_k, other_a in cumulative_dict.items():
-                if other_k != key and (other_a.agent_metadata or {}).get("feature_file") == cand_rel:
-                    tail = self._safe_filename((entry.route_path or "").strip("/").split("/")[-1] or entry.entry_id)
-                    if tail and tail.lower() not in safe_name.lower():
-                        safe_name = f"{safe_name}_{tail}"
-                        cand_rel = f"features/{safe_name}.md"
-                    break
+            used_files = {
+                (other_a.agent_metadata or {}).get("feature_file")
+                for other_k, other_a in cumulative_dict.items()
+                if other_k != key and (other_a.agent_metadata or {}).get("feature_file")
+            }
+            prev_self_file = (cumulative_dict.get(key).agent_metadata or {}).get("feature_file") if key in cumulative_dict else None
+            if prev_self_file and prev_self_file not in used_files:
+                cand_rel = prev_self_file
+            else:
+                cand_rel = self._allocate_unique_feature_file(
+                    entry.entry_title, entry.route_path, entry.entry_id, used_files
+                )
 
-            md_path = os.path.join(feature_dir, f"{safe_name}.md")
-            json_path = os.path.join(feature_dir, f"{safe_name}.json")
+            md_path = os.path.join(self.output_dir, cand_rel.replace("/", os.sep))
+            json_path = md_path[:-3] + ".json" if md_path.endswith(".md") else md_path + ".json"
             asset.agent_metadata["feature_file"] = cand_rel
             cumulative_dict[key] = asset
             all_assets = list(cumulative_dict.values())
@@ -764,18 +919,24 @@ class PipelineOrchestrator:
 
         cumulative_dict = self._load_cumulative_assets(all_json_path)
 
-        # 断点续跑过滤：跳过已有有效结果（且存在单模块文件）的入口
+        # 断点续跑过滤：跳过已有有效结果（Critic 通过且单模块文件存在）的入口
         pending_entries: List[ClientEntry] = []
         skipped_cnt = 0
         for e in entries:
             if resume:
                 existing = cumulative_dict.get(e.route_path) or cumulative_dict.get(e.entry_title)
-                if existing and (
-                    (self.mode == "srs" and (len(existing.business_rules) > 0 or len(existing.data_dictionary) > 0))
-                    or len(existing.test_cases) > 0
-                ):
-                    skipped_cnt += 1
-                    continue
+                if existing:
+                    meta = existing.agent_metadata or {}
+                    critic_ok = meta.get("critic_passed") is not False
+                    rel_f = meta.get("feature_file")
+                    file_ok = True if not rel_f else os.path.isfile(os.path.join(self.output_dir, rel_f.replace("/", os.sep)))
+                    content_ok = (
+                        (self.mode == "srs" and (len(existing.business_rules) > 0 or len(existing.data_dictionary) > 0))
+                        or len(existing.test_cases) > 0
+                    )
+                    if critic_ok and file_ok and content_ok:
+                        skipped_cnt += 1
+                        continue
             pending_entries.append(e)
 
         workers = max(1, workers)
@@ -833,6 +994,23 @@ class PipelineOrchestrator:
                         print(f"  ✗ [{entry.entry_title}] 处理失败: {e}")
                         failed_entries.append(f"{entry.entry_title}: {e}")
 
+        # 并发收尾统一同步章节号：防止多线程乱序落盘导致早期单页 features/*.md 的 section_no 与 README 漂移
+        if generated_assets and len(cumulative_dict) > 1:
+            all_assets_final = list(cumulative_dict.values())
+            self.dict_catalog.assign_section_numbers(all_assets_final)
+            for a in all_assets_final:
+                rel_f = (a.agent_metadata or {}).get("feature_file")
+                if not rel_f:
+                    continue
+                abs_md = os.path.join(self.output_dir, rel_f.replace("/", os.sep))
+                abs_json = abs_md[:-3] + ".json" if abs_md.endswith(".md") else abs_md + ".json"
+                MarkdownExporter.export_feature(a, abs_md, dict_catalog=self.dict_catalog)
+                JsonExporter.export_feature(a, abs_json)
+            MarkdownExporter.export_summary_catalog(
+                all_assets_final, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline
+            )
+            JsonExporter.export_all(all_assets_final, all_json_path)
+
         print(f"\n==========================================")
         print(f"🎉 处理完成！本次成功 {len(generated_assets)} 个，失败 {len(failed_entries)} 个，累计总计 {len(cumulative_dict)} 个功能导出至: {self.output_dir}")
         print(f"  - 总览文档: {catalog_path}")
@@ -880,7 +1058,7 @@ class PipelineOrchestrator:
             if s.notes:
                 summary_lines.append(f"  * {s.notes}")
             for item in s.call_tree:
-                if item.name in self.NOISE_BACKEND_SYMBOLS:
+                if item.name in self.noise_backend_symbols:
                     continue
                 if "/dto/" in item.file_path.lower() and item.kind == "method":
                     continue

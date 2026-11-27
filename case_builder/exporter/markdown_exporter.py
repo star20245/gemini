@@ -85,29 +85,56 @@ class MarkdownExporter:
                     )
                 md.append("")
 
-            # 2 规则与约束 (按场景类型渲染)
+            # 2 规则与约束 (按场景类型渲染，同时保留跨场景非空字段块与 LIST 字典注解避免静默丢失)
             md.append("**2 规则与约束**\n")
             scene = (uc.scene_type or "FORM").upper()
-            if scene == "LIST":
+
+            def _append_dict_annotation(base_text: str, raw_code: str, field_label: str) -> str:
+                txt = base_text or "-"
+                dcode = (raw_code or label_to_dict_code.get((field_label or "").strip().lower(), "")).strip()
+                if dcode and dict_catalog is not None:
+                    annotation = dict_catalog.format_field_annotation(dcode)
+                    if annotation and f"`{dcode}`" not in txt and "DATA_DICTIONARY.md" not in txt:
+                        txt = f"{txt}；{annotation}" if txt != "-" else annotation
+                return txt
+
+            def _render_list_blocks():
                 if uc.list_columns:
                     md.append("**列表字段说明**\n")
                     md.append("| 序号 | 字段值 | 显示规则 |")
                     md.append("| :--- | :--- | :--- |")
                     for i, col in enumerate(uc.list_columns, 1):
-                        md.append(f"| {i} | {cls._escape_cell(col.label)} | {cls._escape_cell(col.display_rule or '-')} |")
+                        rule_txt = _append_dict_annotation(col.display_rule, getattr(col, "dict_code", ""), col.label)
+                        md.append(f"| {i} | {cls._escape_cell(col.label)} | {cls._escape_cell(rule_txt)} |")
                     md.append("")
                 if uc.filters:
                     md.append("**筛选条件**\n")
                     md.append("| 序号 | 字段值 | 控件类型 | 说明 |")
                     md.append("| :--- | :--- | :--- | :--- |")
                     for i, flt in enumerate(uc.filters, 1):
+                        desc_txt = _append_dict_annotation(flt.description, getattr(flt, "dict_code", ""), flt.label)
                         md.append(
                             f"| {i} | {cls._escape_cell(flt.label)} "
                             f"| {cls._escape_cell(flt.widget_type or '-')} "
-                            f"| {cls._escape_cell(flt.description or '-')} |"
+                            f"| {cls._escape_cell(desc_txt)} |"
                         )
                     md.append("")
-            elif scene == "CUSTOM_PAGE":
+
+            def _render_form_block():
+                if uc.form_fields:
+                    md.append("**表单字段说明**\n")
+                    md.append("| 序号 | 字段值 | 控件类型 | 业务规则 |")
+                    md.append("| :--- | :--- | :--- | :--- |")
+                    for i, ff in enumerate(uc.form_fields, 1):
+                        rule_text = _append_dict_annotation(ff.business_rule, ff.dict_code, ff.label)
+                        md.append(
+                            f"| {i} | {cls._escape_cell(ff.label)} "
+                            f"| {cls._escape_cell(ff.widget_type or '-')} "
+                            f"| {cls._escape_cell(rule_text)} |"
+                        )
+                    md.append("")
+
+            def _render_custom_block():
                 if uc.page_elements:
                     md.append("**页面元素说明**\n")
                     md.append("| 序号 | 元素 | 说明 |")
@@ -115,24 +142,23 @@ class MarkdownExporter:
                     for i, el in enumerate(uc.page_elements, 1):
                         md.append(f"| {i} | {cls._escape_cell(el.element)} | {cls._escape_cell(el.description or '-')} |")
                     md.append("")
+
+            if scene == "LIST":
+                _render_list_blocks()
+                _render_form_block()
+                _render_custom_block()
+            elif scene == "CUSTOM_PAGE":
+                _render_custom_block()
+                _render_list_blocks()
+                _render_form_block()
             elif scene == "FORM":
-                if uc.form_fields:
-                    md.append("**表单字段说明**\n")
-                    md.append("| 序号 | 字段值 | 控件类型 | 业务规则 |")
-                    md.append("| :--- | :--- | :--- | :--- |")
-                    for i, ff in enumerate(uc.form_fields, 1):
-                        rule_text = ff.business_rule or "-"
-                        dcode = (ff.dict_code or label_to_dict_code.get((ff.label or "").strip().lower(), "")).strip()
-                        if dcode and dict_catalog is not None:
-                            annotation = dict_catalog.format_field_annotation(dcode)
-                            if annotation and f"`{dcode}`" not in rule_text and "DATA_DICTIONARY.md" not in rule_text:
-                                rule_text = f"{rule_text}；{annotation}" if rule_text != "-" else annotation
-                        md.append(
-                            f"| {i} | {cls._escape_cell(ff.label)} "
-                            f"| {cls._escape_cell(ff.widget_type or '-')} "
-                            f"| {cls._escape_cell(rule_text)} |"
-                        )
-                    md.append("")
+                _render_form_block()
+                _render_list_blocks()
+                _render_custom_block()
+            else:
+                _render_form_block()
+                _render_list_blocks()
+                _render_custom_block()
 
             if uc.buttons and scene != "BACKGROUND":
                 md.append("**操作按钮：**\n")
@@ -406,8 +432,14 @@ class MarkdownExporter:
                 md.append(f"- {c}")
             md.append("")
 
+        if baseline and getattr(baseline, "backend_global_contracts", None):
+            md.append("## 四、 后端全局横切契约（异常 / 安全 / 数据权限 / 限额）\n")
+            for bc in baseline.backend_global_contracts:
+                md.append(f"- {bc}")
+            md.append("")
+
         if baseline and baseline.state_action_index:
-            md.append("## 四、 全局状态动作索引\n")
+            md.append("## 五、 全局状态动作索引\n")
             md.append("| 状态动作标识 | 源码路径 |")
             md.append("| :--- | :--- |")
             for act, fpath in sorted(baseline.state_action_index.items()):
@@ -415,7 +447,7 @@ class MarkdownExporter:
             md.append("")
 
         if runtime_configs:
-            md.append("## 五、 外部部署参数与运行开关\n")
+            md.append("## 六、 外部部署参数与运行开关\n")
             md.append("| 配置键 | 说明 | 默认值/当前值 | 来源 |")
             md.append("| :--- | :--- | :--- | :--- |")
             for cfg in runtime_configs:
@@ -475,10 +507,13 @@ class MarkdownExporter:
                     (a.menu_path or "").strip().strip("/").lower(): a
                     for a in assets if a.menu_path
                 }
-                asset_by_tail = {
-                    (a.menu_path or "").strip().strip("/").lower().split("/")[-1]: a
-                    for a in assets if a.menu_path
-                }
+                tail_buckets: Dict[str, list] = {}
+                for a in assets:
+                    if a.menu_path:
+                        t = (a.menu_path or "").strip().strip("/").lower().split("/")[-1]
+                        if t:
+                            tail_buckets.setdefault(t, []).append(a)
+                asset_by_tail = {t: lst[0] for t, lst in tail_buckets.items() if len(lst) == 1}
                 linked_asset_ids = set()
 
                 def _render_tree(nodes: List[Dict], depth: int = 0, parent_asset_id: Optional[int] = None) -> None:

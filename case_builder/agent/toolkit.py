@@ -104,13 +104,13 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
 
         total = len(lines)
         s = max(1, int(start))
-        # 单次最多读取 150 行防止撑爆上下文
-        e = min(total, max(s, int(end)), s + 149)
+        # 单次最多读取 200 行，减少长组件分页浪费轮次
+        e = min(total, max(s, int(end)), s + 199)
 
         numbered = [f"{idx}: {lines[idx - 1].rstrip()}" for idx in range(s, e + 1)]
         return f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(numbered)
 
-    def codegraph_explore(self, query: str) -> str:
+    def codegraph_explore(self, query: str, max_chars: int = 8000) -> str:
         if not os.path.isfile(self.db_path):
             # 回退到文本搜索
             return self.search_code(query)
@@ -157,9 +157,14 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                 return f"[codegraph_explore] 图谱中未找到与 '{query}' 匹配的节点，改用源码文本搜索结果:\n" + self.search_code(tokens[0])
 
             out = [f"=== CodeGraph 探索结果: '{query}' (命中 {len(ranked)} 个核心符号) ==="]
+            cur_len = len(out[0])
             for node in ranked:
-                self.register_observed_file(node["file_path"])
-                out.append(f"\n[{node['kind']}] {node['name']} ({node['file_path']}:{node['start_line']}-{node['end_line']})")
+                # 在预算耗尽前才读取并登记 observed_files，避免未送入模型的文件被误记为已查证
+                if cur_len >= max_chars:
+                    out.append("\n... (后续命中符号因预算限制已省略，请缩小查询关键字或按行读取)")
+                    break
+
+                node_parts = [f"\n[{node['kind']}] {node['name']} ({node['file_path']}:{node['start_line']}-{node['end_line']})"]
 
                 # 查邻接调用关系
                 c.execute("""
@@ -172,12 +177,17 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                 """, (node["id"],))
                 edges = c.fetchall()
                 if edges:
-                    out.append("  -> 出边关系: " + "; ".join([f"{ek} {tk} {tn}({tf}:{tl})" for ek, tk, tn, tf, tl in edges]))
+                    node_parts.append("  -> 出边关系: " + "; ".join([f"{ek} {tk} {tn}({tf}:{tl})" for ek, tk, tn, tf, tl in edges]))
 
                 # 附带精简源码
                 s = node["start_line"]
                 e = min(node["end_line"], s + 45)
-                out.append(self.read_code_lines(node["file_path"], s, e))
+                snippet = self.read_code_lines(node["file_path"], s, e)
+                node_parts.append(snippet)
+                block = "\n".join(node_parts)
+                self.register_observed_file(node["file_path"])
+                out.append(block)
+                cur_len += len(block) + 1
 
             conn.close()
             return "\n".join(out)
@@ -196,14 +206,14 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         for root, dirs, files in os.walk(search_root):
             dirs[:] = [
                 d for d in dirs
-                if d not in self.IGNORE_DIRS and "flowableDesiger" not in d and "angular" not in d.lower()
+                if d not in self.IGNORE_DIRS and "angular" not in d.lower()
             ]
             for f in files:
                 if not f.endswith(self.ALLOWED_EXTS):
                     continue
-                if scope == "backend" and not f.endswith((".java", ".kt", ".xml", ".sql")):
+                if scope == "backend" and not f.endswith((".java", ".kt", ".py", ".go", ".cs", ".xml", ".sql", ".yml", ".yaml", ".properties")):
                     continue
-                if scope == "client" and not f.endswith((".vue", ".js", ".ts")):
+                if scope == "client" and not f.endswith((".vue", ".js", ".ts", ".jsx", ".tsx")):
                     continue
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, self.project_root).replace("\\", "/")

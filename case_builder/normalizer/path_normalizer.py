@@ -1,3 +1,4 @@
+import os
 import re
 from typing import List, Dict, Any, Optional, Set
 
@@ -5,16 +6,66 @@ from typing import List, Dict, Any, Optional, Set
 class PathNormalizer:
     """
     通用网络路径归一化器
-    抹平客户端请求、网关反向代理 (vue proxy) 以及后端 Spring ContextPath / Controller 路由之间的差异
+    抹平客户端请求、网关反向代理 (vue/vite proxy) 以及后端 ContextPath / Controller 路由之间的差异
     """
 
+    GENERIC_TAIL_SEGMENTS = frozenset({
+        "api", "v1", "v2", "common", "tablelist", "form", "list", "detail", "index", "public"
+    })
+
     def __init__(self, global_prefixes: Optional[List[str]] = None, context_paths: Optional[List[str]] = None):
-        self.prefixes = global_prefixes or [
+        self.prefixes = list(global_prefixes) if global_prefixes is not None else [
             "/api/v1", "/api/v2", "/api", "/prod-api", "/dev-api", "/gateway", "/service"
         ]
-        self.context_paths = context_paths or [
-            "/demo_new-facade", "/bw-config-manage-facade", "/facade", "/backend"
+        self.context_paths = list(context_paths) if context_paths is not None else [
+            "/facade", "/backend"
         ]
+
+    @classmethod
+    def from_project(cls, project_root: str, client_root: Optional[str] = None) -> "PathNormalizer":
+        """自动从目标工程的 application.yml/properties 与 vue.config.js/vite.config.ts 探测上下文前缀与代理前缀"""
+        norm = cls()
+        discovered_ctx: Set[str] = set(norm.context_paths)
+        discovered_pfx: Set[str] = set(norm.prefixes)
+
+        def _add_path(target: Set[str], raw: str):
+            p = (raw or "").strip().strip("'\"^")
+            if p and p.startswith("/") and len(p) > 1 and "${" not in p:
+                target.add("/" + p.strip("/"))
+
+        # 1. 扫描后端 Spring context-path (application*.yml / .properties)
+        if project_root and os.path.isdir(project_root):
+            ignore_dirs = {"node_modules", "dist", "target", "build", ".git", ".codegraph"}
+            for root, dirs, files in os.walk(project_root):
+                dirs[:] = [d for d in dirs if d not in ignore_dirs]
+                for fname in files:
+                    fl = fname.lower()
+                    if fl.startswith(("application", "bootstrap")) and fl.endswith((".yml", ".yaml", ".properties")):
+                        try:
+                            with open(os.path.join(root, fname), "r", encoding="utf-8", errors="ignore") as f:
+                                txt = f.read(16384)
+                            for m in re.finditer(r"context-path\s*[:=]\s*['\"]?(/[^\s'\"]+)", txt):
+                                _add_path(discovered_ctx, m.group(1))
+                        except Exception:
+                            pass
+
+        # 2. 扫描前端代理前缀 (vue.config.js / vite.config.ts / vite.config.js)
+        for base_dir in filter(None, {project_root, client_root}):
+            for cfg in ("vue.config.js", "vue.config.ts", "vite.config.js", "vite.config.ts"):
+                cpath = os.path.join(base_dir, cfg)
+                if not os.path.isfile(cpath):
+                    continue
+                try:
+                    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read(24576)
+                    for m in re.finditer(r"['\"](/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)['\"]\s*:\s*\{[^}]{0,240}?target\s*:", txt, re.DOTALL):
+                        _add_path(discovered_pfx, m.group(1))
+                except Exception:
+                    pass
+
+        norm.prefixes = sorted(discovered_pfx, key=len, reverse=True)
+        norm.context_paths = sorted(discovered_ctx, key=len, reverse=True)
+        return norm
 
     @staticmethod
     def _normalize_path_params(path: str) -> str:
@@ -106,19 +157,33 @@ class PathNormalizer:
             if r_clean.lower() in cand_lower:
                 return r
 
-        # 3. 段边界后缀匹配 (必须至少包含 2 个路径段且绝不匹配空路径或根路径 "/")
-        for cand in candidates:
-            cand_segs = self._segments(cand)
-            if len(cand_segs) < 2:
-                continue
-            for r, r_method, r_clean in norm_routes:
-                r_segs = self._segments(r_clean)
-                if len(r_segs) < 2:
+        # 3. 段边界后缀匹配 (优先同 HTTP 方法；要求至少 2 段且避免仅靠通用模块段如 tableList/save 跨控制器串台)
+        def _is_safe_suffix_overlap(overlap_segs: List[str], full_cand: List[str], full_route: List[str]) -> bool:
+            if len(overlap_segs) < 2:
+                return False
+            # 若两侧都有更长前缀且重叠仅 2 段且首段属于高频通用段 (如 tableList/save)，拒绝跨模块误配
+            if len(overlap_segs) == 2 and (len(full_cand) > 2 or len(full_route) > 2):
+                if overlap_segs[0] in self.GENERIC_TAIL_SEGMENTS:
+                    return False
+            return True
+
+        for require_method in (True, False):
+            for cand in candidates:
+                cand_segs = self._segments(cand)
+                if len(cand_segs) < 2:
                     continue
-                # 仅当完整段序列为另一方的尾部后缀时才匹配 (防止 /a/save 误匹配 /save 或 "/")
-                if len(cand_segs) >= len(r_segs) and cand_segs[-len(r_segs):] == r_segs:
-                    return r
-                if len(r_segs) > len(cand_segs) and r_segs[-len(cand_segs):] == cand_segs:
-                    return r
+                for r, r_method, r_clean in norm_routes:
+                    if require_method and r_method not in (http_method, "ANY", "ALL", ""):
+                        continue
+                    r_segs = self._segments(r_clean)
+                    if len(r_segs) < 2:
+                        continue
+                    # 仅当完整段序列为另一方的尾部后缀时才匹配 (防止 /a/save 误匹配 /save 或 "/")
+                    if len(cand_segs) >= len(r_segs) and cand_segs[-len(r_segs):] == r_segs:
+                        if _is_safe_suffix_overlap(r_segs, cand_segs, r_segs):
+                            return r
+                    if len(r_segs) > len(cand_segs) and r_segs[-len(cand_segs):] == cand_segs:
+                        if _is_safe_suffix_overlap(cand_segs, cand_segs, r_segs):
+                            return r
 
         return None

@@ -285,10 +285,15 @@ class DictCatalog(BaseModel):
             self._norm_route(getattr(a, "menu_path", "")): a
             for a in assets if getattr(a, "menu_path", "")
         }
-        asset_by_tail = {
-            self._norm_route(getattr(a, "menu_path", "")).split("/")[-1]: a
-            for a in assets if getattr(a, "menu_path", "")
-        }
+        # 仅当路由末段在全量资产中唯一时才建尾段索引，避免多个模块共享 detail/index 时串台
+        tail_buckets: Dict[str, list] = {}
+        for a in assets:
+            mp = getattr(a, "menu_path", "")
+            if mp:
+                t = self._norm_route(mp).split("/")[-1]
+                if t:
+                    tail_buckets.setdefault(t, []).append(a)
+        asset_by_tail = {t: lst[0] for t, lst in tail_buckets.items() if len(lst) == 1}
         assigned_paths: set = set()
 
         def _match_asset(node: MenuNode):

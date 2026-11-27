@@ -7,7 +7,9 @@
 
 ## 一、 演进背景：单页切片模式的两大结构性边界
 
-在现有 `Client SPI -> PathNormalizer -> GraphSlicer -> AgenticInvestigator -> Exporters` 链路中，系统能够高保真还原单个功能页面及其直连后端接口的业务逻辑；但在从“单页闭环”走向“完整系统级需求规格说明书（SRS）与可执行级测试资产”时，暴露出两类**与具体技术栈无关的通用数据源边界**：
+在现有 `Client SPI -> PathNormalizer -`
+
+`> GraphSlicer -> AgenticInvestigator -> Exporters` 链路中，系统能够高保真还原单个功能页面及其直连后端接口的业务逻辑；但在从“单页闭环”走向“完整系统级需求规格说明书（SRS）与可执行级测试资产”时，暴露出两类**与具体技术栈无关的通用数据源边界**：
 
 | 边界类型 | 典型缺失要素 | 根本症结 | 纯单页扫描的局限 |
 | :--- | :--- | :--- | :--- |
@@ -320,6 +322,6 @@ output_cases/
 - **标准内部模型解耦（`case_builder/knowledge/base.py`）**：在 `DictCatalog`（别名 `RuntimeMetadataCatalog`）中新增 `MenuNode` 与 `RoleBinding`，使下游 `Orchestrator`、`CriticValidator` 与 `MarkdownExporter` 与具体业务系统的表名/架构彻底解耦；
 - **双轨零侵入扩展（`case_builder/knowledge/dict_providers.py`）**：
   - **轨道 A（外部快照）**：`--context-file` 平滑支持 `menus`（兼容扁平 `id/parent_id` 列表与嵌套 `children` 树）与 `roles`（兼容 `menu->roles` 映射与角色对象列表），对接任意第三方权限/门户系统零改码；
-  - **轨道 B（仓库零配置语义识别）**：`StaticRepoDictProvider` 升级平衡括号 SQL 元组解析器（兼容 `NOW()`/`CONCAT()` 等嵌套函数），不硬编码表名，依据列名语义自动识别菜单树表与角色表；
-- **角色防幻觉与 Critic 纠偏（`agent/investigator.py`、`agent/critic.py`）**：去除 `actors` 提示词中诱导编造岗位的示例，注入标准诚实兜底规则并新增 Critic 角色幻觉告警；同步修复 Critic #3 误杀内循环 I 已实证后端源码的问题；
-- **菜单层级交付与低代码壳穿透（`exporter/markdown_exporter.py`、`client/vue_adapter.py`）**：`README.md` 顶部自动渲染多级菜单层级树、单页文档输出 `所属菜单层级` 面包屑与动态章节号、修正总览表 `字段数` 兼容子用例统计；`VueAdapter` 支持 `<component is="...">` 全局组件穿透与模板字符串 URL 清洗。
+  - **轨道 B（仓库零配置语义识别）**：`StaticRepoDictProvider` 升级平衡括号 SQL 元组解析器（兼容 `NOW()`/`CONCAT()` 嵌套函数、MySQL `\'` 转义与 `#` 注释），不硬编码表名，支持字典主子表 `dict_id` 外键关联、菜单表限定 `UPDATE` 回放与角色-菜单关联表解析；
+- **角色防幻觉与 Critic 纠偏（`agent/investigator.py`、`agent/critic.py`）**：隔离纯源码 `source_corpus`（消除提示词反面示例自投毒）、逐词核查混合参与者与越权角色、放宽工具单次预算至 `8000` 字符、将 Stage 2 纳入 Critic 自修正闭环并注入 `sub_use_cases` 摘要；
+- **全栈 Phase 0 基座与增量变更刷新（`knowledge/baseline_distiller.py`、`orchestrator.py`、`cli.py`）**：Phase 0 补齐后端全局横切基座扫描（`@RestControllerAdvice`/安全过滤器/数据权限/`application.yml` 脱敏），支持 `--changed-since <git-ref>` 增量刷新受影响功能模块，并确保 `scan`/`export` 纯离线不触发 `codegraph init`。

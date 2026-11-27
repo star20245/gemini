@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from typing import List, Optional
 
 from ..client.base import (
@@ -12,7 +13,7 @@ from ..model.provider import IModelProvider
 
 
 BASELINE_DISTILL_SYSTEM_PROMPT = """你是一个资深全栈架构与需求分析专家。
-你的任务是根据给定的【工程全局公共基座源码片段】（包含路由守卫、全局 HTTP 拦截器、公共组件默认契约与全局配置），提炼一份**框架无关、面向需求与测试人员的工程全局基线（ProjectBaseline）**。
+你的任务是根据给定的【工程全局公共基座源码片段】（包含前端路由守卫、全局 HTTP 拦截器、公共组件默认契约、以及后端全局异常处理/鉴权过滤器/数据权限/配置限额），提炼一份**框架无关、面向需求与测试人员的工程全局基线（ProjectBaseline）**。
 
 【严格规范】
 1. 只输出合法 JSON，严格符合以下模式：
@@ -20,7 +21,7 @@ BASELINE_DISTILL_SYSTEM_PROMPT = """你是一个资深全栈架构与需求分�
   "global_auth_and_guards": [
     {
       "name": "守卫或拦截机制名称",
-      "trigger_scope": "作用范围 (如 全局受保护路由 / 登录态)",
+      "trigger_scope": "作用范围 (如 全局受保护路由 / 登录态 / 后端所有接口)",
       "behavior": "用业务语言描述流转条件、放行规则与阻断跳转行为",
       "source_anchor": "源码相对路径"
     }
@@ -35,35 +36,101 @@ BASELINE_DISTILL_SYSTEM_PROMPT = """你是一个资深全栈架构与需求分�
   "global_http_contracts": [
     "全局请求/响应拦截契约 (如 统一 Token 携带、会话失效跳登录、请求加密、统一错误提示)"
   ],
+  "backend_global_contracts": [
+    "后端全局横切契约 (如 统一异常码与兜底提示、多租户/数据权限隔离、文件上传大小限制、逻辑删除规则)"
+  ],
   "summary_for_prompt": "300~500字以内的高度浓缩全局基线摘要，供单页需求分析参考（业务语言，简明扼要）"
 }
 2. **严禁输出前端渲染实现细节**：禁止提及 `loading`、`v-model`、样式类名、DOM 属性、内部 `width` 或防抖毫秒数；只保留对业务规则、前置条件、分页/上传/校验默认值和异常处理有实质影响的行为契约。
-3. **严格代码实证**：只归纳给定源码中真实存在的规则，禁止臆造未出现的功能。
+3. **严格代码实证与脱敏**：只归纳给定源码中真实存在的规则，禁止臆造未出现的功能，严禁输出任何数据库密码/密钥/Token 明文。
 """
 
 
 class BaselineDistiller:
     """
     Phase 0 工程全局基座提炼器
-    结合“确定性定位 + 一次性工程级 LLM 浓缩 + 指纹缓存 (.codegraph/baseline_cache.json)”，
+    结合“前后端横切确定性定位 + 一次性工程级 LLM 浓缩 + 指纹缓存 (.codegraph/baseline_cache.json)”，
     实现跨未知框架的通用基座提取与零重复消耗。
     """
 
     CACHE_FILENAME = "baseline_cache.json"
-    MAX_TOTAL_CHARS = 18000
-    MAX_PER_FILE_CHARS = 2200
-    MAX_WIDGET_DOC_CHARS = 1200
+    PROMPT_VERSION = "v2-fullstack-baseline"
+    MAX_TOTAL_CHARS = 26000
+    MAX_PER_FILE_CHARS = 4000
+    MAX_WIDGET_DOC_CHARS = 1500
     HIGH_PRIORITY_WIDGET_HINTS = ("table", "grid", "search", "filter", "form", "upload", "popup", "dialog", "modal")
+    BACKEND_FILENAME_HINTS = (
+        "exceptionhandler", "globalexception", "advice", "securityconfig", "shiroconfig",
+        "satoken", "authinterceptor", "jwtfilter", "webmvcconfig", "datascope", "tenant",
+        "mybatisconfig", "mybatisplusconfig"
+    )
+    SECRET_LINE_REGEX = re.compile(
+        r"((?:password|passwd|secret|api[-_]?key|access[-_]?key|token|private[-_]?key)\s*[:=]\s*)([^\s#]+)",
+        re.IGNORECASE
+    )
+
+    @classmethod
+    def _sanitize_config_content(cls, content: str) -> str:
+        """发送给 LLM 前自动脱敏配置文件中的密码与密钥明文"""
+        return cls.SECRET_LINE_REGEX.sub(r"\1***REDACTED***", content)
+
+    @classmethod
+    def discover_backend_baseline_files(cls, project_root: str, max_files: int = 8) -> List[str]:
+        """确定性定位后端全局横切源码（全局异常/鉴权/数据权限/主配置），不绑定特定项目名"""
+        if not project_root or not os.path.isdir(project_root):
+            return []
+        ignore_dirs = {
+            "node_modules", "dist", "build", "target", ".git", ".codegraph",
+            "__pycache__", ".venv", "venv", "test", "tests"
+        }
+        code_hits: List[str] = []
+        cfg_hits: List[str] = []
+
+        for root, dirs, files in os.walk(project_root):
+            dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith("output_cases")]
+            for fname in sorted(files):
+                fl = fname.lower()
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, project_root).replace("\\", "/")
+                if fl in ("application.yml", "application.yaml", "application.properties", "bootstrap.yml"):
+                    cfg_hits.append(rel)
+                    continue
+                if fl.endswith((".java", ".kt", ".py", ".go", ".cs")):
+                    stem = os.path.splitext(fl)[0]
+                    if any(h in stem for h in cls.BACKEND_FILENAME_HINTS):
+                        code_hits.append(rel)
+                        continue
+                    # 轻量探查注解特征（如 @RestControllerAdvice / @ControllerAdvice / SecurityFilterChain）
+                    if "config" in rel.lower() or "handler" in fl or "filter" in fl or "interceptor" in fl or "middleware" in fl:
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                                head = f.read(2048)
+                            if any(tok in head for tok in ("@RestControllerAdvice", "@ControllerAdvice", "SecurityFilterChain", "HandlerInterceptor", "TenantLineInnerInterceptor")):
+                                code_hits.append(rel)
+                        except Exception:
+                            pass
+
+        return (code_hits[:max_files - 2] + cfg_hits[:2])[:max_files]
 
     @staticmethod
-    def compute_fingerprint(client_root: str, rel_files: List[str]) -> str:
-        """根据基线源文件列表及其内容计算确定性 SHA-256 指纹"""
+    def _resolve_baseline_file(project_root: str, client_root: str, rel: str) -> Optional[str]:
+        for base in (client_root, project_root):
+            cand = os.path.join(base, rel)
+            if os.path.isfile(cand):
+                return cand
+        return None
+
+    @classmethod
+    def compute_fingerprint(cls, client_root: str, rel_files: List[str], project_root: Optional[str] = None) -> str:
+        """根据基线源文件列表及其内容 + Prompt 版本计算确定性 SHA-256 指纹"""
         hasher = hashlib.sha256()
+        hasher.update(cls.PROMPT_VERSION.encode("utf-8"))
+        base_proj = project_root or client_root
         for rel in sorted(rel_files):
             norm = rel.replace("\\", "/")
             hasher.update(norm.encode("utf-8"))
-            full = os.path.join(client_root, rel)
-            if os.path.isfile(full):
+            full = cls._resolve_baseline_file(base_proj, client_root, rel)
+            if full:
                 try:
                     with open(full, "rb") as f:
                         hasher.update(f.read())
@@ -95,8 +162,10 @@ class BaselineDistiller:
         cpath = cls._cache_path(project_root)
         try:
             os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            with open(cpath, "w", encoding="utf-8") as f:
+            tmp_path = f"{cpath}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(baseline.model_dump(), f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, cpath)
         except Exception as e:
             print(f"[BaselineDistiller] 警告: 写入基线缓存失败 ({cpath}): {e}")
 
@@ -111,26 +180,28 @@ class BaselineDistiller:
         return sorted(rel_list, key=_rank)
 
     @classmethod
-    def _build_distill_prompt(cls, client_root: str, bundle: BaselineSourceBundle) -> str:
+    def _build_distill_prompt(cls, client_root: str, bundle: BaselineSourceBundle, project_root: Optional[str] = None) -> str:
+        base_proj = project_root or client_root
         sections = [
-            ("一、路由守卫与全局鉴权", bundle.guard_and_router_files, cls.MAX_PER_FILE_CHARS),
-            ("二、全局网络请求/响应拦截器", bundle.http_interceptor_files, cls.MAX_PER_FILE_CHARS),
-            ("三、公共基础组件契约与文档", cls._prioritize_widgets(bundle.shared_component_files), cls.MAX_WIDGET_DOC_CHARS),
-            ("四、全局配置文件", bundle.global_config_files, cls.MAX_PER_FILE_CHARS),
-            ("五、全局状态管理模块", bundle.store_files, cls.MAX_WIDGET_DOC_CHARS),
+            ("一、前端路由守卫与全局鉴权", bundle.guard_and_router_files, cls.MAX_PER_FILE_CHARS, False),
+            ("二、前端全局网络请求/响应拦截器", bundle.http_interceptor_files, cls.MAX_PER_FILE_CHARS, False),
+            ("三、后端全局异常、安全过滤器、数据权限与配置基线", bundle.backend_global_files, cls.MAX_PER_FILE_CHARS, True),
+            ("四、公共基础组件契约与文档", cls._prioritize_widgets(bundle.shared_component_files), cls.MAX_WIDGET_DOC_CHARS, False),
+            ("五、前端全局配置文件", bundle.global_config_files, cls.MAX_PER_FILE_CHARS, True),
+            ("六、全局状态管理模块", bundle.store_files, cls.MAX_WIDGET_DOC_CHARS, False),
         ]
         blocks: List[str] = []
         total_chars = 0
 
-        for title, rel_list, per_file_limit in sections:
+        for title, rel_list, per_file_limit, sanitize in sections:
             if not rel_list or total_chars >= cls.MAX_TOTAL_CHARS:
                 continue
             sec_parts: List[str] = []
             for rel in rel_list:
                 if total_chars >= cls.MAX_TOTAL_CHARS:
                     break
-                full = os.path.join(client_root, rel)
-                if not os.path.isfile(full):
+                full = cls._resolve_baseline_file(base_proj, client_root, rel)
+                if not full:
                     continue
                 try:
                     with open(full, "r", encoding="utf-8", errors="ignore") as f:
@@ -139,6 +210,8 @@ class BaselineDistiller:
                     continue
                 if not content:
                     continue
+                if sanitize or rel.lower().endswith((".yml", ".yaml", ".properties")):
+                    content = cls._sanitize_config_content(content)
                 if len(content) > per_file_limit:
                     content = content[:per_file_limit] + "\n// ... (已截断)"
                 block = f"#### 文件: `{rel}`\n```\n{content}\n```"
@@ -147,8 +220,11 @@ class BaselineDistiller:
             if sec_parts:
                 blocks.append(f"### {title}\n" + "\n\n".join(sec_parts))
 
+        if not blocks:
+            return ""
+
         return (
-            "请从以下工程全局基座文件中提炼框架无关的全局前置守卫、公共组件默认契约、全局 HTTP 拦截规则与精简摘要：\n\n"
+            "请从以下工程全局基座文件中提炼框架无关的前后端全局前置守卫、公共组件默认契约、全局 HTTP 拦截规则、后端横切契约与精简摘要：\n\n"
             + "\n\n".join(blocks)
         )
 
@@ -162,22 +238,25 @@ class BaselineDistiller:
         use_llm: bool = True
     ) -> ProjectBaseline:
         """
-        加载或构建工程全局基座 (优先命中指纹缓存，未命中时最多触发 1 次 LLM 浓缩)
+        加载或构建工程全局基座 (前后端合并，优先命中指纹缓存，未命中时最多触发 1 次 LLM 浓缩)
         """
         bundle = adapter.discover_baseline_sources(client_root)
+        backend_files = cls.discover_backend_baseline_files(project_root)
+        if backend_files:
+            bundle.backend_global_files = list(dict.fromkeys(bundle.backend_global_files + backend_files))
+
         det_baseline = adapter.extract_project_baseline(client_root)
         all_files = bundle.all_files()
         if not all_files and det_baseline.is_empty():
             return ProjectBaseline()
 
-        fingerprint = cls.compute_fingerprint(client_root, all_files)
+        fingerprint = cls.compute_fingerprint(client_root, all_files, project_root=project_root)
         det_baseline.fingerprint = fingerprint
         det_baseline.source_files = all_files
 
         # 1. 优先命中指纹缓存 (0 次 LLM 调用)
         cached = cls._load_cache(project_root, fingerprint)
         if cached is not None:
-            # 确保确定性状态索引始终最新
             if det_baseline.state_action_index and not cached.state_action_index:
                 cached.state_action_index = dict(det_baseline.state_action_index)
             return cached
@@ -187,7 +266,7 @@ class BaselineDistiller:
             return det_baseline
 
         # 3. 仅发起 1 次工程级 LLM 浓缩并落盘缓存
-        user_prompt = cls._build_distill_prompt(client_root, bundle)
+        user_prompt = cls._build_distill_prompt(client_root, bundle, project_root=project_root)
         if not user_prompt.strip():
             return det_baseline
 
@@ -198,6 +277,7 @@ class BaselineDistiller:
                 "global_auth_and_guards": raw.get("global_auth_and_guards") or [],
                 "shared_widget_defaults": raw.get("shared_widget_defaults") or [],
                 "global_http_contracts": raw.get("global_http_contracts") or [],
+                "backend_global_contracts": raw.get("backend_global_contracts") or [],
                 "state_action_index": dict(bundle.state_action_index or det_baseline.state_action_index),
                 "source_files": all_files,
                 "summary_for_prompt": str(raw.get("summary_for_prompt") or "").strip(),

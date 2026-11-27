@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 from typing import List, Dict, Any, Optional, Tuple, Set
 from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall, FieldSpec, UIActionSpec, BaselineSourceBundle
 
@@ -8,14 +9,15 @@ class VueAdapter(IClientAdapter):
     """
     通用 Vue 2 / Vue 3 客户端适配器
     支持：
-    - 递归路由树扫描与父子菜单标题拼接
-    - 平衡括号解析 JS/TS 嵌套字段配置 (支持 form/tableList/searchList/formCols/radio/select/showIf)
+    - 递归路由树扫描与父子菜单标题/相对路径拼接（支持静态/动态/相对组件导入）
+    - 平衡括号解析 JS/TS 嵌套字段配置 (formCols/tableCols 等) 与标准 <el-form-item>/<el-table-column>/rules:{}
     - 权限指令 (v-permission)、确认框 ($confirm)、提示文案 ($message) 与脚本上下文切片提取
-    - API 导入解析 (支持 `as` 别名、箭头函数、普通函数、Vuex store.dispatch 间接追踪)
+    - API 导入解析 (支持命名/默认/命名空间导入、`as` 别名、对象导出、嵌套配置块、组件直调与 Vuex store.dispatch)
     """
 
     def __init__(self):
         self._global_comp_cache: Dict[str, Dict[str, str]] = {}
+        self._cache_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # 通用平衡符号工具 (忽略字符串字面量)
@@ -52,10 +54,46 @@ class VueAdapter(IClientAdapter):
 
     @staticmethod
     def _strip_js_comments(text: str) -> str:
-        # 移除块注释 /* ... */（保留 webpackChunkName 不影响后续正则）与行注释 // ...
-        text = re.sub(r'/\*[\s\S]*?\*/', '', text)
-        text = re.sub(r'(?<!:)//[^\n]*', '', text)
-        return text
+        """字符串字面量感知的 JS/TS 注释剥离，避免破坏字符串中的 '//' 或 'http://'"""
+        out: List[str] = []
+        i = 0
+        n = len(text)
+        in_str: Optional[str] = None
+        escaped = False
+        while i < n:
+            ch = text[i]
+            if in_str:
+                out.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                end_c = text.find("*/", i + 2)
+                if end_c == -1:
+                    break
+                out.append(" ")
+                i = end_c + 2
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i + 2)
+                if nl == -1:
+                    break
+                out.append("\n")
+                i = nl + 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
 
     def _extract_top_level_objects_in_array(self, array_text: str) -> List[str]:
         """从 [ { ... }, { ... } ] 中提取第一层级的每个完整对象 (支持任意深度嵌套)"""
@@ -105,8 +143,9 @@ class VueAdapter(IClientAdapter):
         2 = 其他 views/ 目录
         3 = components/ 等公共组件目录
         """
-        if client_root in self._global_comp_cache:
-            return self._global_comp_cache[client_root]
+        with self._cache_lock:
+            if client_root in self._global_comp_cache:
+                return self._global_comp_cache[client_root]
 
         ranked: Dict[str, Tuple[int, str]] = {}
 
@@ -140,14 +179,16 @@ class VueAdapter(IClientAdapter):
                             continue
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as f:
-                                txt = f.read(4096)
+                                txt = f.read(65536)
                         except Exception:
                             continue
                         # 跳过仅含 <component is=...> 的薄壳自身，优先索引真实业务实现组件
                         if "<component" in txt and "is=" in txt and len(txt) < 1200:
                             continue
                         rk = _path_rank(rel)
-                        nm = re.search(r'\bname\s*:\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]', txt)
+                        script_m = re.search(r'<script[^>]*>([\s\S]*?)</script>', txt)
+                        name_src = script_m.group(1) if script_m else txt
+                        nm = re.search(r'\bname\s*:\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]', name_src)
                         if nm:
                             _put(nm.group(1), rel, rk)
                         stem = os.path.splitext(fname)[0].lower()
@@ -191,7 +232,8 @@ class VueAdapter(IClientAdapter):
                                 _put(vm.group(1), target, 0)
 
         index = {k: v[1] for k, v in ranked.items()}
-        self._global_comp_cache[client_root] = index
+        with self._cache_lock:
+            self._global_comp_cache[client_root] = index
         return index
 
     def _collect_child_vue_components(self, client_root: str, comp_rel: str, max_depth: int = 2) -> List[str]:
@@ -321,26 +363,58 @@ class VueAdapter(IClientAdapter):
     def _parse_router_content(self, content: str, router_file: str, client_root: str, seen: set) -> List[ClientEntry]:
         entries: List[ClientEntry] = []
         cleaned = self._strip_js_comments(content)
+        router_dir = os.path.dirname(router_file)
 
+        # 收集路由文件顶层静态导入映射: import UserView from '@/views/user/index.vue' 或 '../views/user.vue'
+        static_imports: Dict[str, str] = {}
+        for im in re.finditer(r'import\s+([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]', cleaned):
+            spec = im.group(2).strip()
+            if spec.startswith("@/") or spec.startswith("."):
+                resolved = self._resolve_vue_module_path(client_root, router_dir, spec)
+                if resolved:
+                    static_imports[im.group(1)] = os.path.relpath(resolved, client_root).replace("\\", "/")
+
+        seen_route_keys: Set[Tuple[str, str]] = set()
         # 找到顶层数组中的路由树并递归遍历 (兼容 const routes = [...] 与 export default [...])
         for arr_m in re.finditer(r'(?:=|export\s+default)\s*\[', cleaned):
             bracket_idx = arr_m.end() - 1
             end_idx = self._find_matching_delimiter(cleaned, bracket_idx, "[", "]")
             if end_idx != -1:
                 arr_body = cleaned[bracket_idx:end_idx + 1]
-                self._walk_route_array(arr_body, [], router_file, client_root, seen, entries)
+                self._walk_route_array(
+                    arr_body, [], "", router_file, client_root, seen, entries,
+                    static_imports=static_imports, seen_route_keys=seen_route_keys
+                )
 
         return entries
+
+    @staticmethod
+    def _join_route_path(parent_path: str, child_path: str) -> str:
+        c = (child_path or "").strip()
+        if not c:
+            return parent_path or "/"
+        if c.startswith("/"):
+            return c
+        p = (parent_path or "").rstrip("/")
+        return f"{p}/{c}" if p else f"/{c}"
 
     def _walk_route_array(
         self,
         array_text: str,
         parent_titles: List[str],
+        parent_path: str,
         router_file: str,
         client_root: str,
         seen: set,
-        entries: List[ClientEntry]
+        entries: List[ClientEntry],
+        static_imports: Optional[Dict[str, str]] = None,
+        seen_route_keys: Optional[Set[Tuple[str, str]]] = None
     ):
+        router_dir = os.path.dirname(router_file)
+        static_imports = static_imports or {}
+        if seen_route_keys is None:
+            seen_route_keys = set()
+
         for obj_text in self._extract_top_level_objects_in_array(array_text):
             # 将 children 剥离出来避免正则误抓子路由字段
             children_match = re.search(r'\bchildren\s*:\s*\[', obj_text)
@@ -353,11 +427,12 @@ class VueAdapter(IClientAdapter):
                     children_body = obj_text[c_start:c_end + 1]
                     header_text = obj_text[:c_start] + "[]" + obj_text[c_end + 1:]
 
-            p_match = re.search(r'\bpath\s*:\s*[\'"`]([^\'"`]+)[\'"`]', header_text)
+            p_match = re.search(r'\bpath\s*:\s*[\'"`]([^\'"`]*)[\'"`]', header_text)
             t_match = re.search(r'\btitle\s*:\s*[\'"`]([^\'"`]+)[\'"`]', header_text)
             n_match = re.search(r'\bname\s*:\s*[\'"`]([^\'"`]+)[\'"`]', header_text)
             code_match = re.search(r'\bcode\s*:\s*[\'"`]([^\'"`]+)[\'"`]', header_text)
-            c_match = re.search(r'import\s*\(\s*[\'"`](@/[^\'"`]+)[\'"`]\s*\)', header_text)
+            c_dyn = re.search(r'import\s*\(\s*[\'"`]((?:\.|@/)[^\'"`]+)[\'"`]\s*\)', header_text)
+            c_ref = re.search(r'\bcomponent\s*:\s*([A-Za-z_$][\w$]*)\b', header_text) if not c_dyn else None
 
             title = ""
             if t_match:
@@ -366,14 +441,24 @@ class VueAdapter(IClientAdapter):
                 title = n_match.group(1).strip()
 
             next_titles = parent_titles + ([title] if title else [])
+            raw_path = p_match.group(1).strip() if p_match else ""
+            full_route_path = self._join_route_path(parent_path, raw_path) if p_match else parent_path
 
-            if p_match and c_match:
-                route_path = p_match.group(1).strip()
-                comp_raw = c_match.group(1).strip()
-                comp_rel = comp_raw.replace("@/", "src/").replace("\\", "/")
+            comp_rel = ""
+            if c_dyn:
+                comp_raw = c_dyn.group(1).strip()
+                if comp_raw.startswith("@/"):
+                    comp_rel = comp_raw.replace("@/", "src/").replace("\\", "/")
+                else:
+                    resolved = self._resolve_vue_module_path(client_root, router_dir, comp_raw)
+                    if resolved:
+                        comp_rel = os.path.relpath(resolved, client_root).replace("\\", "/")
+            elif c_ref and c_ref.group(1) in static_imports:
+                comp_rel = static_imports[c_ref.group(1)]
 
+            if p_match and comp_rel:
                 # 跳过纯布局壳组件 (如 components/layouts/index.vue)
-                is_layout = "components/layouts" in comp_rel and children_body != ""
+                is_layout = ("components/layouts" in comp_rel or "/layout/" in comp_rel.lower()) and children_body != ""
                 if not is_layout:
                     if not comp_rel.endswith(".vue") and not comp_rel.endswith(".js"):
                         if os.path.exists(os.path.join(client_root, comp_rel + ".vue")):
@@ -381,20 +466,25 @@ class VueAdapter(IClientAdapter):
                         elif os.path.exists(os.path.join(client_root, comp_rel, "index.vue")):
                             comp_rel = comp_rel + "/index.vue"
 
-                    display_title = " -> ".join(next_titles) if next_titles else (route_path.strip("/").split("/")[-1] or "未命名入口")
-                    if comp_rel not in seen:
+                    display_title = " -> ".join(next_titles) if next_titles else (full_route_path.strip("/").split("/")[-1] or "未命名入口")
+                    rkey = (full_route_path, comp_rel)
+                    if rkey not in seen_route_keys:
+                        seen_route_keys.add(rkey)
                         seen.add(comp_rel)
                         entries.append(ClientEntry(
-                            entry_id=f"route_{route_path}",
+                            entry_id=f"route_{full_route_path}",
                             entry_title=display_title,
-                            route_path=route_path,
+                            route_path=full_route_path,
                             component_path=comp_rel,
                             module=os.path.basename(router_file),
                             meta={"menu_code": code_match.group(1)} if code_match else {}
                         ))
 
             if children_body:
-                self._walk_route_array(children_body, next_titles, router_file, client_root, seen, entries)
+                self._walk_route_array(
+                    children_body, next_titles, full_route_path, router_file, client_root, seen, entries,
+                    static_imports=static_imports, seen_route_keys=seen_route_keys
+                )
 
     # ------------------------------------------------------------------
     # 2. UI 规则、字段字典与交互动作聚合提取
@@ -558,8 +648,8 @@ class VueAdapter(IClientAdapter):
                     showif_str = showif_m.group(1).strip()
                     rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 动态显隐条件: showIf={showif_str}")
 
-                # 字典与选项枚举
-                dic_m = re.search(r'\bdicCode\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
+                # 字典与选项枚举 (兼容 dicCode / dictCode / dictType / dict_code / dict_type)
+                dic_m = re.search(r'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
                 dict_code = dic_m.group(1) if dic_m else ""
                 if dict_code:
                     rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 关联系统字典 `{dict_code}`")
@@ -598,6 +688,124 @@ class VueAdapter(IClientAdapter):
 
             if labels:
                 rules.data_mappings.append(f"[{source_name}] `{var_name}` 定义包含字段: {', '.join(labels[:15])}")
+
+        # 1.5 标准 ElementUI / AntD Vue 模板表单项 (<el-form-item> / <a-form-item>) 与列表列 (<el-table-column>)
+        for fm in re.finditer(
+            r'<(?:el-form-item|a-form-item)\b([^>]*)>([\s\S]{0,600}?)</(?:el-form-item|a-form-item)>',
+            text,
+            re.IGNORECASE
+        ):
+            attrs, body = fm.group(1), fm.group(2)
+            lbl_m = re.search(r'\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            prop_m = re.search(r'\b(?:prop|name)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            lbl = lbl_m.group(1).strip().rstrip("：:") if lbl_m else ""
+            prop = prop_m.group(1).strip() if prop_m else ""
+            if not lbl and not prop:
+                continue
+            is_req = bool(re.search(r'(?:^|\s):?required(?:\s*=\s*[\'"]true[\'"]|\s|$)', attrs))
+            widget = "input"
+            if re.search(r'<(?:el-select|a-select)\b', body, re.IGNORECASE):
+                widget = "select"
+            elif re.search(r'<(?:el-date-picker|a-date-picker)\b', body, re.IGNORECASE):
+                widget = "date"
+            elif re.search(r'<(?:el-radio|a-radio)\b', body, re.IGNORECASE):
+                widget = "radio"
+            elif re.search(r'<(?:el-switch|a-switch)\b', body, re.IGNORECASE):
+                widget = "switch"
+            elif re.search(r'<(?:el-upload|a-upload)\b', body, re.IGNORECASE):
+                widget = "upload"
+            elif re.search(r'type\s*=\s*[\'"]textarea[\'"]', body, re.IGNORECASE):
+                widget = "textarea"
+            ml_m = re.search(r'\bmaxlength\s*=\s*[\'"]?(\d+)', body)
+            c_str = f"最大长度={ml_m.group(1)}" if ml_m else ""
+            fkey = (prop or lbl, "表单")
+            if fkey not in seen_field_keys:
+                seen_field_keys.add(fkey)
+                rules.fields.append(FieldSpec(
+                    label=lbl or prop,
+                    prop=prop,
+                    widget_type=widget,
+                    source_section="表单",
+                    required=is_req,
+                    constraints=c_str,
+                ))
+            if is_req:
+                rules.validation_rules.append(f"[{source_name}] 字段 '{lbl or prop}' ({prop}) 为必填项 (required)")
+
+        for tm in re.finditer(r'<el-table-column\b([^>]*)>', text, re.IGNORECASE):
+            attrs = tm.group(1)
+            lbl_m = re.search(r'\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            prop_m = re.search(r'\bprop\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            lbl = lbl_m.group(1).strip() if lbl_m else ""
+            prop = prop_m.group(1).strip() if prop_m else ""
+            if not lbl or lbl in ("操作", "序号"):
+                continue
+            fkey = (prop or lbl, "列表")
+            if fkey not in seen_field_keys:
+                seen_field_keys.add(fkey)
+                rules.fields.append(FieldSpec(
+                    label=lbl,
+                    prop=prop,
+                    widget_type="column",
+                    source_section="列表",
+                ))
+
+        # 1.6 ElementUI / AntD 对象式表单校验规则: rules: { fieldName: [{ required: true, message: '...' }, ...] }
+        clean_for_rules = self._strip_js_comments(text)
+        field_by_prop = {f.prop: f for f in rules.fields if f.prop and f.source_section == "表单"}
+        for rm in re.finditer(r'\b(?:formRules|rules)\s*[:=]\s*\{', clean_for_rules):
+            open_b = rm.end() - 1
+            close_b = self._find_matching_delimiter(clean_for_rules, open_b, "{", "}")
+            if close_b == -1:
+                continue
+            rules_body = clean_for_rules[open_b + 1:close_b]
+            for pm in re.finditer(r'(?:^|[,;\n])\s*[\'"]?([A-Za-z_]\w*)[\'"]?\s*:\s*\[', rules_body):
+                prop_name = pm.group(1)
+                arr_s = pm.end() - 1
+                arr_e = self._find_matching_delimiter(rules_body, arr_s, "[", "]")
+                if arr_e == -1:
+                    continue
+                arr_slice = rules_body[arr_s:arr_e + 1]
+                is_req = bool(re.search(r'\brequired\s*:\s*true\b', arr_slice))
+                msgs = re.findall(r'\bmessage\s*:\s*[\'"`]([^\'"`]+)[\'"`]', arr_slice)
+                min_m = re.search(r'\bmin\s*:\s*(\d+)', arr_slice)
+                max_m = re.search(r'\bmax\s*:\s*(\d+)', arr_slice)
+                val_m = re.search(r'\bvalidator\s*:\s*([A-Za-z_]\w*)', arr_slice)
+                cparts = []
+                if min_m or max_m:
+                    cparts.append(f"长度=[{min_m.group(1) if min_m else '0'}, {max_m.group(1) if max_m else '+∞'}]")
+                if val_m:
+                    cparts.append(f"校验器={val_m.group(1)}")
+                if msgs:
+                    cparts.append(f"提示={msgs[0]}")
+                if is_req:
+                    rules.validation_rules.append(
+                        f"[{source_name}] 字段 '{prop_name}' 表单规则为必填项" + (f" ({msgs[0]})" if msgs else "")
+                    )
+                elif cparts:
+                    rules.validation_rules.append(f"[{source_name}] 字段 '{prop_name}' 规则约束: {', '.join(cparts)}")
+
+                if prop_name in field_by_prop:
+                    ff = field_by_prop[prop_name]
+                    if is_req:
+                        ff.required = True
+                    if cparts:
+                        extra_c = ", ".join(cparts)
+                        ff.constraints = f"{ff.constraints}; {extra_c}" if ff.constraints else extra_c
+                elif is_req or cparts:
+                    fkey = (prop_name, "表单")
+                    if fkey not in seen_field_keys:
+                        seen_field_keys.add(fkey)
+                        new_f = FieldSpec(
+                            label=prop_name,
+                            prop=prop_name,
+                            widget_type="",
+                            source_section="表单",
+                            required=is_req,
+                            constraints=", ".join(cparts),
+                        )
+                        rules.fields.append(new_f)
+                        field_by_prop[prop_name] = new_f
 
         # 2. 提取模板中的按钮与交互动作 (<el-button ...>文案</el-button> / <button ...>文案</button>)
         btn_pattern = re.compile(
@@ -709,7 +917,47 @@ class VueAdapter(IClientAdapter):
                         api_file=vrel
                     ))
 
-            # 2. 解析组件脚本中的 API 导入 (支持别名 `add as addFolderApi` 与相对路径)
+            # 1.5 组件内直接发起的 HTTP 调用 (this.$http / axios / request / fetch)
+            clean_comp = self._strip_js_comments(comp_content)
+            for dm in re.finditer(
+                r'(?:this\.\$http|this\.\$axios|axios|request)\.(get|post|put|delete|patch)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]',
+                clean_comp,
+                re.IGNORECASE
+            ):
+                u = dm.group(2).strip()
+                if u.startswith("/") or u.startswith("http"):
+                    if "${" in u:
+                        u = re.sub(r'\$\{[^}]*\}?', '{param}', u)
+                    calls.append(NetworkCall(
+                        method=dm.group(1).upper(),
+                        path=u,
+                        callee_name="inline_http",
+                        api_file=vrel
+                    ))
+            for fm in re.finditer(r'\bfetch\s*\(\s*[\'"`]([^\'"`]+)[\'"`]', clean_comp):
+                u = fm.group(1).strip()
+                if u.startswith("/") or u.startswith("http"):
+                    if "${" in u:
+                        u = re.sub(r'\$\{[^}]*\}?', '{param}', u)
+                    calls.append(NetworkCall(method="GET", path=u, callee_name="fetch", api_file=vrel))
+            for rm in re.finditer(r'(?:this\.\$http|request|axios)\s*\(\s*\{', clean_comp):
+                b_end = self._find_matching_delimiter(clean_comp, rm.end() - 1, "{", "}")
+                if b_end != -1:
+                    body = clean_comp[rm.end():b_end]
+                    url_m = re.search(r'\burl\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                    if url_m:
+                        u = url_m.group(1).strip()
+                        if "${" in u:
+                            u = re.sub(r'\$\{[^}]*\}?', '{param}', u)
+                        meth_m = re.search(r'\bmethod\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                        calls.append(NetworkCall(
+                            method=meth_m.group(1).upper() if meth_m else "POST",
+                            path=u,
+                            callee_name="inline_request",
+                            api_file=vrel
+                        ))
+
+            # 2. 解析组件脚本中的 API 导入 (支持命名/默认/命名空间导入与相对路径)
             self._collect_api_imports_from_source(comp_content, os.path.dirname(full_comp_path), client_root, calls)
 
             # 3. 追踪 Vuex store.dispatch('user/Login', ...)
@@ -748,26 +996,31 @@ class VueAdapter(IClientAdapter):
                 return candidate
         return None
 
+    @staticmethod
+    def _is_probable_api_module(api_module: str) -> bool:
+        ml = api_module.lower()
+        if any(k in ml for k in ("/api", "/service", "/services", "/request", "/requests", "/http")):
+            return True
+        bname = os.path.basename(ml)
+        return any(k in bname for k in ("api", "service", "request", "http")) or api_module.startswith(".")
+
     def _collect_api_imports_from_source(self, source_text: str, current_dir: str, client_root: str, calls: List[NetworkCall]):
+        clean_src = self._strip_js_comments(source_text)
+
+        # 1. 命名导入: import { add as addApi, update } from '@/api/dept'
         api_import_regex = re.compile(r'import\s+\{([^}]+)\}\s+from\s+[\'"`]([^\'"`]+)[\'"`]')
-        for imp in api_import_regex.finditer(source_text):
+        for imp in api_import_regex.finditer(clean_src):
             funcs_str = imp.group(1)
             api_module = imp.group(2)
-            # 跳过明显非 API 的配置/工具模块 (除非路径含 api)
-            if "/api" not in api_module and "api" not in os.path.basename(api_module).lower():
-                if not api_module.startswith("."):
-                    continue
+            if not self._is_probable_api_module(api_module):
+                continue
 
-            # 解析别名: "add as addFolderApi" -> 导出原名 "add"
             orig_funcs: List[str] = []
             for raw_item in funcs_str.split(","):
                 item = raw_item.strip()
                 if not item:
                     continue
-                if " as " in item:
-                    orig_name = item.split(" as ", 1)[0].strip()
-                else:
-                    orig_name = item
+                orig_name = item.split(" as ", 1)[0].strip() if " as " in item else item
                 if orig_name:
                     orig_funcs.append(orig_name)
 
@@ -776,67 +1029,85 @@ class VueAdapter(IClientAdapter):
                 api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
                 calls.extend(self._parse_api_file_functions(api_full, api_rel, orig_funcs))
 
+        # 2. 默认导入或命名空间导入: import userApi from '@/api/user' | import * as userApi from '@/api/user'
+        ns_import_regex = re.compile(r'import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]')
+        for imp in ns_import_regex.finditer(clean_src):
+            alias = imp.group(1)
+            api_module = imp.group(2)
+            if not self._is_probable_api_module(api_module) or api_module.endswith(".vue"):
+                continue
+            api_full = self._resolve_module_path(client_root, current_dir, api_module)
+            if not api_full:
+                continue
+            # 查找当前组件中实际调用的 alias.methodName(...)
+            used_methods = list(dict.fromkeys(
+                re.findall(rf'\b{re.escape(alias)}\.([A-Za-z_$][\w$]*)\s*\(', clean_src)
+            ))
+            if used_methods:
+                api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
+                calls.extend(self._parse_api_file_functions(api_full, api_rel, used_methods))
+
+    def _extract_request_object_call(self, text_from_fn: str, func: str, api_rel_path: str) -> Optional[NetworkCall]:
+        """在函数体前段通过平衡花括号提取 request({...}) / axios({...}) / client.send({...})，兼容 headers/params 嵌套对象"""
+        window = text_from_fn[:600]
+        # 模式 A: request({ ... }) / axios({ ... }) / someClient.send/request/post/get({ ... })
+        req_m = re.search(
+            r'(?:\b(?:request|axios|http|service)\s*\(|\b\w+\.(?:send|request|post|get|put|delete|patch)\s*\()\s*\{',
+            window
+        )
+        if req_m:
+            open_b = req_m.end() - 1
+            close_b = self._find_matching_delimiter(window, open_b, "{", "}")
+            if close_b != -1:
+                body = window[open_b + 1:close_b]
+                url_m = re.search(r'\b(?:url|path)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                method_m = re.search(r'\b(?:method|type)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                url = url_m.group(1).strip() if url_m else ""
+                if "${" in url:
+                    url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
+                method = method_m.group(1).upper() if method_m else "POST"
+                if url:
+                    return NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path)
+
+        # 模式 B: request.post('/url', ...) / axios.get('/url', ...)
+        m3 = re.search(
+            r'(?:request|axios|http|service|\w+)\.(get|post|put|delete|patch)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]',
+            window,
+            re.IGNORECASE
+        )
+        if m3:
+            method = m3.group(1).upper()
+            url = m3.group(2).strip()
+            if "${" in url:
+                url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
+            if url:
+                return NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path)
+        return None
+
     def _parse_api_file_functions(self, api_file_path: str, api_rel_path: str, target_funcs: List[str]) -> List[NetworkCall]:
         results: List[NetworkCall] = []
         try:
             with open(api_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
+                content = self._strip_js_comments(f.read())
 
             for func in target_funcs:
-                # 1. export const fn = (...) => request({ ... }) 或 export const fn = (...) => { return request({ ... }) }
-                p1 = re.compile(
-                    rf'export\s+(?:const|let|var)\s+{re.escape(func)}\s*=\s*(?:async\s*)?\([^)]*\)\s*=>[\s\S]{{0,80}}?request\s*\(\s*\{{([^}}]+)\}}',
-                    re.DOTALL
-                )
-                # 2. export function fn(...) { return request({ ... }) }
-                p2 = re.compile(
-                    rf'export\s+(?:async\s+)?function\s+{re.escape(func)}\s*\([^)]*\)\s*\{{[\s\S]{{0,120}}?request\s*\(\s*\{{([^}}]+)\}}',
-                    re.DOTALL
-                )
-                # 3. request.post('/url', ...) / axios.get('/url', ...)
-                p3 = re.compile(
-                    rf'export\s+(?:const|let|var|function)\s+{re.escape(func)}\b[\s\S]{{0,120}}?(?:request|axios)\.(get|post|put|delete|patch)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]',
-                    re.DOTALL
-                )
-
-                m = p1.search(content) or p2.search(content)
-                if m:
-                    body = m.group(1)
-                    url_m = re.search(r'url\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
-                    method_m = re.search(r'method\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
-                    url = url_m.group(1).strip() if url_m else ""
-                    if "${" in url:
-                        url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
-                    method = method_m.group(1).upper() if method_m else "POST"
-                    if url:
-                        results.append(NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path))
-                else:
-                    m3 = p3.search(content)
-                    if m3:
-                        method = m3.group(1).upper()
-                        url = m3.group(2).strip()
-                        if "${" in url:
-                            url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
-                        if url:
-                            results.append(NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path))
-                    else:
-                        # 4. 通用客户端模式: export const fn = (...) => client.send({ path: '...', type: '...' })
-                        # 匹配: export const fn = ... => someClient.send/request/post/get({ ... })
-                        p4 = re.compile(
-                            rf'export\s+(?:const|let|var)\s+{re.escape(func)}\s*=\s*(?:async\s*)?\([^)]*\)\s*=>\s*\w+\.(?:send|request|post|get|put|delete|patch)\s*\(\s*\{{([^}}]+)\}}',
-                            re.DOTALL
-                        )
-                        m4 = p4.search(content)
-                        if m4:
-                            body = m4.group(1)
-                            # 支持 path 或 url
-                            url_m = re.search(r'(?:path|url)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
-                            # 支持 type 或 method
-                            method_m = re.search(r'(?:type|method)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
-                            url = url_m.group(1).strip() if url_m else ""
-                            method = method_m.group(1).upper() if method_m else "POST"
-                            if url:
-                                results.append(NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path))
+                # 兼容: export const fn = ..., export function fn(...), const fn = ..., 以及 export default { fn(...) { ... } }
+                fn_patterns = [
+                    rf'export\s+(?:const|let|var)\s+{re.escape(func)}\s*=',
+                    rf'export\s+(?:async\s+)?function\s+{re.escape(func)}\s*\(',
+                    rf'(?:^|[,;\n])\s*{re.escape(func)}\s*:\s*(?:async\s*)?\([^)]*\)\s*=>',
+                    rf'(?:^|[,;\n])\s*(?:async\s+)?{re.escape(func)}\s*\([^)]*\)\s*\{{',
+                ]
+                fn_match = None
+                for fp in fn_patterns:
+                    fn_match = re.search(fp, content, re.MULTILINE)
+                    if fn_match:
+                        break
+                if not fn_match:
+                    continue
+                nc = self._extract_request_object_call(content[fn_match.start():], func, api_rel_path)
+                if nc:
+                    results.append(nc)
         except Exception as e:
             print(f"[VueAdapter] 解析 API 文件 {api_file_path} 出错: {e}")
 

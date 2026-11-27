@@ -1,8 +1,11 @@
+import ast
+import difflib
 import importlib
 import os
 import subprocess
 import sys
 import textwrap
+import time
 from typing import Dict, List, Optional, Callable, Tuple
 from pydantic import BaseModel, Field
 
@@ -25,7 +28,7 @@ REPAIR_SYSTEM_PROMPT = """你是一个负责维护代码静态解析器的修复
   "test_method_code": "以 4 个空格缩进的 unittest.TestCase 方法代码（包含 def test_evolved_xxx(self):）"
 }
 2. `search_block` 必须逐字符精确匹配目标文件，不可使用 `...` 省略。
-3. 修复必须向后兼容，不能破坏已有单元测试；`test_method_code` 只能使用标准库 `os`, `tempfile`, `unittest` 及 `case_builder` 已有类。
+3. 修复必须向后兼容，不能破坏已有单元测试；`test_method_code` 只能使用标准库 `os`, `tempfile`, `unittest` 及 `case_builder` 已有类，严禁调用 `subprocess`、`os.system`、`eval`、`exec` 或网络模块。
 """
 
 
@@ -33,6 +36,8 @@ class PatchResult(BaseModel):
     """自进化修复结果"""
     success: bool = False
     quarantined: bool = False
+    applied_live: bool = False
+    patch_file: str = ""
     target_file: str = ""
     analysis: str = ""
     test_method_name: str = ""
@@ -43,11 +48,12 @@ class PatchResult(BaseModel):
 class AdapterMaintainer:
     """
     内循环 II 引擎：工程期异常探测与适配器自进化闭环 (Agent-as-Maintainer)
-    具备 4 道安全闸门:
+    具备 5 道安全闸门:
     1. 修改路径白名单 (仅限 client / normalizer / tests)
-    2. 原子快照与失败自动回滚
-    3. Test-First + 全量 unittest 回归门禁
-    4. importlib.reload() 进程内热更新 + 异常二次核验 + 防振荡上限
+    2. AST 静态语法与危险调用拦截 (阻断 Prompt Injection 引发的 RCE)
+    3. 原子快照与磁盘+内存双回滚 (防失败补丁残留内存)
+    4. Test-First + 全量 unittest 回归门禁
+    5. 默认 patch 审阅模式 (落盘 .patch 待人工合入，不静默污染源码树；显式 apply 模式才热更新)
     """
 
     ALLOWED_PREFIXES = (
@@ -56,17 +62,28 @@ class AdapterMaintainer:
         "case_builder/tests/",
     )
 
+    FORBIDDEN_IMPORTS = frozenset({
+        "subprocess", "socket", "http", "urllib", "requests", "ctypes", "shutil", "webbrowser", "ftplib", "smtplib"
+    })
+    FORBIDDEN_CALLS = frozenset({
+        "eval", "exec", "compile", "__import__", "system", "popen", "spawn", "rmtree", "unlink"
+    })
+
     def __init__(
         self,
         repo_root: str,
         model_provider: IModelProvider,
         max_attempts: int = 3,
-        max_evolutions_per_signal: int = 2
+        max_evolutions_per_signal: int = 2,
+        apply_mode: str = "apply",
+        patch_output_dir: Optional[str] = None
     ):
         self.repo_root = os.path.abspath(repo_root)
         self.model_provider = model_provider
         self.max_attempts = max(1, max_attempts)
         self.max_evolutions_per_signal = max_evolutions_per_signal
+        self.apply_mode = apply_mode if apply_mode in ("patch", "apply") else "patch"
+        self.patch_output_dir = patch_output_dir or os.path.join(self.repo_root, "self_heal_patches")
         self._signal_counts: Dict[str, int] = {}
 
     def can_evolve(self, signal_code: str) -> bool:
@@ -76,6 +93,65 @@ class AdapterMaintainer:
         norm = rel_path.replace("\\", "/").lstrip("/")
         return any(norm.startswith(p) for p in self.ALLOWED_PREFIXES) and ".." not in norm
 
+    @classmethod
+    def _validate_python_safety(cls, code: str, label: str, strict_imports: bool = False) -> None:
+        """在写盘/执行前执行 AST 语法与危险调用安全审计"""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as e:
+            raise ValueError(f"{label} 存在 Python 语法错误: {e}")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = (alias.name or "").split(".")[0]
+                    if strict_imports and root_mod in cls.FORBIDDEN_IMPORTS:
+                        raise ValueError(f"{label} 包含安全策略禁止的导入模块: {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                root_mod = (node.module or "").split(".")[0]
+                if strict_imports and root_mod in cls.FORBIDDEN_IMPORTS:
+                    raise ValueError(f"{label} 包含安全策略禁止的导入模块: {node.module}")
+            elif isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name in cls.FORBIDDEN_CALLS:
+                    raise ValueError(f"{label} 包含安全策略禁止的危险调用: {fn_name}()")
+
+    def _write_patch_artifact(
+        self,
+        signal: AnomalySignal,
+        target_rel: str,
+        orig_src: str,
+        new_src: str,
+        test_code: str,
+        analysis: str
+    ) -> str:
+        os.makedirs(self.patch_output_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        fname = f"{signal.code.lower()}_{ts}.patch"
+        out_path = os.path.join(self.patch_output_dir, fname)
+        diff_lines = list(difflib.unified_diff(
+            orig_src.splitlines(keepends=True),
+            new_src.splitlines(keepends=True),
+            fromfile=f"a/{target_rel}",
+            tofile=f"b/{target_rel}",
+        ))
+        content = (
+            f"# Signal: {signal.code}\n"
+            f"# Target: {target_rel}\n"
+            f"# Analysis: {analysis}\n\n"
+            + "".join(diff_lines)
+            + "\n# === Suggested Regression Unit Test (case_builder/tests/test_evolved_cases.py) ===\n"
+            + textwrap.indent(textwrap.dedent(test_code).strip("\n"), "# ")
+            + "\n"
+        )
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return out_path
+
     def evolve_and_hot_reload(
         self,
         signal: AnomalySignal,
@@ -83,8 +159,9 @@ class AdapterMaintainer:
         reverify_fn: Optional[Callable[[], bool]] = None
     ) -> PatchResult:
         """
-        针对触发异常的样本自动修复适配器并热加载验证
-        reverify_fn: 热重载后在当前页面重跑提取与探测，返回 True 表示异常已真实消除
+        针对触发异常的样本自动修复适配器并验证：
+        - apply_mode='patch': 生成并通过 AST + 单测 + 复验后，导出 .patch 审阅文件并回滚工作区源码树与内存
+        - apply_mode='apply': 验证通过后保留修改并热更新进程内适配器与 PathNormalizer
         """
         if not self.can_evolve(signal.code):
             return PatchResult(
@@ -113,8 +190,9 @@ class AdapterMaintainer:
 
         error_feedback = ""
         for attempt in range(1, self.max_attempts + 1):
-            print(f"    [AdapterMaintainer 第 {attempt}/{self.max_attempts} 次尝试] 诊断信号 {signal.code} -> {target_rel}")
+            print(f"    [AdapterMaintainer 第 {attempt}/{self.max_attempts} 次尝试] 诊断信号 {signal.code} -> {target_rel} (mode={self.apply_mode})")
             prompt = self._build_repair_prompt(signal, sample_source, target_rel, orig_target_src, error_feedback)
+            hot_reloaded = False
 
             try:
                 patch_dict = self.model_provider.complete_json(
@@ -145,30 +223,56 @@ class AdapterMaintainer:
                 if not test_code or "def test_" not in test_code:
                     raise ValueError("test_method_code 缺少有效的 def test_... 测试方法。")
 
-                # 1. 应用代码补丁
+                # 0. AST 静态语法与危险调用安全审计（在写盘和执行 unittest 之前拦截）
                 new_target_src = orig_target_src.replace(search_block, replace_block, 1)
+                self._validate_python_safety(new_target_src, f"补丁源码({target_rel})", strict_imports=False)
+                self._validate_python_safety(textwrap.dedent(replace_block), "replace_block", strict_imports=True)
+                self._validate_python_safety(textwrap.dedent(test_code), "test_method_code", strict_imports=True)
+
+                # 1. 应用代码补丁
                 with open(target_abs, "w", encoding="utf-8") as f:
                     f.write(new_target_src)
 
                 # 2. 追加回归测试用例
                 self._write_evolved_test(evolved_test_abs, orig_test_src, test_code)
 
-                # 3. 沙箱运行全量 unittest
+                # 3. 运行全量 unittest
                 ok, test_out = self._run_unittest_suite()
                 if not ok:
                     raise RuntimeError(f"回归测试未通过:\n{test_out[-1500:]}")
 
-                # 4. 热重载适配器并做二次核验
+                # 4. 热重载适配器/路径归一化器并做二次核验
                 self._hot_reload_modules(target_rel)
+                hot_reloaded = True
                 if reverify_fn is not None:
                     verified = reverify_fn()
                     if not verified:
                         raise RuntimeError("全量单测虽已通过，但热重载后重跑异常样本，异常信号依然存在！")
 
+                if self.apply_mode == "patch":
+                    # 审阅模式：导出已验证的 .patch 文件并还原磁盘与内存，避免静默污染主仓源码
+                    patch_path = self._write_patch_artifact(
+                        signal, target_rel, orig_target_src, new_target_src, test_code, analysis
+                    )
+                    self._rollback(target_abs, orig_target_src, evolved_test_abs, orig_test_src)
+                    self._hot_reload_modules(target_rel)
+                    print(f"    ✓ [AdapterMaintainer] 补丁已验证通过并导出待审阅 ({patch_path})，工作区已保持洁净。")
+                    return PatchResult(
+                        success=True,
+                        quarantined=False,
+                        applied_live=False,
+                        patch_file=patch_path,
+                        target_file=target_rel,
+                        analysis=analysis,
+                        test_method_name=test_name,
+                        attempts=attempt
+                    )
+
                 print(f"    ✓ [AdapterMaintainer] 自进化成功并已热更新: {analysis}")
                 return PatchResult(
                     success=True,
                     quarantined=False,
+                    applied_live=True,
                     target_file=target_rel,
                     analysis=analysis,
                     test_method_name=test_name,
@@ -176,8 +280,13 @@ class AdapterMaintainer:
                 )
 
             except Exception as e:
-                # 失败即刻原子回滚
+                # 失败即刻原子回滚（磁盘 + 内存双回滚）
                 self._rollback(target_abs, orig_target_src, evolved_test_abs, orig_test_src)
+                if hot_reloaded:
+                    try:
+                        self._hot_reload_modules(target_rel)
+                    except Exception:
+                        pass
                 error_feedback = f"第 {attempt} 次尝试失败，已回滚。错误详情:\n{str(e)}"
                 print(f"    ✗ [AdapterMaintainer] 第 {attempt} 次失败并已回滚: {str(e)[:120]}")
 
@@ -196,10 +305,30 @@ class AdapterMaintainer:
             "generic_adapter": "case_builder/client/generic_adapter.py",
             "path_normalizer": "case_builder/normalizer/path_normalizer.py",
         }
-        return mapping.get(repair_target, "case_builder/client/vue_adapter.py")
+        return mapping.get(repair_target, "")
 
     @staticmethod
+    def _slice_relevant_adapter_source(signal_code: str, target_src: str, max_chars: int = 24000) -> str:
+        """大适配器文件按异常信号智能聚焦切片，防止超出上下文窗口导致 search_block 失败"""
+        if len(target_src) <= max_chars:
+            return target_src
+        markers = {
+            "ANOMALY_ZERO_API": "def extract_network_calls",
+            "ANOMALY_SHELL_COMPONENT": "def _get_global_component_index",
+            "ANOMALY_ZERO_UI_RULES": "def _extract_rules_from_text",
+            "ANOMALY_PARTIAL_DICT_LOSS": "def _extract_rules_from_text",
+            "ANOMALY_PARTIAL_RULE_LOSS": "def _extract_rules_from_text",
+        }
+        marker = markers.get(signal_code, "")
+        if marker and marker in target_src:
+            idx = target_src.find(marker)
+            start = max(0, idx - 1000)
+            return target_src[start:start + max_chars]
+        return target_src[:max_chars]
+
+    @classmethod
     def _build_repair_prompt(
+        cls,
         signal: AnomalySignal,
         sample_source: str,
         target_rel: str,
@@ -207,6 +336,7 @@ class AdapterMaintainer:
         error_feedback: str
     ) -> str:
         sample_clip = sample_source[:4000] + ("\n// ... (已截断)" if len(sample_source) > 4000 else "")
+        src_clip = cls._slice_relevant_adapter_source(signal.code, target_src)
         prompt = f"""【异常信号】
 - 信号码: {signal.code}
 - 描述: {signal.message}
@@ -219,7 +349,7 @@ class AdapterMaintainer:
 
 【待修改解析器源码 ({target_rel})】
 ```python
-{target_src}
+{src_clip}
 ```
 """
         if error_feedback:

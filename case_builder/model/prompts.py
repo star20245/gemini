@@ -47,6 +47,9 @@ TESTCASE_USER_PROMPT_TEMPLATE = """请基于以下已实证的功能需求规格
 - 关联接口: {api_endpoint}
 - 功能概述: {summary}
 
+【功能子用例与交互约束】
+{sub_use_cases_text}
+
 【字段字典】
 {data_dictionary_text}
 

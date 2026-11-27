@@ -43,13 +43,23 @@ class GraphSlicer:
     - MyBatis XML SQL 映射切片关联
     """
 
-    BACKEND_LANGS = ("java", "kotlin", "go", "python", "csharp")
+    BACKEND_LANG_GROUPS: Dict[str, tuple] = {
+        "java": ("java", "kotlin"),
+        "kotlin": ("java", "kotlin"),
+        "go": ("go",),
+        "python": ("python",),
+        "csharp": ("csharp",),
+        "typescript": ("typescript", "javascript"),
+        "javascript": ("javascript", "typescript"),
+    }
+    BACKEND_LANGS = tuple(BACKEND_LANG_GROUPS.keys())
 
     def __init__(self, project_root: str, auto_index: bool = True):
         self.project_root = os.path.abspath(project_root)
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self._file_cache: Dict[str, List[str]] = {}
         self._controller_prefixes: Optional[List[Dict[str, Any]]] = None
+        self._xml_index: Optional[Dict[str, List[str]]] = None
         self._lock = threading.Lock()
         if auto_index and not self.is_indexed():
             self.ensure_indexed()
@@ -315,37 +325,63 @@ class GraphSlicer:
         # 查找对应 MyBatis XML 文件中的 SQL 定义摘要
         self._append_mybatis_xml(prefix, bslice)
 
-    def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice):
-        for root, dirs, files in os.walk(self.project_root):
-            dirs[:] = [d for d in dirs if d not in ("node_modules", "target", "dist", ".git", ".codegraph")]
-            for f in files:
-                if f.lower() == f"{module_prefix.lower()}.xml" or f.lower() == f"{module_prefix.lower()}mapper.xml":
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, self.project_root).replace("\\", "/")
-                    with open(full, "r", encoding="utf-8", errors="ignore") as xf:
-                        xml_text = xf.read().strip()
-                    orig_lines = xml_text.count("\n") + 1
-                    if len(xml_text) > 8500:
-                        # 保留头部公共片段 (SELECT_CONTENT/SELECT_PARAMETER/ORDERBY) 与尾部自定义查询 (如 checkCodeExists/checkNameExists)
-                        xml_text = (
-                            xml_text[:4000]
-                            + "\n<!-- ... (中间通用批量 CRUD 已省略) ... -->\n"
-                            + xml_text[-4000:]
-                        )
-                    bslice.call_tree.append(CallTreeNode(
-                        node_id=f"xml:{rel}",
-                        kind="sql_mapper",
-                        name=f,
-                        file_path=rel,
-                        start_line=1,
-                        end_line=orig_lines,
-                        depth=3,
-                        code_snippet=xml_text
-                    ))
-                    self._extract_table_schemas(bslice)
-                    return
+    def _get_xml_index(self) -> Dict[str, List[str]]:
+        """懒加载并缓存全工程 MyBatis XML 文件索引 (filename_lower -> [abs_paths])，避免每次切片全盘 os.walk"""
+        with self._lock:
+            if self._xml_index is not None:
+                return self._xml_index
+            idx: Dict[str, List[str]] = {}
+            ignore_dirs = {"node_modules", "target", "dist", "build", ".git", ".codegraph"}
+            for root, dirs, files in os.walk(self.project_root):
+                dirs[:] = [d for d in dirs if d not in ignore_dirs]
+                for f in files:
+                    if f.lower().endswith(".xml"):
+                        idx.setdefault(f.lower(), []).append(os.path.join(root, f))
+            self._xml_index = idx
+            return idx
 
-    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 3) -> BackendSlice:
+    def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice):
+        xml_index = self._get_xml_index()
+        pl = module_prefix.lower()
+        candidates = (f"{pl}.xml", f"{pl}mapper.xml", f"{pl}dao.xml")
+        seen_xml_nodes = {n.node_id for n in bslice.call_tree}
+        matched_paths: List[str] = []
+        for cname in candidates:
+            matched_paths.extend(xml_index.get(cname, []))
+
+        for full in matched_paths[:3]:
+            rel = os.path.relpath(full, self.project_root).replace("\\", "/")
+            nid = f"xml:{rel}"
+            if nid in seen_xml_nodes:
+                continue
+            seen_xml_nodes.add(nid)
+            try:
+                with open(full, "r", encoding="utf-8", errors="ignore") as xf:
+                    xml_text = xf.read().strip()
+            except Exception:
+                continue
+            orig_lines = xml_text.count("\n") + 1
+            if len(xml_text) > 8500:
+                # 保留头部公共片段 (SELECT_CONTENT/SELECT_PARAMETER/ORDERBY) 与尾部自定义查询 (如 checkCodeExists/checkNameExists)
+                xml_text = (
+                    xml_text[:4000]
+                    + "\n<!-- ... (中间通用批量 CRUD 已省略) ... -->\n"
+                    + xml_text[-4000:]
+                )
+            bslice.call_tree.append(CallTreeNode(
+                node_id=nid,
+                kind="sql_mapper",
+                name=os.path.basename(full),
+                file_path=rel,
+                start_line=1,
+                end_line=orig_lines,
+                depth=3,
+                code_snippet=xml_text
+            ))
+        if matched_paths:
+            self._extract_table_schemas(bslice)
+
+    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
         """根据 Route 节点执行深度调用链路切片"""
         route_id = route_dict["id"]
         route_name = route_dict.get("name", "")
@@ -365,11 +401,14 @@ class GraphSlicer:
             controller_line=controller_line
         )
 
-        # 如果入口是 Java/Kotlin，强制只跟踪后端语言节点，过滤 angular.js 等跨语言误匹配
+        # 按同语言域隔离，既阻断 Java->angular.js 等跨语言误连，也完整支持 Go / Python / C# / TS 后端
         lang_filter_sql = ""
         params: List[Any] = [route_id, max_depth]
-        if route_lang in self.BACKEND_LANGS:
-            lang_filter_sql = "AND n.language IN ('java', 'kotlin')"
+        allowed_langs = self.BACKEND_LANG_GROUPS.get(route_lang)
+        if allowed_langs:
+            ph = ",".join(["?"] * len(allowed_langs))
+            lang_filter_sql = f"AND n.language IN ({ph})"
+            params.extend(allowed_langs)
 
         query = f"""
         WITH RECURSIVE call_tree(node_id, depth) AS (
@@ -377,7 +416,7 @@ class GraphSlicer:
             FROM edges 
             WHERE source = ? AND kind = 'references'
             
-            UNION ALL
+            UNION
             
             SELECT e.target, ct.depth + 1
             FROM edges e
@@ -394,10 +433,11 @@ class GraphSlicer:
             n.file_path, 
             n.start_line, 
             n.end_line, 
-            ct.depth
+            MIN(ct.depth) as min_depth
         FROM call_tree ct
         JOIN nodes n ON ct.node_id = n.id
-        ORDER BY ct.depth ASC, n.start_line ASC;
+        GROUP BY n.id
+        ORDER BY min_depth ASC, n.start_line ASC;
         """
 
         try:
@@ -424,8 +464,15 @@ class GraphSlicer:
                     code_snippet=snippet
                 ))
 
-            # 反向补全: 若链路到达了接口 (interface)，追踪实现它的类 (Impl <-implements- Interface)
-            interface_ids = [item.node_id for item in bslice.call_tree if item.kind == "interface"]
+            # 反向补全: 若链路到达了接口 (interface) 或接口文件内方法，追踪实现类 (Impl <-implements- Interface) 并继续向下钻取 1~2 层
+            interface_ids = {item.node_id for item in bslice.call_tree if item.kind == "interface"}
+            method_files = list({item.file_path for item in bslice.call_tree if item.kind == "method" and item.file_path})
+            if method_files:
+                f_ph = ",".join(["?"] * len(method_files))
+                c.execute(f"SELECT id FROM nodes WHERE kind = 'interface' AND file_path IN ({f_ph})", tuple(method_files))
+                for (iid,) in c.fetchall():
+                    interface_ids.add(iid)
+
             if interface_ids:
                 placeholders = ",".join(["?"] * len(interface_ids))
                 c.execute(f"""
@@ -434,9 +481,11 @@ class GraphSlicer:
                     JOIN nodes impl ON e.source = impl.id
                     WHERE e.target IN ({placeholders}) AND e.kind = 'implements'
                 """, tuple(interface_ids))
+                impl_files: List[str] = []
                 for nid, kind, name, fpath, sline, eline in c.fetchall():
                     if nid not in seen_ids:
                         seen_ids.add(nid)
+                        impl_files.append(fpath)
                         snippet = self._read_source_snippet(fpath, sline, eline)
                         bslice.call_tree.append(CallTreeNode(
                             node_id=nid,
@@ -448,6 +497,34 @@ class GraphSlicer:
                             depth=2,
                             code_snippet=snippet
                         ))
+                # 继续从实现类下钻 1 层调用到的 DAO / Repository / Mapper
+                if impl_files:
+                    called_method_names = {item.name for item in bslice.call_tree if item.kind == "method"}
+                    if_ph = ",".join(["?"] * len(impl_files))
+                    c.execute(f"""
+                        SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line
+                        FROM nodes src
+                        JOIN edges e ON e.source = src.id
+                        JOIN nodes tgt ON e.target = tgt.id
+                        WHERE src.file_path IN ({if_ph})
+                          AND e.kind IN ('calls', 'references')
+                          {lang_filter_sql.replace('n.', 'tgt.')}
+                        LIMIT 20
+                    """, tuple(impl_files) + (tuple(allowed_langs) if allowed_langs else ()))
+                    for nid, kind, name, fpath, sline, eline in c.fetchall():
+                        if nid not in seen_ids and (not called_method_names or kind in ("class", "interface") or name in called_method_names or "dao" in fpath.lower() or "mapper" in fpath.lower() or "repo" in fpath.lower()):
+                            seen_ids.add(nid)
+                            snippet = self._read_source_snippet(fpath, sline, eline)
+                            bslice.call_tree.append(CallTreeNode(
+                                node_id=nid,
+                                kind=kind,
+                                name=name,
+                                file_path=fpath,
+                                start_line=sline,
+                                end_line=eline,
+                                depth=3,
+                                code_snippet=snippet
+                            ))
 
             conn.close()
 
@@ -558,26 +635,34 @@ class GraphSlicer:
                 if rm_m:
                     entity_name = rm_m.group(1).split(".")[-1]
 
-                # 提取 SQL 中的表名 (FROM / INTO / UPDATE)
+                # 提取 SQL 中的表名 (FROM / INTO / UPDATE，兼容反引号与 `schema`.`table`)
                 found_tables: List[str] = []
-                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+([A-Za-z_][A-Za-z0-9_]*)', clean_xml, re.IGNORECASE):
+                for tm in re.finditer(
+                    r'\b(?:FROM|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_][A-Za-z0-9_]*[`"\']?\.[`"\']?)?([A-Za-z_][A-Za-z0-9_]*)[`"\']?',
+                    clean_xml,
+                    re.IGNORECASE
+                ):
                     t = tm.group(1)
                     if t.upper() in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR"):
                         continue
                     if t.lower() not in {x.lower() for x in found_tables}:
                         found_tables.append(t)
 
-                # 提取 resultMap 中的主键与列
+                # 提取 resultMap 中的主键与列 (兼容 column 与 property 任意属性顺序)
                 pk_col = ""
                 id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', code)
                 if id_m:
                     pk_col = id_m.group(1)
                 cols: List[str] = []
-                for cm in re.finditer(r'<(?:id|result)\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"][^>]*property\s*=\s*[\'"]([^\'"]+)[\'"]', code):
-                    col_name, prop_name = cm.group(1), cm.group(2)
-                    entry_str = f"{col_name}({prop_name})" if col_name != prop_name else col_name
-                    if entry_str not in cols:
-                        cols.append(entry_str)
+                for tag_m in re.finditer(r'<(?:id|result)\b([^>]+)>', code):
+                    attrs = tag_m.group(1)
+                    cm = re.search(r'\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+                    pm = re.search(r'\bproperty\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+                    if cm and pm:
+                        col_name, prop_name = cm.group(1), pm.group(1)
+                        entry_str = f"{col_name}({prop_name})" if col_name != prop_name else col_name
+                        if entry_str not in cols:
+                            cols.append(entry_str)
 
                 for t in found_tables[:5]:
                     tb = _ensure_table(t, item.file_path, entity_name)

@@ -77,12 +77,13 @@ class SharedWidgetDefaultSpec(BaseModel):
 
 
 class BaselineSourceBundle(BaseModel):
-    """适配器定位出的工程级基线源码清单"""
+    """适配器定位出的工程级基线源码清单 (覆盖前端与后端全局横切层)"""
     guard_and_router_files: List[str] = Field(default_factory=list)
     store_files: List[str] = Field(default_factory=list)
     http_interceptor_files: List[str] = Field(default_factory=list)
     shared_component_files: List[str] = Field(default_factory=list)
     global_config_files: List[str] = Field(default_factory=list)
+    backend_global_files: List[str] = Field(default_factory=list)
     state_action_index: Dict[str, str] = Field(default_factory=dict)
 
     def all_files(self) -> List[str]:
@@ -94,6 +95,7 @@ class BaselineSourceBundle(BaseModel):
             self.http_interceptor_files,
             self.shared_component_files,
             self.global_config_files,
+            self.backend_global_files,
         ):
             for f in group:
                 norm = f.replace("\\", "/")
@@ -107,11 +109,12 @@ class BaselineSourceBundle(BaseModel):
 
 
 class ProjectBaseline(BaseModel):
-    """工程级静态全局基座"""
+    """工程级静态全局基座 (前后端全局横切规范)"""
     fingerprint: str = Field(default="", description="用于缓存校验的基线源文件哈希指纹")
     global_auth_and_guards: List[GuardRuleSpec] = Field(default_factory=list)
     shared_widget_defaults: List[SharedWidgetDefaultSpec] = Field(default_factory=list)
     global_http_contracts: List[str] = Field(default_factory=list, description="全局请求/响应拦截契约")
+    backend_global_contracts: List[str] = Field(default_factory=list, description="后端全局横切契约 (异常拦截/安全过滤器/数据权限/配置限额)")
     state_action_index: Dict[str, str] = Field(default_factory=dict, description="全局状态动作/Store名到源码路径索引")
     source_files: List[str] = Field(default_factory=list, description="本次基线实际读取的工程源文件列表")
     summary_for_prompt: str = Field(default="", description="注入单页推理 Prompt 的浓缩基线摘要 (<= 500 字)")
@@ -122,6 +125,7 @@ class ProjectBaseline(BaseModel):
             and not self.global_auth_and_guards
             and not self.shared_widget_defaults
             and not self.global_http_contracts
+            and not self.backend_global_contracts
             and not self.state_action_index
         )
 

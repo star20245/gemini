@@ -28,6 +28,7 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     d_steps = 4 if with_defaults else argparse.SUPPRESS
     d_workers = 3 if with_defaults else argparse.SUPPRESS
     d_mode = "full" if with_defaults else argparse.SUPPRESS
+    d_heal_mode = "patch" if with_defaults else argparse.SUPPRESS
 
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录 (默认当前目录，可用 CODEGRAPH_PROJECT 覆盖)")
@@ -44,8 +45,10 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--include", default=d_none, help="仅保留路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /EntKnowledgeBase/,/chat/)")
     p.add_argument("--exclude", default=d_none, help="排除路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /Common/,/demo)")
     p.add_argument("--only-menu", action="store_true", default=d_false, help="仅保留能匹配到已解析系统菜单树的入口")
+    p.add_argument("--changed-since", default=d_none, help="增量变更筛选：仅扫描/重跑相对指定 Git 引用 (如 HEAD~1 / origin/main) 有代码变更影响的入口")
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
-    p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁、跑单测并热更新)")
+    p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁与回归单测)")
+    p.add_argument("--self-heal-mode", choices=["patch", "apply"], default=d_heal_mode, help="内循环 II 应用策略: patch (默认，校验通过后导出 .patch 供审阅) | apply (直接写盘并热重载)")
     p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4；设为 1 即单轮快速直出)")
     p.add_argument("--resume", action="store_true", default=d_false, help="断点续跑：跳过已成功生成的模块")
     p.add_argument("--workers", type=int, default=d_workers, help="批量扫描并发线程数 (默认 3)")
@@ -95,14 +98,18 @@ def main(argv: Optional[Sequence[str]] = None):
             return None
         return [s.strip() for s in val.split(",") if s.strip()]
 
+    # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init
+    should_auto_index = (not args.no_auto_index) and (args.command in ("build", "all"))
+
     orchestrator = PipelineOrchestrator(
         project_root=args.project,
         model_provider=provider,
         client_dir=args.client_dir,
         framework=args.framework,
         output_dir=args.output,
-        auto_index=not args.no_auto_index,
+        auto_index=should_auto_index,
         self_heal=args.self_heal,
+        self_heal_mode=args.self_heal_mode,
         max_steps=args.max_steps,
         mode=args.mode,
         include_standalone=args.include_standalone,
@@ -110,7 +117,8 @@ def main(argv: Optional[Sequence[str]] = None):
         context_file=args.context_file,
         include_patterns=_split_csv_arg(args.include),
         exclude_patterns=_split_csv_arg(args.exclude),
-        only_menu=args.only_menu
+        only_menu=args.only_menu,
+        changed_since=args.changed_since
     )
 
     if args.command == "scan":

@@ -76,8 +76,15 @@ class AnomalyDetector:
 
         # 1.5 ANOMALY_SHELL_COMPONENT: 入口为低代码/动态薄壳 (<component is=...> 或 <x-page>) 且未能穿透聚合出真实子组件
         is_dynamic_shell = bool(re.search(r'<component\b[^>]*\b:?is\s*=|<x-page\b', comp_src, re.IGNORECASE))
-        has_empty_script = bool(re.search(r'methods\s*:\s*\{\s*\}', comp_src)) and len(comp_src) < 1800
-        if is_dynamic_shell and has_empty_script and not ui_rules.aggregated_components:
+        has_minimal_script = (
+            len(comp_src) < 1800
+            and (
+                bool(re.search(r'methods\s*:\s*\{\s*\}', comp_src))
+                or not bool(re.search(r'\b(?:methods|computed|watch|setup)\s*[:(]', comp_src))
+                or bool(re.search(r'<script\s+setup\b', comp_src)) and len(comp_src) < 600
+            )
+        )
+        if is_dynamic_shell and has_minimal_script and not ui_rules.aggregated_components:
             signals.append(AnomalySignal(
                 code="ANOMALY_SHELL_COMPONENT",
                 severity="HIGH",
@@ -106,6 +113,9 @@ class AnomalyDetector:
         }
         if raw_dict_codes:
             extracted_dict_upper = {f.dict_code.strip().upper() for f in ui_rules.fields if f.dict_code}
+            extracted_dict_upper.update(
+                c.strip().upper() for c in (getattr(ui_rules, "referenced_dict_codes", None) or []) if c and c.strip()
+            )
             missed_dicts = sorted(c for c in raw_dict_codes if c.upper() not in extracted_dict_upper)
             if missed_dicts:
                 signals.append(AnomalySignal(

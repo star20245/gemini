@@ -206,10 +206,12 @@ stateDiagram-v2
     Completed --> [*]
 ```
 
-**关键工程约束（`AdapterMaintainer` 四道安全闸门）**：
+**关键工程约束（`AdapterMaintainer` 五道安全闸门）**：
 * **修改白名单隔离**：仅允许修改 `case_builder/client/`、`case_builder/normalizer/` 和 `case_builder/tests/`，禁止越权改动调度内核。
-* **Test-First 自愈**：修复智能体每次修改 `vue_adapter.py` 或 `path_normalizer.py`，**必须同步在 `case_builder/tests/test_evolved_cases.py` 中生成一条覆现该异常样本的新单元测试**。
-* **不破坏旧逻辑 + 原子回滚**：新测试和原有全部回归测试必须 100% 通过，且热加载（`importlib.reload()`）后重跑当前页面确认异常消除才算修复成功；任一步失败立即原子回滚；同一信号达到防振荡上限（默认 `max_evolutions_per_signal=2`）或超过最大尝试次数（默认 `3` 次）即熔断隔离（`Quarantined`），降级交由内循环 I 兜底处理。
+* **AST 静态语法与危险调用拦截**：在写盘与执行 `unittest` 前先对补丁源码与生成的回归单测做 AST 静态审计，严禁注入 `subprocess`/`os.system`/`eval`/`exec` 或网络模块，阻断不受信任目标仓库带来的 Prompt Injection 风险。
+* **Test-First 自愈**：修复智能体每次修改解析器，**必须同步生成覆现该异常样本的回归单元测试**。
+* **磁盘 + 内存原子双回滚**：新测试和原有全部回归测试必须 100% 通过，且热加载（含 `ClientAdapterRegistry` 与 `PathNormalizer` 刷新）后复验异常消除才算修复成功；任一步失败立即回滚磁盘并重新加载旧模块回内存，杜绝失败补丁残留。
+* **默认审阅补丁模式（`--self-heal-mode patch | apply`）**：CLI 默认采用 `patch` 模式，全部验证通过后导出统一 diff `.patch` 至 `output_cases/self_heal_patches/` 并还原主仓工作区供人工审阅；仅显式传入 `--self-heal-mode apply` 时才原地保留补丁并持续热更新。
 
 ---
 

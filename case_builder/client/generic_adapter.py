@@ -52,6 +52,7 @@ class GenericClientAdapter(IClientAdapter):
             return calls
         with open(full, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
-        for m in re.finditer(r'(?:fetch|axios\.(?:get|post|put|delete))\s*\(\s*[\'"`]([^\'"`]+)[\'"`]', text):
-            calls.append(NetworkCall(method="POST", path=m.group(1), callee_name="http_call", api_file=component_path))
+        for m in re.finditer(r'(?:(fetch)|axios\.(get|post|put|delete|patch))\s*\(\s*[\'"`]([^\'"`]+)[\'"`]', text, re.IGNORECASE):
+            method = "GET" if m.group(1) else m.group(2).upper()
+            calls.append(NetworkCall(method=method, path=m.group(3), callee_name="http_call", api_file=component_path))
         return calls

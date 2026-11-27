@@ -80,6 +80,7 @@ class FormFieldSpec(BaseModel):
 class ListColumnSpec(BaseModel):
     """场景二：列表字段说明"""
     label: str = Field(description="字段名称")
+    dict_code: str = Field(default="", description="关联系统字典编码 (可选)")
     display_rule: str = Field(default="", description="显示规则")
 
 
@@ -87,6 +88,7 @@ class FilterConditionSpec(BaseModel):
     """场景二：筛选条件"""
     label: str = Field(description="字段名称")
     widget_type: str = Field(default="", description="控件类型")
+    dict_code: str = Field(default="", description="关联系统字典编码 (可选)")
     description: str = Field(default="", description="筛选说明")
 
 
