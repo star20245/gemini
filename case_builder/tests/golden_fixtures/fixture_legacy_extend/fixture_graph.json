@@ -1,0 +1,11 @@
+{
+  "nodes": [
+    {"id": "r:save", "kind": "route", "name": "POST /sys/task/save", "file_path": "backend/SysTaskController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:save", "kind": "method", "name": "save", "file_path": "backend/SysTaskController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:dao", "kind": "method", "name": "insertTask", "file_path": "backend/SysTaskDao.java", "language": "java", "start_line": 3, "end_line": 3}
+  ],
+  "edges": [
+    {"source": "r:save", "target": "m:save", "kind": "references"},
+    {"source": "m:save", "target": "m:dao", "kind": "calls"}
+  ]
+}

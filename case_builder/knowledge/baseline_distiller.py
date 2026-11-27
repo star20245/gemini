@@ -73,10 +73,19 @@ class BaselineDistiller:
     URI_CRED_REGEX = re.compile(r"(://[^/\s:@]*:)([^/\s@]+)(@)", re.IGNORECASE)
 
     @classmethod
-    def _sanitize_config_content(cls, content: str) -> str:
-        """发送给 LLM 前自动脱敏配置文件中的密码、带空格引号密钥与 URI 内嵌凭据"""
+    def _sanitize_config_content(cls, content: str, extra_redact_keys: Optional[List[str]] = None) -> str:
+        """发送给 LLM 前自动脱敏配置文件中的密码、带空格引号密钥、URI 内嵌凭据及方言额外敏感键"""
         masked = cls.SECRET_LINE_REGEX.sub(r"\1***REDACTED***", content)
-        return cls.URI_CRED_REGEX.sub(r"\1***REDACTED***\3", masked)
+        masked = cls.URI_CRED_REGEX.sub(r"\1***REDACTED***\3", masked)
+        if extra_redact_keys:
+            escaped = "|".join(re.escape(k.strip()) for k in extra_redact_keys if k and k.strip())
+            if escaped:
+                extra_re = re.compile(
+                    rf"((?:{escaped})\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s#,&;]+)",
+                    re.IGNORECASE,
+                )
+                masked = extra_re.sub(r"\1***REDACTED***", masked)
+        return masked
 
     @classmethod
     def discover_backend_baseline_files(cls, project_root: str, max_files: int = 8) -> List[str]:

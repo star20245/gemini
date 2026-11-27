@@ -60,9 +60,29 @@ class GraphSlicer:
     MAX_SLICE_NODES = 35
     DB_VENDOR_SUFFIX_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.IGNORECASE)
 
-    def __init__(self, project_root: str, auto_index: bool = True):
+    def __init__(self, project_root: str, auto_index: bool = True, dialect_profile: Optional[Any] = None):
         self.project_root = os.path.abspath(project_root)
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
+        self.dialect_profile = dialect_profile
+        bs_d = getattr(dialect_profile, "backend_slicing", None) if dialect_profile else None
+        extra_noise = [m.strip() for m in (getattr(bs_d, "noise_methods", None) or []) if m and m.strip()]
+        self._cte_noise_methods = tuple(dict.fromkeys(list(self.CTE_NOISE_METHODS) + extra_noise))
+        custom_max_nodes = getattr(bs_d, "max_slice_nodes", None) if bs_d else None
+        self._max_slice_nodes = int(custom_max_nodes) if custom_max_nodes and int(custom_max_nodes) > 0 else self.MAX_SLICE_NODES
+        extra_vendors = [
+            s.strip().lower() for s in (getattr(bs_d, "xml_vendor_suffixes", None) or [])
+            if s and s.strip()
+        ]
+        self._extra_xml_vendors = [s if s.startswith("_") else f"_{s}" for s in extra_vendors]
+        if self._extra_xml_vendors:
+            vendor_pat = "|".join(re.escape(v) for v in self._extra_xml_vendors)
+            self._vendor_suffix_re = re.compile(
+                rf"(?:{vendor_pat}|_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$",
+                re.IGNORECASE,
+            )
+        else:
+            self._vendor_suffix_re = self.DB_VENDOR_SUFFIX_RE
+
         self._file_cache: Dict[str, List[str]] = {}
         self._controller_prefixes: Optional[List[Dict[str, Any]]] = None
         self._xml_index: Optional[Dict[str, List[str]]] = None
@@ -352,13 +372,13 @@ class GraphSlicer:
         # 查找对应 MyBatis XML 文件中的 SQL 定义摘要
         self._append_mybatis_xml(prefix, bslice)
 
-    @classmethod
-    def _normalize_mapper_stem(cls, raw_name: str) -> str:
+    def _normalize_mapper_stem(self, raw_name: str) -> str:
         s = re.sub(r"\.xml$", "", (raw_name or "").strip(), flags=re.IGNORECASE)
         prev = None
+        regex = getattr(self, "_vendor_suffix_re", self.DB_VENDOR_SUFFIX_RE)
         while s and s != prev:
             prev = s
-            s = cls.DB_VENDOR_SUFFIX_RE.sub("", s)
+            s = regex.sub("", s)
         return re.sub(r"[^a-z0-9]", "", s.lower())
 
     def _ensure_xml_catalog(self) -> None:
@@ -398,7 +418,10 @@ class GraphSlicer:
                                     by_stem.setdefault(ns_stem, []).append(full)
                         except Exception:
                             pass
-                    elif fl.endswith((".java", ".kt")) and any(k in root.lower() for k in ("entity", "model", "domain", "po", "bean")):
+                    elif fl.endswith((".java", ".kt")) and (
+                        any(k in root.lower() for k in ("entity", "model", "domain", "po", "bean"))
+                        or bool(re.search(r'(?:entity|po|do|model|domain)\.(?:java|kt)$', fl))
+                    ):
                         cls_stem = os.path.splitext(f)[0]
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as ef:
@@ -495,6 +518,13 @@ class GraphSlicer:
                 m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|QueryService|TxService|ServiceImpl|Service|Mapper|Dao|Repository)$', fstem)
                 if m:
                     _add_key(m.group(1))
+                # 方法级切片往往不含类/接口头部声明，对 Mapper/Dao/Repository/ServiceImpl 补读文件前 30 行提取 BaseMapper<Entity> 泛型
+                if re.search(r'(?:Mapper|Dao|Repository|ServiceImpl|Service)\.(?:java|kt)$', item.file_path, re.IGNORECASE):
+                    header_snip = self._read_source_snippet(item.file_path, 1, 30)
+                    for gm in re.finditer(r'(?:BaseMapper|JpaRepository|CrudRepository|IService)\s*<\s*([A-Z][A-Za-z0-9_]+)', header_snip):
+                        _add_key(gm.group(1))
+                    for sm in re.finditer(r'ServiceImpl\s*<\s*[A-Z][A-Za-z0-9_]+\s*,\s*([A-Z][A-Za-z0-9_]+)', header_snip):
+                        _add_key(sm.group(1))
             # 识别代码中出现的 BaseMapper<Entity> / JpaRepository<Entity, ID> 或 Table/Entity 引用
             if item.code_snippet:
                 for gm in re.finditer(r'(?:BaseMapper|JpaRepository|CrudRepository|IService|ServiceImpl)\s*<\s*([A-Z][A-Za-z0-9_]+)', item.code_snippet):
@@ -518,8 +548,15 @@ class GraphSlicer:
         # 若仍未提取到表，从实体索引补充 @Table/@TableName 定义
         entity_idx = self._entity_file_index or {}
         seen_ids = {n.node_id for n in bslice.call_tree}
+        ent_added = 0
         for key in candidate_keys:
-            ent_path = entity_idx.get(key.lower())
+            kl = key.lower()
+            ent_path = (
+                entity_idx.get(kl)
+                or entity_idx.get(f"{kl}entity")
+                or entity_idx.get(f"{kl}po")
+                or entity_idx.get(f"{kl}do")
+            )
             if ent_path:
                 rel = os.path.relpath(ent_path, self.project_root).replace("\\", "/")
                 nid = f"entity:{rel}"
@@ -536,6 +573,9 @@ class GraphSlicer:
                         depth=3,
                         code_snippet=snippet
                     ))
+                    ent_added += 1
+        if ent_added:
+            self._extract_table_schemas(bslice)
 
     def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
         """根据 Route 节点执行深度调用链路切片（内置噪声方法/DTO 过滤与节点上限防扇出爆炸）"""
@@ -559,15 +599,17 @@ class GraphSlicer:
 
         # 按同语言域隔离，既阻断 Java->angular.js 等跨语言误连，也完整支持 Go / Python / C# / TS 后端
         lang_filter_sql = ""
-        noise_ph = ",".join(["?"] * len(self.CTE_NOISE_METHODS))
+        noise_methods = getattr(self, "_cte_noise_methods", self.CTE_NOISE_METHODS)
+        max_nodes = getattr(self, "_max_slice_nodes", self.MAX_SLICE_NODES)
+        noise_ph = ",".join(["?"] * len(noise_methods))
         params: List[Any] = [route_id, max_depth]
         allowed_langs = self.BACKEND_LANG_GROUPS.get(route_lang)
         if allowed_langs:
             ph = ",".join(["?"] * len(allowed_langs))
             lang_filter_sql = f"AND n.language IN ({ph})"
             params.extend(allowed_langs)
-        params.extend(self.CTE_NOISE_METHODS)
-        params.append(self.MAX_SLICE_NODES)
+        params.extend(noise_methods)
+        params.append(max_nodes)
 
         query = f"""
         WITH RECURSIVE call_tree(node_id, depth) AS (

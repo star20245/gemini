@@ -1,0 +1,11 @@
+{
+  "nodes": [
+    {"id": "r:submit", "kind": "route", "name": "POST /orders/submit", "file_path": "backend/OrderController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:submit", "kind": "method", "name": "submit", "file_path": "backend/OrderController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:mapper", "kind": "method", "name": "insert", "file_path": "backend/OrderMapper.java", "language": "java", "start_line": 3, "end_line": 3}
+  ],
+  "edges": [
+    {"source": "r:submit", "target": "m:submit", "kind": "references"},
+    {"source": "m:submit", "target": "m:mapper", "kind": "calls"}
+  ]
+}

@@ -18,8 +18,8 @@
    * **内循环 II（`Agent-as-Maintainer`）**：异常探测（`ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES`）$\rightarrow$ 沙箱生成补丁与回归单测 $\rightarrow$ 全量 `unittest` 门禁 $\rightarrow$ `importlib.reload()` 进程内热更新并继续批量扫描。
 3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
    阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
-4. **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)** *(设计草案)*  
-   阐述从“线上单步正则热修”向“全仓守恒体检（`audit`）+ 声明式项目方言配置（`.casebuilder.yml`）+ 隔离 `git worktree` 离线 SWE-Agent 自愈环（裁判只读隔离 + 三层硬门禁）”演进的下一代架构蓝图。
+4. **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)**  
+   阐述从“线上单步正则热修”向“全仓守恒体检（`audit` + 3 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）+ 隔离 `git worktree` 离线 SWE-Agent 自愈环（`heal` + 裁判只读隔离 + 三层硬门禁）”演进的完整落地架构。
 
 ---
 
@@ -53,9 +53,11 @@ code_to_requirements/
 │   ├── 01-system-architecture-guide.md                        # 总体架构与领域模型设计书
 │   ├── 02-agentic-self-healing-architecture.md                # 智能体双闭环自愈架构设计方案
 │   ├── 03-global-baseline-and-dict-spi.md                     # 工程全局基座与外部先验字典 SPI 设计方案
-│   └── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案 (草案)
+│   └── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案
 ├── case_builder/
-│   ├── agent/                 # 智能体双闭环核心 (探测器 / 工具箱 / 调查员 / Critic / 自进化维护者)
+│   ├── agent/                 # 智能体双闭环与离线沙箱自愈核心 (探测器 / 工具箱 / 调查员 / Critic / Maintainer / OfflineHealer)
+│   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
+│   ├── profile/               # Phase B 项目方言声明式配置 (.casebuilder.yml Schema / 加载器 / Phase 0 自动探测)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / Registry)
 │   ├── knowledge/             # Phase 0 工程全局基座浓缩器与多源字典 SPI (IDictProvider / BaselineDistiller)
 │   ├── normalizer/            # 网关与路由路径归一化器
@@ -102,7 +104,16 @@ python run_builder.py build --project /path/to/your_project --entry 项目工程
 # 3. 批量分析全系统 (4 线程并发 + 断点续跑 + 开启内循环 II 自进化热更新)
 python run_builder.py all --project /path/to/your_project --workers 4 --resume --self-heal --mode full
 
-# 4. 指定自定义 OpenAI 兼容大模型网关
+# 4. 纯离线全仓体检 (10秒级零LLM成本，支持 --baseline 零退化对比与 --golden-dir 黄金基准回归)
+python run_builder.py audit --project /path/to/your_project --output audit_report.json
+
+# 5. Phase 0 项目方言探测 (自动生成 .casebuilder.yml 并执行 audit 闭环自验，--offline 纯本地启发式)
+python run_builder.py profile --project /path/to/your_project --offline --write
+
+# 6. 离线沙箱 SWE-Agent 自愈 (在隔离 git worktree 内按 audit 报告修复 Top-K 根因并过三层硬门禁导出 PR 审阅包)
+python run_builder.py heal --project /path/to/your_project --audit audit_report.json --top 3
+
+# 7. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \
   --project /path/to/your_project \
   --base-url http://10.1.20.30:8777/v1 \

@@ -13,25 +13,48 @@ class PathNormalizer:
         "api", "v1", "v2", "common", "tablelist", "form", "list", "detail", "index", "public"
     })
 
-    def __init__(self, global_prefixes: Optional[List[str]] = None, context_paths: Optional[List[str]] = None):
+    def __init__(
+        self,
+        global_prefixes: Optional[List[str]] = None,
+        context_paths: Optional[List[str]] = None,
+        strip_suffixes: Optional[List[str]] = None,
+    ):
         self.prefixes = list(global_prefixes) if global_prefixes is not None else [
             "/api/v1", "/api/v2", "/api", "/prod-api", "/dev-api", "/gateway", "/service"
         ]
         self.context_paths = list(context_paths) if context_paths is not None else [
             "/facade", "/backend"
         ]
+        self.strip_suffixes = list(strip_suffixes) if strip_suffixes is not None else [".do", ".action"]
 
     @classmethod
-    def from_project(cls, project_root: str, client_root: Optional[str] = None) -> "PathNormalizer":
+    def from_project(
+        cls,
+        project_root: str,
+        client_root: Optional[str] = None,
+        extra_prefixes: Optional[List[str]] = None,
+        extra_context_paths: Optional[List[str]] = None,
+        extra_strip_suffixes: Optional[List[str]] = None,
+    ) -> "PathNormalizer":
         """自动从目标工程的 application.yml/properties 与 vue.config.js/vite.config.ts 探测上下文前缀与代理前缀"""
         norm = cls()
         discovered_ctx: Set[str] = set(norm.context_paths)
         discovered_pfx: Set[str] = set(norm.prefixes)
+        discovered_suf: Set[str] = set(norm.strip_suffixes)
 
         def _add_path(target: Set[str], raw: str):
             p = (raw or "").strip().strip("'\"^")
             if p and p.startswith("/") and len(p) > 1 and "${" not in p:
                 target.add("/" + p.strip("/"))
+
+        for ep in (extra_prefixes or []):
+            _add_path(discovered_pfx, ep)
+        for ec in (extra_context_paths or []):
+            _add_path(discovered_ctx, ec)
+        for es in (extra_strip_suffixes or []):
+            s = (es or "").strip()
+            if s:
+                discovered_suf.add(s if s.startswith(".") else f".{s}")
 
         # 1. 扫描后端 Spring context-path (application*.yml / .properties)
         if project_root and os.path.isdir(project_root):
@@ -65,6 +88,7 @@ class PathNormalizer:
 
         norm.prefixes = sorted(discovered_pfx, key=len, reverse=True)
         norm.context_paths = sorted(discovered_ctx, key=len, reverse=True)
+        norm.strip_suffixes = sorted(discovered_suf, key=len, reverse=True)
         return norm
 
     @staticmethod
@@ -109,16 +133,17 @@ class PathNormalizer:
                 if base != "/":
                     candidates.add(f"{p}{base}")
 
-        # 3. 处理 .do, .action 等传统 Java Web 扩展名
+        # 3. 处理 .do, .action 及项目方言配置的自定义扩展名
         extended_candidates = set(candidates)
         for c in candidates:
             if c == "/":
                 continue
-            if c.endswith(".do"):
-                extended_candidates.add(c[:-3])
-            elif c.endswith(".action"):
-                extended_candidates.add(c[:-7])
-            else:
+            stripped_any = False
+            for suf in self.strip_suffixes:
+                if suf and c.endswith(suf) and len(c) > len(suf):
+                    extended_candidates.add(c[:-len(suf)])
+                    stripped_any = True
+            if not stripped_any:
                 extended_candidates.add(f"{c}.do")
 
         return sorted(extended_candidates, key=len, reverse=True)

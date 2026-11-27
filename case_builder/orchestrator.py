@@ -35,6 +35,7 @@ from .knowledge import (
     CompositeDictProvider,
     BaselineDistiller,
 )
+from .profile import load_project_profile
 
 
 class PipelineOrchestrator:
@@ -71,11 +72,16 @@ class PipelineOrchestrator:
         exclude_patterns: Optional[List[str]] = None,
         only_menu: bool = False,
         changed_since: Optional[str] = None,
-        noise_backend_symbols: Optional[List[str]] = None
+        noise_backend_symbols: Optional[List[str]] = None,
+        profile_path: Optional[str] = None
     ):
-        self.project_root = self._resolve_project_root(os.path.abspath(project_root))
+        raw_abs_root = os.path.abspath(project_root)
+        self.project_root = self._resolve_project_root(raw_abs_root)
+        self.dialect_profile, self.profile_source_path = load_project_profile(
+            self.project_root, explicit_path=profile_path, raw_root=raw_abs_root
+        )
         self.model_provider = model_provider
-        self.framework = framework
+        self.framework = framework or self.dialect_profile.project.framework or "vue"
         self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
         self.self_heal = self_heal
         self.self_heal_mode = self_heal_mode if self_heal_mode in ("patch", "apply") else "patch"
@@ -85,26 +91,44 @@ class PipelineOrchestrator:
         self.include_standalone = include_standalone
         self.dict_file = dict_file
         self.context_file = context_file
-        self.include_patterns = [p.strip() for p in (include_patterns or []) if p and p.strip()]
-        self.exclude_patterns = [p.strip() for p in (exclude_patterns or []) if p and p.strip()]
+
+        eff_include = include_patterns if include_patterns is not None else self.dialect_profile.project.include_patterns
+        eff_exclude = exclude_patterns if exclude_patterns is not None else self.dialect_profile.project.exclude_patterns
+        self.include_patterns = [p.strip() for p in (eff_include or []) if p and p.strip()]
+        self.exclude_patterns = [p.strip() for p in (eff_exclude or []) if p and p.strip()]
         self.only_menu = only_menu
         self.changed_since = (changed_since or "").strip() or None
-        self.noise_backend_symbols = (
-            frozenset(noise_backend_symbols) if noise_backend_symbols is not None else self.NOISE_BACKEND_SYMBOLS
-        )
+
+        profile_noise = set(self.dialect_profile.backend_slicing.noise_methods or [])
+        if noise_backend_symbols is not None:
+            self.noise_backend_symbols = frozenset(set(noise_backend_symbols) | profile_noise)
+        else:
+            self.noise_backend_symbols = frozenset(set(self.NOISE_BACKEND_SYMBOLS) | profile_noise)
+
+        if self.dialect_profile.backend_slicing.max_prompt_slice_chars:
+            self.MAX_BACKEND_SLICE_CHARS = int(self.dialect_profile.backend_slicing.max_prompt_slice_chars)
+        if self.dialect_profile.backend_slicing.max_single_snippet_chars:
+            self.MAX_SINGLE_SNIPPET_CHARS = int(self.dialect_profile.backend_slicing.max_single_snippet_chars)
 
         self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
 
-        # 1. 探测或绑定客户端前端根目录
-        self.client_root = self._resolve_client_root(client_dir)
+        # 1. 探测或绑定客户端前端根目录 (CLI 参数优先，其次 .casebuilder.yml)
+        eff_client_dir = client_dir or self.dialect_profile.project.client_dir
+        self.client_root = self._resolve_client_root(eff_client_dir)
 
-        # 2. 初始化核心组件
-        self.client_adapter = ClientAdapterRegistry.get(framework)
-        self.normalizer = PathNormalizer.from_project(self.project_root, self.client_root)
-        self.slicer = GraphSlicer(self.project_root, auto_index=auto_index)
+        # 2. 初始化核心组件（注入项目方言配置）
+        self.client_adapter = self._make_client_adapter()
+        self.normalizer = PathNormalizer.from_project(
+            self.project_root,
+            self.client_root,
+            extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
+            extra_context_paths=self.dialect_profile.routing.context_paths,
+            extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
+        )
+        self.slicer = GraphSlicer(self.project_root, auto_index=auto_index, dialect_profile=self.dialect_profile)
 
         # 3. 初始化智能体引擎 (统一走 AgenticInvestigator，max_steps=1 即单轮快速直出)
         self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=self.max_steps)
@@ -310,8 +334,17 @@ class PipelineOrchestrator:
         print(f"[Orchestrator] 增量变更筛选 (`{git_ref}`): 变更文件 {len(changed_files)} 个 -> 受影响入口 {len(affected)}/{len(entries)} 个")
         return affected
 
+    def _make_client_adapter(self):
+        """获取客户端适配器实例；当存在项目方言配置且使用 Vue 适配器时返回隔离实例避免污染全局单例"""
+        base_adapter = ClientAdapterRegistry.get(self.framework)
+        if self.dialect_profile and not self.dialect_profile.is_empty():
+            from .client.vue_adapter import VueAdapter
+            if isinstance(base_adapter, VueAdapter):
+                return type(base_adapter)(dialect_profile=self.dialect_profile)
+        return base_adapter
+
     def _extract_and_slice(self, entry: ClientEntry):
-        adapter = ClientAdapterRegistry.get(self.framework)
+        adapter = self._make_client_adapter()
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
         network_calls = adapter.extract_network_calls(self.client_root, entry.component_path)
 

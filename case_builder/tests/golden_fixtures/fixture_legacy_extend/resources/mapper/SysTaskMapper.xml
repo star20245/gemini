@@ -1,0 +1,5 @@
+<mapper namespace="com.demo.sys.dao.SysTaskDao">
+  <insert id="insertTask">
+    INSERT INTO t_sys_task (fd_name, fd_policy) VALUES (#{fdName}, #{fdPolicy})
+  </insert>
+</mapper>

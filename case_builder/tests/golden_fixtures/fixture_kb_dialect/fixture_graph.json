@@ -1,0 +1,16 @@
+{
+  "nodes": [
+    {"id": "r:detail", "kind": "route", "name": "POST /kbmod/assistant/detail", "file_path": "backend/AssistantController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "r:save", "kind": "route", "name": "POST /kbmod/assistant/save", "file_path": "backend/AssistantController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "m:detail", "kind": "method", "name": "detail", "file_path": "backend/AssistantController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:save", "kind": "method", "name": "save", "file_path": "backend/AssistantController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "m:dao_detail", "kind": "method", "name": "selectDetail", "file_path": "backend/KbAssistantDao.java", "language": "java", "start_line": 3, "end_line": 3},
+    {"id": "m:dao_save", "kind": "method", "name": "insertConfig", "file_path": "backend/KbAssistantDao.java", "language": "java", "start_line": 4, "end_line": 4}
+  ],
+  "edges": [
+    {"source": "r:detail", "target": "m:detail", "kind": "references"},
+    {"source": "r:save", "target": "m:save", "kind": "references"},
+    {"source": "m:detail", "target": "m:dao_detail", "kind": "calls"},
+    {"source": "m:save", "target": "m:dao_save", "kind": "calls"}
+  ]
+}

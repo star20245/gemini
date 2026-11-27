@@ -1,0 +1,12 @@
+<mapper namespace="com.demo.kb.dao.KbAssistantDao">
+  <resultMap id="BaseResultMap" type="com.demo.kb.entity.KbAssistant">
+    <id column="assistant_id" property="assistantId" />
+    <result column="assistant_name" property="assistantName" />
+  </resultMap>
+  <select id="selectDetail" resultMap="BaseResultMap">
+    SELECT assistant_id, assistant_name FROM t_kb_assistant WHERE assistant_id = #{id}
+  </select>
+  <insert id="insertConfig">
+    INSERT INTO t_kb_assistant (assistant_name) VALUES (#{assistantName})
+  </insert>
+</mapper>

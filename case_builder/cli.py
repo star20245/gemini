@@ -1,9 +1,13 @@
 import argparse
 import os
+import sys
 from typing import Optional, Sequence
 
 from .orchestrator import PipelineOrchestrator
 from .model.provider import UniversalOpenAICompatibleProvider
+from .audit import AuditRunner, compare_audit_reports, run_golden_suite
+from .profile import ProjectProfiler
+from .agent.healer import OfflineHealer
 
 DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 
@@ -40,6 +44,7 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
     p.add_argument("--dict-file", default=d_none, help="外部系统字典快照 JSON 文件路径 (可选)")
     p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典与运行开关 (可选)")
+    p.add_argument("--profile", default=d_none, help="项目方言配置文件 .casebuilder.yml 路径 (默认自动探测项目根目录下 .casebuilder.yml)")
     p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
     p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
     p.add_argument("--include", default=d_none, help="仅保留路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /EntKnowledgeBase/,/chat/)")
@@ -64,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_common]
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / heal")
 
     subparsers.add_parser("scan", parents=[sub_common], help="扫描前端业务菜单与功能入口列表")
 
@@ -75,6 +80,23 @@ def build_parser() -> argparse.ArgumentParser:
     all_parser.add_argument("--limit", type=int, default=None, help="限制处理的最大入口数量")
 
     subparsers.add_parser("export", parents=[sub_common], help="纯离线重新导出：不调大模型，按最新菜单树/字典/模板刷新全部文档与统一导航")
+
+    audit_parser = subparsers.add_parser("audit", parents=[sub_common], help="纯离线全仓体检：计算 6 类守恒不变量、根因聚类并支持基线回归门禁")
+    audit_parser.add_argument("--assets", default=None, help="可选：已生成的 all_test_cases.json 路径，用于叠加 INV-06 产后遥测分析")
+    audit_parser.add_argument("--baseline", default=None, help="可选：历史基线 audit_report.json 路径，执行零退化对比")
+    audit_parser.add_argument("--fail-on-regression", action="store_true", default=False, help="若相对基线发生指标退化（或无基线时存在 HIGH 级根因），以退出码 1 失败")
+    audit_parser.add_argument("--golden-dir", default=None, help="可选：批量执行指定脱敏黄金基准集目录的离线回归体检")
+
+    profile_parser = subparsers.add_parser("profile", parents=[sub_common], help="Phase 0 项目方言探测：自动生成 .casebuilder.yml 并执行 audit 零退化自验")
+    profile_parser.add_argument("--write", action="store_true", default=False, help="自验通过后将 .casebuilder.yml 写入目标工程根目录（或 --output 指定路径）")
+    profile_parser.add_argument("--offline", action="store_true", default=False, help="纯本地启发式探测模式（不调用大模型）")
+
+    heal_parser = subparsers.add_parser("heal", parents=[sub_common], help="Phase C 离线沙箱自愈：基于 audit_report.json 在隔离 git worktree 内多轮调试并过三层硬门禁导出 PR 审阅包")
+    heal_parser.add_argument("--audit", required=True, help="输入的 audit_report.json 路径")
+    heal_parser.add_argument("--top", type=int, default=3, help="最多尝试修复的 Top-K 高影响 ENGINE_HEAL 根因集群 (默认 3)")
+    heal_parser.add_argument("--cluster", default=None, help="可选：指定要修复的 cluster_id（逗号分隔）")
+    heal_parser.add_argument("--max-heal-steps", type=int, default=10, help="单个根因集群的最大调试步数 (默认 10)")
+    heal_parser.add_argument("--golden-dir", default=None, help="可选：自定义黄金基准集目录 (默认 case_builder/tests/golden_fixtures)")
 
     return parser
 
@@ -98,6 +120,89 @@ def main(argv: Optional[Sequence[str]] = None):
             return None
         return [s.strip() for s in val.split(",") if s.strip()]
 
+    if args.command == "audit":
+        if getattr(args, "golden_dir", None):
+            passed, details = run_golden_suite(args.golden_dir)
+            print(f"\n[Audit Golden Suite] 目录: {args.golden_dir} | 结果: {'PASS' if passed else 'FAIL'}")
+            for fname, info in details.items():
+                print(f"  - {fname}: {'PASS' if info.get('passed') else 'FAIL'} | {info.get('summary', '')}")
+            if not passed and args.fail_on_regression:
+                sys.exit(1)
+            return
+
+        report = AuditRunner.run(
+            project_root=args.project,
+            client_dir=args.client_dir,
+            framework=args.framework,
+            include_standalone=args.include_standalone,
+            include_patterns=_split_csv_arg(args.include),
+            exclude_patterns=_split_csv_arg(args.exclude),
+            only_menu=args.only_menu,
+            dict_file=args.dict_file,
+            context_file=args.context_file,
+            assets_json_path=getattr(args, "assets", None),
+            profile_path=getattr(args, "profile", None),
+        )
+        diff = None
+        if getattr(args, "baseline", None):
+            base_report = AuditRunner.load_report(args.baseline)
+            diff = compare_audit_reports(base_report, report)
+
+        print(AuditRunner.format_console_summary(report, diff=diff))
+        if args.output:
+            out_path = args.output
+            if os.path.isdir(out_path) or not out_path.lower().endswith(".json"):
+                out_path = os.path.join(out_path, "audit_report.json")
+            AuditRunner.save_report(report, out_path)
+            print(f"[Audit] 结构化体检报告已保存至: {out_path}")
+
+        if args.fail_on_regression:
+            if diff is not None and not diff.passed:
+                sys.exit(1)
+            if diff is None and any(cl.severity == "HIGH" for cl in report.clusters):
+                sys.exit(1)
+        return
+
+    if args.command == "profile":
+        write_target = None
+        if getattr(args, "write", False):
+            write_target = args.output or os.path.join(os.path.abspath(args.project), ".casebuilder.yml")
+        use_provider = None if getattr(args, "offline", False) else provider
+        res = ProjectProfiler.discover_and_verify(
+            project_root=args.project,
+            model_provider=use_provider,
+            client_dir=args.client_dir,
+            framework=args.framework,
+            include_standalone=args.include_standalone,
+            write_path=write_target,
+        )
+        print(f"\n[Profile] 自验结果: {'PASS' if res.accepted else 'REJECTED'} | {res.notes}")
+        if res.written_path:
+            print(f"[Profile] 已写入项目方言配置: {res.written_path}")
+        print(AuditRunner.format_console_summary(res.after_report, diff=res.diff))
+        return
+
+    if args.command == "heal":
+        audit_report = AuditRunner.load_report(args.audit)
+        engine_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        healer = OfflineHealer(
+            engine_repo_root=engine_repo,
+            model_provider=provider,
+            golden_dir=getattr(args, "golden_dir", None),
+            max_steps_per_cluster=getattr(args, "max_heal_steps", 10),
+            output_dir=args.output,
+        )
+        session = healer.heal_from_audit(
+            audit_report=audit_report,
+            top_k=getattr(args, "top", 3),
+            cluster_ids=_split_csv_arg(getattr(args, "cluster", None)),
+        )
+        print(f"\n[Heal] 离线自愈完成: 尝试 {session.clusters_attempted} 个集群，通过三层硬门禁 {session.clusters_healed} 个。")
+        for r in session.results:
+            flag = "PASS" if r.success else "SKIP/FAIL"
+            print(f"  - {r.cluster_id}: [{flag}] steps={r.steps_used} | {r.message}")
+        return
+
     # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init
     should_auto_index = (not args.no_auto_index) and (args.command in ("build", "all"))
 
@@ -118,7 +223,8 @@ def main(argv: Optional[Sequence[str]] = None):
         include_patterns=_split_csv_arg(args.include),
         exclude_patterns=_split_csv_arg(args.exclude),
         only_menu=args.only_menu,
-        changed_since=args.changed_since
+        changed_since=args.changed_since,
+        profile_path=getattr(args, "profile", None),
     )
 
     if args.command == "scan":

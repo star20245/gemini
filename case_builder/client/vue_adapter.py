@@ -15,9 +15,13 @@ class VueAdapter(IClientAdapter):
     - API 导入解析 (支持命名/默认/命名空间导入、`as` 别名、对象导出、嵌套配置块、组件直调与 Vuex store.dispatch)
     """
 
-    def __init__(self):
+    def __init__(self, dialect_profile: Optional[Any] = None):
         self._global_comp_cache: Dict[str, Dict[str, str]] = {}
         self._cache_lock = threading.Lock()
+        self.dialect_profile = dialect_profile
+
+    def _get_ui_dialect(self) -> Any:
+        return getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
 
     # ------------------------------------------------------------------
     # 通用平衡符号工具 (忽略字符串字面量)
@@ -588,7 +592,13 @@ class VueAdapter(IClientAdapter):
 
             vdir = os.path.dirname(vfull)
             related_files = [vfull]
-            for extra_name in ["custom.js", "custom.ts", "config.js", "rules.js"]:
+            extra_cfg_names = ["custom.js", "custom.ts", "config.js", "rules.js"]
+            ui_d = self._get_ui_dialect()
+            if ui_d and getattr(ui_d, "field_config_files", None):
+                for fn in ui_d.field_config_files:
+                    if fn and fn not in extra_cfg_names:
+                        extra_cfg_names.append(fn)
+            for extra_name in extra_cfg_names:
                 extra_path = os.path.join(vdir, extra_name)
                 if os.path.isfile(extra_path) and extra_path not in seen_files:
                     seen_files.add(extra_path)
@@ -652,9 +662,18 @@ class VueAdapter(IClientAdapter):
         if seen_action_keys is None:
             seen_action_keys = set()
 
-        # 1. 解析导出的或组件内的列/表单数组配置 (支持任意嵌套对象，兼容 export const / let / this.formlist = [...])
+        # 1. 解析导出的或组件内的列/表单数组配置 (支持任意嵌套对象，兼容 export const / let / this.formlist = [...] 及方言自定义数组名)
+        ui_d = self._get_ui_dialect()
+        extra_arr_names = [
+            re.escape(n.strip())
+            for n in (getattr(ui_d, "form_config_array_names", None) or [])
+            if n and re.match(r'^[A-Za-z_$][\w$]*$', n.strip())
+        ]
+        arr_name_group = r'\w*(?:Cols|List|list|form|Form|columns)\w*'
+        if extra_arr_names:
+            arr_name_group = rf'(?:{arr_name_group}|{"|".join(extra_arr_names)})'
         arr_pattern = re.compile(
-            r'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)(\w*(?:Cols|List|list|form|Form|columns)\w*)\s*[:=]\s*\[',
+            rf'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)({arr_name_group})\s*[:=]\s*\[',
             re.MULTILINE
         )
         for m in arr_pattern.finditer(text):
@@ -721,8 +740,13 @@ class VueAdapter(IClientAdapter):
                     showif_str = showif_m.group(1).strip()
                     rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 动态显隐条件: showIf={showif_str}")
 
-                # 字典与选项枚举 (兼容 dicCode / dictCode / dictType / dict_code / dict_type)
-                dic_m = re.search(r'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
+                # 字典与选项枚举 (兼容 dicCode / dictCode / dictType / dict_code / dict_type 及方言自定义键)
+                obj_dict_keys = ["dicCode", "dictCode", "dictType", "dict_code", "dict_type"]
+                for ek in (getattr(ui_d, "dict_code_arg_keys", None) or []):
+                    if ek and re.match(r'^[A-Za-z_$][\w$]*$', ek.strip()) and ek.strip() not in obj_dict_keys:
+                        obj_dict_keys.append(ek.strip())
+                obj_dk_alt = "|".join(re.escape(k) for k in obj_dict_keys)
+                dic_m = re.search(rf'\b(?:{obj_dk_alt})\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
                 dict_code = dic_m.group(1) if dic_m else ""
                 if dict_code:
                     rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 关联系统字典 `{dict_code}`")
@@ -998,11 +1022,28 @@ class VueAdapter(IClientAdapter):
         for m in re.finditer(r'\baccept\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
             rules.validation_rules.append(f"[{source_name}] 上传文件格式限制: `accept=\"{m.group(1)}\"`")
 
-        # 6. 动态字典函数调用与对象参数识别 (支持含 $/./: 的编码、codeList 数组与文件内常量变量)
+        # 6. 动态字典函数调用与对象参数识别 (支持含 $/./: 的编码、codeList 数组、文件内常量变量及 .casebuilder.yml 方言扩展)
         clean_text = self._strip_js_comments(text)
         local_consts = self._extract_js_string_constants(clean_text)
         dict_code_pat = r'[A-Za-z0-9_$.:-]{2,}'
         dict_candidates: List[str] = []
+
+        base_dict_fns = ["loadDict", "queryDictByCode", "queryDict", "getDict", "getDicts", "fetchDict"]
+        extra_dict_fns = [
+            fn.strip() for fn in (getattr(ui_d, "dict_call_functions", None) or [])
+            if fn and re.match(r'^[A-Za-z_$][\w$.]*$', fn.strip())
+        ]
+        all_dict_fns = list(dict.fromkeys(base_dict_fns + extra_dict_fns))
+        fn_alt = "|".join(re.escape(fn) for fn in all_dict_fns)
+
+        base_dict_keys = ["dicCode", "dictCode", "dictType", "dict_code", "dict_type"]
+        base_list_keys = ["codeList", "dictCodes", "dictCodeList", "dicCodes"]
+        extra_dict_keys = [
+            k.strip() for k in (getattr(ui_d, "dict_code_arg_keys", None) or [])
+            if k and re.match(r'^[A-Za-z_$][\w$]*$', k.strip())
+        ]
+        key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_dict_keys + extra_dict_keys))
+        list_key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_list_keys + extra_dict_keys))
 
         def _push_dict(val: str):
             v = (val or "").strip()
@@ -1010,15 +1051,15 @@ class VueAdapter(IClientAdapter):
                 return
             dict_candidates.append(v)
 
-        # 6a) loadDict('CODE') / $enum.load('Module$Enum') / queryDictByCode('CODE') / getDict('CODE')
+        # 6a) loadDict('CODE') / $enum.load('Module$Enum') / queryDictByCode('CODE') / 自定义方言函数('CODE')
         for dm in re.finditer(
-            rf'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*[\'"`]({dict_code_pat})[\'"`]',
+            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*[\'"`]({dict_code_pat})[\'"`]',
             clean_text
         ):
             _push_dict(dm.group(1))
         # 6a2) loadDict(CONST_VAR) 解析同文件常量
         for dm in re.finditer(
-            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)',
+            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)',
             clean_text
         ):
             resolved_c = local_consts.get(dm.group(1))
@@ -1026,20 +1067,20 @@ class VueAdapter(IClientAdapter):
                 _push_dict(resolved_c)
         # 6b) loadDict(['CODE1', 'CODE2'])
         for dm in re.finditer(
-            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode)|\$enum\.load)\s*\(\s*\[([^\]]+)\]',
+            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*\[([^\]]+)\]',
             clean_text
         ):
             for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):
                 _push_dict(sm.group(1))
         # 6c) { dictCode: 'CODE' } / { dicCode: 'CODE' } / { dictType: 'CODE' }
         for dm in re.finditer(
-            rf'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]({dict_code_pat})[\'"`]',
+            rf'\b(?:{key_alt})\s*:\s*[\'"`]({dict_code_pat})[\'"`]',
             clean_text
         ):
             _push_dict(dm.group(1))
-        # 6d) { codeList: ['Module$Enum1', ...] } / { dictCodes: [...] } (限定在字典调用语境或编码含 $/大写下划线)
+        # 6d) { codeList: ['Module$Enum1', ...] } / { dictCodes: [...] }
         for dm in re.finditer(
-            r'\b(?:codeList|dictCodes|dictCodeList|dicCodes)\s*:\s*\[([^\]]+)\]',
+            rf'\b(?:{list_key_alt})\s*:\s*\[([^\]]+)\]',
             clean_text
         ):
             for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):

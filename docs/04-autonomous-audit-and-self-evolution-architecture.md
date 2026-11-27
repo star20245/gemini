@@ -1,6 +1,6 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
-> **文档状态**：📝 架构设计草案（待评审，按 Phase A $\rightarrow$ Phase B $\rightarrow$ Phase C 分阶段落地）  
+> **文档状态**：✅ 已落地实现（Phase A `audit` + 3 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + 三层硬门禁均已合入 `case_builder/` 并通过全量单元测试）  
 > **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**。
 
 ---
