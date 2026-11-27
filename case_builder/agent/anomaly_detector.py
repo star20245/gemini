@@ -74,6 +74,18 @@ class AnomalyDetector:
                 repair_target="vue_adapter"
             ))
 
+        # 1.5 ANOMALY_SHELL_COMPONENT: 入口为低代码/动态薄壳 (<component is=...> 或 <x-page>) 且未能穿透聚合出真实子组件
+        is_dynamic_shell = bool(re.search(r'<component\b[^>]*\b:?is\s*=|<x-page\b', comp_src, re.IGNORECASE))
+        has_empty_script = bool(re.search(r'methods\s*:\s*\{\s*\}', comp_src)) and len(comp_src) < 1800
+        if is_dynamic_shell and has_empty_script and not ui_rules.aggregated_components:
+            signals.append(AnomalySignal(
+                code="ANOMALY_SHELL_COMPONENT",
+                severity="HIGH",
+                message=f"组件 {entry.component_path} 为动态/低代码薄壳组件，但静态适配器未能穿透定位到真实业务子组件。",
+                target_file=entry.component_path,
+                repair_target="vue_adapter"
+            ))
+
         # 2. ANOMALY_ZERO_UI_RULES: 源码中有校验/权限关键字但 UI 规则为空
         has_rule_hint = bool(re.search(r'\brequired\s*[:=]|\bvalidate\s*:|\brules\s*:|v-permission\s*=|\$confirm\s*\(', combined_ui_src))
         zero_ui_rules = has_rule_hint and not ui_rules.validation_rules and not ui_rules.state_controls

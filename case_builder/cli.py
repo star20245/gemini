@@ -41,6 +41,9 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典与运行开关 (可选)")
     p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
     p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
+    p.add_argument("--include", default=d_none, help="仅保留路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /EntKnowledgeBase/,/chat/)")
+    p.add_argument("--exclude", default=d_none, help="排除路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /Common/,/demo)")
+    p.add_argument("--only-menu", action="store_true", default=d_false, help="仅保留能匹配到已解析系统菜单树的入口")
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
     p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁、跑单测并热更新)")
     p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4；设为 1 即单轮快速直出)")
@@ -87,6 +90,11 @@ def main(argv: Optional[Sequence[str]] = None):
         model_name=args.model
     )
 
+    def _split_csv_arg(val: Optional[str]):
+        if not val:
+            return None
+        return [s.strip() for s in val.split(",") if s.strip()]
+
     orchestrator = PipelineOrchestrator(
         project_root=args.project,
         model_provider=provider,
@@ -99,7 +107,10 @@ def main(argv: Optional[Sequence[str]] = None):
         mode=args.mode,
         include_standalone=args.include_standalone,
         dict_file=args.dict_file,
-        context_file=args.context_file
+        context_file=args.context_file,
+        include_patterns=_split_csv_arg(args.include),
+        exclude_patterns=_split_csv_arg(args.exclude),
+        only_menu=args.only_menu
     )
 
     if args.command == "scan":

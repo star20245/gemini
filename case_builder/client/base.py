@@ -49,6 +49,7 @@ class UIRules(BaseModel):
     actions: List[UIActionSpec] = Field(default_factory=list, description="结构化按钮与操作清单")
     permissions: List[str] = Field(default_factory=list, description="前端权限标识列表")
     aggregated_components: List[str] = Field(default_factory=list, description="合并提取的子组件相对路径")
+    referenced_dict_codes: List[str] = Field(default_factory=list, description="前端脚本/动态调用中直接引用的字典编码列表")
 
 
 class NetworkCall(BaseModel):

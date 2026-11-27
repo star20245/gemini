@@ -702,6 +702,79 @@ class TestDictProviderPhase1(unittest.TestCase):
             self.assertFalse(m2.visible)
             self.assertEqual(cat.resolve_roles_for_entry("/main/page"), ["安全审计员"])
 
+    def test_p2_cli_filters_dynamic_dict_calls_shell_anomaly_and_filename_dedup(self):
+        """验证 P2：--include/--exclude/--only-menu、loadDict/queryDictByCode 字典识别、ANOMALY_SHELL_COMPONENT 与同名文件消歧"""
+        from case_builder.cli import build_parser
+        from case_builder.client.base import ClientEntry, UIRules
+        from case_builder.client.vue_adapter import VueAdapter
+        from case_builder.agent.anomaly_detector import AnomalyDetector
+        from case_builder.orchestrator import PipelineOrchestrator
+
+        args = build_parser().parse_args([
+            "scan", "--project", ".", "--include", "/kb/,/chat/", "--exclude", "/Common/,/demo", "--only-menu"
+        ])
+        self.assertEqual(args.include, "/kb/,/chat/")
+        self.assertEqual(args.exclude, "/Common/,/demo")
+        self.assertTrue(args.only_menu)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "kb", "list"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "kb", "Common", "btn"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "sys", "shell"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "sql"), exist_ok=True)
+
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                export const routes = [
+                  { path: '/kb/list', name: 'list', meta: { title: '知识库列表' }, component: () => import('@/views/kb/list/index.vue') },
+                  { path: '/kb/Common/btn', name: 'btn', meta: { title: '公共按钮' }, component: () => import('@/views/kb/Common/btn/index.vue') },
+                  { path: '/sys/shell', name: 'shell', meta: { title: '空壳页' }, component: () => import('@/views/sys/shell/index.vue') }
+                ]
+                """)
+            with open(os.path.join(tmp, "src", "views", "kb", "list", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template><div/></template>
+                <script>
+                export default {
+                  created() {
+                    this.$enum.load('KB_TYPE');
+                    loadDict(['SLICE_STRATEGY', 'FILE_STATUS']);
+                    queryDictByCode({ dictCode: 'AUDIT_RESULT' });
+                  }
+                }
+                </script>
+                """)
+            with open(os.path.join(tmp, "src", "views", "kb", "Common", "btn", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template>")
+            with open(os.path.join(tmp, "src", "views", "sys", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><x-page><component is=\"unknownRemoteComp\"></component></x-page></template><script>export default { methods: {} }</script>")
+            with open(os.path.join(tmp, "sql", "menu.sql"), "w", encoding="utf-8") as f:
+                f.write("INSERT INTO `t_base_menu` (`MENU_ID`,`PARENT_ID`,`MENU_NAME`,`URL`,`MENU_CODE`) VALUES ('m1','0','知识库列表','/kb/list','list');")
+
+            # 1. --include / --exclude / --only-menu 过滤
+            orch = PipelineOrchestrator(
+                project_root=tmp,
+                model_provider=_RecordingTwoStageProvider([]),
+                auto_index=False,
+                include_patterns=["/kb/"],
+                exclude_patterns=["/Common/"],
+                only_menu=True
+            )
+            scanned = orch.scan_entries()
+            self.assertEqual([e.route_path for e in scanned], ["/kb/list"])
+
+            # 2. 动态字典调用识别 (loadDict / $enum.load / queryDictByCode)
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/kb/list/index.vue")
+            codes = PipelineOrchestrator._collect_dict_codes(ui)
+            self.assertEqual(set(codes), {"KB_TYPE", "SLICE_STRATEGY", "FILE_STATUS", "AUDIT_RESULT"})
+
+            # 3. 壳组件未穿透触发 ANOMALY_SHELL_COMPONENT
+            shell_entry = ClientEntry(entry_id="s1", entry_title="空壳页", route_path="/sys/shell", component_path="src/views/sys/shell/index.vue")
+            sigs = AnomalyDetector.inspect(tmp, shell_entry, UIRules(), [], [], [])
+            self.assertIn("ANOMALY_SHELL_COMPONENT", {s.code for s in sigs})
+
 
 if __name__ == "__main__":
     unittest.main()

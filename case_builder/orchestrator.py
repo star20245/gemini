@@ -64,7 +64,10 @@ class PipelineOrchestrator:
         include_standalone: bool = False,
         dict_file: Optional[str] = None,
         context_file: Optional[str] = None,
-        dict_provider: Optional[IDictProvider] = None
+        dict_provider: Optional[IDictProvider] = None,
+        include_patterns: Optional[List[str]] = None,
+        exclude_patterns: Optional[List[str]] = None,
+        only_menu: bool = False
     ):
         self.project_root = self._resolve_project_root(os.path.abspath(project_root))
         self.model_provider = model_provider
@@ -77,6 +80,9 @@ class PipelineOrchestrator:
         self.include_standalone = include_standalone
         self.dict_file = dict_file
         self.context_file = context_file
+        self.include_patterns = [p.strip() for p in (include_patterns or []) if p and p.strip()]
+        self.exclude_patterns = [p.strip() for p in (exclude_patterns or []) if p and p.strip()]
+        self.only_menu = only_menu
 
         self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
@@ -142,11 +148,33 @@ class PipelineOrchestrator:
         return self.project_root
 
     def scan_entries(self) -> List[ClientEntry]:
-        """扫描并返回所有业务功能入口/菜单"""
+        """扫描并返回所有业务功能入口/菜单 (支持 --include / --exclude / --only-menu 过滤)"""
         sig = inspect.signature(self.client_adapter.discover_entries)
         if "include_standalone" in sig.parameters:
-            return self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
-        return self.client_adapter.discover_entries(self.client_root)
+            entries = self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
+        else:
+            entries = self.client_adapter.discover_entries(self.client_root)
+
+        if self.include_patterns:
+            entries = [
+                e for e in entries
+                if any(p in e.route_path or p in e.entry_title for p in self.include_patterns)
+            ]
+        if self.exclude_patterns:
+            entries = [
+                e for e in entries
+                if not any(p in e.route_path or p in e.entry_title for p in self.exclude_patterns)
+            ]
+        if self.only_menu and self.dict_catalog.menus:
+            entries = [
+                e for e in entries
+                if self.dict_catalog.match_menu_node(
+                    e.route_path,
+                    menu_code=str((e.meta or {}).get("menu_code", "") or ""),
+                    entry_title=e.entry_title
+                ) is not None
+            ]
+        return entries
 
     def _extract_and_slice(self, entry: ClientEntry):
         adapter = ClientAdapterRegistry.get(self.framework)
@@ -373,6 +401,11 @@ class PipelineOrchestrator:
         codes: List[str] = []
         for f in ui_rules.fields:
             code = (f.dict_code or "").strip()
+            if code and code.upper() not in seen:
+                seen.add(code.upper())
+                codes.append(code)
+        for raw_code in getattr(ui_rules, "referenced_dict_codes", []) or []:
+            code = (raw_code or "").strip()
             if code and code.upper() not in seen:
                 seen.add(code.upper())
                 codes.append(code)
@@ -666,10 +699,20 @@ class PipelineOrchestrator:
     ):
         with self._export_lock:
             safe_name = self._safe_filename(entry.entry_title)
+            # 文件名冲突防护：若不同 menu_path 共享相同标题，自动附加路由末段作为唯一后缀
+            cand_rel = f"features/{safe_name}.md"
+            key = asset.menu_path or asset.feature_name
+            for other_k, other_a in cumulative_dict.items():
+                if other_k != key and (other_a.agent_metadata or {}).get("feature_file") == cand_rel:
+                    tail = self._safe_filename((entry.route_path or "").strip("/").split("/")[-1] or entry.entry_id)
+                    if tail and tail.lower() not in safe_name.lower():
+                        safe_name = f"{safe_name}_{tail}"
+                        cand_rel = f"features/{safe_name}.md"
+                    break
+
             md_path = os.path.join(feature_dir, f"{safe_name}.md")
             json_path = os.path.join(feature_dir, f"{safe_name}.json")
-            asset.agent_metadata["feature_file"] = f"features/{safe_name}.md"
-            key = asset.menu_path or asset.feature_name
+            asset.agent_metadata["feature_file"] = cand_rel
             cumulative_dict[key] = asset
             all_assets = list(cumulative_dict.values())
             self.dict_catalog.assign_section_numbers(all_assets)

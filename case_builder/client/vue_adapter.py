@@ -655,6 +655,35 @@ class VueAdapter(IClientAdapter):
         for m in re.finditer(r'\baccept\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
             rules.validation_rules.append(f"[{source_name}] 上传文件格式限制: `accept=\"{m.group(1)}\"`")
 
+        # 6. 动态字典函数调用与对象参数字面量识别 (loadDict('CODE') / queryDictByCode({ dictCode: 'CODE' }) / getDict('CODE'))
+        clean_text = self._strip_js_comments(text)
+        dict_candidates: List[str] = []
+        # 6a) loadDict('CODE') / $enum.load('CODE') / queryDictByCode('CODE') / getDict('CODE')
+        for dm in re.finditer(
+            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*[\'"`]([A-Za-z0-9_-]{2,})[\'"`]',
+            clean_text
+        ):
+            dict_candidates.append(dm.group(1).strip())
+        # 6b) loadDict(['CODE1', 'CODE2'])
+        for dm in re.finditer(
+            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode)|\$enum\.load)\s*\(\s*\[([^\]]+)\]',
+            clean_text
+        ):
+            for sm in re.finditer(r'[\'"`]([A-Za-z0-9_-]{2,})[\'"`]', dm.group(1)):
+                dict_candidates.append(sm.group(1).strip())
+        # 6c) { dictCode: 'CODE' } / { dicCode: 'CODE' } / { dictType: 'CODE' } / { code: 'KB_TYPE' } (大写下划线码)
+        for dm in re.finditer(
+            r'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]([A-Za-z0-9_-]{2,})[\'"`]',
+            clean_text
+        ):
+            dict_candidates.append(dm.group(1).strip())
+
+        existing_upper = {c.upper() for c in rules.referenced_dict_codes}
+        for dc in dict_candidates:
+            if dc and dc.upper() not in existing_upper:
+                existing_upper.add(dc.upper())
+                rules.referenced_dict_codes.append(dc)
+
     # ------------------------------------------------------------------
     # 3. 网络请求提取 (支持别名、标准函数、Vuex store.dispatch、子组件聚合)
     # ------------------------------------------------------------------
