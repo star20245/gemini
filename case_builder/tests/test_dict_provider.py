@@ -518,7 +518,7 @@ class TestDictProviderPhase1(unittest.TestCase):
         )
         self.assertTrue(rep.passed, f"不应误杀已读取的本地后端源码: {rep.issues}")
         self.assertEqual(rep.grounding_score, 1.0)
-        self.assertTrue(any("未经实证的具体岗位称谓" in w for w in rep.warnings))
+        self.assertTrue(any("具体岗位称谓" in w for w in rep.warnings))
 
         # 验证 VueAdapter <component is="auditLog"> 壳组件穿透与模板字符串 URL 清洗
         with tempfile.TemporaryDirectory() as tmp:
@@ -607,6 +607,100 @@ class TestDictProviderPhase1(unittest.TestCase):
                 audit_md = f.read()
             self.assertIn("## 3.1.1 企业知识库 - 日志审计", audit_md)
             self.assertIn("### 3.1.1.1 日志查询", audit_md)
+
+    def test_p1_disambiguation_reverse_actor_and_mysqldump_role_menu_sql(self):
+        """验证 P1：组件重名消歧+import注册、角色反向无硬编码校验、mysqldump/分号/UPDATE/角色菜单关联表解析"""
+        from case_builder.client.vue_adapter import VueAdapter
+        from case_builder.agent.critic import CriticValidator
+        from case_builder.model.entities import FeatureAsset, SubUseCaseSpec, BusinessRuleEntity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 组件重名消歧: design_system/kgGraph vs views/businessPage/kgGraph + import X; Vue.component('myAlias', X) + 跳过 mixins
+            os.makedirs(os.path.join(tmp, "src", "components", "design_system", "kgGraph"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "businessPage", "kgGraph"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "mixins"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "mixins", "template.vue"), "w", encoding="utf-8") as f:
+                f.write("<script>export default {}</script>")
+            with open(os.path.join(tmp, "src", "components", "design_system", "kgGraph", "kgGraph.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><el-button>公共组件按钮</el-button></template><script>export default { name: 'kgGraph' }</script>")
+            with open(os.path.join(tmp, "src", "views", "businessPage", "kgGraph", "kgGraph.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><el-button>业务图谱按钮</el-button></template><script>export default { name: 'kgGraph' }</script>")
+            with open(os.path.join(tmp, "src", "main.js"), "w", encoding="utf-8") as f:
+                f.write("import RealGraph from '@/views/businessPage/kgGraph/kgGraph.vue';\nVue.component('graphAlias', RealGraph);\n")
+            with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><component is=\"kgGraph\"></component><component is=\"graphAlias\"></component></template><script>import t from '@/mixins/template.vue'; export default { extends: t }</script>")
+
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/shell/index.vue")
+            self.assertIn("src/views/businessPage/kgGraph/kgGraph.vue", ui.aggregated_components)
+            self.assertNotIn("src/components/design_system/kgGraph/kgGraph.vue", ui.aggregated_components)
+            self.assertNotIn("src/mixins/template.vue", ui.aggregated_components)
+            self.assertTrue(any(a.name == "业务图谱按钮" for a in ui.actions))
+
+            # 2. 角色反向无硬编码核查
+            rule = BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="规则")
+            # 2a) 未出现在源码中的任意虚构岗位（如 '运维人员'，不在任何硬编码词表中）应被告警
+            a_bad = FeatureAsset(
+                feature_name="测试", menu_path="/t", api_endpoint="",
+                sub_use_cases=[SubUseCaseSpec(use_case_name="查询", actors="运维人员", scene_type="LIST")],
+                business_rules=[rule]
+            )
+            rep_bad = CriticValidator.verify(a_bad, {"index.vue"}, [], [], require_test_cases=False, known_roles=[], source_corpus="export default {}")
+            self.assertTrue(any("运维人员" in w for w in rep_bad.warnings))
+
+            # 2b) 源码中真实出现过的角色称谓应放行不误报
+            a_ok = FeatureAsset(
+                feature_name="测试", menu_path="/t", api_endpoint="",
+                sub_use_cases=[SubUseCaseSpec(use_case_name="查询", actors="数据审核员", scene_type="LIST")],
+                business_rules=[rule]
+            )
+            rep_ok = CriticValidator.verify(a_ok, {"index.vue"}, [], [], require_test_cases=False, known_roles=[], source_corpus="// 仅数据审核员可操作")
+            self.assertFalse(any("数据审核员" in w for w in rep_ok.warnings))
+
+            # 3. SQL 跨文件 mysqldump 无列名 INSERT + 字符串内分号 + UPDATE 回放 + 角色-菜单关联表
+            sql_dir = os.path.join(tmp, "db")
+            os.makedirs(sql_dir, exist_ok=True)
+            with open(os.path.join(sql_dir, "01-ddl.sql"), "w", encoding="utf-8") as f:
+                f.write("""
+                CREATE TABLE `auth_menu` (
+                  `menu_id` varchar(32) NOT NULL,
+                  `parent_id` varchar(32),
+                  `menu_name` varchar(64),
+                  `url` varchar(128),
+                  `menu_code` varchar(64),
+                  `display_flag` int DEFAULT 1,
+                  PRIMARY KEY (`menu_id`)
+                );
+                CREATE TABLE `auth_role` (
+                  `role_id` varchar(32) NOT NULL,
+                  `role_name` varchar(64),
+                  `role_code` varchar(64)
+                );
+                CREATE TABLE `auth_role_menu` (
+                  `role_id` varchar(32),
+                  `menu_id` varchar(32)
+                );
+                """)
+            with open(os.path.join(sql_dir, "02-data.sql"), "w", encoding="utf-8") as f:
+                f.write("""
+                INSERT INTO `auth_menu` VALUES ('m1', '0', '主菜单;说明', '/main/page', 'mainPage', 1);
+                INSERT INTO `auth_menu` VALUES ('m2', '0', '隐藏菜单', '/hidden/page', 'hiddenPage', 1);
+                UPDATE `auth_menu` SET `display_flag` = '0' WHERE `menu_code` = 'hiddenPage';
+                INSERT INTO `auth_role` VALUES ('r1', '安全审计员', 'SEC_AUDIT');
+                INSERT INTO `auth_role_menu` VALUES ('r1', 'm1');
+                """)
+
+            cat = StaticRepoDictProvider().load(tmp)
+            self.assertEqual(len(cat.menus), 2)
+            m1 = cat.match_menu_node("/main/page")
+            m2 = cat.match_menu_node("/hidden/page")
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1.menu_name, "主菜单;说明")
+            self.assertTrue(m1.visible)
+            self.assertIsNotNone(m2)
+            self.assertFalse(m2.visible)
+            self.assertEqual(cat.resolve_roles_for_entry("/main/page"), ["安全审计员"])
 
 
 if __name__ == "__main__":

@@ -35,26 +35,154 @@ class StaticRepoDictProvider(IDictProvider):
         if not project_root or not os.path.isdir(project_root):
             return catalog
 
+        sql_files: List[str] = []
         for root, dirs, files in os.walk(project_root):
             dirs[:] = [
                 d for d in dirs
                 if d not in self.IGNORE_DIRS and not d.startswith("output_cases")
             ]
-            for fname in files:
+            for fname in sorted(files):
                 fpath = os.path.join(root, fname)
                 lower = fname.lower()
                 if lower.endswith(".sql"):
-                    self._scan_sql_file(fpath, catalog)
+                    sql_files.append(fpath)
                 elif lower.endswith((".java", ".kt")) and ("enum" in lower or "dict" in lower):
                     self._scan_jvm_enum_file(fpath, catalog)
                 elif lower.endswith((".js", ".ts")) and any(k in lower for k in ("dict", "enum", "constant")):
                     self._scan_js_dict_file(fpath, catalog)
+
+        # 三阶段跨文件 SQL 解析: 1) CREATE TABLE 列顺序 (兼容 mysqldump) -> 2) INSERT 字典/菜单/角色/角色菜单关联 -> 3) UPDATE 回放与角色绑定聚合
+        if sql_files:
+            table_schemas: Dict[str, List[str]] = {}
+            role_id_map: Dict[str, RoleBinding] = {}
+            role_menu_pairs: List[Tuple[str, str]] = []
+            pending_updates: List[Tuple[str, str, str, str, str]] = []
+
+            sql_contents: List[str] = []
+            for fpath in sql_files:
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                    sql_contents.append(content)
+                    self._collect_create_table_schemas(content, table_schemas)
+                except Exception:
+                    continue
+
+            for content in sql_contents:
+                self._scan_sql_content(
+                    content, catalog, table_schemas, role_id_map, role_menu_pairs, pending_updates
+                )
+
+            # 回放 UPDATE 菜单显隐/停用语句
+            if pending_updates and catalog.menus:
+                self._apply_menu_updates(catalog, pending_updates)
+
+            # 将 (role_id, menu_id) 关联表解析为 RoleBinding.target_menus
+            if role_menu_pairs and role_id_map and catalog.menus:
+                menu_by_id = {m.menu_id: m for m in catalog.menus if m.menu_id}
+                for rid, mid in role_menu_pairs:
+                    rb = role_id_map.get(rid)
+                    mn = menu_by_id.get(mid)
+                    if not rb or not mn:
+                        continue
+                    target = (mn.url if mn.url and mn.url != "#" else "") or mn.menu_code or mn.menu_name
+                    if target and target not in rb.target_menus:
+                        rb.target_menus.append(target)
 
         # 全仓库扫描完毕后再清理没有 items 的字典主表空占位 (避免跨 SQL 文件丢失 dict_name)
         catalog.dictionaries = {
             k: v for k, v in catalog.dictionaries.items() if v.items
         }
         return catalog
+
+    @staticmethod
+    def _iter_sql_statements(content: str) -> List[str]:
+        """按引号外、注释外的分号切分 SQL 语句，避免字符串内的 ';' 截断 INSERT"""
+        stmts: List[str] = []
+        buf: List[str] = []
+        in_quote: Optional[str] = None
+        i = 0
+        n = len(content)
+        while i < n:
+            ch = content[i]
+            if in_quote:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(content[i + 1])
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    if i + 1 < n and content[i + 1] == in_quote:
+                        buf.append(content[i + 1])
+                        i += 2
+                        continue
+                    in_quote = None
+                i += 1
+                continue
+
+            # 行注释 -- ...
+            if ch == "-" and i + 1 < n and content[i + 1] == "-":
+                nl = content.find("\n", i)
+                if nl == -1:
+                    break
+                buf.append("\n")
+                i = nl + 1
+                continue
+            # 块注释 /* ... */
+            if ch == "/" and i + 1 < n and content[i + 1] == "*":
+                end_c = content.find("*/", i + 2)
+                if end_c == -1:
+                    break
+                buf.append(" ")
+                i = end_c + 2
+                continue
+
+            if ch in ("'", '"'):
+                in_quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ";":
+                stmt = "".join(buf).strip()
+                if stmt:
+                    stmts.append(stmt)
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+
+        tail = "".join(buf).strip()
+        if tail:
+            stmts.append(tail)
+        return stmts
+
+    @classmethod
+    def _collect_create_table_schemas(cls, content: str, schemas: Dict[str, List[str]]) -> None:
+        """从 CREATE TABLE 语句提取表列顺序，供无列名 INSERT (如 mysqldump) 回退使用"""
+        for stmt in cls._iter_sql_statements(content):
+            m = re.match(
+                r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*\(([\s\S]+)\)",
+                stmt,
+                re.IGNORECASE
+            )
+            if not m:
+                continue
+            tname = m.group(1).lower()
+            body = m.group(2)
+            cols: List[str] = []
+            for raw_line in body.splitlines():
+                line = raw_line.strip().rstrip(",")
+                if not line:
+                    continue
+                upper = line.upper()
+                if upper.startswith(("PRIMARY ", "KEY ", "INDEX ", "UNIQUE ", "CONSTRAINT ", "FULLTEXT ", "FOREIGN ", ")")):
+                    continue
+                cm = re.match(r"^[`\"']?([A-Za-z_][A-Za-z0-9_]*)[`\"']?\s+[A-Za-z]", line)
+                if cm:
+                    cols.append(cm.group(1).lower())
+            if cols:
+                schemas[tname] = cols
 
     @staticmethod
     def _extract_sql_value_tuples(values_blob: str) -> List[str]:
@@ -126,23 +254,59 @@ class StaticRepoDictProvider(IDictProvider):
             vals.append("".join(buf).strip())
         return [v.strip("'\"` ") for v in vals]
 
-    def _scan_sql_file(self, fpath: str, catalog: DictCatalog) -> None:
-        try:
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
-        except Exception:
-            return
-
-        # 通用解析任意 INSERT INTO <table> (col1, col2, ...) VALUES (...); — 靠列名语义自动识别字典/菜单/角色表
-        insert_pat = re.compile(
-            r"INSERT\s+INTO\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*"
-            r"\(([^)]+)\)\s*VALUES\s*([\s\S]*?);",
+    def _scan_sql_content(
+        self,
+        content: str,
+        catalog: DictCatalog,
+        table_schemas: Dict[str, List[str]],
+        role_id_map: Dict[str, RoleBinding],
+        role_menu_pairs: List[Tuple[str, str]],
+        pending_updates: List[Tuple[str, str, str, str, str]],
+    ) -> None:
+        insert_with_cols = re.compile(
+            r"INSERT\s+(?:IGNORE\s+)?INTO\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*"
+            r"\(([^)]+)\)\s*VALUES\s*([\s\S]+)$",
             re.IGNORECASE
         )
-        for m in insert_pat.finditer(content):
-            table_name = (m.group(1) or "").lower()
-            cols = [c.strip(" `\"'\r\n\t").lower() for c in m.group(2).split(",")]
-            values_blob = m.group(3)
+        insert_no_cols = re.compile(
+            r"INSERT\s+(?:IGNORE\s+)?INTO\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*"
+            r"VALUES\s*([\s\S]+)$",
+            re.IGNORECASE
+        )
+        update_pat = re.compile(
+            r"UPDATE\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s+SET\s+"
+            r"[`\"']?([A-Za-z0-9_]+)[`\"']?\s*=\s*['\"]?([^'\"\s,;]+)['\"]?\s+"
+            r"WHERE\s+[`\"']?([A-Za-z0-9_]+)[`\"']?\s*=\s*['\"]?([^'\"\s;]+)['\"]?",
+            re.IGNORECASE
+        )
+
+        for stmt in self._iter_sql_statements(content):
+            up_m = update_pat.match(stmt)
+            if up_m:
+                pending_updates.append((
+                    up_m.group(1).lower(),
+                    up_m.group(2).lower(),
+                    up_m.group(3).strip(),
+                    up_m.group(4).lower(),
+                    up_m.group(5).strip(),
+                ))
+                continue
+
+            m = insert_with_cols.match(stmt)
+            if m:
+                table_name = (m.group(1) or "").lower()
+                cols = [c.strip(" `\"'\r\n\t").lower() for c in m.group(2).split(",")]
+                values_blob = m.group(3)
+            else:
+                m2 = insert_no_cols.match(stmt)
+                if not m2:
+                    continue
+                table_name = (m2.group(1) or "").lower()
+                cols = table_schemas.get(table_name, [])
+                if not cols:
+                    continue
+                values_blob = m2.group(2)
+
             tuples = self._extract_sql_value_tuples(values_blob)
             if not tuples:
                 continue
@@ -151,11 +315,42 @@ class StaticRepoDictProvider(IDictProvider):
             if "dict" in table_name or any(c in cols for c in ("dict_code", "dict_type", "dic_code", "dict_eng")):
                 self._ingest_sql_dict_rows(cols, tuples, catalog)
 
-            # 2. 菜单树语义识别 (不绑表名: 具备 id + parent_id + name + url/code 列组合即自动识别)
+            # 2. 菜单树语义识别 (不绑表名)
             self._ingest_sql_menu_rows(cols, tuples, catalog)
 
-            # 3. 角色语义识别 (不绑表名: 具备 role_name 列即自动识别)
-            self._ingest_sql_role_rows(cols, tuples, catalog)
+            # 3. 角色语义识别 (含 role_id 记录以便与角色-菜单关联表对齐)
+            self._ingest_sql_role_rows(cols, tuples, catalog, role_id_map)
+
+            # 4. 角色-菜单关联表语义识别 (不绑表名: 同时含 role_id 与 menu_id/res_id)
+            self._ingest_sql_role_menu_rows(cols, tuples, role_menu_pairs)
+
+    @staticmethod
+    def _apply_menu_updates(catalog: DictCatalog, updates: List[Tuple[str, str, str, str, str]]) -> None:
+        """回放 SQL 中的 UPDATE 菜单显隐/删除语句 (如 UPDATE t_base_menu SET DISPLAY_FLAG='0' WHERE MENU_CODE='xxx')"""
+        for _tname, set_col, set_val, where_col, where_val in updates:
+            if set_col not in ("display_flag", "visible", "is_visible", "del_flag", "status"):
+                continue
+            wv = where_val.strip().lower()
+            sv = set_val.strip().lower()
+            kept: List[MenuNode] = []
+            for mn in catalog.menus:
+                matched = (
+                    (where_col in ("menu_code", "code") and (mn.menu_code or "").lower() == wv)
+                    or (where_col in ("menu_id", "id") and (mn.menu_id or "").lower() == wv)
+                    or (where_col in ("menu_name", "title", "name") and (mn.menu_name or "").lower() == wv)
+                    or (where_col in ("url", "path") and (mn.url or "").lower() == wv)
+                )
+                if matched:
+                    if set_col == "del_flag" and sv in ("1", "2", "true"):
+                        continue
+                    if set_col == "visible":
+                        mn.visible = sv not in ("1", "false", "n", "no")
+                    elif set_col in ("display_flag", "is_visible"):
+                        mn.visible = sv not in ("0", "false", "n", "no")
+                    elif set_col == "status" and sv in ("disabled", "inactive", "deleted"):
+                        mn.visible = False
+                kept.append(mn)
+            catalog.menus = kept
 
     def _ingest_sql_dict_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> None:
         code_idx = self._find_col_index(cols, ("dict_code", "dict_type", "type_code", "dic_code", "dict_eng"))
@@ -215,6 +410,8 @@ class StaticRepoDictProvider(IDictProvider):
         order_idx = self._find_col_index(cols, ("menu_order", "order_num", "sort_order", "sort", "seq"))
         vis_idx = self._find_col_index(cols, ("display_flag", "is_visible", "visible"))
         type_idx = self._find_col_index(cols, ("menu_type", "res_type"))
+        del_idx = self._find_col_index(cols, ("del_flag", "is_deleted", "deleted"))
+        status_idx = self._find_col_index(cols, ("status",))
 
         existing_ids = {m.menu_id for m in catalog.menus if m.menu_id}
         for t in tuples:
@@ -228,7 +425,13 @@ class StaticRepoDictProvider(IDictProvider):
                 continue
             if mid in existing_ids:
                 continue
-            # 跳过纯按钮权限行 (如若依 menu_type = 'F')
+            # 跳过逻辑删除行与纯按钮权限行 (如若依 menu_type = 'F')
+            if del_idx is not None and del_idx < len(vals):
+                if vals[del_idx].strip().lower() in ("1", "2", "true"):
+                    continue
+            if status_idx is not None and status_idx < len(vals):
+                if vals[status_idx].strip().lower() in ("disabled", "inactive", "deleted"):
+                    continue
             if type_idx is not None and type_idx < len(vals):
                 if vals[type_idx].upper() in ("F", "BUTTON", "BTN"):
                     continue
@@ -266,26 +469,63 @@ class StaticRepoDictProvider(IDictProvider):
                 source="REPO_STATIC"
             ))
 
-    def _ingest_sql_role_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> None:
+    def _ingest_sql_role_rows(
+        self,
+        cols: List[str],
+        tuples: List[str],
+        catalog: DictCatalog,
+        role_id_map: Optional[Dict[str, RoleBinding]] = None
+    ) -> None:
         rname_idx = self._find_col_index(cols, ("role_name", "rolename"))
         if rname_idx is None:
             return
+        rid_idx = self._find_col_index(cols, ("role_id", "roleid", "id"))
         rcode_idx = self._find_col_index(cols, ("role_code", "role_key", "code"))
-        existing = {r.role_name.lower() for r in catalog.roles}
+        existing = {r.role_name.lower(): r for r in catalog.roles}
         for t in tuples:
             vals = self._split_sql_values(t)
             if rname_idx >= len(vals):
                 continue
             rname = vals[rname_idx]
-            if not rname or rname.upper() == "NULL" or rname.lower() in existing:
+            if not rname or rname.upper() == "NULL":
+                continue
+            rid = vals[rid_idx] if (rid_idx is not None and rid_idx < len(vals) and vals[rid_idx].upper() != "NULL") else ""
+            if rname.lower() in existing:
+                if role_id_map is not None and rid:
+                    role_id_map[rid] = existing[rname.lower()]
                 continue
             rcode = vals[rcode_idx] if (rcode_idx is not None and rcode_idx < len(vals) and vals[rcode_idx].upper() != "NULL") else ""
-            existing.add(rname.lower())
-            catalog.roles.append(RoleBinding(
+            rb = RoleBinding(
                 role_name=rname,
                 role_code=rcode,
                 source="REPO_STATIC"
-            ))
+            )
+            existing[rname.lower()] = rb
+            catalog.roles.append(rb)
+            if role_id_map is not None and rid:
+                role_id_map[rid] = rb
+
+    def _ingest_sql_role_menu_rows(
+        self,
+        cols: List[str],
+        tuples: List[str],
+        role_menu_pairs: List[Tuple[str, str]]
+    ) -> None:
+        """语义识别角色-菜单关联表 (同时含 role_id 与 menu_id/res_id 列，且不含 role_name/menu_name)"""
+        if any(c in cols for c in ("role_name", "menu_name", "title")):
+            return
+        rid_idx = self._find_col_index(cols, ("role_id", "roleid"))
+        mid_idx = self._find_col_index(cols, ("menu_id", "menuid", "res_id", "resource_id", "permission_id"))
+        if rid_idx is None or mid_idx is None:
+            return
+        for t in tuples:
+            vals = self._split_sql_values(t)
+            if max(rid_idx, mid_idx) >= len(vals):
+                continue
+            rid = vals[rid_idx]
+            mid = vals[mid_idx]
+            if rid and rid.upper() != "NULL" and mid and mid.upper() != "NULL":
+                role_menu_pairs.append((rid, mid))
 
     @staticmethod
     def _find_col_index(cols: List[str], candidates: Tuple[str, ...]) -> Optional[int]:

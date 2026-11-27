@@ -97,20 +97,47 @@ class VueAdapter(IClientAdapter):
     # 1. 业务入口 / 菜单发现 (Menu-First + 子组件聚合 + 孤立视图收敛)
     # ------------------------------------------------------------------
     def _get_global_component_index(self, client_root: str) -> Dict[str, str]:
-        """懒加载构建全局/命名 Vue 组件索引 (component_name_lower -> rel_path)，用于穿透 <component is='xxx'> 壳组件"""
+        """
+        懒加载构建全局/命名 Vue 组件索引 (component_name_lower -> rel_path)，用于穿透 <component is='xxx'> 壳组件。
+        采用显式优先级消歧，避免公共设计系统组件覆盖真实业务组件：
+        0 = Vue.component 显式注册 (含 import X; Vue.component('name', X) 与异步注册)
+        1 = views/business* 等业务视图目录
+        2 = 其他 views/ 目录
+        3 = components/ 等公共组件目录
+        """
         if client_root in self._global_comp_cache:
             return self._global_comp_cache[client_root]
-        index: Dict[str, str] = {}
+
+        ranked: Dict[str, Tuple[int, str]] = {}
+
+        def _put(key: str, rel: str, rank: int) -> None:
+            k = (key or "").strip().lower()
+            if not k:
+                return
+            prev = ranked.get(k)
+            if prev is None or rank < prev[0]:
+                ranked[k] = (rank, rel)
+
+        def _path_rank(rel_path: str) -> int:
+            rl = rel_path.lower()
+            if "views/business" in rl or "views/pages" in rl:
+                return 1
+            if "/views/" in rl or rl.startswith("src/views/"):
+                return 2
+            return 3
+
         src_dir = os.path.join(client_root, "src")
         scan_root = src_dir if os.path.isdir(src_dir) else client_root
         ignore_dirs = {"node_modules", "dist", "build", ".git", ".codegraph", "assets"}
         if os.path.isdir(scan_root):
             for root, dirs, files in os.walk(scan_root):
                 dirs[:] = [d for d in dirs if d not in ignore_dirs]
-                for fname in files:
+                for fname in sorted(files):
                     full = os.path.join(root, fname)
                     rel = os.path.relpath(full, client_root).replace("\\", "/")
                     if fname.endswith(".vue"):
+                        if "/mixins/" in rel.lower():
+                            continue
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as f:
                                 txt = f.read(4096)
@@ -119,33 +146,51 @@ class VueAdapter(IClientAdapter):
                         # 跳过仅含 <component is=...> 的薄壳自身，优先索引真实业务实现组件
                         if "<component" in txt and "is=" in txt and len(txt) < 1200:
                             continue
+                        rk = _path_rank(rel)
                         nm = re.search(r'\bname\s*:\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]', txt)
                         if nm:
-                            key = nm.group(1).strip().lower()
-                            if key not in index:
-                                index[key] = rel
+                            _put(nm.group(1), rel, rk)
                         stem = os.path.splitext(fname)[0].lower()
-                        if stem != "index" and stem not in index:
-                            index[stem] = rel
-                        elif stem == "index":
+                        if stem != "index":
+                            _put(stem, rel, rk)
+                        else:
                             parent_dir = os.path.basename(root).lower()
-                            if parent_dir and parent_dir not in index:
-                                index[parent_dir] = rel
-                    elif fname.endswith((".js", ".ts")) and ("main" in fname.lower() or "component" in fname.lower() or "plugin" in rel.lower()):
+                            if parent_dir:
+                                _put(parent_dir, rel, rk)
+                    elif fname.endswith((".js", ".ts")) and ("main" in fname.lower() or "component" in fname.lower() or "plugin" in rel.lower() or "global" in fname.lower()):
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as f:
                                 txt = f.read()
                         except Exception:
                             continue
-                        # 匹配 Vue.component('auditLog', () => import('@/views/...'))
+                        # 收集文件内 import VarName from '...' 映射，支持 import X from '...'; Vue.component('x', X)
+                        var_to_rel: Dict[str, str] = {}
+                        for im in re.finditer(r'import\s+([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]', txt):
+                            spec = im.group(2).strip()
+                            if spec.startswith(".") or spec.startswith("@/"):
+                                res = self._resolve_vue_module_path(client_root, root, spec)
+                                if res:
+                                    var_to_rel[im.group(1)] = os.path.relpath(res, client_root).replace("\\", "/")
+
+                        # 1) Vue.component('auditLog', () => import('@/views/...'))
                         for vm in re.finditer(
                             r'Vue\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*[^)]*[\'"`](@?/[^\'"`]+)[\'"`]',
                             txt
                         ):
-                            cname = vm.group(1).strip().lower()
                             resolved = self._resolve_vue_module_path(client_root, root, vm.group(2).strip())
                             if resolved:
-                                index[cname] = os.path.relpath(resolved, client_root).replace("\\", "/")
+                                _put(vm.group(1), os.path.relpath(resolved, client_root).replace("\\", "/"), 0)
+
+                        # 2) Vue.component('auditLog', AuditLogComp)
+                        for vm in re.finditer(
+                            r'Vue\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*([A-Za-z_$][\w$]*)\s*\)',
+                            txt
+                        ):
+                            target = var_to_rel.get(vm.group(2))
+                            if target:
+                                _put(vm.group(1), target, 0)
+
+        index = {k: v[1] for k, v in ranked.items()}
         self._global_comp_cache[client_root] = index
         return index
 
@@ -174,7 +219,7 @@ class VueAdapter(IClientAdapter):
                 spec = m.group(1).strip()
                 if not (spec.startswith(".") or spec.startswith("@/")):
                     continue
-                if "components/layouts" in spec:
+                if "components/layouts" in spec or "/mixins/" in spec or spec.startswith("@/mixins/"):
                     continue
                 resolved = self._resolve_vue_module_path(client_root, cur_dir, spec)
                 if not resolved:

@@ -34,8 +34,9 @@ class CriticValidator:
     HALLUCINATED_ENUM_HINT_REGEX = re.compile(
         r'(?:如|例如|包括|可选值|枚举值|选项)\s*[：:]\s*[^，。；\n]{2,}'
     )
-    SPECULATIVE_ACTOR_REGEX = re.compile(
-        r'(?:业务专家|部门领导|科室负责人|普通工作人员|项目经理|审计/合规人员|合规人员|知识库管理员|配置管理员)'
+    GENERIC_ACTOR_HINTS = (
+        "已登录用户", "登录用户", "匿名", "免登录", "访客", "所有用户", "普通用户",
+        "权限管理动态配置", "访问权限", "系统", "定时任务", "后台任务", "调用方", "外部应用", "第三方"
     )
 
     @classmethod
@@ -50,7 +51,8 @@ class CriticValidator:
         field_label_to_dict: Optional[Dict[str, str]] = None,
         expected_field_labels: Optional[List[str]] = None,
         expected_action_names: Optional[List[str]] = None,
-        known_roles: Optional[List[str]] = None
+        known_roles: Optional[List[str]] = None,
+        source_corpus: str = ""
     ) -> CriticReport:
         issues: List[str] = []
         warnings: List[str] = []
@@ -178,18 +180,34 @@ class CriticValidator:
                         f"静态源码已识别以下操作按钮，但未在子用例按钮/流程说明中显式体现: {', '.join(missing_actions[:6])}"
                     )
 
-        # 7. 参与者角色防幻觉告警：未提供角色绑定快照时，禁止臆造具体岗位称谓
+        # 7. 参与者角色反向实证核查：未提供角色绑定快照时，凡既非通用兜底措辞、又未在源码语料中出现的具体角色称谓均告警
         if asset.sub_use_cases and not known_roles:
+            corpus_lower = (source_corpus or "").lower()
             flagged_actors: List[str] = []
             for uc in asset.sub_use_cases:
-                if uc.actors:
-                    m = cls.SPECULATIVE_ACTOR_REGEX.search(uc.actors)
-                    if m and m.group(0) not in flagged_actors:
-                        flagged_actors.append(m.group(0))
+                raw_actors = (uc.actors or "").strip()
+                if not raw_actors or raw_actors in ("-", "无", "用户"):
+                    continue
+                if any(h in raw_actors for h in cls.GENERIC_ACTOR_HINTS):
+                    continue
+                for part in re.split(r"[、,，;；/]+", raw_actors):
+                    token = re.sub(r"[（(][^）)]*[）)]", "", part).strip()
+                    if not token or len(token) < 2 or token in ("用户", "操作人", "前端", "后端"):
+                        continue
+                    if any(h in token for h in cls.GENERIC_ACTOR_HINTS):
+                        continue
+                    # 含显式权限/角色码 (如 ROLE_ADMIN / sys:user:edit) 放行
+                    if re.search(r"[A-Za-z0-9_]+[:_][A-Za-z0-9_]+", token):
+                        continue
+                    # 若该角色称谓在当前源码语料中真实存在则放行
+                    if corpus_lower and token.lower() in corpus_lower:
+                        continue
+                    if token not in flagged_actors:
+                        flagged_actors.append(token)
             if flagged_actors:
                 warnings.append(
-                    f"当前未提供角色-菜单绑定快照，但子用例参与者中出现了未经实证的具体岗位称谓: "
-                    f"{', '.join(flagged_actors)}；建议改写为“具备该菜单访问权限的已登录用户（具体角色由权限管理动态配置）”。"
+                    f"当前未提供角色-菜单绑定快照，且源码中未出现以下具体岗位称谓: "
+                    f"{', '.join(flagged_actors[:6])}；建议改写为“具备该菜单访问权限的已登录用户（具体角色由权限管理动态配置）”。"
                 )
 
         score = 1.0

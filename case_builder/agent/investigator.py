@@ -240,7 +240,8 @@ class AgenticInvestigator:
                 field_label_to_dict=field_label_to_dict,
                 expected_field_labels=expected_field_labels,
                 expected_action_names=expected_action_names,
-                known_roles=known_roles
+                known_roles=known_roles,
+                source_corpus=turn_prompt
             )
 
             if last_critic.passed or is_final_step:
@@ -261,7 +262,8 @@ class AgenticInvestigator:
                         field_label_to_dict=field_label_to_dict,
                         expected_field_labels=expected_field_labels,
                         expected_action_names=expected_action_names,
-                        known_roles=known_roles
+                        known_roles=known_roles,
+                        source_corpus=turn_prompt
                     )
 
                 last_asset.agent_metadata = {
