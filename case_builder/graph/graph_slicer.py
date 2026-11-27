@@ -54,12 +54,21 @@ class GraphSlicer:
     }
     BACKEND_LANGS = tuple(BACKEND_LANG_GROUPS.keys())
 
+    CTE_NOISE_METHODS = (
+        "success", "fail", "ok", "error", "toString", "equals", "hashCode", "getId", "setId", "builder", "build"
+    )
+    MAX_SLICE_NODES = 35
+    DB_VENDOR_SUFFIX_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.IGNORECASE)
+
     def __init__(self, project_root: str, auto_index: bool = True):
         self.project_root = os.path.abspath(project_root)
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self._file_cache: Dict[str, List[str]] = {}
         self._controller_prefixes: Optional[List[Dict[str, Any]]] = None
         self._xml_index: Optional[Dict[str, List[str]]] = None
+        self._xml_by_ns: Optional[Dict[str, List[str]]] = None
+        self._xml_by_stem: Optional[Dict[str, List[str]]] = None
+        self._entity_file_index: Optional[Dict[str, str]] = None
         self._lock = threading.Lock()
         if auto_index and not self.is_indexed():
             self.ensure_indexed()
@@ -113,10 +122,28 @@ class GraphSlicer:
                     "language": language
                 })
             conn.close()
+            if len(routes) <= 2:
+                self._warn_if_index_stale(len(routes))
         except Exception as e:
             print(f"[GraphSlicer] 警告: 查询 Route 节点失败: {e}")
 
         return routes
+
+    def _warn_if_index_stale(self, route_count: int) -> None:
+        """若图谱存在但路由数极少且仓库内存在大量后端 Controller，提示可能索引陈旧或作用域过窄"""
+        ctrl_hits = 0
+        ignore_dirs = {"node_modules", "dist", "target", "build", ".git", ".codegraph"}
+        for root, dirs, files in os.walk(self.project_root):
+            dirs[:] = [d for d in dirs if d not in ignore_dirs]
+            for f in files:
+                if f.endswith(("Controller.java", "Controller.kt", "Router.go", "Handler.go")):
+                    ctrl_hits += 1
+                    if ctrl_hits >= 5:
+                        print(
+                            f"[GraphSlicer] 警告: 图谱 {self.db_path} 仅索引到 {route_count} 条后端路由，"
+                            f"但工程内检测到 >= {ctrl_hits} 个后端控制器文件；索引可能不完整或已陈旧，建议重新执行 `codegraph index`。"
+                        )
+                        return
 
     def _get_controller_prefixes(self) -> List[Dict[str, Any]]:
         """扫描所有 Java Controller 类的 @RequestMapping 类级前缀与继承关系"""
@@ -325,31 +352,96 @@ class GraphSlicer:
         # 查找对应 MyBatis XML 文件中的 SQL 定义摘要
         self._append_mybatis_xml(prefix, bslice)
 
-    def _get_xml_index(self) -> Dict[str, List[str]]:
-        """懒加载并缓存全工程 MyBatis XML 文件索引 (filename_lower -> [abs_paths])，避免每次切片全盘 os.walk"""
+    @classmethod
+    def _normalize_mapper_stem(cls, raw_name: str) -> str:
+        s = re.sub(r"\.xml$", "", (raw_name or "").strip(), flags=re.IGNORECASE)
+        prev = None
+        while s and s != prev:
+            prev = s
+            s = cls.DB_VENDOR_SUFFIX_RE.sub("", s)
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+
+    def _ensure_xml_catalog(self) -> None:
+        """懒加载并缓存全工程 MyBatis XML 索引（按文件名、规范化词干、以及 <mapper namespace> 三维建索引）"""
         with self._lock:
             if self._xml_index is not None:
-                return self._xml_index
-            idx: Dict[str, List[str]] = {}
+                return
+            by_name: Dict[str, List[str]] = {}
+            by_ns: Dict[str, List[str]] = {}
+            by_stem: Dict[str, List[str]] = {}
+            entity_idx: Dict[str, str] = {}
             ignore_dirs = {"node_modules", "target", "dist", "build", ".git", ".codegraph"}
+            ns_re = re.compile(r'<mapper\b[^>]*\bnamespace\s*=\s*[\'"]([^\'"]+)[\'"]', re.IGNORECASE)
+            table_anno_re = re.compile(r'@(?:Table|TableName)\s*\(')
+
             for root, dirs, files in os.walk(self.project_root):
                 dirs[:] = [d for d in dirs if d not in ignore_dirs]
                 for f in files:
-                    if f.lower().endswith(".xml"):
-                        idx.setdefault(f.lower(), []).append(os.path.join(root, f))
-            self._xml_index = idx
-            return idx
+                    fl = f.lower()
+                    full = os.path.join(root, f)
+                    if fl.endswith(".xml"):
+                        by_name.setdefault(fl, []).append(full)
+                        stem_norm = self._normalize_mapper_stem(fl)
+                        if stem_norm:
+                            by_stem.setdefault(stem_norm, []).append(full)
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as xf:
+                                head = xf.read(1024)
+                            nm = ns_re.search(head)
+                            if nm:
+                                fqn = nm.group(1).strip()
+                                simple = fqn.split(".")[-1]
+                                by_ns.setdefault(fqn.lower(), []).append(full)
+                                by_ns.setdefault(simple.lower(), []).append(full)
+                                ns_stem = self._normalize_mapper_stem(simple)
+                                if ns_stem:
+                                    by_stem.setdefault(ns_stem, []).append(full)
+                        except Exception:
+                            pass
+                    elif fl.endswith((".java", ".kt")) and any(k in root.lower() for k in ("entity", "model", "domain", "po", "bean")):
+                        cls_stem = os.path.splitext(f)[0]
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as ef:
+                                head = ef.read(1024)
+                            if table_anno_re.search(head):
+                                entity_idx[cls_stem.lower()] = full
+                        except Exception:
+                            pass
 
-    def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice):
-        xml_index = self._get_xml_index()
-        pl = module_prefix.lower()
-        candidates = (f"{pl}.xml", f"{pl}mapper.xml", f"{pl}dao.xml")
-        seen_xml_nodes = {n.node_id for n in bslice.call_tree}
+            self._xml_index = by_name
+            self._xml_by_ns = by_ns
+            self._xml_by_stem = by_stem
+            self._entity_file_index = entity_idx
+
+    def _get_xml_index(self) -> Dict[str, List[str]]:
+        self._ensure_xml_catalog()
+        return self._xml_index or {}
+
+    def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice, max_xmls: int = 3) -> int:
+        self._ensure_xml_catalog()
+        xml_index = self._xml_index or {}
+        xml_by_ns = self._xml_by_ns or {}
+        xml_by_stem = self._xml_by_stem or {}
+
+        pl = (module_prefix or "").strip().lower()
+        if not pl:
+            return 0
+        norm_stem = self._normalize_mapper_stem(pl)
+
         matched_paths: List[str] = []
-        for cname in candidates:
+        for cname in (f"{pl}.xml", f"{pl}mapper.xml", f"{pl}dao.xml", f"{pl}_mysql.xml"):
             matched_paths.extend(xml_index.get(cname, []))
+        matched_paths.extend(xml_by_ns.get(pl, []))
+        if norm_stem and len(norm_stem) >= 4:
+            matched_paths.extend(xml_by_stem.get(norm_stem, []))
 
-        for full in matched_paths[:3]:
+        # 去重保序
+        dedup_paths = list(dict.fromkeys(matched_paths))
+        seen_xml_nodes = {n.node_id for n in bslice.call_tree}
+        added = 0
+        for full in dedup_paths:
+            if added >= max_xmls:
+                break
             rel = os.path.relpath(full, self.project_root).replace("\\", "/")
             nid = f"xml:{rel}"
             if nid in seen_xml_nodes:
@@ -362,7 +454,6 @@ class GraphSlicer:
                 continue
             orig_lines = xml_text.count("\n") + 1
             if len(xml_text) > 8500:
-                # 保留头部公共片段 (SELECT_CONTENT/SELECT_PARAMETER/ORDERBY) 与尾部自定义查询 (如 checkCodeExists/checkNameExists)
                 xml_text = (
                     xml_text[:4000]
                     + "\n<!-- ... (中间通用批量 CRUD 已省略) ... -->\n"
@@ -378,11 +469,76 @@ class GraphSlicer:
                 depth=3,
                 code_snippet=xml_text
             ))
-        if matched_paths:
+            added += 1
+        if added:
             self._extract_table_schemas(bslice)
+        return added
+
+    def _append_related_xml_and_entities(self, bslice: BackendSlice, controller_file: str) -> None:
+        """从调用树涉及的所有 DAO/Mapper/Service/Controller 符号与 BaseMapper<Entity> 关联匹配 MyBatis XML 与实体表"""
+        self._ensure_xml_catalog()
+        candidate_keys: List[str] = []
+        seen_keys: Set[str] = set()
+
+        def _add_key(k: str):
+            kl = (k or "").strip()
+            if kl and len(kl) >= 3 and kl.lower() not in seen_keys:
+                seen_keys.add(kl.lower())
+                candidate_keys.append(kl)
+
+        for item in list(bslice.call_tree):
+            if item.kind in ("class", "interface") and item.name:
+                _add_key(item.name)
+            if item.file_path:
+                fstem = os.path.splitext(os.path.basename(item.file_path))[0]
+                _add_key(fstem)
+                m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|QueryService|TxService|ServiceImpl|Service|Mapper|Dao|Repository)$', fstem)
+                if m:
+                    _add_key(m.group(1))
+            # 识别代码中出现的 BaseMapper<Entity> / JpaRepository<Entity, ID> 或 Table/Entity 引用
+            if item.code_snippet:
+                for gm in re.finditer(r'(?:BaseMapper|JpaRepository|CrudRepository|IService|ServiceImpl)\s*<\s*([A-Z][A-Za-z0-9_]+)', item.code_snippet):
+                    _add_key(gm.group(1))
+                # MyBatis sqlMapClient / mapper 名称引用: "KbEvalTask.selectList"
+                for sm in re.finditer(r'[\'"]([A-Za-z_][A-Za-z0-9_]+)\.[A-Za-z_][A-Za-z0-9_]+[\'"]', item.code_snippet):
+                    _add_key(sm.group(1))
+
+        if controller_file:
+            ctrl_base = os.path.splitext(os.path.basename(controller_file))[0]
+            m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller)$', ctrl_base)
+            if m:
+                _add_key(m.group(1))
+
+        total_added = 0
+        for key in candidate_keys:
+            if total_added >= 4:
+                break
+            total_added += self._append_mybatis_xml(key, bslice, max_xmls=4 - total_added)
+
+        # 若仍未提取到表，从实体索引补充 @Table/@TableName 定义
+        entity_idx = self._entity_file_index or {}
+        seen_ids = {n.node_id for n in bslice.call_tree}
+        for key in candidate_keys:
+            ent_path = entity_idx.get(key.lower())
+            if ent_path:
+                rel = os.path.relpath(ent_path, self.project_root).replace("\\", "/")
+                nid = f"entity:{rel}"
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    snippet = self._read_source_snippet(rel, 1, 80)
+                    bslice.call_tree.append(CallTreeNode(
+                        node_id=nid,
+                        kind="class",
+                        name=os.path.splitext(os.path.basename(ent_path))[0],
+                        file_path=rel,
+                        start_line=1,
+                        end_line=80,
+                        depth=3,
+                        code_snippet=snippet
+                    ))
 
     def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
-        """根据 Route 节点执行深度调用链路切片"""
+        """根据 Route 节点执行深度调用链路切片（内置噪声方法/DTO 过滤与节点上限防扇出爆炸）"""
         route_id = route_dict["id"]
         route_name = route_dict.get("name", "")
         route_method = route_dict.get("method", "GET")
@@ -403,12 +559,15 @@ class GraphSlicer:
 
         # 按同语言域隔离，既阻断 Java->angular.js 等跨语言误连，也完整支持 Go / Python / C# / TS 后端
         lang_filter_sql = ""
+        noise_ph = ",".join(["?"] * len(self.CTE_NOISE_METHODS))
         params: List[Any] = [route_id, max_depth]
         allowed_langs = self.BACKEND_LANG_GROUPS.get(route_lang)
         if allowed_langs:
             ph = ",".join(["?"] * len(allowed_langs))
             lang_filter_sql = f"AND n.language IN ({ph})"
             params.extend(allowed_langs)
+        params.extend(self.CTE_NOISE_METHODS)
+        params.append(self.MAX_SLICE_NODES)
 
         query = f"""
         WITH RECURSIVE call_tree(node_id, depth) AS (
@@ -425,6 +584,8 @@ class GraphSlicer:
             WHERE e.kind IN ('calls', 'references') 
               AND ct.depth < ?
               {lang_filter_sql}
+              AND n.name NOT IN ({noise_ph})
+              AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
         )
         SELECT DISTINCT 
             n.id, 
@@ -437,7 +598,8 @@ class GraphSlicer:
         FROM call_tree ct
         JOIN nodes n ON ct.node_id = n.id
         GROUP BY n.id
-        ORDER BY min_depth ASC, n.start_line ASC;
+        ORDER BY min_depth ASC, n.start_line ASC
+        LIMIT ?;
         """
 
         try:
@@ -528,20 +690,8 @@ class GraphSlicer:
 
             conn.close()
 
-            # 若涉及 Pzgl* 等 Dao 调用了 getSqlMapClientTemplate，顺带附上对应 XML mapper
-            matched_xml = False
-            for item in list(bslice.call_tree):
-                m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|ServiceImpl|Dao)$', item.name)
-                if m:
-                    self._append_mybatis_xml(m.group(1), bslice)
-                    matched_xml = True
-                    break
-            if not matched_xml and controller_file:
-                ctrl_base = os.path.splitext(os.path.basename(controller_file))[0]
-                m = re.match(r'^([A-Z][A-Za-z0-9]+?)(?:Controller)$', ctrl_base)
-                if m:
-                    self._append_mybatis_xml(m.group(1), bslice)
-
+            # 关联所有涉及的 MyBatis XML (namespace / *_mysql.xml / 词干) 与 JPA/MyBatis-Plus 实体表
+            self._append_related_xml_and_entities(bslice, controller_file)
             self._extract_table_schemas(bslice)
             bslice.markdown_context = self._format_markdown_context(bslice)
         except Exception as e:

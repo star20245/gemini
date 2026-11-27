@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from typing import List, Optional
 
 from ..client.base import (
@@ -65,18 +66,21 @@ class BaselineDistiller:
         "mybatisconfig", "mybatisplusconfig"
     )
     SECRET_LINE_REGEX = re.compile(
-        r"((?:password|passwd|secret|api[-_]?key|access[-_]?key|token|private[-_]?key)\s*[:=]\s*)([^\s#]+)",
+        r"((?:password|passwd|secret|api[-_]?key|access[-_]?key|token|private[-_]?key)\s*[:=]\s*)"
+        r"(\"[^\"]*\"|'[^']*'|[^\s#,&;]+)",
         re.IGNORECASE
     )
+    URI_CRED_REGEX = re.compile(r"(://[^/\s:@]*:)([^/\s@]+)(@)", re.IGNORECASE)
 
     @classmethod
     def _sanitize_config_content(cls, content: str) -> str:
-        """发送给 LLM 前自动脱敏配置文件中的密码与密钥明文"""
-        return cls.SECRET_LINE_REGEX.sub(r"\1***REDACTED***", content)
+        """发送给 LLM 前自动脱敏配置文件中的密码、带空格引号密钥与 URI 内嵌凭据"""
+        masked = cls.SECRET_LINE_REGEX.sub(r"\1***REDACTED***", content)
+        return cls.URI_CRED_REGEX.sub(r"\1***REDACTED***\3", masked)
 
     @classmethod
     def discover_backend_baseline_files(cls, project_root: str, max_files: int = 8) -> List[str]:
-        """确定性定位后端全局横切源码（全局异常/鉴权/数据权限/主配置），不绑定特定项目名"""
+        """确定性定位后端全局横切源码（全局异常/鉴权/数据权限/主配置），优先全局核心类而非字母序首模块"""
         if not project_root or not os.path.isdir(project_root):
             return []
         ignore_dirs = {
@@ -110,6 +114,14 @@ class BaselineDistiller:
                         except Exception:
                             pass
 
+        def _code_rank(rel_path: str):
+            rl = rel_path.lower()
+            is_global = 0 if any(k in rl for k in ("global", "security", "shiro", "satoken", "common", "core", "framework")) else 1
+            is_advice = 0 if any(k in rl for k in ("exception", "advice", "security", "auth", "tenant", "datascope")) else 1
+            return (is_global, is_advice, rl.count("/"), rl)
+
+        code_hits.sort(key=_code_rank)
+        cfg_hits.sort(key=lambda p: (0 if p.lower().endswith(("application.yml", "application.yaml")) else 1, p.count("/"), p))
         return (code_hits[:max_files - 2] + cfg_hits[:2])[:max_files]
 
     @staticmethod
@@ -162,7 +174,7 @@ class BaselineDistiller:
         cpath = cls._cache_path(project_root)
         try:
             os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            tmp_path = f"{cpath}.tmp.{os.getpid()}"
+            tmp_path = f"{cpath}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(baseline.model_dump(), f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, cpath)

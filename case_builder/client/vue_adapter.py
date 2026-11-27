@@ -95,6 +95,62 @@ class VueAdapter(IClientAdapter):
             i += 1
         return "".join(out)
 
+    @staticmethod
+    def _iter_html_open_tags(text: str, tag_names: Tuple[str, ...]):
+        """引号感知的 HTML 起始标签扫描器，正确处理属性值内含 '>' (如 v-if='list.length > 0' 或 :formatter='(r) => r')"""
+        pat = re.compile(r'<(' + "|".join(re.escape(t) for t in tag_names) + r')(?=\s|/|>)', re.IGNORECASE)
+        n = len(text)
+        for m in pat.finditer(text):
+            tag = m.group(1).lower()
+            i = m.end()
+            in_q: Optional[str] = None
+            while i < n:
+                ch = text[i]
+                if in_q:
+                    if ch == in_q:
+                        in_q = None
+                else:
+                    if ch in ('"', "'"):
+                        in_q = ch
+                    elif ch == ">":
+                        attrs = text[m.end():i]
+                        self_closing = attrs.rstrip().endswith("/")
+                        if self_closing:
+                            attrs = attrs.rstrip()[:-1]
+                        yield tag, attrs, m.start(), i + 1, self_closing
+                        break
+                i += 1
+
+    @staticmethod
+    def _extract_js_string_constants(clean_code: str) -> Dict[str, str]:
+        """提取文件内顶层/局部字符串常量映射 (如 const PREFIX = '/api/v1' 或 const STATUS_DICT = 'KB$Status')"""
+        consts: Dict[str, str] = {}
+        for cm in re.finditer(
+            r'\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[\'"`]([^\'"`\r\n]+)[\'"`]',
+            clean_code
+        ):
+            name, val = cm.group(1), cm.group(2).strip()
+            if name and val and "${" not in val:
+                consts[name] = val
+        return consts
+
+    @staticmethod
+    def _resolve_template_url(raw_url: str, const_map: Optional[Dict[str, str]] = None) -> str:
+        """先展开模板字符串中可静态解析的文件级常量 (如 ${PREFIX}/detail -> /kb/detail)，再归一化动态参数为 {param}"""
+        url = (raw_url or "").strip()
+        if not url:
+            return ""
+        if const_map and "${" in url:
+            def _sub_const(m):
+                expr = m.group(1).strip()
+                if expr in const_map:
+                    return const_map[expr]
+                return m.group(0)
+            url = re.sub(r'\$\{\s*([A-Za-z_$][\w$]*)\s*\}', _sub_const, url)
+        if "${" in url:
+            url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
+        return url
+
     def _extract_top_level_objects_in_array(self, array_text: str) -> List[str]:
         """从 [ { ... }, { ... } ] 中提取第一层级的每个完整对象 (支持任意深度嵌套)"""
         objs = []
@@ -198,13 +254,18 @@ class VueAdapter(IClientAdapter):
                             parent_dir = os.path.basename(root).lower()
                             if parent_dir:
                                 _put(parent_dir, rel, rk)
-                    elif fname.endswith((".js", ".ts")) and ("main" in fname.lower() or "component" in fname.lower() or "plugin" in rel.lower() or "global" in fname.lower()):
+                    elif fname.endswith((".js", ".ts")) and (
+                        "main" in fname.lower()
+                        or "component" in rel.lower()
+                        or "plugin" in rel.lower()
+                        or "global" in fname.lower()
+                    ):
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as f:
                                 txt = f.read()
                         except Exception:
                             continue
-                        # 收集文件内 import VarName from '...' 映射，支持 import X from '...'; Vue.component('x', X)
+                        # 收集文件内 import VarName from '...' 映射，支持 import X from '...'; Vue.component('x', X) 及批量对象注册
                         var_to_rel: Dict[str, str] = {}
                         for im in re.finditer(r'import\s+([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]', txt):
                             spec = im.group(2).strip()
@@ -213,23 +274,36 @@ class VueAdapter(IClientAdapter):
                                 if res:
                                     var_to_rel[im.group(1)] = os.path.relpath(res, client_root).replace("\\", "/")
 
-                        # 1) Vue.component('auditLog', () => import('@/views/...'))
+                        # 1) Vue.component('auditLog', () => import('@/views/...')) / app.component(...)
                         for vm in re.finditer(
-                            r'Vue\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*[^)]*[\'"`](@?/[^\'"`]+)[\'"`]',
+                            r'(?:Vue|app)\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*[^)]*[\'"`](@?/[^\'"`]+)[\'"`]',
                             txt
                         ):
                             resolved = self._resolve_vue_module_path(client_root, root, vm.group(2).strip())
                             if resolved:
                                 _put(vm.group(1), os.path.relpath(resolved, client_root).replace("\\", "/"), 0)
 
-                        # 2) Vue.component('auditLog', AuditLogComp)
+                        # 2) Vue.component('auditLog', AuditLogComp) / app.component(...)
                         for vm in re.finditer(
-                            r'Vue\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*([A-Za-z_$][\w$]*)\s*\)',
+                            r'(?:Vue|app)\.component\s*\(\s*[\'"`]([A-Za-z0-9_-]+)[\'"`]\s*,\s*([A-Za-z_$][\w$]*)\s*\)',
                             txt
                         ):
                             target = var_to_rel.get(vm.group(2))
                             if target:
                                 _put(vm.group(1), target, 0)
+
+                        # 3) 桶文件批量全局注册 (如 components/system/index.js 中 const comps = { retrievalDetail, ... }; Vue.component(...))
+                        if var_to_rel and ("Vue.component" in txt or "app.component" in txt or "install" in txt):
+                            for var_name, target_rel in var_to_rel.items():
+                                # 业务视图目录赋予最高优先级 0，公共 design_system 目录保持较低优先级 2 避免覆盖业务组件
+                                batch_rank = 0 if "/views/" in target_rel.lower() else 2
+                                _put(var_name, target_rel, batch_rank)
+                            # 若对象映射中显式重命名了组件键 (如 'myAlias': RealComp)
+                            for km in re.finditer(r'[\'"`]?([A-Za-z0-9_-]+)[\'"`]?\s*:\s*([A-Za-z_$][\w$]*)\b', txt):
+                                target_rel = var_to_rel.get(km.group(2))
+                                if target_rel:
+                                    batch_rank = 0 if "/views/" in target_rel.lower() else 2
+                                    _put(km.group(1), target_rel, batch_rank)
 
         index = {k: v[1] for k, v in ranked.items()}
         with self._cache_lock:
@@ -578,10 +652,9 @@ class VueAdapter(IClientAdapter):
         if seen_action_keys is None:
             seen_action_keys = set()
 
-        # 1. 解析导出的或组件内的列/表单数组配置 (支持任意嵌套对象)
-        # 常见变量名: searchCols, tableCols, formCols, searchList, tableList, form, formList, folderFormCols, columns
+        # 1. 解析导出的或组件内的列/表单数组配置 (支持任意嵌套对象，兼容 export const / let / this.formlist = [...])
         arr_pattern = re.compile(
-            r'(?:export\s+const\s+|^\s*)(\w*(?:Cols|List|form|Form|columns)\w*)\s*[:=]\s*\[',
+            r'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)(\w*(?:Cols|List|list|form|Form|columns)\w*)\s*[:=]\s*\[',
             re.MULTILINE
         )
         for m in arr_pattern.finditer(text):
@@ -689,15 +762,16 @@ class VueAdapter(IClientAdapter):
             if labels:
                 rules.data_mappings.append(f"[{source_name}] `{var_name}` 定义包含字段: {', '.join(labels[:15])}")
 
-        # 1.5 标准 ElementUI / AntD Vue 模板表单项 (<el-form-item> / <a-form-item>) 与列表列 (<el-table-column>)
-        for fm in re.finditer(
-            r'<(?:el-form-item|a-form-item)\b([^>]*)>([\s\S]{0,600}?)</(?:el-form-item|a-form-item)>',
-            text,
-            re.IGNORECASE
-        ):
-            attrs, body = fm.group(1), fm.group(2)
-            lbl_m = re.search(r'\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            prop_m = re.search(r'\b(?:prop|name)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+        # 1.5 标准 ElementUI / AntD Vue 模板表单项 (<el-form-item> / <a-form-item>)、列表列 (<el-table-column>) 与无包装 v-model 控件
+        for tag, attrs, _s, end_open, self_closing in self._iter_html_open_tags(text, ("el-form-item", "a-form-item")):
+            close_tag = f"</{tag}>"
+            body = ""
+            if not self_closing:
+                close_pos = text.lower().find(close_tag, end_open, min(len(text), end_open + 2500))
+                if close_pos != -1:
+                    body = text[end_open:close_pos]
+            lbl_m = re.search(r'(?<!:)\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            prop_m = re.search(r'(?<!:)\b(?:prop|name)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
             lbl = lbl_m.group(1).strip().rstrip("：:") if lbl_m else ""
             prop = prop_m.group(1).strip() if prop_m else ""
             if not lbl and not prop:
@@ -732,10 +806,9 @@ class VueAdapter(IClientAdapter):
             if is_req:
                 rules.validation_rules.append(f"[{source_name}] 字段 '{lbl or prop}' ({prop}) 为必填项 (required)")
 
-        for tm in re.finditer(r'<el-table-column\b([^>]*)>', text, re.IGNORECASE):
-            attrs = tm.group(1)
-            lbl_m = re.search(r'\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            prop_m = re.search(r'\bprop\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+        for _tag, attrs, _s, _e, _sc in self._iter_html_open_tags(text, ("el-table-column",)):
+            lbl_m = re.search(r'(?<!:)\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            prop_m = re.search(r'(?<!:)\bprop\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
             lbl = lbl_m.group(1).strip() if lbl_m else ""
             prop = prop_m.group(1).strip() if prop_m else ""
             if not lbl or lbl in ("操作", "序号"):
@@ -750,20 +823,79 @@ class VueAdapter(IClientAdapter):
                     source_section="列表",
                 ))
 
-        # 1.6 ElementUI / AntD 对象式表单校验规则: rules: { fieldName: [{ required: true, message: '...' }, ...] }
+        # 1.55 自定义布局页面中未包裹 <el-form-item> 的显式表单控件 (v-model="form.xxx" / "query.xxx")
+        standalone_widgets = (
+            "el-input", "el-select", "el-date-picker", "el-switch", "el-radio-group",
+            "el-checkbox", "el-input-number", "a-input", "a-select", "a-date-picker", "a-switch"
+        )
+        form_obj_prefixes = ("form.", "model.", "formdata.", "ruleform.", "dataform.", "editform.", "draft.")
+        query_obj_prefixes = ("query.", "queryparams.", "searchform.", "filterform.", "filters.", "search.")
+        for tag, attrs, _s, _e, _sc in self._iter_html_open_tags(text, standalone_widgets):
+            vm_m = re.search(r'\bv-model(?:\.\w+)?\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            if not vm_m:
+                continue
+            vexpr = vm_m.group(1).strip()
+            vl = vexpr.lower()
+            ph_m = re.search(r'(?<!:)\bplaceholder\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+            ph = ph_m.group(1).strip() if ph_m else ""
+            if vl.startswith(form_obj_prefixes):
+                section = "表单"
+            elif vl.startswith(query_obj_prefixes):
+                section = "查询区"
+            elif ph and any(k in ph for k in ("请输入", "请选择", "请填写")):
+                section = "表单"
+            else:
+                continue
+            prop = vexpr.split(".")[-1].strip()
+            if not prop or prop.lower() in ("visible", "dialogvisible", "loading", "show", "open", "active"):
+                continue
+            lbl = re.sub(r'^(?:请输入|请选择|请填写|搜索|按)\s*', '', ph).split("（")[0].split("(")[0].strip("，,。 ") if ph else ""
+            if not lbl or len(lbl) > 24:
+                lbl = prop
+            wtype = tag.split("-", 1)[1] if "-" in tag else tag
+            if re.search(r'type\s*=\s*[\'"]textarea[\'"]', attrs, re.IGNORECASE):
+                wtype = "textarea"
+            ml_m = re.search(r'\bmaxlength\s*=\s*[\'"]?(\d+)', attrs)
+            c_str = f"最大长度={ml_m.group(1)}" if ml_m else ""
+            fkey = (prop, section)
+            if fkey not in seen_field_keys:
+                seen_field_keys.add(fkey)
+                rules.fields.append(FieldSpec(
+                    label=lbl,
+                    prop=prop,
+                    widget_type=wtype,
+                    source_section=section,
+                    constraints=c_str,
+                ))
+
+        # 1.6 ElementUI / AntD 对象式表单校验规则 (兼容 Options API / computed rules() / Vue 3 reactive/ref，仅扫顶层键防 trigger 误判)
         clean_for_rules = self._strip_js_comments(text)
         field_by_prop = {f.prop: f for f in rules.fields if f.prop and f.source_section == "表单"}
-        for rm in re.finditer(r'\b(?:formRules|rules)\s*[:=]\s*\{', clean_for_rules):
+        rules_open_pat = re.compile(
+            r'(?:\b(?:formRules|rules)\s*[:=]\s*(?:(?:reactive|ref)\s*\(\s*)?\{|\b(?:formRules|rules)\s*\(\s*\)\s*\{\s*return\s*\{)'
+        )
+        for rm in rules_open_pat.finditer(clean_for_rules):
             open_b = rm.end() - 1
             close_b = self._find_matching_delimiter(clean_for_rules, open_b, "{", "}")
             if close_b == -1:
                 continue
             rules_body = clean_for_rules[open_b + 1:close_b]
-            for pm in re.finditer(r'(?:^|[,;\n])\s*[\'"]?([A-Za-z_]\w*)[\'"]?\s*:\s*\[', rules_body):
-                prop_name = pm.group(1)
-                arr_s = pm.end() - 1
+            # 逐顶层属性扫描，跳过嵌套 [...] 与 {...}
+            pos = 0
+            rlen = len(rules_body)
+            key_re = re.compile(r'[\'"]?([A-Za-z_]\w*)[\'"]?\s*:\s*\[')
+            while pos < rlen:
+                km = key_re.search(rules_body, pos)
+                if not km:
+                    break
+                # 确保 key 前面不在深层括号内
+                prop_name = km.group(1)
+                arr_s = km.end() - 1
                 arr_e = self._find_matching_delimiter(rules_body, arr_s, "[", "]")
                 if arr_e == -1:
+                    break
+                pos = arr_e + 1
+                if prop_name in ("trigger", "type", "enum"):
                     continue
                 arr_slice = rules_body[arr_s:arr_e + 1]
                 is_req = bool(re.search(r'\brequired\s*:\s*true\b', arr_slice))
@@ -807,16 +939,19 @@ class VueAdapter(IClientAdapter):
                         rules.fields.append(new_f)
                         field_by_prop[prop_name] = new_f
 
-        # 2. 提取模板中的按钮与交互动作 (<el-button ...>文案</el-button> / <button ...>文案</button>)
-        btn_pattern = re.compile(
-            r'<(?:el-button|a-button|button)\b([^>]*)>([\s\S]{1,120}?)</(?:el-button|a-button|button)>',
-            re.IGNORECASE
-        )
-        for bm in btn_pattern.finditer(text):
-            attrs, inner = bm.group(1), bm.group(2)
-            label = re.sub(r'<[^>]+>', '', inner).strip()
-            label = re.sub(r'\s+', ' ', label)
-            if not label or len(label) > 24:
+        # 2. 提取模板中的按钮与交互动作 (使用引号感知标签扫描，兼容 v-if="len > 0")
+        for tag, attrs, _s, end_open, self_closing in self._iter_html_open_tags(text, ("el-button", "a-button", "button")):
+            if self_closing:
+                title_m = re.search(r'(?<!:)\btitle\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+                label = title_m.group(1).strip() if title_m else ""
+            else:
+                close_pos = text.lower().find(f"</{tag}>", end_open, min(len(text), end_open + 160))
+                if close_pos == -1:
+                    continue
+                inner = text[end_open:close_pos]
+                label = re.sub(r'<[^>]+>', '', inner).strip()
+                label = re.sub(r'\s+', ' ', label)
+            if not label or len(label) > 24 or "{{" in label:
                 continue
             click_m = re.search(r'@click(?:\.\w+)?\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
             handler = click_m.group(1).strip() if click_m else ""
@@ -863,28 +998,52 @@ class VueAdapter(IClientAdapter):
         for m in re.finditer(r'\baccept\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
             rules.validation_rules.append(f"[{source_name}] 上传文件格式限制: `accept=\"{m.group(1)}\"`")
 
-        # 6. 动态字典函数调用与对象参数字面量识别 (loadDict('CODE') / queryDictByCode({ dictCode: 'CODE' }) / getDict('CODE'))
+        # 6. 动态字典函数调用与对象参数识别 (支持含 $/./: 的编码、codeList 数组与文件内常量变量)
         clean_text = self._strip_js_comments(text)
+        local_consts = self._extract_js_string_constants(clean_text)
+        dict_code_pat = r'[A-Za-z0-9_$.:-]{2,}'
         dict_candidates: List[str] = []
-        # 6a) loadDict('CODE') / $enum.load('CODE') / queryDictByCode('CODE') / getDict('CODE')
+
+        def _push_dict(val: str):
+            v = (val or "").strip()
+            if not v or v.startswith(("/", "http://", "https://")) or " " in v:
+                return
+            dict_candidates.append(v)
+
+        # 6a) loadDict('CODE') / $enum.load('Module$Enum') / queryDictByCode('CODE') / getDict('CODE')
         for dm in re.finditer(
-            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*[\'"`]([A-Za-z0-9_-]{2,})[\'"`]',
+            rf'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*[\'"`]({dict_code_pat})[\'"`]',
             clean_text
         ):
-            dict_candidates.append(dm.group(1).strip())
+            _push_dict(dm.group(1))
+        # 6a2) loadDict(CONST_VAR) 解析同文件常量
+        for dm in re.finditer(
+            r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode|queryDict|getDict|getDicts|fetchDict)|\$enum\.load)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)',
+            clean_text
+        ):
+            resolved_c = local_consts.get(dm.group(1))
+            if resolved_c:
+                _push_dict(resolved_c)
         # 6b) loadDict(['CODE1', 'CODE2'])
         for dm in re.finditer(
             r'(?:(?<![A-Za-z0-9_])(?:loadDict|queryDictByCode)|\$enum\.load)\s*\(\s*\[([^\]]+)\]',
             clean_text
         ):
-            for sm in re.finditer(r'[\'"`]([A-Za-z0-9_-]{2,})[\'"`]', dm.group(1)):
-                dict_candidates.append(sm.group(1).strip())
-        # 6c) { dictCode: 'CODE' } / { dicCode: 'CODE' } / { dictType: 'CODE' } / { code: 'KB_TYPE' } (大写下划线码)
+            for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):
+                _push_dict(sm.group(1))
+        # 6c) { dictCode: 'CODE' } / { dicCode: 'CODE' } / { dictType: 'CODE' }
         for dm in re.finditer(
-            r'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]([A-Za-z0-9_-]{2,})[\'"`]',
+            rf'\b(?:dicCode|dictCode|dictType|dict_code|dict_type)\s*:\s*[\'"`]({dict_code_pat})[\'"`]',
             clean_text
         ):
-            dict_candidates.append(dm.group(1).strip())
+            _push_dict(dm.group(1))
+        # 6d) { codeList: ['Module$Enum1', ...] } / { dictCodes: [...] } (限定在字典调用语境或编码含 $/大写下划线)
+        for dm in re.finditer(
+            r'\b(?:codeList|dictCodes|dictCodeList|dicCodes)\s*:\s*\[([^\]]+)\]',
+            clean_text
+        ):
+            for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):
+                _push_dict(sm.group(1))
 
         existing_upper = {c.upper() for c in rules.referenced_dict_codes}
         for dc in dict_candidates:
@@ -1047,9 +1206,19 @@ class VueAdapter(IClientAdapter):
                 api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
                 calls.extend(self._parse_api_file_functions(api_full, api_rel, used_methods))
 
-    def _extract_request_object_call(self, text_from_fn: str, func: str, api_rel_path: str) -> Optional[NetworkCall]:
-        """在函数体前段通过平衡花括号提取 request({...}) / axios({...}) / client.send({...})，兼容 headers/params 嵌套对象"""
-        window = text_from_fn[:600]
+    def _extract_request_object_call(
+        self,
+        text_from_fn: str,
+        func: str,
+        api_rel_path: str,
+        const_map: Optional[Dict[str, str]] = None
+    ) -> Optional[NetworkCall]:
+        """在当前函数体边界内通过平衡花括号提取 request({...}) / client.send({...})，并展开文件级常量前缀 (${PREFIX}/detail)"""
+        # 将搜索窗口严格限定在当前函数体内，避免简短工具函数跨界误抓下一个 export 的 URL
+        next_export = re.search(r'\n\s*export\s+(?:const|let|var|async|function|default)\b', text_from_fn[10:])
+        limit = (next_export.start() + 10) if next_export else 900
+        window = text_from_fn[:min(limit, 1200)]
+
         # 模式 A: request({ ... }) / axios({ ... }) / someClient.send/request/post/get({ ... })
         req_m = re.search(
             r'(?:\b(?:request|axios|http|service)\s*\(|\b\w+\.(?:send|request|post|get|put|delete|patch)\s*\()\s*\{',
@@ -1061,15 +1230,20 @@ class VueAdapter(IClientAdapter):
             if close_b != -1:
                 body = window[open_b + 1:close_b]
                 url_m = re.search(r'\b(?:url|path)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                url = ""
+                if url_m:
+                    url = self._resolve_template_url(url_m.group(1), const_map)
+                else:
+                    # 兼容拼接写法: url: PREFIX + '/detail'
+                    cat_m = re.search(r'\b(?:url|path)\s*:\s*([A-Za-z_$][\w$]*)\s*\+\s*[\'"`]([^\'"`]+)[\'"`]', body)
+                    if cat_m and const_map and cat_m.group(1) in const_map:
+                        url = self._resolve_template_url(const_map[cat_m.group(1)] + cat_m.group(2), const_map)
                 method_m = re.search(r'\b(?:method|type)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', body)
-                url = url_m.group(1).strip() if url_m else ""
-                if "${" in url:
-                    url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
                 method = method_m.group(1).upper() if method_m else "POST"
                 if url:
                     return NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path)
 
-        # 模式 B: request.post('/url', ...) / axios.get('/url', ...)
+        # 模式 B: request.post('/url', ...) / axios.get(`${PREFIX}/url`, ...)
         m3 = re.search(
             r'(?:request|axios|http|service|\w+)\.(get|post|put|delete|patch)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]',
             window,
@@ -1077,9 +1251,7 @@ class VueAdapter(IClientAdapter):
         )
         if m3:
             method = m3.group(1).upper()
-            url = m3.group(2).strip()
-            if "${" in url:
-                url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
+            url = self._resolve_template_url(m3.group(2), const_map)
             if url:
                 return NetworkCall(method=method, path=url, callee_name=func, api_file=api_rel_path)
         return None
@@ -1089,6 +1261,8 @@ class VueAdapter(IClientAdapter):
         try:
             with open(api_file_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = self._strip_js_comments(f.read())
+
+            const_map = self._extract_js_string_constants(content)
 
             for func in target_funcs:
                 # 兼容: export const fn = ..., export function fn(...), const fn = ..., 以及 export default { fn(...) { ... } }
@@ -1105,7 +1279,7 @@ class VueAdapter(IClientAdapter):
                         break
                 if not fn_match:
                     continue
-                nc = self._extract_request_object_call(content[fn_match.start():], func, api_rel_path)
+                nc = self._extract_request_object_call(content[fn_match.start():], func, api_rel_path, const_map=const_map)
                 if nc:
                     results.append(nc)
         except Exception as e:

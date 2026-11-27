@@ -28,6 +28,83 @@ class AnomalyDetector:
     """
 
     @staticmethod
+    def _extract_required_field_key(clean_src: str, start_idx: int, end_idx: int) -> str:
+        """定位 required: true 所属的最近对象字面量，提取 prop 或 rules 键名用于去重。"""
+        limit = 600
+        # 向左找最近的未闭合 '{'
+        obj_start = -1
+        depth = 0
+        for i in range(start_idx - 1, max(-1, start_idx - limit), -1):
+            ch = clean_src[i]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    obj_start = i
+                    break
+                depth -= 1
+
+        # 向右找对应的闭合 '}'
+        obj_end = -1
+        depth = 0
+        for i in range(end_idx, min(len(clean_src), end_idx + limit)):
+            ch = clean_src[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    obj_end = i
+                    break
+                depth -= 1
+
+        if obj_start == -1 or obj_end == -1:
+            return ""
+
+        obj_text = clean_src[obj_start:obj_end + 1]
+        pm = re.search(r'\bprop\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj_text)
+        if pm:
+            return pm.group(1).strip().lower()
+
+        # ElementUI / Vue rules: { fieldKey: [{ required: true, ... }] } 或 fieldKey: { required: true }
+        ignored_keys = {"rules", "rule", "default", "props", "validator"}
+        prefix_obj = clean_src[max(0, obj_start - 60):obj_start]
+        km = re.search(r'(?:[\'"`]([^\'"`]+)[\'"`]|([A-Za-z_$][\w$]*))\s*:\s*$', prefix_obj)
+        if km:
+            key = (km.group(1) or km.group(2) or "").strip().lower()
+            if key and key not in ignored_keys:
+                return key
+
+        # 向左越过同级校验对象找外层 '[' 前的字段键名
+        b_depth = 0
+        c_depth = 0
+        arr_start = -1
+        for i in range(obj_start - 1, max(-1, obj_start - 400), -1):
+            ch = clean_src[i]
+            if ch == "}":
+                c_depth += 1
+            elif ch == "{":
+                if c_depth == 0:
+                    # 退出了数组作用域
+                    break
+                c_depth -= 1
+            elif ch == "]":
+                b_depth += 1
+            elif ch == "[":
+                if b_depth == 0 and c_depth == 0:
+                    arr_start = i
+                    break
+                if b_depth > 0:
+                    b_depth -= 1
+        if arr_start != -1:
+            prefix_arr = clean_src[max(0, arr_start - 60):arr_start]
+            am = re.search(r'(?:[\'"`]([^\'"`]+)[\'"`]|([A-Za-z_$][\w$]*))\s*:\s*$', prefix_arr)
+            if am:
+                key = (am.group(1) or am.group(2) or "").strip().lower()
+                if key and key not in ignored_keys:
+                    return key
+        return ""
+
+    @staticmethod
     def _strip_comments(src: str) -> str:
         no_block = re.sub(r"/\*[\s\S]*?\*/", "", src)
         return re.sub(r"(?<!:)//[^\n]*", "", no_block)
@@ -109,7 +186,7 @@ class AnomalyDetector:
         clean_ui_src = AnomalyDetector._strip_comments(combined_ui_src)
         raw_dict_codes = {
             m.group(1).strip()
-            for m in re.finditer(r'\b(?:dicCode|dictCode|dictType)\s*:\s*[\'"`]([A-Za-z0-9_-]{2,})[\'"`]', clean_ui_src)
+            for m in re.finditer(r'\b(?:dicCode|dictCode|dictType)\s*:\s*[\'"`]([A-Za-z0-9_$.:-]{2,})[\'"`]', clean_ui_src)
         }
         if raw_dict_codes:
             extracted_dict_upper = {f.dict_code.strip().upper() for f in ui_rules.fields if f.dict_code}
@@ -129,19 +206,28 @@ class AnomalyDetector:
                     repair_target="vue_adapter"
                 ))
 
-        # 2.2 ANOMALY_PARTIAL_RULE_LOSS: 源码守恒对账 — required: true 数量明显高于结构化捕获数
+        # 2.2 ANOMALY_PARTIAL_RULE_LOSS: 源码守恒对账 — 按去重必填字段口径对比，避免新增/编辑重复声明同一 prop 误报
         if not zero_ui_rules:
-            raw_req_cnt = len(re.findall(r'\brequired\s*:\s*true\b', clean_ui_src))
+            req_matches = list(re.finditer(r'\brequired\s*:\s*true\b', clean_ui_src))
+            unique_req_props = set()
+            unkeyed_req = 0
+            for rm in req_matches:
+                field_key = AnomalyDetector._extract_required_field_key(clean_ui_src, rm.start(), rm.end())
+                if field_key:
+                    unique_req_props.add(field_key)
+                else:
+                    unkeyed_req += 1
+            expected_req_cnt = len(unique_req_props) + unkeyed_req
             extracted_req_cnt = max(
-                sum(1 for f in ui_rules.fields if f.required),
+                len({(f.prop or f.label).strip().lower() for f in ui_rules.fields if f.required}),
                 sum(1 for r in ui_rules.validation_rules if "必填" in r)
             )
-            if raw_req_cnt >= 2 and extracted_req_cnt < raw_req_cnt:
+            if expected_req_cnt >= 2 and extracted_req_cnt < expected_req_cnt:
                 signals.append(AnomalySignal(
                     code="ANOMALY_PARTIAL_RULE_LOSS",
                     severity="MEDIUM",
                     message=(
-                        f"源码守恒对账发现必填校验局部漏抓：源码检测到 {raw_req_cnt} 处 required: true，"
+                        f"源码守恒对账发现必填校验局部漏抓：源码检测到 {expected_req_cnt} 处去重必填字段，"
                         f"但结构化提取仅捕获 {extracted_req_cnt} 处。"
                     ),
                     target_file=entry.component_path,

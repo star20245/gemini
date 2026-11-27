@@ -63,10 +63,10 @@ class AdapterMaintainer:
     )
 
     FORBIDDEN_IMPORTS = frozenset({
-        "subprocess", "socket", "http", "urllib", "requests", "ctypes", "shutil", "webbrowser", "ftplib", "smtplib"
+        "subprocess", "socket", "http", "urllib", "requests", "ctypes", "shutil", "webbrowser", "ftplib", "smtplib", "importlib"
     })
     FORBIDDEN_CALLS = frozenset({
-        "eval", "exec", "compile", "__import__", "system", "popen", "spawn", "rmtree", "unlink"
+        "eval", "exec", "compile", "__import__", "import_module", "system", "popen", "spawn", "rmtree", "unlink"
     })
 
     def __init__(
@@ -94,6 +94,30 @@ class AdapterMaintainer:
         return any(norm.startswith(p) for p in self.ALLOWED_PREFIXES) and ".." not in norm
 
     @classmethod
+    def _collect_ast_symbols(cls, tree: ast.AST) -> Tuple[set, set]:
+        imports: set = set()
+        calls: set = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = (alias.name or "").split(".")[0]
+                    if root_mod:
+                        imports.add(root_mod)
+            elif isinstance(node, ast.ImportFrom):
+                root_mod = (node.module or "").split(".")[0]
+                if root_mod:
+                    imports.add(root_mod)
+            elif isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name:
+                    calls.add(fn_name)
+        return imports, calls
+
+    @classmethod
     def _validate_python_safety(cls, code: str, label: str, strict_imports: bool = False) -> None:
         """在写盘/执行前执行 AST 语法与危险调用安全审计"""
         try:
@@ -101,24 +125,35 @@ class AdapterMaintainer:
         except SyntaxError as e:
             raise ValueError(f"{label} 存在 Python 语法错误: {e}")
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root_mod = (alias.name or "").split(".")[0]
-                    if strict_imports and root_mod in cls.FORBIDDEN_IMPORTS:
-                        raise ValueError(f"{label} 包含安全策略禁止的导入模块: {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                root_mod = (node.module or "").split(".")[0]
-                if strict_imports and root_mod in cls.FORBIDDEN_IMPORTS:
-                    raise ValueError(f"{label} 包含安全策略禁止的导入模块: {node.module}")
-            elif isinstance(node, ast.Call):
-                fn_name = ""
-                if isinstance(node.func, ast.Name):
-                    fn_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    fn_name = node.func.attr
-                if fn_name in cls.FORBIDDEN_CALLS:
-                    raise ValueError(f"{label} 包含安全策略禁止的危险调用: {fn_name}()")
+        imports, calls = cls._collect_ast_symbols(tree)
+        if strict_imports:
+            bad_imps = sorted(imports & cls.FORBIDDEN_IMPORTS)
+            if bad_imps:
+                raise ValueError(f"{label} 包含安全策略禁止的导入模块: {', '.join(bad_imps)}")
+        bad_calls = sorted(calls & cls.FORBIDDEN_CALLS)
+        if bad_calls:
+            raise ValueError(f"{label} 包含安全策略禁止的危险调用: {', '.join(f'{c}()' for c in bad_calls)}")
+
+    @classmethod
+    def _validate_patch_ast_diff(cls, orig_code: str, new_code: str, label: str) -> None:
+        """基于完整源码的 AST 差集审计：支持 elif/else 等局部补丁片段，同时严防新增危险导入或调用"""
+        try:
+            new_tree = ast.parse(new_code)
+        except SyntaxError as e:
+            raise ValueError(f"{label} 合入补丁后存在 Python 语法错误: {e}")
+        try:
+            orig_tree = ast.parse(orig_code)
+            orig_imports, orig_calls = cls._collect_ast_symbols(orig_tree)
+        except SyntaxError:
+            orig_imports, orig_calls = set(), set()
+
+        new_imports, new_calls = cls._collect_ast_symbols(new_tree)
+        added_bad_imps = sorted((new_imports - orig_imports) & cls.FORBIDDEN_IMPORTS)
+        if added_bad_imps:
+            raise ValueError(f"{label} 补丁新增了安全策略禁止的导入模块: {', '.join(added_bad_imps)}")
+        added_bad_calls = sorted((new_calls - orig_calls) & cls.FORBIDDEN_CALLS)
+        if added_bad_calls:
+            raise ValueError(f"{label} 补丁新增了安全策略禁止的危险调用: {', '.join(f'{c}()' for c in added_bad_calls)}")
 
     def _write_patch_artifact(
         self,
@@ -131,7 +166,8 @@ class AdapterMaintainer:
     ) -> str:
         os.makedirs(self.patch_output_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
-        fname = f"{signal.code.lower()}_{ts}.patch"
+        ms = int(time.time() * 1000) % 1000
+        fname = f"{signal.code.lower()}_{ts}_{ms:03d}.patch"
         out_path = os.path.join(self.patch_output_dir, fname)
         diff_lines = list(difflib.unified_diff(
             orig_src.splitlines(keepends=True),
@@ -223,10 +259,9 @@ class AdapterMaintainer:
                 if not test_code or "def test_" not in test_code:
                     raise ValueError("test_method_code 缺少有效的 def test_... 测试方法。")
 
-                # 0. AST 静态语法与危险调用安全审计（在写盘和执行 unittest 之前拦截）
+                # 0. AST 整文件差集安全审计（支持 elif/else 等局部 replace_block，同时拦截新增危险导入与调用）
                 new_target_src = orig_target_src.replace(search_block, replace_block, 1)
-                self._validate_python_safety(new_target_src, f"补丁源码({target_rel})", strict_imports=False)
-                self._validate_python_safety(textwrap.dedent(replace_block), "replace_block", strict_imports=True)
+                self._validate_patch_ast_diff(orig_target_src, new_target_src, f"补丁源码({target_rel})")
                 self._validate_python_safety(textwrap.dedent(test_code), "test_method_code", strict_imports=True)
 
                 # 1. 应用代码补丁

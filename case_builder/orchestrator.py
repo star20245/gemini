@@ -128,20 +128,31 @@ class PipelineOrchestrator:
 
     @staticmethod
     def _resolve_project_root(raw_root: str) -> str:
-        """若传入外层工作区目录，自动向下探测实际工程根目录 (包含 pom.xml / .codegraph / *-vue)"""
-        if os.path.exists(os.path.join(raw_root, ".codegraph")) or os.path.exists(os.path.join(raw_root, "pom.xml")):
+        """若传入外层工作区目录，按工程优先级向下探测实际工程根目录 (.codegraph.db > pom/go.mod/pyproject > package.json)"""
+        if os.path.exists(os.path.join(raw_root, ".codegraph", "codegraph.db")) or os.path.exists(os.path.join(raw_root, "pom.xml")):
             return raw_root
         if os.path.isdir(raw_root):
+            candidates = []
             for item in sorted(os.listdir(raw_root)):
                 if item.startswith("."):
                     continue
                 sub = os.path.join(raw_root, item)
-                if os.path.isdir(sub) and (
-                    os.path.exists(os.path.join(sub, ".codegraph"))
-                    or os.path.exists(os.path.join(sub, "pom.xml"))
-                    or os.path.exists(os.path.join(sub, "package.json"))
-                ):
-                    return sub
+                if not os.path.isdir(sub):
+                    continue
+                score = 0
+                if os.path.isfile(os.path.join(sub, ".codegraph", "codegraph.db")):
+                    score += 100
+                elif os.path.isdir(os.path.join(sub, ".codegraph")):
+                    score += 60
+                if any(os.path.isfile(os.path.join(sub, f)) for f in ("pom.xml", "build.gradle", "go.mod", "pyproject.toml")):
+                    score += 40
+                if os.path.isfile(os.path.join(sub, "package.json")):
+                    score += 10
+                if score > 0:
+                    candidates.append((-score, item, sub))
+            if candidates:
+                candidates.sort()
+                return candidates[0][2]
         return raw_root
 
     def _resolve_client_root(self, client_dir: Optional[str]) -> str:
@@ -199,8 +210,32 @@ class PipelineOrchestrator:
         return entries
 
     def _get_git_changed_files(self, git_ref: str) -> Set[str]:
-        """获取相对指定 git_ref（及未提交工作区）变更的工程相对路径集合"""
+        """获取相对指定 git_ref（及未提交工作区）变更的相对路径集合（保留 porcelain 前导空格并对齐 git 根目录）"""
         changed: Set[str] = set()
+        git_root = self.project_root
+        try:
+            top = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=self.project_root, capture_output=True, text=True, timeout=10
+            )
+            if top.returncode == 0 and (top.stdout or "").strip():
+                git_root = os.path.abspath(top.stdout.strip())
+        except Exception:
+            pass
+
+        def _add_git_path(rel_to_git: str) -> None:
+            norm = (rel_to_git or "").strip().strip('"').replace("\\", "/").lstrip("./")
+            if not norm:
+                return
+            changed.add(norm)
+            try:
+                abs_p = os.path.abspath(os.path.join(git_root, norm.replace("/", os.sep)))
+                rel_proj = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+                if not rel_proj.startswith(".."):
+                    changed.add(rel_proj.lstrip("./"))
+            except Exception:
+                pass
+
         for cmd in (
             ["git", "diff", "--name-only", git_ref],
             ["git", "status", "--porcelain"],
@@ -212,14 +247,17 @@ class PipelineOrchestrator:
                 if proc.returncode != 0:
                     continue
                 for line in (proc.stdout or "").splitlines():
-                    s = line.strip()
-                    if not s:
+                    raw = line.rstrip("\r\n")
+                    if not raw.strip():
                         continue
                     if cmd[1] == "status":
-                        s = s[3:].strip()
+                        # 严格保留 porcelain 前 2 位状态码 + 第 3 位空格 (如 ' M src/a.vue')，绝不可先 strip()
+                        s = raw[3:].strip() if len(raw) > 3 else ""
                         if " -> " in s:
                             s = s.split(" -> ", 1)[1].strip()
-                    changed.add(s.replace("\\", "/").lstrip("./"))
+                    else:
+                        s = raw.strip()
+                    _add_git_path(s)
             except Exception:
                 continue
         return changed
@@ -951,8 +989,15 @@ class PipelineOrchestrator:
         if not pending_entries:
             all_assets = list(cumulative_dict.values())
             MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
-            if self.project_baseline and not self.project_baseline.is_empty():
-                MarkdownExporter.export_global_baseline(self.project_baseline, self.dict_catalog, global_baseline_path)
+            cached_baseline = self.project_baseline or BaselineDistiller.build_or_load(
+                project_root=self.project_root,
+                client_root=self.client_root,
+                adapter=self.client_adapter,
+                model_provider=None,
+                use_llm=False
+            )
+            if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs:
+                MarkdownExporter.export_global_baseline(cached_baseline, self.dict_catalog, global_baseline_path)
             print("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
             return all_assets
 
@@ -1043,6 +1088,9 @@ class PipelineOrchestrator:
 
         return "\n".join(parts) if parts else "暂未提取到显性表单校验规则 (请结合脚本源码切片或使用调查工具查证)"
 
+    MAX_BACKEND_SLICE_CHARS = 18000
+    MAX_SINGLE_SNIPPET_CHARS = 4000
+
     def _format_backend_slices(self, slices: List[BackendSlice]) -> str:
         if not slices:
             return "未关联或未检测到后端调用切片。"
@@ -1060,7 +1108,12 @@ class PipelineOrchestrator:
             for item in s.call_tree:
                 if item.name in self.noise_backend_symbols:
                     continue
-                if "/dto/" in item.file_path.lower() and item.kind == "method":
+                fl = item.file_path.lower()
+                if item.kind == "method" and (
+                    "/dto/" in fl or "/vo/" in fl or "/model/" in fl
+                    or fl.endswith(("dto.java", "dtos.java", "vo.java", "vos.java"))
+                    or (len(item.name) > 3 and item.name.startswith(("get", "set")) and item.name[3].isupper())
+                ):
                     continue
                 indent = "  " * (item.depth + 1)
                 summary_lines.append(
@@ -1068,13 +1121,42 @@ class PipelineOrchestrator:
                 )
                 key = (item.file_path, item.start_line, item.end_line)
                 if item.code_snippet and key not in unique_snippets:
-                    unique_snippets[key] = (item.kind, item.name, item.code_snippet)
+                    unique_snippets[key] = (item.depth, item.kind, item.name, item.code_snippet)
 
-        parts = ["### 3.1 后端接口与调用树概览", "\n".join(summary_lines)]
+        parts = ["### 3.1 后端接口与调用树概览", "\n".join(summary_lines[:80])]
+        if len(summary_lines) > 80:
+            parts.append(f"... (调用树概览共 {len(summary_lines)} 项，其余已省略)")
         if unique_snippets:
-            parts.append("\n### 3.2 后端源码切片 (已去重)")
-            for (fpath, sline, eline), (kind, name, code) in unique_snippets.items():
+            parts.append("\n### 3.2 后端源码切片 (已去重并按深度受控裁剪)")
+            # 优先级: depth 0 Controller -> depth 1 Service -> MyBatis XML/Entity -> depth >= 2 DAO/工具
+            # 同时对单个巨型文件切片做 4000 字符上限，防止单份超大 XML 独占预算并饿死 Controller/Service
+            def _snippet_priority(kv):
+                (fpath, _sl, _el), (depth, kind, _name, _code) = kv
+                is_xml = fpath.endswith(".xml") or kind == "xml_mapper"
+                if not is_xml and depth <= 1:
+                    return (depth, 0, fpath)
+                if is_xml:
+                    return (2, 0, fpath)
+                return (3, depth, fpath)
+
+            ordered = sorted(unique_snippets.items(), key=_snippet_priority)
+            used_chars = 0
+            omitted = 0
+            for (fpath, sline, eline), (_depth, kind, name, code) in ordered:
                 lang = "xml" if fpath.endswith(".xml") else ("java" if fpath.endswith((".java", ".kt")) else "javascript")
-                parts.append(f"#### `{name}` ({fpath}:{sline}-{eline})\n```{lang}\n{code}\n```")
+                trimmed_code = code
+                if len(trimmed_code) > self.MAX_SINGLE_SNIPPET_CHARS:
+                    trimmed_code = (
+                        trimmed_code[:self.MAX_SINGLE_SNIPPET_CHARS]
+                        + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
+                    )
+                block = f"#### `{name}` ({fpath}:{sline}-{eline})\n```{lang}\n{trimmed_code}\n```"
+                if used_chars + len(block) > self.MAX_BACKEND_SLICE_CHARS and used_chars > 0:
+                    omitted += 1
+                    continue
+                parts.append(block)
+                used_chars += len(block)
+            if omitted > 0:
+                parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
 
         return "\n".join(parts)

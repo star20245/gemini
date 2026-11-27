@@ -662,5 +662,213 @@ class TestBatch3SafetyAndArchitecture(unittest.TestCase):
             self.assertEqual([e.route_path for e in affected], ["/b"])
 
 
+class TestBatch4SecondRoundFixes(unittest.TestCase):
+    def test_batch4_maintainer_ast_diff_allows_partial_elif_and_blocks_new_danger(self):
+        orig = "def f(x):\n    if x == 1:\n        return 'a'\n    return 'z'\n"
+        good_new = "def f(x):\n    if x == 1:\n        return 'a'\n    elif x == 2:\n        return 'b'\n    return 'z'\n"
+        # 合法局部 elif 补丁必须放行
+        AdapterMaintainer._validate_patch_ast_diff(orig, good_new, "test")
+
+        # 新增危险导入 importlib / 调用 import_module 必须被拦截
+        bad_new = "import importlib\ndef f(x):\n    return importlib.import_module('os')\n"
+        with self.assertRaises(ValueError):
+            AdapterMaintainer._validate_patch_ast_diff(orig, bad_new, "test")
+
+    def test_batch4_git_porcelain_leading_space_preserves_first_char(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views"), exist_ok=True)
+            orch = PipelineOrchestrator(tmp, _SeqMockProvider([]), auto_index=False)
+            fake_top = MagicMock(returncode=0, stdout=tmp + "\n")
+            fake_diff = MagicMock(returncode=1, stdout="")
+            fake_status = MagicMock(returncode=0, stdout=" M src/views/order.vue\n?? src/views/new.vue\n")
+            with patch("case_builder.orchestrator.subprocess.run", side_effect=[fake_top, fake_diff, fake_status]):
+                changed = orch._get_git_changed_files("HEAD")
+            self.assertIn("src/views/order.vue", changed)
+            self.assertNotIn("rc/views/order.vue", changed)
+            self.assertIn("src/views/new.vue", changed)
+
+    def test_batch4_api_const_prefix_expansion_and_fn_boundary_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "ast"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "api", "assistantApis.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                import request from '@/utils/request'
+                const PREFIX = '/knowledgebasemodule/assistant/tableList'
+                export const helperOnly = (x) => x ? x.trim() : ''
+                export const assistant$detail = (data) => request({
+                  url: `${PREFIX}/detail`,
+                  method: 'post',
+                  data,
+                  headers: { 'FullScreenLoading': true }
+                })
+                export const assistant$save = (data) => request({
+                  url: PREFIX + '/save',
+                  method: 'post',
+                  data
+                })
+                """)
+            with open(os.path.join(tmp, "src", "views", "ast", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template><div/></template>
+                <script>
+                import { helperOnly, assistant$detail, assistant$save } from '@/api/assistantApis'
+                export default {}
+                </script>
+                """)
+            va = VueAdapter()
+            calls = va.extract_network_calls(tmp, "src/views/ast/index.vue")
+            by_fn = {c.callee_name: c.path for c in calls}
+            self.assertNotIn("helperOnly", by_fn)
+            self.assertEqual(by_fn.get("assistant$detail"), "/knowledgebasemodule/assistant/tableList/detail")
+            self.assertEqual(by_fn.get("assistant$save"), "/knowledgebasemodule/assistant/tableList/save")
+
+    def test_batch4_dynamic_dict_dollar_codelist_const_and_barrel_component_penetration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "components", "system"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "businessPage", "ret"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
+
+            with open(os.path.join(tmp, "src", "views", "businessPage", "ret", "detail.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template>
+                  <div>
+                    <el-button v-if="list.length > 0" @click="doExport">导出报表</el-button>
+                    <el-input v-model="form.assistantName" maxlength="100" placeholder="请输入助手名称" />
+                  </div>
+                </template>
+                <script>
+                const STATUS_DICT = 'KnowledgeBaseModule$StatusEnum'
+                export default {
+                  created() {
+                    loadDict("KnowledgeBaseModule$SplitStrategyEnum");
+                    loadDict(STATUS_DICT);
+                    queryDictByCode({ codeList: ["KnowledgeBaseModule$LogOperateTypeEnum"] });
+                  }
+                }
+                </script>
+                """)
+            with open(os.path.join(tmp, "src", "components", "system", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                import retrievalDetail from '@/views/businessPage/ret/detail.vue'
+                const comps = { retrievalDetail }
+                export default { install(Vue) { Object.keys(comps).forEach(k => Vue.component(k, comps[k])) } }
+                """)
+            with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write('<template><x-page><component is="retrievalDetail"></component></x-page></template><script>export default {}</script>')
+
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/shell/index.vue")
+            self.assertIn("src/views/businessPage/ret/detail.vue", ui.aggregated_components)
+            self.assertTrue(any(a.name == "导出报表" for a in ui.actions))
+            self.assertTrue(any(f.prop == "assistantName" and f.label == "助手名称" for f in ui.fields))
+            self.assertEqual(
+                set(ui.referenced_dict_codes),
+                {
+                    "KnowledgeBaseModule$SplitStrategyEnum",
+                    "KnowledgeBaseModule$StatusEnum",
+                    "KnowledgeBaseModule$LogOperateTypeEnum",
+                },
+            )
+
+    def test_batch4_this_formlist_reactive_rules_and_anomaly_dedup_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views", "task"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "task", "custom.js"), "w", encoding="utf-8") as f:
+                f.write("export const formlist = [{ label: '任务名称', prop: 'fdName', required: true }, { label: '策略', prop: 'fdPolicy', required: true }]\n")
+            with open(os.path.join(tmp, "src", "views", "task", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template><div/></template>
+                <script>
+                import { formlist } from './custom.js'
+                const rules = reactive({
+                  cronExpr: [{ required: true, message: '请输入表达式', trigger: ['blur', 'change'] }]
+                })
+                export default {
+                  methods: {
+                    add() {
+                      this.formlist = [
+                        { label: '任务名称', prop: 'fdName', required: true },
+                        { label: '策略', prop: 'fdPolicy', required: true }
+                      ]
+                    }
+                  }
+                }
+                </script>
+                """)
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/task/index.vue")
+            req_props = {f.prop for f in ui.fields if f.required}
+            self.assertEqual(req_props, {"fdName", "fdPolicy", "cronExpr"})
+            self.assertNotIn("trigger", {f.prop for f in ui.fields})
+
+            entry = ClientEntry(entry_id="1", entry_title="任务", route_path="/task", component_path="src/views/task/index.vue")
+            sigs = AnomalyDetector.inspect(tmp, entry, ui, [], [], [])
+            self.assertNotIn("ANOMALY_PARTIAL_RULE_LOSS", {s.code for s in sigs})
+
+    def test_batch4_graph_slicer_mysql_xml_namespace_cap_and_secret_uri_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_dir = os.path.join(tmp, ".codegraph")
+            os.makedirs(cg_dir, exist_ok=True)
+            db_path = os.path.join(cg_dir, "codegraph.db")
+            conn = sqlite3.connect(db_path)
+            c = conn.cursor()
+            c.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+            c.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+            c.execute("INSERT INTO nodes VALUES ('r:1', 'route', 'POST /eval/list', 'q', 'EvalController.java', 'java', 1, 1)")
+            c.execute("INSERT INTO nodes VALUES ('m:ctrl', 'method', 'list', 'q', 'EvalController.java', 'java', 1, 5)")
+            c.execute("INSERT INTO nodes VALUES ('m:svc', 'method', 'query', 'q', 'KbEvalTaskDao.java', 'java', 1, 5)")
+            c.execute("INSERT INTO nodes VALUES ('m:noise', 'method', 'success', 'q', 'Resp.java', 'java', 1, 5)")
+            c.execute("INSERT INTO edges (source, target, kind) VALUES ('r:1', 'm:ctrl', 'references')")
+            c.execute("INSERT INTO edges (source, target, kind) VALUES ('m:ctrl', 'm:svc', 'calls')")
+            c.execute("INSERT INTO edges (source, target, kind) VALUES ('m:ctrl', 'm:noise', 'calls')")
+            conn.commit()
+            conn.close()
+
+            os.makedirs(os.path.join(tmp, "resources", "mapper"), exist_ok=True)
+            with open(os.path.join(tmp, "resources", "mapper", "kbevaltask_mysql.xml"), "w", encoding="utf-8") as f:
+                f.write("""<mapper namespace="com.bw.eval.dao.KbEvalTaskDao">
+                    <resultMap id="R" type="com.bw.eval.KbEvalTask"><id property="id" column="task_id"/></resultMap>
+                    <select id="query">SELECT * FROM t_kb_eval_task</select>
+                </mapper>""")
+
+            slicer = GraphSlicer(tmp, auto_index=False)
+            routes = slicer.get_all_routes()
+            bslice = slicer.slice_by_route(routes[0])
+            names = [n.name for n in bslice.call_tree]
+            self.assertNotIn("success", names)
+            self.assertEqual([t["table_name"] for t in bslice.table_schemas], ["t_kb_eval_task"])
+
+            # 验证 URI 凭据与含空格引号密钥脱敏
+            sanitized = BaselineDistiller._sanitize_config_content(
+                'redis: redis://:MyRedisPass@10.0.0.1:6379\njwt_secret: "hello world secret"\n'
+            )
+            self.assertNotIn("MyRedisPass", sanitized)
+            self.assertNotIn("hello world secret", sanitized)
+            self.assertIn("***REDACTED***", sanitized)
+
+            # 验证 _format_backend_slices 优先保留 Controller/Service 且单份巨型 XML 不饿死预算
+            from case_builder.graph.graph_slicer import BackendSlice, CallTreeNode
+            huge_xml = "<mapper>" + ("SELECT * FROM t_huge;\n" * 1200) + "</mapper>"
+            fake_slice = BackendSlice(
+                matched=True,
+                route_id="r:huge",
+                route_name="POST /huge/test",
+                route_method="POST",
+                route_path="/huge/test",
+                controller_file="HugeController.java",
+                controller_line=10,
+                call_tree=[
+                    CallTreeNode(node_id="xml:1", kind="xml_mapper", name="huge_mysql.xml", file_path="mapper/huge_mysql.xml", start_line=1, end_line=1200, depth=2, code_snippet=huge_xml),
+                    CallTreeNode(node_id="ctrl:1", kind="method", name="doSave", file_path="HugeController.java", start_line=10, end_line=30, depth=0, code_snippet="public void doSave() { service.save(); }"),
+                ],
+            )
+            orch = PipelineOrchestrator(project_root=tmp, model_provider=None, output_dir=os.path.join(tmp, "out"), auto_index=False)
+            formatted = orch._format_backend_slices([fake_slice])
+            self.assertIn("public void doSave()", formatted)
+            self.assertIn("单文件切片已截断", formatted)
+            self.assertLess(len(formatted), 10000)
+
+
 if __name__ == "__main__":
     unittest.main()
