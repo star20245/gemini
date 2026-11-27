@@ -594,6 +594,15 @@ class VueAdapter(IClientAdapter):
         seen_field_keys: Set[Tuple[str, str]] = set()
         seen_action_keys: Set[Tuple[str, str]] = set()
 
+        entry_is_thin_shell = False
+        try:
+            with open(full_comp_path, "r", encoding="utf-8", errors="ignore") as ef:
+                entry_raw = ef.read(2048)
+            entry_is_thin_shell = len(entry_raw) < 1200 and bool(child_rels)
+        except Exception:
+            entry_is_thin_shell = False
+        promoted_children = set(child_rels[:2]) if entry_is_thin_shell else set()
+
         for vrel in all_vue_rels:
             vfull = os.path.join(client_root, vrel)
             if not os.path.isfile(vfull) or vfull in seen_files:
@@ -627,8 +636,8 @@ class VueAdapter(IClientAdapter):
                 except Exception as e:
                     print(f"[VueAdapter] 读取规则文件 {fpath} 失败: {e}")
 
-            # 收集高价值源码切片 (主组件保留 8000 字符，子组件保留 4000 字符)
-            limit = 8000 if vrel == component_path else 4000
+            # 收集高价值源码切片 (主组件及薄壳穿透后的主业务子组件保留 8000 字符，其余子组件保留 4000 字符)
+            limit = 8000 if (vrel == component_path or vrel in promoted_children) else 4000
             script_m = re.search(r'<script[^>]*>([\s\S]*?)</script>', comp_content)
             if script_m:
                 script_body = script_m.group(1).strip()

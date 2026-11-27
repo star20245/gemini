@@ -118,8 +118,21 @@ class GraphSlicer:
             print(f"[GraphSlicer] 警告: 无法自动运行 codegraph init: {e}")
         return False
 
+    @staticmethod
+    def _is_test_route_file(file_path: str) -> bool:
+        """过滤 src/test 测试目录与 Probe/Mock/Stub 探针路由，防止测试桩抢占生产 Controller 切片"""
+        fp = (file_path or "").replace("\\", "/").lower().strip()
+        if not fp:
+            return False
+        padded = "/" + fp.lstrip("/")
+        if "/src/test/" in padded or "/__tests__/" in padded:
+            return True
+        if re.search(r'(?:probe|mock|stub|test)controller\.(?:java|kt|ts|js|py|go|cs)$', fp):
+            return True
+        return False
+
     def get_all_routes(self) -> List[Dict[str, Any]]:
-        """获取图数据库中索引的所有 Route 节点"""
+        """获取图数据库中索引的所有生产 Route 节点（自动过滤 src/test 测试探针路由）"""
         if not self.is_indexed():
             print(f"[GraphSlicer] 提示: {self.db_path} 不存在，无法读取后端路由。")
             return []
@@ -131,6 +144,8 @@ class GraphSlicer:
             c.execute("SELECT id, name, file_path, start_line, language FROM nodes WHERE kind = 'route'")
             for row in c.fetchall():
                 node_id, name, file_path, start_line, language = row
+                if self._is_test_route_file(file_path):
+                    continue
                 parts = name.split(" ", 1)
                 method = parts[0] if len(parts) > 1 else "GET"
                 path = parts[1] if len(parts) > 1 else parts[0]

@@ -344,6 +344,36 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
             self.assertEqual(tel["hotspots"][0]["file"], "src/utils/auth.js")
             self.assertEqual(tel["hotspots"][0]["queried_entries"], 3)
 
+    def test_real_provider_implements_generate_structured_json_and_null_coercion(self):
+        from case_builder.model.provider import UniversalOpenAICompatibleProvider
+        from case_builder.profile.schema import ProjectDialectProfile
+
+        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9", "k", "m")
+        provider.complete_json = lambda **kwargs: {
+            "action": "SUBMIT",
+            "thought": None,
+            "tool_name": None,
+            "tool_args": None,
+            "root_cause_summary": "ok",
+        }
+        decision = provider.generate_structured_json(
+            system_prompt="sys",
+            user_prompt="usr",
+            schema_model=HealerStepDecision,
+        )
+        self.assertIsInstance(decision, HealerStepDecision)
+        self.assertEqual(decision.thought, "")
+        self.assertEqual(decision.tool_name, "")
+        self.assertEqual(decision.tool_args, {})
+
+        prof = ProjectDialectProfile.model_validate({
+            "routing": None,
+            "ui_extraction": {"dict_call_functions": None, "form_config_array_names": ["fCols", None]},
+        })
+        self.assertEqual(prof.routing.gateway_prefixes, [])
+        self.assertEqual(prof.ui_extraction.dict_call_functions, [])
+        self.assertEqual(prof.ui_extraction.form_config_array_names, ["fCols"])
+
 
 if __name__ == "__main__":
     unittest.main()

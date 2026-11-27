@@ -869,6 +869,62 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
             self.assertIn("单文件切片已截断", formatted)
             self.assertLess(len(formatted), 10000)
 
+    def test_tier2_live_fixes_test_route_filter_shell_child_budget_and_table_dedup(self):
+        from case_builder.client.base import UIRules
+        from case_builder.graph.graph_slicer import BackendSlice
+        from case_builder.model.entities import FeatureAsset, TableSchemaEntity
+
+        # 1. GraphSlicer 过滤 src/test 测试探针路由，保留 src/main 生产路由
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_dir = os.path.join(tmp, ".codegraph")
+            os.makedirs(cg_dir, exist_ok=True)
+            conn = sqlite3.connect(os.path.join(cg_dir, "codegraph.db"))
+            c = conn.cursor()
+            c.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+            c.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+            c.execute("INSERT INTO nodes VALUES ('r:probe', 'route', 'POST /assistant/publish', 'q', 'src/test/java/AssistantPublishProbeController.java', 'java', 1, 1)")
+            c.execute("INSERT INTO nodes VALUES ('r:prod', 'route', 'POST /assistant/publish', 'q', 'src/main/java/AssistantController.java', 'java', 1, 1)")
+            conn.commit()
+            conn.close()
+            routes = GraphSlicer(tmp, auto_index=False).get_all_routes()
+            self.assertEqual(len(routes), 1)
+            self.assertEqual(routes[0]["id"], "r:prod")
+
+            # 2. 薄壳穿透后的真实业务子组件自动晋升 8000 字符脚本预算
+            os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "biz"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write('<template><x-page><component is="bizDetail" /></x-page></template><script>export default {}</script>')
+            big_script = "const x = 1;\n" * 450  # ~5850 chars (>4000, <8000)
+            with open(os.path.join(tmp, "src", "views", "biz", "bizDetail.vue"), "w", encoding="utf-8") as f:
+                f.write(f"<template><div/></template><script>{big_script}export default {{ name: 'bizDetail' }}</script>")
+            ui = VueAdapter().extract_ui_rules(tmp, "src/views/shell/index.vue")
+            biz_snip = "\n".join(s for s in ui.raw_snippets if "bizDetail.vue" in s)
+            self.assertIn("export default { name: 'bizDetail' }", biz_snip)
+            self.assertNotIn("script 已截断", biz_snip)
+
+        # 3. _merge_deterministic_srs 合并 LLM 带括号简称与真实物理 SQL 表名，消除重复
+        asset = FeatureAsset(
+            feature_name="助手管理",
+            menu_path="/ast",
+            api_endpoint="POST /ast/save",
+            table_schemas=[
+                TableSchemaEntity(table_name="assistant（依据 assistant_mysql.xml 映射）", constraints="主表"),
+                TableSchemaEntity(table_name="kb_assistant_rel（关联表）", constraints="关联"),
+            ],
+        )
+        bs = BackendSlice(
+            matched=True,
+            table_schemas=[
+                {"table_name": "kb_assistant", "primary_key": "id", "key_columns": ["id", "name"], "source_anchor": "assistant_mysql.xml"},
+                {"table_name": "kb_assistant_rel", "primary_key": "rel_id", "key_columns": ["rel_id"], "source_anchor": "rel_mysql.xml"},
+            ],
+        )
+        PipelineOrchestrator._merge_deterministic_srs(asset, UIRules(), [], [bs])
+        self.assertEqual([t.table_name for t in asset.table_schemas], ["kb_assistant", "kb_assistant_rel（关联表）"])
+        self.assertEqual(asset.table_schemas[0].primary_key, "id")
+        self.assertEqual(asset.table_schemas[1].primary_key, "rel_id")
+
 
 if __name__ == "__main__":
     unittest.main()

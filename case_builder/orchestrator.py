@@ -735,14 +735,53 @@ class PipelineOrchestrator:
                             if matched_code:
                                 ff.dict_code = matched_code
 
-        # 4. 后端库表模型 (按 table_name 差集补齐)
-        seen_tables = {t.table_name.lower() for t in asset.table_schemas if t.table_name}
+        # 4. 后端库表模型 (清洗括号注释并合并带表前缀的同源实体，避免 LLM 注释名与真实 SQL 表名重复)
+        def _base_table_name(raw_t: str) -> str:
+            return re.split(r'[（(\s]', (raw_t or "").strip(), maxsplit=1)[0].strip().lower()
+
+        det_tables: List[Dict[str, Any]] = []
+        det_names_lower: Set[str] = set()
         for bs in backend_slices:
             for ts in bs.table_schemas:
-                tname = ts.get("table_name", "")
-                if tname and tname.lower() not in seen_tables:
-                    seen_tables.add(tname.lower())
-                    asset.table_schemas.append(TableSchemaEntity.model_validate(ts))
+                tname = (ts.get("table_name") or "").strip()
+                if tname and tname.lower() not in det_names_lower:
+                    det_names_lower.add(tname.lower())
+                    det_tables.append(ts)
+
+        # 将 LLM 输出的近似/带括号表名对齐到真实物理表名，消除重复条目
+        existing_by_base: Dict[str, TableSchemaEntity] = {}
+        for t in asset.table_schemas:
+            b = _base_table_name(t.table_name)
+            if b:
+                existing_by_base[b] = t
+
+        for ts in det_tables:
+            tname = ts["table_name"].strip()
+            tl = tname.lower()
+            matched_existing = existing_by_base.get(tl)
+            if matched_existing is None:
+                # 若 LLM 写了去前缀简称 (如 "assistant（...）") 而真实物理表是 "kb_assistant" / "t_assistant"
+                for llm_base, llm_obj in list(existing_by_base.items()):
+                    if llm_base and llm_base not in det_names_lower and tl.endswith("_" + llm_base):
+                        matched_existing = llm_obj
+                        # 升级为真实物理表名并更新索引
+                        llm_obj.table_name = tname
+                        existing_by_base[tl] = llm_obj
+                        break
+            if matched_existing is not None:
+                if not matched_existing.primary_key and ts.get("primary_key"):
+                    matched_existing.primary_key = ts["primary_key"]
+                if not matched_existing.entity_name and ts.get("entity_name"):
+                    matched_existing.entity_name = ts["entity_name"]
+                if not matched_existing.source_anchor and ts.get("source_anchor"):
+                    matched_existing.source_anchor = ts["source_anchor"]
+                for col in (ts.get("key_columns") or []):
+                    if col not in matched_existing.key_columns:
+                        matched_existing.key_columns.append(col)
+            else:
+                new_ent = TableSchemaEntity.model_validate(ts)
+                asset.table_schemas.append(new_ent)
+                existing_by_base[tl] = new_ent
 
         # 5. 接口契约保底 (按 endpoint 差集补齐)
         if network_calls:

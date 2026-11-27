@@ -47,6 +47,25 @@ class IModelProvider(ABC):
         """调用模型并强类型解析为 FeatureAsset 领域实体"""
         pass
 
+    def generate_structured_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema_model: Any,
+        temperature: float = 0.2,
+        max_tokens: int = 16384,
+        reasoning_effort: Optional[str] = None,
+    ) -> Any:
+        """调用 complete_json 并强类型校验为指定 Pydantic schema_model"""
+        raw = self.complete_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        return schema_model.model_validate(raw)
+
 
 class UniversalOpenAICompatibleProvider(IModelProvider):
     """

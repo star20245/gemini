@@ -2,7 +2,7 @@ import datetime
 import json
 import os
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..audit import AuditDiffReport, AuditReport, AuditRunner, RootCauseCluster, compare_audit_reports
 from ..model.provider import IModelProvider
@@ -58,6 +58,19 @@ class HealerStepDecision(BaseModel):
     tool_name: str = Field(default="")
     tool_args: Dict[str, Any] = Field(default_factory=dict)
     root_cause_summary: str = Field(default="")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_nulls(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for k in ("thought", "tool_name", "root_cause_summary"):
+            if out.get(k) is None:
+                out[k] = ""
+        if out.get("tool_args") is None:
+            out["tool_args"] = {}
+        return out
 
 
 class HealClusterResult(BaseModel):
@@ -360,6 +373,7 @@ class OfflineHealer:
                 f"- 代表样本:\n" + ("\n".join(sample_lines) if sample_lines else "  (无样本列表)")
             ]
 
+            consecutive_parse_errors = 0
             for step in range(1, self.max_steps_per_cluster + 1):
                 res.steps_used = step
                 user_prompt = "\n\n".join(history_blocks) + f"\n\n当前步数: {step}/{self.max_steps_per_cluster}。请输出下一步决策 JSON。"
@@ -368,13 +382,20 @@ class OfflineHealer:
                         system_prompt=HEALER_SYSTEM_PROMPT,
                         user_prompt=user_prompt,
                         schema_model=HealerStepDecision,
-                        reasoning_effort="none" if step < self.max_steps_per_cluster else None,
+                        reasoning_effort="none" if step <= 2 else "low",
                     )
+                    consecutive_parse_errors = 0
                 except Exception as exc:
-                    res.message = f"第 {step} 步模型调用/结构化解析失败: {exc}"
-                    break
+                    consecutive_parse_errors += 1
+                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] 解析/调用异常 ({consecutive_parse_errors}/3): {exc}")
+                    if consecutive_parse_errors >= 3 or step >= self.max_steps_per_cluster:
+                        res.message = f"第 {step} 步模型调用/结构化解析失败: {exc}"
+                        break
+                    history_blocks.append(f"### Step {step} 输出格式错误\n{str(exc)[:600]}\n请严格输出符合 Schema 的合法 JSON。")
+                    continue
 
                 act = (decision.action or "").upper().strip()
+                print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action={act} tool={decision.tool_name or '-'}", flush=True)
                 if act == "ABORT":
                     res.message = f"智能体主动中止: {decision.root_cause_summary or decision.thought}"
                     break
@@ -410,6 +431,7 @@ class OfflineHealer:
                         return res
 
                     err_txt = "\n".join(f"- {e}" for e in gate_info["errors"])
+                    print(f"    -> SUBMIT 被三层门禁驳回: {'; '.join(gate_info['errors'][:2])}", flush=True)
                     history_blocks.append(
                         f"### Step {step} SUBMIT 被三层门禁驳回\n{err_txt}\n请根据上述精确诊断继续修复后再次提交。"
                     )
