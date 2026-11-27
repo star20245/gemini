@@ -13,22 +13,39 @@ from .worktree_sandbox import WorktreeSandbox
 HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline SWE-Healer）。
 你的任务是在隔离的 `git worktree` 沙箱中，针对 `audit_report.json` 中定位出的高影响缺陷集群，执行严格的 TDD 调试与修复流程。
 
+【可用工具与精确入参 Schema（tool_args 字段名必须严格对齐）】
+1. `read_target_sample`: 只读查看目标工程源码样本
+   - `{"rel_path": "src/views/xxx/index.vue", "start_line": 1, "end_line": 160}`
+2. `read_engine_file`: 只读查看沙箱内 `case_builder` 引擎源码
+   - `{"rel_path": "case_builder/client/vue_adapter.py", "start_line": 1, "end_line": 180}`
+3. `search_engine_code`: 在沙箱内按关键字搜索引擎 Python 代码
+   - `{"keyword": "extract_network_calls", "path_prefix": "case_builder"}`
+4. `add_repro_test`: 向 `case_builder/tests/test_evolved_cases.py` 追加最小复现单测并立即执行验证 Red（修改前必现 FAIL）
+   - `{"test_method_name": "test_evolved_xxx", "test_method_code": "def test_evolved_xxx(self):\\n    ..."}`
+   - 若复现单测在改引擎前就 PASS（空壳测试），系统会自动回滚该测试以便你重写。
+5. `edit_engine_file`: 在沙箱内对白名单引擎文件执行唯一匹配的代码块替换
+   - `{"rel_path": "case_builder/client/vue_adapter.py", "old_block": "唯一匹配的原文代码块", "new_block": "替换后的代码块"}`
+6. `run_unit_tests`: 运行沙箱内单元测试（留空跑全量，或填模块路径如 `case_builder.tests.test_evolved_cases`）
+   - `{"test_target": ""}`
+7. `run_audit_benchmark`: 在沙箱代码上重跑目标仓同口径 `audit` + 黄金基准集回归对比
+   - `{"include_golden": true}`
+
 【必须遵守的工作流】
 1. 先用 `read_target_sample` 查看目标工程触发盲区的源码，再用 `read_engine_file` / `search_engine_code` 定位引擎对应逻辑。
 2. 在修改任何引擎源码之前，必须先调用 `add_repro_test` 追加一条最小复现单测并确认修改前 FAIL（门禁 1: Red-to-Green）。
-3. 调用 `edit_engine_file` 实施最小化、通用、无硬编码的精准修复。
+3. 调用 `edit_engine_file` 实施最小化、通用、无硬编码的精准修复（`old_block` 必须唯一匹配）。
 4. 调用 `run_unit_tests` 与 `run_audit_benchmark` 验证新单测转绿、全量单测零回归、目标仓指标改善且黄金仓零退化。
 5. 全部通过后输出 `action = "SUBMIT"`。若确认无法安全修复，输出 `action = "ABORT"`。
 
 【红线约束】
-- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`audit/`、`golden_fixtures/` 或既有测试文件。
+- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`maintainer.py`、`healer*.py`、`audit/`、`golden_fixtures/` 或既有核心测试文件。
 - 严禁在补丁或测试中引入 `subprocess`/`eval`/`exec`/`importlib`/网络调用。
 
 【输出 JSON 格式】
 {
   "action": "CALL_TOOL | SUBMIT | ABORT",
   "thought": "本轮诊断思路与下一步计划",
-  "tool_name": "read_target_sample | read_engine_file | search_engine_code | add_repro_test | edit_engine_file | run_unit_tests | run_audit_benchmark",
+  "tool_name": "上述 7 个工具名之一（action=CALL_TOOL 时必填）",
   "tool_args": { "...": "..." },
   "root_cause_summary": "提交或中止时的根因总结"
 }
@@ -116,35 +133,34 @@ class OfflineHealer:
     def _dispatch_tool(self, toolkit: HealerToolkit, tool_name: str, args: Dict[str, Any], before_report: AuditReport) -> str:
         name = (tool_name or "").strip()
         if name == "read_target_sample":
+            rel = args.get("rel_path") or args.get("file") or args.get("path") or ""
             return toolkit.read_target_sample(
-                str(args.get("rel_path", "")),
-                int(args.get("start_line", 1) or 1),
-                int(args.get("end_line", 160) or 160),
+                str(rel),
+                int(args.get("start_line") or args.get("start") or 1),
+                int(args.get("end_line") or args.get("end") or 160),
             )
         if name == "read_engine_file":
+            rel = args.get("rel_path") or args.get("file") or args.get("path") or ""
             return toolkit.read_engine_file(
-                str(args.get("rel_path", "")),
-                int(args.get("start_line", 1) or 1),
-                int(args.get("end_line", 180) or 180),
+                str(rel),
+                int(args.get("start_line") or args.get("start") or 1),
+                int(args.get("end_line") or args.get("end") or 180),
             )
         if name == "search_engine_code":
-            return toolkit.search_engine_code(
-                str(args.get("keyword", "")),
-                str(args.get("path_prefix", "case_builder") or "case_builder"),
-            )
+            kw = args.get("keyword") or args.get("query") or ""
+            pfx = args.get("path_prefix") or args.get("scope") or "case_builder"
+            return toolkit.search_engine_code(str(kw), str(pfx))
         if name == "add_repro_test":
-            return toolkit.add_repro_test(
-                str(args.get("test_method_name", "")),
-                str(args.get("test_method_code", "")),
-            )
+            tname = args.get("test_method_name") or args.get("name") or ""
+            tcode = args.get("test_method_code") or args.get("code") or ""
+            return toolkit.add_repro_test(str(tname), str(tcode))
         if name == "edit_engine_file":
-            return toolkit.edit_engine_file(
-                str(args.get("rel_path", "")),
-                str(args.get("old_block", "")),
-                str(args.get("new_block", "")),
-            )
+            rel = args.get("rel_path") or args.get("file") or args.get("target_file") or ""
+            old_b = args.get("old_block") or args.get("search_block") or args.get("old") or ""
+            new_b = args.get("new_block") if "new_block" in args else (args.get("replace_block") if "replace_block" in args else args.get("new", ""))
+            return toolkit.edit_engine_file(str(rel), str(old_b), str(new_b))
         if name == "run_unit_tests":
-            return toolkit.run_unit_tests(str(args.get("test_target", "") or ""))
+            return toolkit.run_unit_tests(str(args.get("test_target") or args.get("target") or ""))
         if name == "run_audit_benchmark":
             ok, payload = toolkit.run_audit_in_sandbox(include_golden=bool(args.get("include_golden", True)))
             if not ok:
@@ -188,17 +204,18 @@ class OfflineHealer:
             gate_info["errors"].append(err_comp)
             return gate_info
 
-        # 门禁 1: Red-to-Green
+        # 门禁 1: Red-to-Green（若未通过，短路跳过耗时的门禁 2/3，直接反馈模型重写复现单测）
         if not toolkit.repro_test_name or not toolkit.repro_test_red_verified:
             gate_info["errors"].append("门禁 1 失败: 缺少修改前确认 FAIL 的最小复现单测 (Red 未验证)")
+            return gate_info
+        rc1, out1 = toolkit._exec_unittest(
+            f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{toolkit.repro_test_name}"
+        )
+        if rc1 == 0:
+            gate_info["gate1"] = True
         else:
-            rc1, out1 = toolkit._exec_unittest(
-                f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{toolkit.repro_test_name}"
-            )
-            if rc1 == 0:
-                gate_info["gate1"] = True
-            else:
-                gate_info["errors"].append(f"门禁 1 失败: 新增复现单测 `{toolkit.repro_test_name}` 仍未通过:\n{out1[-800:]}")
+            gate_info["errors"].append(f"门禁 1 失败: 新增复现单测 `{toolkit.repro_test_name}` 仍未通过:\n{out1[-800:]}")
+            return gate_info
 
         # 门禁 2: 全量 unittest 零回归
         rc2, out2 = toolkit._exec_unittest("")
@@ -328,6 +345,7 @@ class OfflineHealer:
                 target_project_root=before_report.project_root,
                 target_client_root=before_report.client_root,
                 golden_dir=self.golden_dir,
+                audit_run_options=before_report.run_options,
             )
 
             sample_lines = [

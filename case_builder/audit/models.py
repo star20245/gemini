@@ -51,12 +51,26 @@ class RootCauseCluster(BaseModel):
     samples: List[SampleEvidence] = Field(default_factory=list, description="最多保留 3 条代表性样本")
 
 
+class AuditRunOptions(BaseModel):
+    """记录生成 AuditReport 时的扫描过滤口径，确保离线 Healer 门禁 3 同口径复跑对比"""
+    client_dir: Optional[str] = None
+    framework: str = "vue"
+    include_standalone: bool = False
+    include_patterns: List[str] = Field(default_factory=list)
+    exclude_patterns: List[str] = Field(default_factory=list)
+    only_menu: bool = False
+    dict_file: Optional[str] = None
+    context_file: Optional[str] = None
+    profile_path: Optional[str] = None
+
+
 class AuditReport(BaseModel):
     schema_version: str = "1.0"
     project_root: str
     client_root: str
     generated_at: str
     dialect_profile_used: Optional[str] = None
+    run_options: AuditRunOptions = Field(default_factory=AuditRunOptions)
     metrics: AuditMetrics
     clusters: List[RootCauseCluster] = Field(default_factory=list)
     telemetry_hotspots: List[Dict[str, Any]] = Field(default_factory=list)

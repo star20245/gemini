@@ -1,3 +1,4 @@
+import fnmatch
 import os
 import re
 import threading
@@ -263,6 +264,11 @@ class VueAdapter(IClientAdapter):
                         or "component" in rel.lower()
                         or "plugin" in rel.lower()
                         or "global" in fname.lower()
+                        or any(
+                            fnmatch.fnmatch(rel, pat)
+                            for pat in (getattr(self._get_ui_dialect(), "component_barrel_globs", None) or [])
+                            if pat
+                        )
                     ):
                         try:
                             with open(full, "r", encoding="utf-8", errors="ignore") as f:
@@ -350,11 +356,18 @@ class VueAdapter(IClientAdapter):
                     result.append(child_rel)
                     queue.append((child_rel, depth + 1))
 
-            # 2. 穿透低代码/动态壳组件: <component ... is="auditLog"> 或 :is="'homeIndex'"
+            # 2. 穿透低代码/动态壳组件: <component ... is="auditLog">、:is="'homeIndex'" 或方言自定义壳标签
             dyn_names: List[str] = []
-            for dm in re.finditer(r'<component\b[^>]*?\bis\s*=\s*["\']([A-Za-z0-9_-]+)["\']', content):
+            ui_d = self._get_ui_dialect()
+            extra_shells = [
+                re.escape(t.strip())
+                for t in (getattr(ui_d, "shell_component_tags", None) or [])
+                if t and re.match(r'^[A-Za-z][A-Za-z0-9_-]*$', t.strip())
+            ]
+            shell_tag_alt = "|".join(["component"] + extra_shells)
+            for dm in re.finditer(rf'<(?:{shell_tag_alt})\b[^>]*?\b(?:is|component|page)\s*=\s*["\']([A-Za-z0-9_-]+)["\']', content, re.IGNORECASE):
                 dyn_names.append(dm.group(1).strip())
-            for dm in re.finditer(r'<component\b[^>]*?:is\s*=\s*"\'([A-Za-z0-9_-]+)\'"', content):
+            for dm in re.finditer(rf'<(?:{shell_tag_alt})\b[^>]*?:(?:is|component|page)\s*=\s*"\'([A-Za-z0-9_-]+)\'"', content, re.IGNORECASE):
                 dyn_names.append(dm.group(1).strip())
             if dyn_names:
                 gidx = self._get_global_component_index(client_root)

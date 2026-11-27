@@ -164,6 +164,82 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
         self.assertTrue(args.write)
         self.assertTrue(args.offline)
 
+    def test_remaining_dialect_fields_shell_barrel_baseline_and_adapter_cache_reuse(self):
+        from case_builder.agent.anomaly_detector import AnomalyDetector
+        from case_builder.client.base import ClientEntry, UIRules
+        from case_builder.orchestrator import PipelineOrchestrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "registry"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "panel"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "security"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "conf"), exist_ok=True)
+
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""export default [
+                  { path: '/panel', name: 'Panel', meta: { title: '低代码面板' }, component: () => import('@/views/shell/index.vue') }
+                ]""")
+            with open(os.path.join(tmp, "src", "views", "panel", "detail.vue"), "w", encoding="utf-8") as f:
+                f.write('<template><el-input v-model="form.panelTitle" placeholder="请输入面板标题" /></template><script>export default {}</script>')
+            # 非 components/ 路径下的桶文件，靠 component_barrel_globs 生效
+            with open(os.path.join(tmp, "src", "registry", "panels.js"), "w", encoding="utf-8") as f:
+                f.write("import customPanel from '@/views/panel/detail.vue'\nexport default { install(Vue) { Vue.component('customPanel', customPanel) } }\n")
+            # 自定义薄壳标签 <lowcode-shell page="customPanel">
+            with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
+                f.write('<template><lowcode-shell page="customPanel" /></template><script>export default {}</script>')
+            with open(os.path.join(tmp, "src", "security", "customGuard.js"), "w", encoding="utf-8") as f:
+                f.write("export function guard() {}\n")
+            with open(os.path.join(tmp, "conf", "custom_env.yml"), "w", encoding="utf-8") as f:
+                f.write('sm4Key: "MY_SECRET_SM4_VALUE"\nappName: demo\n')
+
+            prof = ProjectDialectProfile()
+            prof.ui_extraction.shell_component_tags = ["lowcode-shell"]
+            prof.ui_extraction.component_barrel_globs = ["src/registry/*.js"]
+            prof.baseline.extra_guard_globs = ["src/security/*.js"]
+            prof.baseline.extra_backend_config_globs = ["conf/*.yml"]
+            prof.baseline.extra_redact_keys = ["sm4Key"]
+            save_project_profile(prof, os.path.join(tmp, ".casebuilder.yml"))
+
+            orch = PipelineOrchestrator(project_root=tmp, model_provider=None, output_dir=os.path.join(tmp, "out"), auto_index=False)
+            adapter_before = orch.client_adapter
+            entries = orch.scan_entries()
+            self.assertEqual(len(entries), 1)
+            ui, _calls, _slices, sigs = orch._extract_and_slice(entries[0])
+            # 1. 验证自定义薄壳标签 + 自定义桶文件通配成功穿透聚合
+            self.assertIn("src/views/panel/detail.vue", ui.aggregated_components)
+            self.assertTrue(any(f.prop == "panelTitle" for f in ui.fields))
+            # 2. 验证复用同一个 client_adapter 实例并命中 _global_comp_cache（无缓存击穿）
+            self.assertIs(orch.client_adapter, adapter_before)
+            self.assertIn(orch.client_root, orch.client_adapter._global_comp_cache)
+
+            # 3. 验证 AnomalyDetector 识别自定义 shell_component_tags（未聚合时告警）
+            empty_sigs = AnomalyDetector.inspect(tmp, entries[0], UIRules(), [], [], [], dialect_profile=prof)
+            self.assertIn("ANOMALY_SHELL_COMPONENT", {s.code for s in empty_sigs})
+
+            # 4. 验证 BaselineDistiller 消费 extra_guard_globs / extra_backend_config_globs 与 extra_redact_keys
+            captured_prompts = []
+
+            class _CapProvider:
+                def complete_json(self, sys_p, user_p):
+                    captured_prompts.append(user_p)
+                    return {"summary_for_prompt": "ok"}
+
+            bl = BaselineDistiller.build_or_load(
+                project_root=tmp,
+                client_root=tmp,
+                adapter=orch.client_adapter,
+                model_provider=_CapProvider(),
+                use_llm=True,
+                dialect_profile=prof,
+            )
+            self.assertTrue(any("customGuard.js" in sf for sf in bl.source_files))
+            self.assertTrue(any("custom_env.yml" in sf for sf in bl.source_files))
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertNotIn("MY_SECRET_SM4_VALUE", captured_prompts[0])
+            self.assertIn("***REDACTED***", captured_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

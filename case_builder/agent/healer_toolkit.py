@@ -63,12 +63,14 @@ class HealerToolkit:
         target_project_root: str,
         target_client_root: str,
         golden_dir: Optional[str] = None,
+        audit_run_options: Optional[Any] = None,
     ):
         self.sandbox = sandbox
         self.sandbox_root = sandbox.sandbox_root or ""
         self.target_project_root = os.path.abspath(target_project_root)
         self.target_client_root = os.path.abspath(target_client_root)
         self.golden_dir = os.path.abspath(golden_dir) if golden_dir else None
+        self.audit_run_options = audit_run_options
 
         self.modified_engine_files: Set[str] = set()
         self.repro_test_name: Optional[str] = None
@@ -240,15 +242,19 @@ class HealerToolkit:
         with open(full, "w", encoding="utf-8") as f:
             f.write(new_src)
 
-        self.repro_test_name = mname
         # 立刻单跑该复现单测：预期在修改引擎前 FAIL（证明非空壳测试）
         rc, out = self._exec_unittest(f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{mname}")
         if rc == 0:
+            # 空壳测试立即自动回滚磁盘，允许 Agent 重写同名/更严格复现单测
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(orig)
+            self.repro_test_name = None
             self.repro_test_red_verified = False
             return (
                 f"[RED_GATE_WARNING] 复现单测 `{mname}` 在未修改引擎源码前已经 PASS（未复现问题，疑似空壳测试），"
-                f"门禁 1 将拦截提交。请重写能稳定复现缺陷的断言。\n输出:\n{out[-1200:]}"
+                f"已自动回滚该测试追加。请重写能稳定复现缺陷的断言。\n输出:\n{out[-1200:]}"
             )
+        self.repro_test_name = mname
         self.repro_test_red_verified = True
         return f"[OK] 复现单测 `{mname}` 已写入并确认修改前 FAIL (Red 已验证)。\n失败摘要:\n{out[-1200:]}"
 
@@ -274,6 +280,9 @@ class HealerToolkit:
 
         if not old_block or old_block not in orig_src:
             return f"[ERROR] 未在 `{norm}` 中精确匹配到 old_block，请先 read_engine_file 确认上下文"
+        match_cnt = orig_src.count(old_block)
+        if match_cnt > 1:
+            return f"[ERROR] old_block 在 `{norm}` 中命中了 {match_cnt} 处，请提供更长上下文确保唯一匹配"
 
         new_src = orig_src.replace(old_block, new_block, 1)
         try:
@@ -309,6 +318,7 @@ class HealerToolkit:
         env = os.environ.copy()
         env["PYTHONPATH"] = self.sandbox_root
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CODE2REQ_IN_HEALER_SANDBOX"] = "1"
         try:
             proc = subprocess.run(
                 cmd,
@@ -332,15 +342,27 @@ class HealerToolkit:
 
     def run_audit_in_sandbox(self, include_golden: bool = True) -> Tuple[bool, Dict[str, Any]]:
         """
-        在独立子进程中使用沙箱代码（PYTHONPATH=sandbox_root）执行目标仓 audit 与黄金基准套回归。
-        保证评测完全反映沙箱修改后的真实行为。
+        在独立子进程中使用沙箱代码（PYTHONPATH=sandbox_root）按与 before_report 完全一致的过滤口径
+        执行目标仓 audit 与黄金基准套回归，保证评测口径 100% 对齐。
         """
         script = (
             "import json, sys\n"
             "from case_builder.audit import AuditRunner, run_golden_suite\n"
             "target = sys.argv[1]\n"
             "gdir = sys.argv[2]\n"
-            "rep = AuditRunner.run(project_root=target)\n"
+            "opts = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}\n"
+            "rep = AuditRunner.run(\n"
+            "    project_root=target,\n"
+            "    client_dir=opts.get('client_dir'),\n"
+            "    framework=opts.get('framework') or 'vue',\n"
+            "    include_standalone=bool(opts.get('include_standalone', False)),\n"
+            "    include_patterns=opts.get('include_patterns') or None,\n"
+            "    exclude_patterns=opts.get('exclude_patterns') or None,\n"
+            "    only_menu=bool(opts.get('only_menu', False)),\n"
+            "    dict_file=opts.get('dict_file'),\n"
+            "    context_file=opts.get('context_file'),\n"
+            "    profile_path=opts.get('profile_path'),\n"
+            ")\n"
             "out = {'target_report': rep.model_dump(), 'golden_passed': True, 'golden_details': {}}\n"
             "if gdir:\n"
             "    gp, gd = run_golden_suite(gdir)\n"
@@ -350,12 +372,21 @@ class HealerToolkit:
             "print(json.dumps(out, ensure_ascii=False))\n"
         )
         gdir_arg = self.golden_dir if (include_golden and self.golden_dir and os.path.isdir(self.golden_dir)) else ""
+        opts_payload = {}
+        if self.audit_run_options is not None:
+            opts_payload = (
+                self.audit_run_options.model_dump()
+                if hasattr(self.audit_run_options, "model_dump")
+                else dict(self.audit_run_options)
+            )
+        opts_json = json.dumps(opts_payload, ensure_ascii=False)
         env = os.environ.copy()
         env["PYTHONPATH"] = self.sandbox_root
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CODE2REQ_IN_HEALER_SANDBOX"] = "1"
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", script, self.target_project_root, gdir_arg],
+                [sys.executable, "-c", script, self.target_project_root, gdir_arg, opts_json],
                 cwd=self.sandbox_root,
                 env=env,
                 capture_output=True,

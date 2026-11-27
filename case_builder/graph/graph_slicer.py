@@ -89,6 +89,8 @@ class GraphSlicer:
         self._xml_by_ns: Optional[Dict[str, List[str]]] = None
         self._xml_by_stem: Optional[Dict[str, List[str]]] = None
         self._entity_file_index: Optional[Dict[str, str]] = None
+        self._route_slice_cache: Dict[Any, BackendSlice] = {}
+        self._inherited_slice_cache: Dict[Any, Optional[BackendSlice]] = {}
         self._lock = threading.Lock()
         if auto_index and not self.is_indexed():
             self.ensure_indexed()
@@ -273,6 +275,12 @@ class GraphSlicer:
             return None
 
         full_route_name = f"{http_method.upper()} {matched_ctrl['prefix']}{sub_path}"
+        inh_key = (full_route_name, matched_ctrl["class_name"])
+        with self._lock:
+            cached_inh = self._inherited_slice_cache.get(inh_key)
+        if cached_inh is not None:
+            return cached_inh.model_copy(deep=True)
+
         bslice = BackendSlice(
             matched=True,
             route_id=f"inherited:{matched_ctrl['class_name']}:{sub_path}",
@@ -304,6 +312,8 @@ class GraphSlicer:
         # 3. 串联子类直接调用/注入的模块组件 (AppService, AuthBuilder, ServiceImpl, Dao)
         self._append_subclass_module_chain(matched_ctrl, sub_path, bslice)
         bslice.markdown_context = self._format_markdown_context(bslice)
+        with self._lock:
+            self._inherited_slice_cache[inh_key] = bslice.model_copy(deep=True)
         return bslice
 
     def _append_subclass_module_chain(self, ctrl_info: Dict[str, Any], sub_path: str, bslice: BackendSlice):
@@ -587,6 +597,12 @@ class GraphSlicer:
         controller_line = route_dict.get("start_line", 0)
         route_lang = (route_dict.get("language") or "").lower()
 
+        cache_key = (route_id, max_depth)
+        with self._lock:
+            cached = self._route_slice_cache.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
         bslice = BackendSlice(
             matched=True,
             route_id=route_id,
@@ -736,6 +752,8 @@ class GraphSlicer:
             self._append_related_xml_and_entities(bslice, controller_file)
             self._extract_table_schemas(bslice)
             bslice.markdown_context = self._format_markdown_context(bslice)
+            with self._lock:
+                self._route_slice_cache[cache_key] = bslice.model_copy(deep=True)
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {str(e)}"
             print(f"[GraphSlicer] 切片失败: {e}")

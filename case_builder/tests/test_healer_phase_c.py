@@ -25,7 +25,12 @@ class _ScriptedHealerProvider:
 
 
 class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
+    def _skip_if_nested_sandbox(self):
+        if os.environ.get("CODE2REQ_IN_HEALER_SANDBOX") == "1":
+            self.skipTest("已在离线 Healer 沙箱内部运行，跳过嵌套 worktree 自测")
+
     def test_referee_readonly_lock_and_ast_safety_block_reward_hacking(self):
+        self._skip_if_nested_sandbox()
         # 1. 运动员与裁判绝对隔离：全部裁判、门禁与黄金基准路径被硬拦截
         forbidden_samples = [
             "case_builder/agent/critic.py",
@@ -77,6 +82,7 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
 
     def test_gate1_blocks_hollow_tautological_repro_test(self):
         """门禁 1 (Red-to-Green)：如果新增复现单测在改引擎前就 PASS（空壳测试），必须拦截提交"""
+        self._skip_if_nested_sandbox()
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         with tempfile.TemporaryDirectory() as tmp:
             fake_report = AuditReport(
@@ -136,6 +142,7 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
         使用隔离 git worktree + Red-to-Green 复现测试 + 引擎修补 + 全量单测 + 目标仓改善 & 黄金基准零退化，
         最终导出 fix.patch / REPORT.md / audit_diff.json 且主引擎仓库保持 100% 洁净。
         """
+        self._skip_if_nested_sandbox()
         real_engine = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         with tempfile.TemporaryDirectory() as tmp:
             # 1. 构建轻量化临时引擎 Git 仓库（复用真实 case_builder 引擎 + 精简单元测试，保证子进程秒级完成）
@@ -272,6 +279,70 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
         self.assertEqual(args.audit, "audit_report.json")
         self.assertEqual(args.top, 2)
         self.assertEqual(args.max_heal_steps, 8)
+
+    def test_healer_prompt_schemas_hollow_rollback_ambiguous_edit_audit_scope_and_inv06(self):
+        import json
+        from case_builder.agent.healer import HEALER_SYSTEM_PROMPT
+        from case_builder.audit.probes import analyze_post_generation_telemetry
+
+        # 1. HEALER_SYSTEM_PROMPT 必须显式写清 7 个工具的精确参数名
+        for required_tok in ("rel_path", "old_block", "new_block", "test_method_name", "test_method_code", "test_target", "include_golden"):
+            self.assertIn(required_tok, HEALER_SYSTEM_PROMPT)
+
+        # 2. 空壳复现单测自动回滚（可重用同名重写）+ old_block 命中多处拒绝静默替换 + 门禁 3 透传 exclude_patterns
+        self._skip_if_nested_sandbox()
+        real_engine = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "sys"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "biz"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""export default [
+                  { path: '/sys/user', name: 'SysUser', meta: { title: '系统用户' }, component: () => import('@/views/sys/index.vue') },
+                  { path: '/biz/doc', name: 'BizDoc', meta: { title: '业务文档' }, component: () => import('@/views/biz/index.vue') }
+                ]""")
+            with open(os.path.join(tmp, "src", "views", "sys", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>export default {}</script>")
+            with open(os.path.join(tmp, "src", "views", "biz", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>export default {}</script>")
+
+            rep = AuditRunner.run(project_root=tmp, exclude_patterns=["/sys/"])
+            self.assertEqual(rep.metrics.total_entries, 1)
+            self.assertEqual(rep.run_options.exclude_patterns, ["/sys/"])
+
+            with WorktreeSandbox(real_engine) as sb:
+                tk = HealerToolkit(sb, tmp, tmp, audit_run_options=rep.run_options)
+                # 2a. 空壳测试回滚后允许同名重写为真正 FAIL 的红测
+                w1 = tk.add_repro_test("test_retry_same_name", "def test_retry_same_name(self):\n    self.assertTrue(True)\n")
+                self.assertIn("RED_GATE_WARNING", w1)
+                self.assertIsNone(tk.repro_test_name)
+                w2 = tk.add_repro_test("test_retry_same_name", "def test_retry_same_name(self):\n    self.assertEqual(1, 2)\n")
+                self.assertIn("[OK]", w2)
+                self.assertTrue(tk.repro_test_red_verified)
+
+                # 2b. old_block 命中多处时拒绝静默替换第一处
+                dup_msg = tk.edit_engine_file("case_builder/client/generic_adapter.py", "return", "return")
+                self.assertIn("命中了", dup_msg)
+
+                # 2c. 沙箱 audit 严格沿用 exclude_patterns=["/sys/"]，只扫描 1 个业务入口
+                ok, payload = tk.run_audit_in_sandbox(include_golden=False)
+                self.assertTrue(ok, str(payload))
+                self.assertEqual(payload["target_report"]["metrics"]["total_entries"], 1)
+
+            # 3. INV-06 兼容 investigator.py 真实 tool_calls 列表格式（无需手造 tool_calls_count）
+            assets_path = os.path.join(tmp, "real_assets.json")
+            with open(assets_path, "w", encoding="utf-8") as f:
+                json.dump([
+                    {"feature_name": f"P{i}", "agent_metadata": {
+                        "critic_passed": True,
+                        "tool_calls": ["Step1:read_code_lines({'tool': 'read_code_lines', 'file': 'src/utils/auth.js', 'start': 1, 'end': 50})"],
+                    }}
+                    for i in range(3)
+                ], f, ensure_ascii=False)
+            tel = analyze_post_generation_telemetry(assets_path)
+            self.assertEqual(tel["avg_tool_calls"], 1.0)
+            self.assertEqual(tel["hotspots"][0]["file"], "src/utils/auth.js")
+            self.assertEqual(tel["hotspots"][0]["queried_entries"], 3)
 
 
 if __name__ == "__main__":

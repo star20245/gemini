@@ -149,14 +149,28 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
         meta = item.get("agent_metadata") or {}
         if meta.get("critic_passed") is False:
             critic_failed += 1
-        tool_cnt = int(meta.get("tool_calls_count") or 0)
+        raw_tc = meta.get("tool_calls")
+        if "tool_calls_count" in meta and meta.get("tool_calls_count") is not None:
+            tool_cnt = int(meta.get("tool_calls_count") or 0)
+        elif isinstance(raw_tc, list):
+            tool_cnt = len(raw_tc)
+        else:
+            tool_cnt = 0
         tool_calls_sum += tool_cnt
 
-        # 统计需要工具补查的模块中高频出现的源码文件
+        # 统计需要工具补查的模块中高频出现的源码文件（兼容新版 observed_files 与历史 tool_calls 字符串记录）
         if tool_cnt > 0:
+            per_entry_files = set()
             for obs in (meta.get("observed_files") or []):
                 if isinstance(obs, str) and obs.strip():
-                    file_counter[obs.replace("\\", "/")] += 1
+                    per_entry_files.add(obs.replace("\\", "/"))
+            if isinstance(raw_tc, list):
+                for tc_entry in raw_tc:
+                    tc_str = str(tc_entry)
+                    for fm in re.finditer(r"['\"]file['\"]\s*:\s*['\"]([^'\"]+)['\"]", tc_str):
+                        per_entry_files.add(fm.group(1).replace("\\", "/"))
+            for fpath in per_entry_files:
+                file_counter[fpath] += 1
 
         for warn in (meta.get("critic_warnings") or []):
             if isinstance(warn, str) and warn.strip():

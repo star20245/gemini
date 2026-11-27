@@ -1,9 +1,10 @@
+import fnmatch
 import hashlib
 import json
 import os
 import re
 import threading
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from ..client.base import (
     BaselineSourceBundle,
@@ -200,8 +201,30 @@ class BaselineDistiller:
             return (1, 0, pl)
         return sorted(rel_list, key=_rank)
 
+    @staticmethod
+    def _match_globs_under(base_dir: str, globs: List[str], max_files: int = 8) -> List[str]:
+        if not base_dir or not os.path.isdir(base_dir) or not globs:
+            return []
+        ignore_dirs = {"node_modules", "dist", "build", "target", ".git", ".codegraph", "__pycache__", ".venv", "venv"}
+        hits: List[str] = []
+        for root, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith("output_cases")]
+            for fname in sorted(files):
+                rel = os.path.relpath(os.path.join(root, fname), base_dir).replace("\\", "/")
+                if any(fnmatch.fnmatch(rel, g) for g in globs if g):
+                    hits.append(rel)
+                    if len(hits) >= max_files:
+                        return hits
+        return hits
+
     @classmethod
-    def _build_distill_prompt(cls, client_root: str, bundle: BaselineSourceBundle, project_root: Optional[str] = None) -> str:
+    def _build_distill_prompt(
+        cls,
+        client_root: str,
+        bundle: BaselineSourceBundle,
+        project_root: Optional[str] = None,
+        extra_redact_keys: Optional[List[str]] = None,
+    ) -> str:
         base_proj = project_root or client_root
         sections = [
             ("一、前端路由守卫与全局鉴权", bundle.guard_and_router_files, cls.MAX_PER_FILE_CHARS, False),
@@ -232,7 +255,7 @@ class BaselineDistiller:
                 if not content:
                     continue
                 if sanitize or rel.lower().endswith((".yml", ".yaml", ".properties")):
-                    content = cls._sanitize_config_content(content)
+                    content = cls._sanitize_config_content(content, extra_redact_keys=extra_redact_keys)
                 if len(content) > per_file_limit:
                     content = content[:per_file_limit] + "\n// ... (已截断)"
                 block = f"#### 文件: `{rel}`\n```\n{content}\n```"
@@ -256,13 +279,25 @@ class BaselineDistiller:
         client_root: str,
         adapter: IClientAdapter,
         model_provider: Optional[IModelProvider] = None,
-        use_llm: bool = True
+        use_llm: bool = True,
+        dialect_profile: Optional[Any] = None,
     ) -> ProjectBaseline:
         """
-        加载或构建工程全局基座 (前后端合并，优先命中指纹缓存，未命中时最多触发 1 次 LLM 浓缩)
+        加载或构建工程全局基座 (前后端合并，优先命中指纹缓存，未命中时最多触发 1 次 LLM 浓缩；支持 .casebuilder.yml 扩展基线通配与脱敏键)
         """
+        base_d = getattr(dialect_profile, "baseline", None) if dialect_profile else None
+        extra_guard_globs = list(getattr(base_d, "extra_guard_globs", None) or [])
+        extra_be_globs = list(getattr(base_d, "extra_backend_config_globs", None) or [])
+        extra_redact_keys = list(getattr(base_d, "extra_redact_keys", None) or [])
+
         bundle = adapter.discover_baseline_sources(client_root)
+        if extra_guard_globs:
+            extra_guards = cls._match_globs_under(client_root, extra_guard_globs)
+            bundle.guard_and_router_files = list(dict.fromkeys(bundle.guard_and_router_files + extra_guards))
+
         backend_files = cls.discover_backend_baseline_files(project_root)
+        if extra_be_globs:
+            backend_files = list(dict.fromkeys(backend_files + cls._match_globs_under(project_root, extra_be_globs)))
         if backend_files:
             bundle.backend_global_files = list(dict.fromkeys(bundle.backend_global_files + backend_files))
 
@@ -272,6 +307,8 @@ class BaselineDistiller:
             return ProjectBaseline()
 
         fingerprint = cls.compute_fingerprint(client_root, all_files, project_root=project_root)
+        if extra_redact_keys:
+            fingerprint = hashlib.sha256((fingerprint + "|" + ",".join(sorted(extra_redact_keys))).encode("utf-8")).hexdigest()
         det_baseline.fingerprint = fingerprint
         det_baseline.source_files = all_files
 
@@ -287,7 +324,9 @@ class BaselineDistiller:
             return det_baseline
 
         # 3. 仅发起 1 次工程级 LLM 浓缩并落盘缓存
-        user_prompt = cls._build_distill_prompt(client_root, bundle, project_root=project_root)
+        user_prompt = cls._build_distill_prompt(
+            client_root, bundle, project_root=project_root, extra_redact_keys=extra_redact_keys
+        )
         if not user_prompt.strip():
             return det_baseline
 

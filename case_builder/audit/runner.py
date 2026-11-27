@@ -9,7 +9,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .clustering import build_clusters, compare_audit_reports
-from .models import AuditDiffReport, AuditMetrics, AuditReport
+from .models import AuditDiffReport, AuditMetrics, AuditReport, AuditRunOptions
 from .probes import (
     analyze_post_generation_telemetry,
     count_backend_controller_files,
@@ -205,6 +205,17 @@ class AuditRunner:
                 client_root=orch.client_root,
                 generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
                 dialect_profile_used=dialect_used,
+                run_options=AuditRunOptions(
+                    client_dir=client_dir,
+                    framework=framework,
+                    include_standalone=include_standalone,
+                    include_patterns=list(include_patterns or []),
+                    exclude_patterns=list(exclude_patterns or []),
+                    only_menu=only_menu,
+                    dict_file=dict_file,
+                    context_file=context_file,
+                    profile_path=profile_path or dialect_used,
+                ),
                 metrics=metrics,
                 clusters=clusters,
                 telemetry_hotspots=telemetry.get("hotspots") or [],

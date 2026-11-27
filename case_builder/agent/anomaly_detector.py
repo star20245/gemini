@@ -116,7 +116,8 @@ class AnomalyDetector:
         ui_rules: UIRules,
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
-        registered_routes: List[Dict[str, Any]]
+        registered_routes: List[Dict[str, Any]],
+        dialect_profile: Any = None,
     ) -> List[AnomalySignal]:
         signals: List[AnomalySignal] = []
         comp_full = os.path.join(client_root, entry.component_path)
@@ -129,9 +130,15 @@ class AnomalyDetector:
         except Exception:
             comp_src = ""
 
+        ui_d = getattr(dialect_profile, "ui_extraction", None) if dialect_profile else None
+        extra_cfg_files = ["custom.js", "custom.ts", "config.js", "rules.js"]
+        for fn in (getattr(ui_d, "field_config_files", None) or []):
+            if fn and fn not in extra_cfg_files:
+                extra_cfg_files.append(fn)
+
         comp_dir = os.path.dirname(comp_full)
         combined_ui_src = comp_src
-        for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+        for extra in extra_cfg_files:
             ep = os.path.join(comp_dir, extra)
             if os.path.isfile(ep):
                 try:
@@ -151,8 +158,13 @@ class AnomalyDetector:
                 repair_target="vue_adapter"
             ))
 
-        # 1.5 ANOMALY_SHELL_COMPONENT: 入口为低代码/动态薄壳 (<component is=...> 或 <x-page>) 且未能穿透聚合出真实子组件
-        is_dynamic_shell = bool(re.search(r'<component\b[^>]*\b:?is\s*=|<x-page\b', comp_src, re.IGNORECASE))
+        # 1.5 ANOMALY_SHELL_COMPONENT: 入口为低代码/动态薄壳 (<component is=...>、<x-page> 或方言自定义壳标签) 且未能穿透聚合出真实子组件
+        shell_tags = ["x-page"]
+        for st in (getattr(ui_d, "shell_component_tags", None) or []):
+            if st and re.match(r'^[A-Za-z][A-Za-z0-9_-]*$', st.strip()) and st.strip() not in shell_tags:
+                shell_tags.append(st.strip())
+        shell_tag_re = "|".join(f"<{re.escape(t)}\\b" for t in shell_tags)
+        is_dynamic_shell = bool(re.search(rf'<component\b[^>]*\b:?is\s*=|{shell_tag_re}', comp_src, re.IGNORECASE))
         has_minimal_script = (
             len(comp_src) < 1800
             and (
@@ -184,9 +196,14 @@ class AnomalyDetector:
 
         # 2.1 ANOMALY_PARTIAL_DICT_LOSS: 源码守恒对账 — 原文声明的字典码集合与结构化提取结果存在差集
         clean_ui_src = AnomalyDetector._strip_comments(combined_ui_src)
+        dict_keys = ["dicCode", "dictCode", "dictType"]
+        for dk in (getattr(ui_d, "dict_code_arg_keys", None) or []):
+            if dk and re.match(r'^[A-Za-z_$][\w$]*$', dk.strip()) and dk.strip() not in dict_keys:
+                dict_keys.append(dk.strip())
+        dk_alt = "|".join(re.escape(k) for k in dict_keys)
         raw_dict_codes = {
             m.group(1).strip()
-            for m in re.finditer(r'\b(?:dicCode|dictCode|dictType)\s*:\s*[\'"`]([A-Za-z0-9_$.:-]{2,})[\'"`]', clean_ui_src)
+            for m in re.finditer(rf'\b(?:{dk_alt})\s*:\s*[\'"`]([A-Za-z0-9_$.:-]{{2,}})[\'"`]', clean_ui_src)
         }
         if raw_dict_codes:
             extracted_dict_upper = {f.dict_code.strip().upper() for f in ui_rules.fields if f.dict_code}

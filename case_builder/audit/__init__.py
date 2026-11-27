@@ -1,5 +1,6 @@
 from .models import (
     AuditMetrics,
+    AuditRunOptions,
     SampleEvidence,
     RootCauseCluster,
     AuditReport,
@@ -11,6 +12,7 @@ from .runner import AuditRunner, run_golden_suite
 
 __all__ = [
     "AuditMetrics",
+    "AuditRunOptions",
     "SampleEvidence",
     "RootCauseCluster",
     "AuditReport",

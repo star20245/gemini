@@ -273,17 +273,20 @@ class ProjectProfiler:
             except Exception as e:
                 print(f"[Profile] 提示: LLM 方言精炼失败，继续使用确定性启发式结果: {e}")
 
-        # 3. 闭环本地 audit 自验
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_cfg = os.path.join(tmp, ".casebuilder.yml")
-            save_project_profile(candidate, tmp_cfg)
-            after_report = AuditRunner.run(
-                project_root=project_root,
-                client_dir=client_dir,
-                framework=framework,
-                include_standalone=include_standalone,
-                profile_path=tmp_cfg,
-            )
+        # 3. 闭环本地 audit 自验（若候选方言为空，直接复用基线体检，避免无意义二次全仓扫描）
+        if candidate.is_empty():
+            after_report = before_report
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_cfg = os.path.join(tmp, ".casebuilder.yml")
+                save_project_profile(candidate, tmp_cfg)
+                after_report = AuditRunner.run(
+                    project_root=project_root,
+                    client_dir=client_dir,
+                    framework=framework,
+                    include_standalone=include_standalone,
+                    profile_path=tmp_cfg,
+                )
 
         diff = compare_audit_reports(before_report, after_report)
         accepted = diff.passed

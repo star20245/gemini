@@ -344,7 +344,8 @@ class PipelineOrchestrator:
         return base_adapter
 
     def _extract_and_slice(self, entry: ClientEntry):
-        adapter = self._make_client_adapter()
+        # 复用当前 PipelineOrchestrator 持有的隔离 adapter 实例，保留 _global_comp_cache 避免每页重复全盘扫描
+        adapter = self.client_adapter
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
         network_calls = adapter.extract_network_calls(self.client_root, entry.component_path)
 
@@ -368,7 +369,8 @@ class PipelineOrchestrator:
             ui_rules=ui_rules,
             network_calls=network_calls,
             backend_slices=backend_slices,
-            registered_routes=self.registered_routes
+            registered_routes=self.registered_routes,
+            dialect_profile=self.dialect_profile,
         )
         return ui_rules, network_calls, backend_slices, anomalies
 
@@ -417,9 +419,16 @@ class PipelineOrchestrator:
 
                 def reverify() -> bool:
                     nonlocal reloaded_tuple
-                    # 热更新后同步刷新 PathNormalizer 实例，确保 path_normalizer 补丁立即生效
+                    # 热更新后同步刷新 PathNormalizer 与 client_adapter 实例，确保补丁立即生效
                     import case_builder.normalizer.path_normalizer as pn_mod
-                    self.normalizer = pn_mod.PathNormalizer.from_project(self.project_root, self.client_root)
+                    self.normalizer = pn_mod.PathNormalizer.from_project(
+                        self.project_root,
+                        self.client_root,
+                        extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
+                        extra_context_paths=self.dialect_profile.routing.context_paths,
+                        extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
+                    )
+                    self.client_adapter = self._make_client_adapter()
                     new_ui, new_calls, new_slices, new_anoms = self._extract_and_slice(entry)
                     reloaded_tuple = (new_ui, new_calls, new_slices, new_anoms)
                     return all(na.code != sig.code for na in new_anoms)
@@ -427,8 +436,14 @@ class PipelineOrchestrator:
                 res = self.maintainer.evolve_and_hot_reload(sig, sample_src, reverify_fn=reverify)
                 # 无论成功还是 patch 审阅模式回滚，均同步回最新模块实例
                 import case_builder.normalizer.path_normalizer as pn_mod
-                self.normalizer = pn_mod.PathNormalizer.from_project(self.project_root, self.client_root)
-                self.client_adapter = ClientAdapterRegistry.get(self.framework)
+                self.normalizer = pn_mod.PathNormalizer.from_project(
+                    self.project_root,
+                    self.client_root,
+                    extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
+                    extra_context_paths=self.dialect_profile.routing.context_paths,
+                    extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
+                )
+                self.client_adapter = self._make_client_adapter()
                 if res.success and res.applied_live and reloaded_tuple is not None:
                     return reloaded_tuple
 
@@ -571,7 +586,8 @@ class PipelineOrchestrator:
                     client_root=self.client_root,
                     adapter=self.client_adapter,
                     model_provider=self.model_provider,
-                    use_llm=True
+                    use_llm=True,
+                    dialect_profile=self.dialect_profile,
                 )
         return self.project_baseline
 
@@ -895,7 +911,8 @@ class PipelineOrchestrator:
             client_root=self.client_root,
             adapter=self.client_adapter,
             model_provider=None,
-            use_llm=False
+            use_llm=False,
+            dialect_profile=self.dialect_profile,
         )
         if not baseline.is_empty() or self.dict_catalog.runtime_configs:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
@@ -1027,7 +1044,8 @@ class PipelineOrchestrator:
                 client_root=self.client_root,
                 adapter=self.client_adapter,
                 model_provider=None,
-                use_llm=False
+                use_llm=False,
+                dialect_profile=self.dialect_profile,
             )
             if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs:
                 MarkdownExporter.export_global_baseline(cached_baseline, self.dict_catalog, global_baseline_path)
