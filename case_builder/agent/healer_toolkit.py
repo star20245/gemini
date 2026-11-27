@@ -125,12 +125,12 @@ class HealerToolkit:
             return f"[ERROR] 目标仓库未找到文件: {rel_path}"
         return self._read_lines_numbered(full, start_line, end_line, max_lines=200)
 
-    def read_engine_file(self, rel_path: str, start_line: int = 1, end_line: int = 180) -> str:
+    def read_engine_file(self, rel_path: str, start_line: int = 1, end_line: int = 220) -> str:
         """只读查看沙箱内的引擎源码"""
         full = self._safe_join(self.sandbox_root, rel_path)
         if not full or not os.path.isfile(full):
             return f"[ERROR] 引擎沙箱未找到文件: {rel_path}"
-        return self._read_lines_numbered(full, start_line, end_line, max_lines=220)
+        return self._read_lines_numbered(full, start_line, end_line, max_lines=260)
 
     @staticmethod
     def _read_lines_numbered(abs_path: str, start_line: int, end_line: int, max_lines: int = 200) -> str:

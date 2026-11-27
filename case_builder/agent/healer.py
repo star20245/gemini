@@ -16,19 +16,27 @@ HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline S
 【可用工具与精确入参 Schema（tool_args 字段名必须严格对齐）】
 1. `read_target_sample`: 只读查看目标工程源码样本
    - `{"rel_path": "src/views/xxx/index.vue", "start_line": 1, "end_line": 160}`
-2. `read_engine_file`: 只读查看沙箱内 `case_builder` 引擎源码
-   - `{"rel_path": "case_builder/client/vue_adapter.py", "start_line": 1, "end_line": 180}`
+2. `read_engine_file`: 只读查看沙箱内 `case_builder` 引擎源码（单次最多 260 行）
+   - `{"rel_path": "case_builder/client/vue_adapter.py", "start_line": 1, "end_line": 220}`
 3. `search_engine_code`: 在沙箱内按关键字搜索引擎 Python 代码
    - `{"keyword": "extract_network_calls", "path_prefix": "case_builder"}`
 4. `add_repro_test`: 向 `case_builder/tests/test_evolved_cases.py` 追加最小复现单测并立即执行验证 Red（修改前必现 FAIL）
    - `{"test_method_name": "test_evolved_xxx", "test_method_code": "def test_evolved_xxx(self):\\n    ..."}`
-   - 若复现单测在改引擎前就 PASS（空壳测试），系统会自动回滚该测试以便你重写。
+   - 若复现单测在改引擎前就 PASS（空壳测试），系统会自动回滚该测试并中止同批后续修改，以便你重写。
 5. `edit_engine_file`: 在沙箱内对白名单引擎文件执行唯一匹配的代码块替换
    - `{"rel_path": "case_builder/client/vue_adapter.py", "old_block": "唯一匹配的原文代码块", "new_block": "替换后的代码块"}`
 6. `run_unit_tests`: 运行沙箱内单元测试（留空跑全量，或填模块路径如 `case_builder.tests.test_evolved_cases`）
    - `{"test_target": ""}`
 7. `run_audit_benchmark`: 在沙箱代码上重跑目标仓同口径 `audit` + 黄金基准集回归对比
    - `{"include_golden": true}`
+
+【批量调用与高效节奏（强烈推荐 4~6 轮内收敛）】
+- 当 `action = "CALL_TOOL"` 时，你**应优先通过 `tool_calls` 数组单轮批量执行最多 4 个独立工具调用**（仍向后兼容单个 `tool_name`/`tool_args`）：
+  - **Step 1**：批量读取样本文件（如 `index.vue` + 同目录 `custom.js`）+ `search_engine_code` 一次定位关键源码；
+  - **Step 2**：`read_engine_file` 精读命中的引擎代码段；
+  - **Step 3**：先独立调用 `add_repro_test` 写入最小复现单测并确认 Red（FAIL）；
+  - **Step 4**：按序批量调用 `edit_engine_file` + `run_unit_tests` + `run_audit_benchmark` 完成修复与全套验证；
+  - **Step 5**：输出 `action = "SUBMIT"`。
 
 【必须遵守的工作流】
 1. 先用 `read_target_sample` 查看目标工程触发盲区的源码，再用 `read_engine_file` / `search_engine_code` 定位引擎对应逻辑。
@@ -45,16 +53,41 @@ HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline S
 {
   "action": "CALL_TOOL | SUBMIT | ABORT",
   "thought": "本轮诊断思路与下一步计划",
-  "tool_name": "上述 7 个工具名之一（action=CALL_TOOL 时必填）",
-  "tool_args": { "...": "..." },
+  "tool_calls": [
+    {"tool_name": "read_target_sample", "tool_args": {"rel_path": "...", "start_line": 1, "end_line": 160}},
+    {"tool_name": "search_engine_code", "tool_args": {"keyword": "...", "path_prefix": "case_builder"}}
+  ],
+  "tool_name": "单工具调用时可选",
+  "tool_args": {},
   "root_cause_summary": "提交或中止时的根因总结"
 }
 """
 
 
+class ToolCallItem(BaseModel):
+    tool_name: str = ""
+    tool_args: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("tool_name"):
+            out["tool_name"] = out.get("tool") or out.get("name") or ""
+        if out.get("tool_args") is None:
+            args_val = out.get("args") if out.get("args") is not None else out.get("arguments")
+            out["tool_args"] = args_val if isinstance(args_val, dict) else {}
+        if out.get("tool_name") is None:
+            out["tool_name"] = ""
+        return out
+
+
 class HealerStepDecision(BaseModel):
     action: str = Field(description="CALL_TOOL | SUBMIT | ABORT")
     thought: str = Field(default="")
+    tool_calls: List[ToolCallItem] = Field(default_factory=list)
     tool_name: str = Field(default="")
     tool_args: Dict[str, Any] = Field(default_factory=dict)
     root_cause_summary: str = Field(default="")
@@ -70,6 +103,8 @@ class HealerStepDecision(BaseModel):
                 out[k] = ""
         if out.get("tool_args") is None:
             out["tool_args"] = {}
+        if out.get("tool_calls") is None:
+            out["tool_calls"] = []
         return out
 
 
@@ -154,11 +189,10 @@ class OfflineHealer:
             )
         if name == "read_engine_file":
             rel = args.get("rel_path") or args.get("file") or args.get("path") or ""
-            return toolkit.read_engine_file(
-                str(rel),
-                int(args.get("start_line") or args.get("start") or 1),
-                int(args.get("end_line") or args.get("end") or 180),
-            )
+            s_line = int(args.get("start_line") or args.get("start") or 1)
+            raw_end = args.get("end_line") or args.get("end")
+            e_line = int(raw_end) if raw_end is not None else (s_line + 220)
+            return toolkit.read_engine_file(str(rel), s_line, e_line)
         if name == "search_engine_code":
             kw = args.get("keyword") or args.get("query") or ""
             pfx = args.get("path_prefix") or args.get("scope") or "case_builder"
@@ -395,21 +429,41 @@ class OfflineHealer:
                     continue
 
                 act = (decision.action or "").upper().strip()
-                print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action={act} tool={decision.tool_name or '-'}", flush=True)
                 if act == "ABORT":
+                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=ABORT", flush=True)
                     res.message = f"智能体主动中止: {decision.root_cause_summary or decision.thought}"
                     break
 
                 if act == "CALL_TOOL":
-                    obs = self._dispatch_tool(toolkit, decision.tool_name, decision.tool_args or {}, before_report)
-                    history_blocks.append(
-                        f"### Step {step} Tool: `{decision.tool_name}`\n"
-                        f"- Thought: {decision.thought}\n"
-                        f"- Observation:\n{obs[:4000]}"
+                    calls_to_run: List[ToolCallItem] = []
+                    if decision.tool_calls:
+                        calls_to_run = [c for c in decision.tool_calls if c.tool_name][:4]
+                    elif decision.tool_name:
+                        calls_to_run = [ToolCallItem(tool_name=decision.tool_name, tool_args=decision.tool_args or {})]
+
+                    if not calls_to_run:
+                        print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=CALL_TOOL (空调用)", flush=True)
+                        history_blocks.append(f"### Step {step} CALL_TOOL 缺少有效 tool_calls 或 tool_name，请补齐工具参数。")
+                        continue
+
+                    print(
+                        f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=CALL_TOOL tools={[c.tool_name for c in calls_to_run]}",
+                        flush=True,
                     )
+                    step_obs_parts: List[str] = [f"### Step {step} Thought: {decision.thought}"]
+                    for idx, tc in enumerate(calls_to_run, 1):
+                        obs = self._dispatch_tool(toolkit, tc.tool_name, tc.tool_args or {}, before_report)
+                        step_obs_parts.append(f"#### Tool {idx}: `{tc.tool_name}`\n{obs[:3500]}")
+                        # 安全短路：add_repro_test 未过 Red 校验或出错时，立即中止同批后续 edit_engine_file，防止未红先改
+                        if tc.tool_name == "add_repro_test" and (obs.startswith("[RED_GATE_WARNING]") or obs.startswith("[ERROR]")):
+                            if idx < len(calls_to_run):
+                                step_obs_parts.append("#### [安全短路] 因复现单测未通过 Red 校验，已中止同批后续工具调用，请先重写复现单测。")
+                            break
+                    history_blocks.append("\n\n".join(step_obs_parts))
                     continue
 
                 if act == "SUBMIT":
+                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=SUBMIT", flush=True)
                     gate_info = self._run_three_hard_gates(toolkit, before_report, cluster)
                     res.gate1_red_to_green = gate_info["gate1"]
                     res.gate2_unittest_passed = gate_info["gate2"]

@@ -691,7 +691,10 @@ class VueAdapter(IClientAdapter):
             for n in (getattr(ui_d, "form_config_array_names", None) or [])
             if n and re.match(r'^[A-Za-z_$][\w$]*$', n.strip())
         ]
-        arr_name_group = r'\w*(?:Cols|List|list|form|Form|columns)\w*'
+        # 数组名不再限定关键字白名单：custom.js 中的字段配置数组可能命名任意
+        # (如 session / slicebtn / dialogFields)，漏匹配会导致整组必填规则丢失。
+        # 命名收窄交由下方内容门禁完成，确保只解析真正的字段配置数组。
+        arr_name_group = r'[A-Za-z_$][\w$]*'
         if extra_arr_names:
             arr_name_group = rf'(?:{arr_name_group}|{"|".join(extra_arr_names)})'
         arr_pattern = re.compile(
@@ -708,6 +711,18 @@ class VueAdapter(IClientAdapter):
             arr_text = text[bracket_idx:end_idx + 1]
             col_objs = self._extract_top_level_objects_in_array(arr_text)
             if not col_objs:
+                continue
+            # 内容门禁：仅当数组元素具备字段配置特征 (label + prop/type，或 required 约束)
+            # 时才认定为字段配置数组，避免把普通数据数组误当作字段定义。
+            field_like_cnt = sum(
+                1 for obj in col_objs
+                if re.search(r'\brequired\s*:', obj)
+                or (
+                    re.search(r'\blabel\s*:\s*[\'"`]', obj)
+                    and re.search(r'\b(?:prop|type)\s*:\s*[\'"`]', obj)
+                )
+            )
+            if field_like_cnt == 0:
                 continue
 
             labels = []

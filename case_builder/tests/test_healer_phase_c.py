@@ -374,6 +374,85 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
         self.assertEqual(prof.ui_extraction.dict_call_functions, [])
         self.assertEqual(prof.ui_extraction.form_config_array_names, ["fCols"])
 
+    def test_healer_batched_tool_calls_and_stop_on_hollow_repro(self):
+        from case_builder.agent.healer import ToolCallItem
+
+        self._skip_if_nested_sandbox()
+        real_engine = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_report = AuditReport(
+                project_root=tmp,
+                client_root=tmp,
+                generated_at="2026-01-01",
+                metrics=AuditMetrics(total_entries=1, anomaly_counts={"ANOMALY_ZERO_API": 1}),
+                clusters=[RootCauseCluster(
+                    cluster_id="INV05_ANOMALY_ZERO_API",
+                    probe_id="INV-05",
+                    severity="HIGH",
+                    impact_score=3,
+                    affected_entries=1,
+                    recommended_layer="ENGINE_HEAL",
+                    suggested_targets=["vue_adapter"],
+                    summary="batch test",
+                    samples=[],
+                )],
+            )
+            seen_prompts = []
+
+            class _BatchCheckProvider:
+                def __init__(self, decisions):
+                    self._decisions = list(decisions)
+                    self._i = 0
+
+                def generate_structured_json(self, system_prompt, user_prompt, schema_model, reasoning_effort=None):
+                    seen_prompts.append(user_prompt)
+                    d = self._decisions[self._i] if self._i < len(self._decisions) else HealerStepDecision(action="ABORT", thought="done")
+                    self._i += 1
+                    return d
+
+            decisions = [
+                # Step 1: 批量只读 search_engine_code + read_engine_file
+                HealerStepDecision(
+                    action="CALL_TOOL",
+                    thought="批量检索并阅读引擎代码",
+                    tool_calls=[
+                        ToolCallItem(tool_name="search_engine_code", tool_args={"keyword": "def extract_network_calls", "path_prefix": "case_builder/client"}),
+                        ToolCallItem(tool_name="read_engine_file", tool_args={"rel_path": "case_builder/client/generic_adapter.py", "start_line": 1, "end_line": 30}),
+                    ],
+                ),
+                # Step 2: 同一批先空壳 add_repro_test 后接 edit_engine_file -> 应在 RED_GATE_WARNING 后立即安全短路，不修改 generic_adapter.py
+                HealerStepDecision(
+                    action="CALL_TOOL",
+                    thought="尝试在空壳测试后紧跟编辑",
+                    tool_calls=[
+                        ToolCallItem(
+                            tool_name="add_repro_test",
+                            tool_args={"test_method_name": "test_hollow_batch", "test_method_code": "def test_hollow_batch(self):\n    self.assertTrue(True)\n"},
+                        ),
+                        ToolCallItem(
+                            tool_name="edit_engine_file",
+                            tool_args={"rel_path": "case_builder/client/generic_adapter.py", "old_block": "import os", "new_block": "import os  # should_not_apply"},
+                        ),
+                    ],
+                ),
+                HealerStepDecision(action="ABORT", thought="verified short-circuit"),
+            ]
+            healer = OfflineHealer(
+                engine_repo_root=real_engine,
+                model_provider=_BatchCheckProvider(decisions),
+                max_steps_per_cluster=4,
+                output_dir=os.path.join(tmp, "out"),
+            )
+            res = healer.heal_single_cluster(fake_report, fake_report.clusters[0])
+            self.assertFalse(res.success)
+            self.assertEqual(res.steps_used, 3)
+            # 验证 Step 1 两条工具结果都进到了 Step 2 prompt
+            self.assertIn("Tool 1: `search_engine_code`", seen_prompts[1])
+            self.assertIn("Tool 2: `read_engine_file`", seen_prompts[1])
+            # 验证 Step 2 在 RED_GATE_WARNING 后触发安全短路，未执行 edit_engine_file
+            self.assertIn("安全短路", seen_prompts[2])
+            self.assertNotIn("已更新 `case_builder/client/generic_adapter.py`", seen_prompts[2])
+
 
 if __name__ == "__main__":
     unittest.main()
