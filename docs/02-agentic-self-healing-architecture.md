@@ -293,5 +293,6 @@ classDiagram
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可，已移除旧版 `--no-agentic` 双分支），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **内循环 II 自改代码权限策略**：默认关闭（`--self-heal` 默认 `False`）；显式传入 `--self-heal` 时，仅在通过**白名单路径限制 + 全量 `unittest` + 热加载复验**全部门禁后才直接热更新并保留修改，任一环节失败立即原子回滚并熔断降级。
+2. **内循环 II 自改代码权限策略**：默认关闭（`--self-heal` 默认 `False`）；显式传入 `--self-heal` 时，默认以 `--self-heal-mode patch` 导出待审阅 `.patch` 并还原工作区（仅显式传入 `--self-heal-mode apply` 时才直接热更新并保留修改），且全流程受白名单路径限制 + AST 差集安全审计 + 全量 `unittest` + 热加载复验四重门禁保护，任一环节失败立即原子回滚并熔断降级。
+   > **下一代演进**：针对多仓库推广过程中暴露的“单页探针盲区”与“正则打地鼠”问题，内循环 II 的后续架构演进（全仓守恒体检 `audit` + `.casebuilder.yml` 项目方言配置 + 隔离 `git worktree` 离线 SWE-Agent 自愈环与三层硬门禁）详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**。
 3. **模型路由与容错策略**：当前默认使用 `Qoder-dsf4.1` 单模型双模态运行（`reasoning_effort="none"` 快速探查 + 默认深度思考推理），并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。

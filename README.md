@@ -18,6 +18,8 @@
    * **内循环 II（`Agent-as-Maintainer`）**：异常探测（`ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES`）$\rightarrow$ 沙箱生成补丁与回归单测 $\rightarrow$ 全量 `unittest` 门禁 $\rightarrow$ `importlib.reload()` 进程内热更新并继续批量扫描。
 3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
    阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
+4. **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)** *(设计草案)*  
+   阐述从“线上单步正则热修”向“全仓守恒体检（`audit`）+ 声明式项目方言配置（`.casebuilder.yml`）+ 隔离 `git worktree` 离线 SWE-Agent 自愈环（裁判只读隔离 + 三层硬门禁）”演进的下一代架构蓝图。
 
 ---
 
@@ -48,9 +50,10 @@
 ```
 code_to_requirements/
 ├── docs/
-│   ├── 01-system-architecture-guide.md          # 总体架构与领域模型设计书
-│   ├── 02-agentic-self-healing-architecture.md  # 智能体双闭环自愈架构设计方案
-│   └── 03-global-baseline-and-dict-spi.md       # 工程全局基座与外部先验字典 SPI 设计方案
+│   ├── 01-system-architecture-guide.md                        # 总体架构与领域模型设计书
+│   ├── 02-agentic-self-healing-architecture.md                # 智能体双闭环自愈架构设计方案
+│   ├── 03-global-baseline-and-dict-spi.md                     # 工程全局基座与外部先验字典 SPI 设计方案
+│   └── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案 (草案)
 ├── case_builder/
 │   ├── agent/                 # 智能体双闭环核心 (探测器 / 工具箱 / 调查员 / Critic / 自进化维护者)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / Registry)
