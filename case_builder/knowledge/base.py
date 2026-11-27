@@ -249,14 +249,24 @@ class DictCatalog(BaseModel):
         return matched
 
     def format_roles_for_prompt(self, route_path: str, menu_code: str = "", menu_name: str = "") -> str:
-        """为 Prompt 生成参与者角色的实证约束说明"""
+        """为 Prompt 生成参与者角色的实证约束说明 (优先使用菜单树中的中文菜单名而非英文路由代码)"""
         bound = self.resolve_roles_for_entry(route_path, menu_code=menu_code, menu_name=menu_name)
         if bound:
             return (
                 f"- 当前功能在权限快照中已明确绑定以下角色：{', '.join(bound)}。"
                 f"请在用例 `actors` 中优先使用上述实证角色，不要额外虚构未出现的岗位名称。"
             )
-        leaf = (menu_name or "").split("->")[-1].strip() or "当前功能"
+        # 优先取菜单树中解析出的中文菜单名 (若命中的是隐藏子页且名字为英文代码，向上回退至可见父菜单名)
+        display_menu_name = ""
+        node = self.match_menu_node(route_path, menu_code=menu_code, entry_title=menu_name)
+        if node:
+            by_id = {m.menu_id: m for m in self.menus if m.menu_id}
+            if node.visible or not re.fullmatch(r"[A-Za-z0-9_.-]+", (node.menu_name or "").strip()):
+                display_menu_name = (node.menu_name or "").strip()
+            else:
+                parent = by_id.get((node.parent_id or "").strip())
+                display_menu_name = ((parent.menu_name if parent else "") or node.menu_name or "").strip()
+        leaf = display_menu_name or (menu_name or "").split("->")[-1].strip() or "当前功能"
         return (
             f"- 当前未提供本页面的角色-菜单绑定快照（系统 RBAC 角色由数据库权限管理动态配置）。\n"
             f"- **严禁凭空编造具体业务岗位名称**（如“业务专家”“部门领导”“普通工作人员”“审核员”等源码中未出现的称谓）。\n"
@@ -264,6 +274,85 @@ class DictCatalog(BaseModel):
             f"若为免登录公开/分享页，请写 `匿名访客 / 免登录用户`；"
             f"否则 `actors` 必须统一诚实填写：`具备「{leaf}」菜单访问权限的已登录用户（具体绑定角色由系统权限管理动态配置）`。"
         )
+
+    def assign_section_numbers(self, assets: list, base_chapter: int = 3) -> Dict[str, str]:
+        """按菜单树拓扑顺序为每个 FeatureAsset 自动编排层级章节号 (如 3.1 / 3.1.1 / 3.2)"""
+        mapping: Dict[str, str] = {}
+        if not assets:
+            return mapping
+
+        asset_by_norm = {
+            self._norm_route(getattr(a, "menu_path", "")): a
+            for a in assets if getattr(a, "menu_path", "")
+        }
+        asset_by_tail = {
+            self._norm_route(getattr(a, "menu_path", "")).split("/")[-1]: a
+            for a in assets if getattr(a, "menu_path", "")
+        }
+        assigned_paths: set = set()
+
+        def _match_asset(node: MenuNode):
+            nu = self._norm_route(node.url)
+            nc = (node.menu_code or "").strip().lower()
+            a = asset_by_norm.get(nu) if (nu and nu != "#") else None
+            if not a and nc:
+                a = asset_by_tail.get(nc)
+            return a
+
+        tree = self.build_menu_tree()
+        top_idx = 0
+
+        def _walk(nodes: List[Dict], prefix: str, parent_asset_path: str = ""):
+            nonlocal top_idx
+            sub_idx = 0
+            for item in nodes:
+                node = item["node"]
+                a = _match_asset(node)
+                ap = getattr(a, "menu_path", "") if a else ""
+
+                # 跳过与父节点指向同一份文档的冗余隐藏子节点
+                if not node.visible and ap and ap == parent_asset_path and not item["children"]:
+                    continue
+
+                if not prefix:
+                    # 仅对含至少一个已生成资产的子树分配顶层章节号
+                    if not _subtree_has_asset(item):
+                        continue
+                    top_idx += 1
+                    cur_sec = f"{base_chapter}.{top_idx}"
+                else:
+                    if not _subtree_has_asset(item):
+                        continue
+                    sub_idx += 1
+                    cur_sec = f"{prefix}.{sub_idx}"
+
+                if a and ap and ap not in assigned_paths:
+                    assigned_paths.add(ap)
+                    mapping[ap] = cur_sec
+                    a.section_no = cur_sec
+
+                if item["children"]:
+                    _walk(item["children"], cur_sec, parent_asset_path=ap or parent_asset_path)
+
+        def _subtree_has_asset(item: Dict) -> bool:
+            if _match_asset(item["node"]) is not None:
+                return True
+            return any(_subtree_has_asset(c) for c in item["children"])
+
+        if tree:
+            _walk(tree, "")
+
+        # 未挂入菜单树的独立入口顺延顶层章节号
+        for a in assets:
+            ap = getattr(a, "menu_path", "")
+            if ap and ap not in assigned_paths:
+                top_idx += 1
+                sec = f"{base_chapter}.{top_idx}"
+                assigned_paths.add(ap)
+                mapping[ap] = sec
+                a.section_no = sec
+
+        return mapping
 
     def format_for_prompt(
         self,

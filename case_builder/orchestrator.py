@@ -571,6 +571,88 @@ class PipelineOrchestrator:
                 print(f"[Orchestrator] 读取历史用例总表失败: {e}")
         return cumulative_dict
 
+    @staticmethod
+    def _sanitize_template_url_noise(text: str) -> str:
+        """清洗历史资产中可能残留的模板字符串截断 URL 噪音 (如 /workflowCall/${name.replace( -> /workflowCall/{param})"""
+        if not text or "${" not in text:
+            return text
+        return re.sub(r'\$\{[^;}\s]*\}?', '{param}', text)
+
+    def reexport_assets(self) -> List[FeatureAsset]:
+        """纯离线重新导出：不调用大模型，基于最新菜单树/字典/导出模板批量刷新所有已生成文档、章节号与统一导航"""
+        feature_dir = os.path.join(self.output_dir, "features")
+        catalog_path = os.path.join(self.output_dir, "README.md")
+        all_json_path = os.path.join(self.output_dir, "all_test_cases.json")
+        csv_path = os.path.join(self.output_dir, "test_cases_matrix.csv")
+        data_dict_path = os.path.join(self.output_dir, "DATA_DICTIONARY.md")
+        global_baseline_path = os.path.join(self.output_dir, "GLOBAL_BASELINE.md")
+
+        cumulative_dict = self._load_cumulative_assets(all_json_path)
+        if not cumulative_dict:
+            print(f"[Export] 未在 {all_json_path} 找到已生成的资产，请先执行 build 或 all。")
+            return []
+
+        # 建立 menu_path -> 实际 features/*.md 路径映射，确保已有文件名不漂移
+        path_to_rel_md: Dict[str, str] = {}
+        if os.path.isdir(feature_dir):
+            for fname in sorted(os.listdir(feature_dir)):
+                if not fname.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(feature_dir, fname), "r", encoding="utf-8") as f:
+                        obj = json.load(f)
+                    mp = obj.get("menu_path", "")
+                    if mp:
+                        path_to_rel_md[mp] = f"features/{fname[:-5]}.md"
+                except Exception:
+                    continue
+
+        all_assets = list(cumulative_dict.values())
+
+        # 1. 按最新菜单树自动编排 section_no 与 menu_breadcrumb，并清洗 URL 噪音
+        self.dict_catalog.assign_section_numbers(all_assets)
+        for a in all_assets:
+            bc = self.dict_catalog.resolve_menu_breadcrumb(a.menu_path, entry_title=a.feature_name)
+            if bc:
+                a.menu_breadcrumb = bc
+            a.api_endpoint = self._sanitize_template_url_noise(a.api_endpoint)
+            for c in a.api_contracts:
+                c.endpoint = self._sanitize_template_url_noise(c.endpoint)
+            rel_md = path_to_rel_md.get(a.menu_path) or a.agent_metadata.get("feature_file")
+            if not rel_md:
+                rel_md = f"features/{self._safe_filename(a.feature_name)}.md"
+            a.agent_metadata["feature_file"] = rel_md
+
+        # 2. 重新渲染所有单页 Markdown + JSON 与汇总交付物
+        os.makedirs(feature_dir, exist_ok=True)
+        for a in all_assets:
+            rel_md = a.agent_metadata["feature_file"]
+            abs_md = os.path.join(self.output_dir, rel_md)
+            abs_json = abs_md[:-3] + ".json" if abs_md.endswith(".md") else abs_md + ".json"
+            MarkdownExporter.export_feature(a, abs_md, dict_catalog=self.dict_catalog)
+            JsonExporter.export_feature(a, abs_json)
+
+        # 若存在缓存的 ProjectBaseline（纯本地读取，不触发 LLM）则一并刷新 GLOBAL_BASELINE.md
+        baseline = BaselineDistiller.build_or_load(
+            project_root=self.project_root,
+            client_root=self.client_root,
+            adapter=self.client_adapter,
+            model_provider=None,
+            use_llm=False
+        )
+        if not baseline.is_empty() or self.dict_catalog.runtime_configs:
+            MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
+
+        MarkdownExporter.export_summary_catalog(
+            all_assets, catalog_path, dict_catalog=self.dict_catalog, project_baseline=baseline
+        )
+        JsonExporter.export_all(all_assets, all_json_path)
+        CsvExporter.export_test_cases(all_assets, csv_path)
+        MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
+
+        print(f"[Export] 纯离线重导出完成：共刷新 {len(all_assets)} 份单页文档与统一导航 -> {catalog_path}")
+        return all_assets
+
     def _persist_asset_incremental(
         self,
         entry: ClientEntry,
@@ -587,12 +669,13 @@ class PipelineOrchestrator:
             md_path = os.path.join(feature_dir, f"{safe_name}.md")
             json_path = os.path.join(feature_dir, f"{safe_name}.json")
             asset.agent_metadata["feature_file"] = f"features/{safe_name}.md"
-            MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
-            JsonExporter.export_feature(asset, json_path)
-
             key = asset.menu_path or asset.feature_name
             cumulative_dict[key] = asset
             all_assets = list(cumulative_dict.values())
+            self.dict_catalog.assign_section_numbers(all_assets)
+
+            MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
+            JsonExporter.export_feature(asset, json_path)
 
             MarkdownExporter.export_summary_catalog(
                 all_assets, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline

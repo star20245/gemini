@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_common]
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export")
 
     subparsers.add_parser("scan", parents=[sub_common], help="扫描前端业务菜单与功能入口列表")
 
@@ -67,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     all_parser = subparsers.add_parser("all", parents=[sub_common], help="批量构建全部或前 N 个功能")
     all_parser.add_argument("--limit", type=int, default=None, help="限制处理的最大入口数量")
+
+    subparsers.add_parser("export", parents=[sub_common], help="纯离线重新导出：不调大模型，按最新菜单树/字典/模板刷新全部文档与统一导航")
 
     return parser
 
@@ -123,6 +125,9 @@ def main(argv: Optional[Sequence[str]] = None):
             resume=args.resume,
             workers=args.workers
         )
+
+    elif args.command == "export":
+        orchestrator.reexport_assets()
 
 
 if __name__ == "__main__":

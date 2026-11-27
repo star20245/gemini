@@ -481,7 +481,7 @@ class MarkdownExporter:
                 }
                 linked_asset_ids = set()
 
-                def _render_tree(nodes: List[Dict], depth: int = 0) -> None:
+                def _render_tree(nodes: List[Dict], depth: int = 0, parent_asset_id: Optional[int] = None) -> None:
                     indent = "  " * depth
                     for item in nodes:
                         node = item["node"]
@@ -492,20 +492,31 @@ class MarkdownExporter:
                             matched_asset = asset_by_norm.get(nu)
                         if not matched_asset and nc:
                             matched_asset = asset_by_tail.get(nc)
+
+                        # 折叠与父节点指向同一份文档的冗余隐藏叶子节点（低代码平台常为同页生成父菜单+隐藏资源两行）
+                        if (
+                            not node.visible
+                            and matched_asset is not None
+                            and id(matched_asset) == parent_asset_id
+                            and not item["children"]
+                        ):
+                            continue
+
                         vis_tag = "" if node.visible else " `[子页/隐藏]`"
                         url_tag = f" (`{node.url}`)" if node.url and node.url != "#" else (f" (`code:{node.menu_code}`)" if node.menu_code else "")
                         title_txt = MarkdownExporter._escape_cell(node.menu_name)
                         if matched_asset:
                             linked_asset_ids.add(id(matched_asset))
                             lk = _get_link(matched_asset)
-                            label = f"[**{title_txt}**]({lk})" if lk else f"**{title_txt}**"
+                            sec_prefix = f"`{matched_asset.section_no}` " if matched_asset.section_no else ""
+                            label = f"{sec_prefix}[**{title_txt}**]({lk})" if lk else f"{sec_prefix}**{title_txt}**"
                             gen_tag = f" — {_status_badge(matched_asset)}"
                         else:
                             label = f"**{title_txt}**"
                             gen_tag = ""
                         md.append(f"{indent}- {label}{vis_tag}{url_tag}{gen_tag}")
                         if item["children"]:
-                            _render_tree(item["children"], depth + 1)
+                            _render_tree(item["children"], depth + 1, parent_asset_id=id(matched_asset) if matched_asset else parent_asset_id)
 
                 _render_tree(menu_tree, 0)
 
@@ -515,7 +526,8 @@ class MarkdownExporter:
                     for ua in unlinked_assets:
                         lk = _get_link(ua)
                         utitle = MarkdownExporter._escape_cell(ua.feature_name)
-                        label = f"[**{utitle}**]({lk})" if lk else f"**{utitle}**"
+                        sec_prefix = f"`{ua.section_no}` " if ua.section_no else ""
+                        label = f"{sec_prefix}[**{utitle}**]({lk})" if lk else f"{sec_prefix}**{utitle}**"
                         md.append(f"  - {label} (`{MarkdownExporter._escape_cell(ua.menu_path)}`) — {_status_badge(ua)}")
 
                 md.append("\n## 二、 功能需求与测试资产明细\n")

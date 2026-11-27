@@ -539,6 +539,75 @@ class TestDictProviderPhase1(unittest.TestCase):
             calls = va.extract_network_calls(tmp, "src/views/shell/index.vue")
             self.assertTrue(any(c.path == "/common/wf/{param}" for c in calls))
 
+    def test_p0_menu_actor_name_tree_dedup_section_no_and_export_cli(self):
+        """验证 P0：参与者优先中文菜单名、隐藏同目标节点折叠、章节号自动编排及 cli export 纯离线重导出"""
+        from case_builder.cli import build_parser
+        from case_builder.model.entities import FeatureAsset, SubUseCaseSpec, BusinessRuleEntity, ApiContractEntity
+        from case_builder.exporter.json_exporter import JsonExporter
+        from case_builder.orchestrator import PipelineOrchestrator
+
+        # 1. CLI 支持 export 子命令
+        args = build_parser().parse_args(["export", "--project", ".", "--output", "out"])
+        self.assertEqual(args.command, "export")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "sql"), exist_ok=True)
+            with open(os.path.join(tmp, "sql", "menu.sql"), "w", encoding="utf-8") as f:
+                f.write("""
+                INSERT INTO `t_base_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`)
+                VALUES ('m-sys', '系统管理', '/sys/', 1, 'sys', '0', 1);
+                INSERT INTO `t_base_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`)
+                VALUES ('m-audit', '日志审计', '/sys/auditLog/', 1, 'logAudit', 'm-sys', 1);
+                INSERT INTO `t_base_menu` (`MENU_ID`, `MENU_NAME`, `URL`, `MENU_ORDER`, `MENU_CODE`, `PARENT_ID`, `DISPLAY_FLAG`)
+                VALUES ('m-audit-dup', 'auditLog', '#', 1, 'auditLog', 'm-audit', 0);
+                """)
+
+            cat = StaticRepoDictProvider().load(tmp)
+            # 参与者约束必须优先使用中文菜单名「日志审计」，而不是英文路由名 auditLog
+            role_prompt = cat.format_roles_for_prompt("/sys/auditLog/", menu_code="auditLog", menu_name="企业知识库 -> auditLog")
+            self.assertIn("具备「日志审计」菜单访问权限", role_prompt)
+            self.assertNotIn("具备「auditLog」", role_prompt)
+
+            # 准备历史产物（含旧版噪音 URL、无 section_no、无 menu_breadcrumb）
+            out_dir = os.path.join(tmp, "output_cases")
+            feat_dir = os.path.join(out_dir, "features")
+            os.makedirs(feat_dir, exist_ok=True)
+            old_asset = FeatureAsset(
+                feature_name="企业知识库 - 日志审计",
+                menu_path="/sys/auditLog/",
+                api_endpoint="POST /common/workflowCall/${name.replace(; POST /audit/list",
+                sub_use_cases=[SubUseCaseSpec(use_case_name="日志查询", scene_type="LIST")],
+                api_contracts=[ApiContractEntity(endpoint="POST /common/workflowCall/${name.replace(")],
+                business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="a.vue:1", description="规则")]
+            )
+            JsonExporter.export_feature(old_asset, os.path.join(feat_dir, "audit.json"))
+            JsonExporter.export_all([old_asset], os.path.join(out_dir, "all_test_cases.json"))
+
+            orch = PipelineOrchestrator(
+                project_root=tmp,
+                model_provider=_RecordingTwoStageProvider([]),
+                output_dir=out_dir,
+                auto_index=False
+            )
+            refreshed = orch.reexport_assets()
+            self.assertEqual(len(refreshed), 1)
+            self.assertEqual(refreshed[0].menu_breadcrumb, "系统管理 > 日志审计")
+            self.assertEqual(refreshed[0].section_no, "3.1.1")
+            self.assertNotIn("${name.replace(", refreshed[0].api_endpoint)
+            self.assertIn("/common/workflowCall/{param}", refreshed[0].api_endpoint)
+
+            # 验证 README.md 折叠了重复的隐藏 auditLog 节点，且带章节号与链接
+            with open(os.path.join(out_dir, "README.md"), "r", encoding="utf-8") as f:
+                readme = f.read()
+            self.assertIn("`3.1.1` [**日志审计**](features/audit.md)", readme)
+            self.assertNotIn("`[子页/隐藏]` (`code:auditLog`)", readme)
+
+            # 验证单页 Markdown 标题已使用自动编排的 3.1.1
+            with open(os.path.join(feat_dir, "audit.md"), "r", encoding="utf-8") as f:
+                audit_md = f.read()
+            self.assertIn("## 3.1.1 企业知识库 - 日志审计", audit_md)
+            self.assertIn("### 3.1.1.1 日志查询", audit_md)
+
 
 if __name__ == "__main__":
     unittest.main()
