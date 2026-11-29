@@ -51,6 +51,8 @@ class HealerToolkit:
         "case_builder/agent/healer.py",
         "case_builder/agent/healer_toolkit.py",
         "case_builder/agent/worktree_sandbox.py",
+        "case_builder/agent/loop.py",
+        "case_builder/agent/tool_registry.py",
         "case_builder/tests/test_case_builder.py",
         "case_builder/tests/test_blind_spot_fixes.py",
         "case_builder/tests/test_audit_phase_a.py",

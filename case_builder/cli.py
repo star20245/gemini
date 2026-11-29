@@ -104,12 +104,21 @@ def _make_filter_parser(
 
 def _make_llm_parser() -> argparse.ArgumentParser:
     d_url, d_model, d_key = _default_llm_config()
+    d_tool_mode = os.environ.get("CODEGRAPH_LLM_TOOL_MODE", "auto").strip().lower() or "auto"
+    if d_tool_mode not in ("auto", "native", "json"):
+        d_tool_mode = "auto"
 
     p = argparse.ArgumentParser(add_help=False)
     g = p.add_argument_group("大模型网关选项")
     g.add_argument("--base-url", default=d_url, help="大模型网关基础 URL (默认读 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL)")
     g.add_argument("--model", default=d_model, help="大模型模型名称 (默认读 CODEGRAPH_LLM_MODEL / OPENAI_MODEL)")
     g.add_argument("--api-key", default=d_key, help="大模型 API Key (默认读 CODEGRAPH_LLM_API_KEY / OPENAI_API_KEY)")
+    g.add_argument(
+        "--tool-mode",
+        choices=["auto", "native", "json"],
+        default=d_tool_mode,
+        help="智能体工具调用协议模式: auto (默认，原生 tools 优先遇 400 自动降级 json) | native | json",
+    )
     return p
 
 
@@ -215,6 +224,7 @@ def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvid
         base_url=getattr(args, "base_url", d_url),
         api_key=getattr(args, "api_key", d_key),
         model_name=getattr(args, "model", d_model),
+        tool_mode=getattr(args, "tool_mode", os.environ.get("CODEGRAPH_LLM_TOOL_MODE", "auto")),
     )
 
 

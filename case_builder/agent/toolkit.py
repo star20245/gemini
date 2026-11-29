@@ -1,8 +1,16 @@
+import logging
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 from abc import ABC, abstractmethod
-from typing import List, Set, Optional
+from typing import Any, Callable, List, Optional, Set, Tuple
+
+from ..graph.graph_slicer import GraphSlicer
+from ..profile.loader import load_project_profile
+
+logger = logging.getLogger(__name__)
 
 
 class IInvestigationToolkit(ABC):
@@ -31,8 +39,12 @@ class IInvestigationToolkit(ABC):
 
 class LocalCodeGraphToolkit(IInvestigationToolkit):
     """
-    基于本地 .codegraph/codegraph.db 与沙箱文件读取的只读调查工具箱
-    内置路径越权防护与 vendor 噪声过滤
+    基于本地 .codegraph/codegraph.db 与沙箱文件读取的只读调查工具箱：
+    - 默认直连 SQLite 零依赖快路径：优先使用原生 FTS5 (nodes_fts + BM25) 检索，
+      并复用 GraphSlicer 的同语言域递归遍历、接口->实现类补全与噪声过滤；
+    - 路径忽略规则统一由 .casebuilder.yml (project.ignore_path_patterns) 声明驱动；
+    - 支持通过 explore_backend='cli' / CODEGRAPH_EXPLORE_BACKEND=cli 或 external_explore_fn
+      （如 MCP 桥接）按需启用外部增强，失败时自动无感降级到 SQLite 快路径。
     """
 
     IGNORE_DIRS = {"node_modules", "dist", "target", ".git", ".codegraph", "__pycache__", ".venv", "venv"}
@@ -41,12 +53,54 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         ".java", ".kt", ".py", ".go",
         ".xml", ".yml", ".yaml", ".properties", ".sql", ".json", ".md"
     )
+    _PATH_TOKEN_RE = re.compile(
+        r"([A-Za-z0-9_./\\-]+\.(?:vue|js|ts|jsx|tsx|java|kt|py|go|cs|xml|yml|yaml|properties|sql|json|md))"
+    )
 
-    def __init__(self, project_root: str, client_root: Optional[str] = None):
+    def __init__(
+        self,
+        project_root: str,
+        client_root: Optional[str] = None,
+        dialect_profile: Optional[Any] = None,
+        graph_slicer: Optional[GraphSlicer] = None,
+        ignore_path_patterns: Optional[List[str]] = None,
+        explore_backend: Optional[str] = None,
+        external_explore_fn: Optional[Callable[[str], Optional[str]]] = None,
+    ):
         self.project_root = os.path.abspath(project_root)
         self.client_root = os.path.abspath(client_root) if client_root else self.project_root
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self.observed_files: Set[str] = set()
+
+        if dialect_profile is None:
+            if graph_slicer is not None:
+                dialect_profile = getattr(graph_slicer, "dialect_profile", None)
+            else:
+                dialect_profile, _ = load_project_profile(self.project_root)
+        self.dialect_profile = dialect_profile
+
+        self._extra_ignore_patterns: Tuple[str, ...] = tuple(
+            dict.fromkeys(p.strip() for p in (ignore_path_patterns or []) if p and p.strip())
+        )
+        if graph_slicer is not None:
+            self.graph_slicer = graph_slicer
+        else:
+            self.graph_slicer = GraphSlicer(
+                self.project_root,
+                auto_index=False,
+                dialect_profile=self.dialect_profile,
+                ignore_path_patterns=list(self._extra_ignore_patterns) or None,
+            )
+
+        bs_d = getattr(self.dialect_profile, "backend_slicing", None) if self.dialect_profile else None
+        raw_backend = (
+            explore_backend
+            or (getattr(bs_d, "explore_backend", None) if bs_d else None)
+            or os.environ.get("CODEGRAPH_EXPLORE_BACKEND")
+            or "sqlite"
+        )
+        self.explore_backend = str(raw_backend).strip().lower() or "sqlite"
+        self.external_explore_fn = external_explore_fn
 
     def register_observed_file(self, path: str):
         if path:
@@ -87,6 +141,18 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
             pass
         return False
 
+    def _is_ignored(self, rel_path: str) -> bool:
+        return self.graph_slicer.is_ignored_path(rel_path, extra_patterns=self._extra_ignore_patterns)
+
+    def _register_observed_from_text(self, text: str) -> None:
+        """从外部 CLI / MCP 探索输出中识别并登记真实存在于沙箱内的文件路径"""
+        for raw in set(self._PATH_TOKEN_RE.findall(text or "")):
+            abs_p = self._safe_resolve(raw)
+            if abs_p:
+                rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+                if not self._is_ignored(rel):
+                    self.register_observed_file(rel)
+
     def read_code_lines(self, file_path: str, start: int = 1, end: int = 120) -> str:
         abs_path = self._safe_resolve(file_path)
         if not abs_path:
@@ -110,53 +176,76 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         numbered = [f"{idx}: {lines[idx - 1].rstrip()}" for idx in range(s, e + 1)]
         return f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(numbered)
 
-    def codegraph_explore(self, query: str, max_chars: int = 8000) -> str:
-        if not os.path.isfile(self.db_path):
-            # 回退到文本搜索
-            return self.search_code(query)
+    def _try_cli_explore(self, query: str, max_chars: int = 8000) -> Optional[str]:
+        """可选 CLI 增强（仅在 explore_backend='cli' 时触发；失败时返回 None 回退 SQLite）"""
+        cli_bin = shutil.which("codegraph")
+        if not cli_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [cli_bin, "explore", query],
+                cwd=self.project_root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            out = (proc.stdout or "").strip()
+            if proc.returncode != 0 or not out:
+                return None
+            clipped = out[:max_chars] + ("\n... (CLI 输出过长已截断)" if len(out) > max_chars else "")
+            self._register_observed_from_text(clipped)
+            return clipped
+        except Exception as exc:
+            logger.debug("[LocalCodeGraphToolkit] codegraph CLI 探索降级至 SQLite: %s", exc)
+            return None
 
-        tokens = [t.strip() for t in re.split(r'[\s/.,:;()]+', query) if len(t.strip()) >= 2]
-        if not tokens:
+    def codegraph_explore(self, query: str, max_chars: int = 8000) -> str:
+        q = (query or "").strip()
+        if not q:
             return "[codegraph_explore] 请提供有效的符号或路径关键字。"
 
+        # 1. 可选外部/MCP 探索增强（注入 external_explore_fn 时优先调用，失败透明回退）
+        if self.external_explore_fn is not None:
+            try:
+                ext_out = self.external_explore_fn(q)
+                if isinstance(ext_out, str) and ext_out.strip():
+                    clipped = ext_out.strip()
+                    if len(clipped) > max_chars:
+                        clipped = clipped[:max_chars] + "\n... (外部探索输出过长已截断)"
+                    self._register_observed_from_text(clipped)
+                    return clipped
+            except Exception as exc:
+                logger.debug("[LocalCodeGraphToolkit] 外部探索回调失败，回退 SQLite: %s", exc)
+
+        # 2. 可选 CLI 增强（仅当显式开启 explore_backend='cli' 且图谱存在）
+        if self.explore_backend == "cli" and os.path.isfile(self.db_path):
+            cli_out = self._try_cli_explore(q, max_chars=max_chars)
+            if cli_out:
+                return cli_out
+
+        # 3. 默认零依赖 SQLite 快路径（FTS5 BM25 + GraphSlicer 同语言域图遍历）
+        if not os.path.isfile(self.db_path):
+            return self.search_code(q)
+
+        raw_tokens, ident_tokens = GraphSlicer._tokenize_explore_query(q)
+        if not raw_tokens and not ident_tokens:
+            return "[codegraph_explore] 请提供有效的符号或路径关键字。"
+
+        conn = None
         try:
             conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-
-            scored_nodes = {}
-            for tok in tokens[:5]:
-                like_tok = f"%{tok.lower()}%"
-                c.execute("""
-                    SELECT id, kind, name, file_path, start_line, end_line, language
-                    FROM nodes
-                    WHERE (LOWER(name) LIKE ? OR LOWER(file_path) LIKE ?)
-                      AND file_path NOT LIKE '%/node_modules/%'
-                      AND file_path NOT LIKE '%/libs/angular%'
-                    LIMIT 30
-                """, (like_tok, like_tok))
-                for nid, kind, name, fpath, sline, eline, lang in c.fetchall():
-                    if nid not in scored_nodes:
-                        scored_nodes[nid] = {
-                            "id": nid, "kind": kind, "name": name,
-                            "file_path": fpath, "start_line": sline, "end_line": eline,
-                            "lang": lang, "score": 0
-                        }
-                    # 精确命名权重更高
-                    if name.lower() == tok.lower():
-                        scored_nodes[nid]["score"] += 5
-                    elif tok.lower() in name.lower():
-                        scored_nodes[nid]["score"] += 2
-                    else:
-                        scored_nodes[nid]["score"] += 1
-                    if kind in ("route", "method", "function", "class"):
-                        scored_nodes[nid]["score"] += 1
-
-            ranked = sorted(scored_nodes.values(), key=lambda x: x["score"], reverse=True)[:6]
+            ranked, used_fts5 = self.graph_slicer.search_nodes(
+                q,
+                limit=6,
+                extra_ignore_patterns=self._extra_ignore_patterns,
+                conn=conn,
+            )
             if not ranked:
-                conn.close()
-                return f"[codegraph_explore] 图谱中未找到与 '{query}' 匹配的节点，改用源码文本搜索结果:\n" + self.search_code(tokens[0])
+                fallback_kw = raw_tokens[0] if raw_tokens else ident_tokens[0]
+                return f"[codegraph_explore] 图谱中未找到与 '{q}' 匹配的节点，改用源码文本搜索结果:\n" + self.search_code(fallback_kw)
 
-            out = [f"=== CodeGraph 探索结果: '{query}' (命中 {len(ranked)} 个核心符号) ==="]
+            mode_tag = "FTS5" if used_fts5 else "SQLite"
+            out = [f"=== CodeGraph 探索结果: '{q}' (命中 {len(ranked)} 个核心符号, 检索={mode_tag}) ==="]
             cur_len = len(out[0])
             for node in ranked:
                 # 在预算耗尽前才读取并登记 observed_files，避免未送入模型的文件被误记为已查证
@@ -164,20 +253,43 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                     out.append("\n... (后续命中符号因预算限制已省略，请缩小查询关键字或按行读取)")
                     break
 
-                node_parts = [f"\n[{node['kind']}] {node['name']} ({node['file_path']}:{node['start_line']}-{node['end_line']})"]
+                qname = node.get("qualified_name") or ""
+                display_name = qname if (qname and qname != node["name"] and len(qname) <= 80) else node["name"]
+                node_parts = [f"\n[{node['kind']}] {display_name} ({node['file_path']}:{node['start_line']}-{node['end_line']})"]
 
-                # 查邻接调用关系
-                c.execute("""
-                    SELECT e.kind, n2.kind, n2.name, n2.file_path, n2.start_line
-                    FROM edges e
-                    JOIN nodes n2 ON e.target = n2.id
-                    WHERE e.source = ? AND e.kind IN ('calls', 'references', 'implements')
-                      AND n2.file_path NOT LIKE '%/libs/angular%'
-                    LIMIT 8
-                """, (node["id"],))
-                edges = c.fetchall()
-                if edges:
-                    node_parts.append("  -> 出边关系: " + "; ".join([f"{ek} {tk} {tn}({tf}:{tl})" for ek, tk, tn, tf, tl in edges]))
+                graph_info = self.graph_slicer.explore_node_graph(
+                    node,
+                    max_depth=2,
+                    max_outgoing=10,
+                    max_incoming=4,
+                    extra_ignore_patterns=self._extra_ignore_patterns,
+                    conn=conn,
+                )
+                outgoing = graph_info.get("outgoing") or []
+                if outgoing:
+                    out_desc = []
+                    for item in outgoing:
+                        hop_prefix = f"[{item['depth']}跳] " if item.get("depth", 1) > 1 else ""
+                        out_desc.append(
+                            f"{hop_prefix}{item['edge_kind']} {item['kind']} {item['name']}({item['file_path']}:{item['start_line']})"
+                        )
+                    node_parts.append("  -> 出边关系: " + "; ".join(out_desc))
+
+                impls = graph_info.get("implementations") or []
+                if impls:
+                    impl_desc = [
+                        f"{im['kind']} {im['name']}({im['file_path']}:{im['start_line']})"
+                        for im in impls
+                    ]
+                    node_parts.append("  -> 实现类: " + "; ".join(impl_desc))
+
+                incoming = graph_info.get("incoming") or []
+                if incoming:
+                    in_desc = [
+                        f"{inc['kind']} {inc['name']}({inc['file_path']}:{inc['start_line']})"
+                        for inc in incoming
+                    ]
+                    node_parts.append("  <- 入边调用: " + "; ".join(in_desc))
 
                 # 附带精简源码
                 s = node["start_line"]
@@ -189,10 +301,15 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                 out.append(block)
                 cur_len += len(block) + 1
 
-            conn.close()
             return "\n".join(out)
         except Exception as e:
             return f"[codegraph_explore] 查询异常: {e}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def search_code(self, keyword: str, scope: str = "all") -> str:
         kw = keyword.strip()
@@ -204,10 +321,17 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         search_root = self.client_root if scope == "client" else self.project_root
 
         for root, dirs, files in os.walk(search_root):
-            dirs[:] = [
-                d for d in dirs
-                if d not in self.IGNORE_DIRS and "angular" not in d.lower()
-            ]
+            pruned_dirs: List[str] = []
+            for d in dirs:
+                if d in self.IGNORE_DIRS:
+                    continue
+                dir_full = os.path.join(root, d)
+                dir_rel = os.path.relpath(dir_full, self.project_root).replace("\\", "/")
+                if self._is_ignored(dir_rel):
+                    continue
+                pruned_dirs.append(d)
+            dirs[:] = pruned_dirs
+
             for f in files:
                 if not f.endswith(self.ALLOWED_EXTS):
                     continue
@@ -217,6 +341,8 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                     continue
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, self.project_root).replace("\\", "/")
+                if self._is_ignored(rel):
+                    continue
                 try:
                     with open(full, "r", encoding="utf-8", errors="ignore") as fp:
                         for lineno, line in enumerate(fp, 1):

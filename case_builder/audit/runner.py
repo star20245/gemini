@@ -151,7 +151,11 @@ class AuditRunner:
                     if s.controller_file and s.controller_file not in controller_files:
                         controller_files.append(s.controller_file)
                     for t in s.table_schemas:
-                        tname = t.get("table_name", str(t)) if isinstance(t, dict) else str(t)
+                        tname = (
+                            t.table_name
+                            if hasattr(t, "table_name")
+                            else (t.get("table_name", str(t)) if isinstance(t, dict) else str(t))
+                        )
                         if tname:
                             entry_tables.add(tname.lower())
                             all_unique_tables.add(tname.lower())

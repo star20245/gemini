@@ -1,11 +1,14 @@
+import fnmatch
 import logging
 import os
 import re
 import sqlite3
 import subprocess
 import threading
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 from pydantic import BaseModel, Field
+
+from ..model.entities import TableSchemaEntity
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +33,7 @@ class BackendSlice(BaseModel):
     controller_file: str = ""
     controller_line: int = 0
     call_tree: List[CallTreeNode] = Field(default_factory=list)
-    table_schemas: List[Dict[str, Any]] = Field(default_factory=list)
+    table_schemas: List[TableSchemaEntity] = Field(default_factory=list)
     markdown_context: str = ""
     notes: str = ""
 
@@ -56,6 +59,27 @@ class GraphSlicer:
         "javascript": ("javascript", "typescript"),
     }
     BACKEND_LANGS = tuple(BACKEND_LANG_GROUPS.keys())
+    EXPLORE_LANG_GROUPS: Dict[str, tuple] = {
+        "java": ("java", "kotlin"),
+        "kotlin": ("java", "kotlin"),
+        "go": ("go",),
+        "python": ("python",),
+        "csharp": ("csharp",),
+        "rust": ("rust",),
+        "php": ("php",),
+        "ruby": ("ruby",),
+        "swift": ("swift",),
+        "c": ("c", "cpp"),
+        "cpp": ("c", "cpp"),
+        "typescript": ("javascript", "typescript", "tsx", "jsx", "vue"),
+        "javascript": ("javascript", "typescript", "tsx", "jsx", "vue"),
+        "tsx": ("javascript", "typescript", "tsx", "jsx", "vue"),
+        "jsx": ("javascript", "typescript", "tsx", "jsx", "vue"),
+        "vue": ("javascript", "typescript", "tsx", "jsx", "vue"),
+    }
+    DEFAULT_IGNORE_PATH_SEGMENTS = frozenset({
+        "node_modules", ".git", ".codegraph", "dist", "target", "__pycache__", ".venv", "venv"
+    })
 
     CTE_NOISE_METHODS = (
         "success", "fail", "ok", "error", "toString", "equals", "hashCode", "getId", "setId", "builder", "build"
@@ -63,10 +87,21 @@ class GraphSlicer:
     MAX_SLICE_NODES = 35
     DB_VENDOR_SUFFIX_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.IGNORECASE)
 
-    def __init__(self, project_root: str, auto_index: bool = True, dialect_profile: Optional[Any] = None):
+    def __init__(
+        self,
+        project_root: str,
+        auto_index: bool = True,
+        dialect_profile: Optional[Any] = None,
+        ignore_path_patterns: Optional[List[str]] = None,
+    ):
         self.project_root = os.path.abspath(project_root)
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self.dialect_profile = dialect_profile
+        proj_d = getattr(dialect_profile, "project", None) if dialect_profile else None
+        raw_ignore_pats = list(getattr(proj_d, "ignore_path_patterns", None) or []) + list(ignore_path_patterns or [])
+        self._ignore_path_patterns: Tuple[str, ...] = tuple(
+            dict.fromkeys(p.strip() for p in raw_ignore_pats if p and p.strip())
+        )
         bs_d = getattr(dialect_profile, "backend_slicing", None) if dialect_profile else None
         extra_noise = [m.strip() for m in (getattr(bs_d, "noise_methods", None) or []) if m and m.strip()]
         self._cte_noise_methods = tuple(dict.fromkeys(list(self.CTE_NOISE_METHODS) + extra_noise))
@@ -125,6 +160,445 @@ class GraphSlicer:
             logger.warning("[GraphSlicer] 无法自动运行 codegraph init: %s", e)
         return False
 
+    @classmethod
+    def get_allowed_languages(cls, language: Optional[str], for_explore: bool = True) -> Optional[Tuple[str, ...]]:
+        """返回与指定语言同属一个语言域的集合，避免跨语言同名误连（如 Java -> angular.js）"""
+        lang = (language or "").strip().lower()
+        if not lang:
+            return None
+        groups = cls.EXPLORE_LANG_GROUPS if for_explore else cls.BACKEND_LANG_GROUPS
+        return groups.get(lang)
+
+    @classmethod
+    def matches_ignore_patterns(cls, file_path: str, patterns: Tuple[str, ...] = ()) -> bool:
+        """
+        统一路径忽略判定（通用于 GraphSlicer / LocalCodeGraphToolkit）：
+        - 内置通用依赖/构建目录（node_modules / dist / target / .git 等）；
+        - 项目级声明式忽略规则（.casebuilder.yml 中 project.ignore_path_patterns），
+          同时支持路径片段（如 'libs/angular'）与 glob 通配（如 '**/vendor/**'、'*.min.js'）。
+        """
+        if not file_path:
+            return False
+        norm = file_path.replace("\\", "/").lstrip("./").lower()
+        if not norm:
+            return False
+        parts = [p for p in norm.split("/") if p]
+        if any(seg in cls.DEFAULT_IGNORE_PATH_SEGMENTS for seg in parts):
+            return True
+        if not patterns:
+            return False
+        base = parts[-1] if parts else norm
+        for raw_pat in patterns:
+            pat = (raw_pat or "").strip().replace("\\", "/").lower()
+            if not pat:
+                continue
+            if any(ch in pat for ch in ("*", "?", "[")):
+                anchored = pat.startswith("/")
+                clean_pat = pat.lstrip("/")
+                candidates = [clean_pat]
+                if clean_pat.startswith("**/"):
+                    candidates.append(clean_pat[3:])
+                for cp in candidates:
+                    if (
+                        fnmatch.fnmatch(norm, cp)
+                        or fnmatch.fnmatch(f"/{norm}", f"/{cp}")
+                        or (not anchored and fnmatch.fnmatch(norm, f"*/{cp}"))
+                        or ("/" not in cp and fnmatch.fnmatch(base, cp))
+                    ):
+                        return True
+            else:
+                clean_pat = pat.strip("/")
+                if clean_pat and clean_pat in norm:
+                    return True
+        return False
+
+    def is_ignored_path(self, file_path: str, extra_patterns: Tuple[str, ...] = ()) -> bool:
+        if extra_patterns:
+            merged = self._ignore_path_patterns + tuple(p for p in extra_patterns if p not in self._ignore_path_patterns)
+            return self.matches_ignore_patterns(file_path, merged)
+        return self.matches_ignore_patterns(file_path, self._ignore_path_patterns)
+
+    @staticmethod
+    def _has_fts_index(conn: sqlite3.Connection) -> bool:
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    @staticmethod
+    def _tokenize_explore_query(query: str) -> Tuple[List[str], List[str]]:
+        """返回 (原始词项列表, 安全 FTS5 标识符词项列表)"""
+        raw_tokens: List[str] = []
+        seen_raw: Set[str] = set()
+        for part in re.split(r"[\s,;()]+", query or ""):
+            tok = part.strip("'\"`")
+            if len(tok) >= 2 and tok.lower() not in seen_raw:
+                seen_raw.add(tok.lower())
+                raw_tokens.append(tok)
+
+        ident_tokens: List[str] = []
+        seen_ident: Set[str] = set()
+        for tok in re.findall(r"[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", query or ""):
+            tl = tok.lower()
+            if tl not in seen_ident:
+                seen_ident.add(tl)
+                ident_tokens.append(tok)
+
+        return raw_tokens[:6], ident_tokens[:8]
+
+    def search_nodes(
+        self,
+        query: str,
+        limit: int = 6,
+        extra_ignore_patterns: Tuple[str, ...] = (),
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """
+        优先使用 CodeGraph 原生 FTS5 (nodes_fts + BM25) 检索节点；
+        当图谱无 FTS5 表（如黄金集/旧索引）、查询含路径片段或命中不足时自动补充/回退到 nodes 检索。
+        返回 (ranked_nodes, used_fts5)。
+        """
+        if not self.is_indexed():
+            return [], False
+
+        raw_tokens, ident_tokens = self._tokenize_explore_query(query)
+        if not raw_tokens and not ident_tokens:
+            return [], False
+
+        owns_conn = conn is None
+        db_conn = conn if conn is not None else sqlite3.connect(self.db_path)
+        try:
+            c = db_conn.cursor()
+            candidates: Dict[str, Dict[str, Any]] = {}
+            used_fts5 = False
+
+            def _upsert_candidate(
+                nid: str,
+                kind: str,
+                name: str,
+                qname: str,
+                fpath: str,
+                sline: int,
+                eline: int,
+                lang: str,
+                fts_bm25: Optional[float] = None,
+            ) -> None:
+                if self.is_ignored_path(fpath, extra_patterns=extra_ignore_patterns):
+                    return
+                entry = candidates.get(nid)
+                if entry is None:
+                    candidates[nid] = {
+                        "id": nid,
+                        "kind": kind,
+                        "name": name or "",
+                        "qualified_name": qname or name or "",
+                        "file_path": fpath or "",
+                        "start_line": int(sline or 1),
+                        "end_line": int(eline or sline or 1),
+                        "language": (lang or "").lower(),
+                        "fts_bm25": fts_bm25,
+                    }
+                elif fts_bm25 is not None and (entry["fts_bm25"] is None or fts_bm25 < entry["fts_bm25"]):
+                    entry["fts_bm25"] = fts_bm25
+
+            # 1. 优先走 SQLite FTS5 BM25 全文索引
+            if ident_tokens and self._has_fts_index(db_conn):
+                fts_expr = " OR ".join(f'"{tok}"*' for tok in ident_tokens)
+                fts_limit = max(40, limit * 8)
+                try:
+                    c.execute(
+                        """
+                        SELECT n.id, n.kind, n.name, COALESCE(n.qualified_name, n.name),
+                               n.file_path, n.start_line, n.end_line, n.language,
+                               bm25(nodes_fts) AS rank_score
+                        FROM nodes_fts
+                        JOIN nodes n ON n.id = nodes_fts.id
+                        WHERE nodes_fts MATCH ?
+                        ORDER BY rank_score ASC
+                        LIMIT ?
+                        """,
+                        (fts_expr, fts_limit),
+                    )
+                    used_fts5 = True
+                    for nid, kind, name, qname, fpath, sline, eline, lang, bm25_val in c.fetchall():
+                        _upsert_candidate(nid, kind, name, qname, fpath, sline, eline, lang, fts_bm25=float(bm25_val or 0.0))
+                except sqlite3.OperationalError as exc:
+                    logger.debug("[GraphSlicer] FTS5 检索降级至 LIKE (%s)", exc)
+                    used_fts5 = False
+
+            # 2. 路径查询补充或无 FTS5 / 命中不足时的确定性回退（覆盖 camelCase 子串与文件路径）
+            has_path_hint = any(("/" in t or "\\" in t or "." in t) for t in raw_tokens)
+            need_fallback = (not used_fts5) or has_path_hint or (len(candidates) < limit)
+            if need_fallback:
+                fallback_tokens = list(dict.fromkeys(raw_tokens + ident_tokens))[:5]
+                for tok in fallback_tokens:
+                    like_tok = f"%{tok.lower()}%"
+                    c.execute(
+                        """
+                        SELECT id, kind, name, COALESCE(qualified_name, name),
+                               file_path, start_line, end_line, language
+                        FROM nodes
+                        WHERE LOWER(name) LIKE ?
+                           OR LOWER(COALESCE(qualified_name, '')) LIKE ?
+                           OR LOWER(file_path) LIKE ?
+                        LIMIT 30
+                        """,
+                        (like_tok, like_tok, like_tok),
+                    )
+                    for nid, kind, name, qname, fpath, sline, eline, lang in c.fetchall():
+                        _upsert_candidate(nid, kind, name, qname, fpath, sline, eline, lang)
+
+            if not candidates:
+                return [], used_fts5
+
+            # 3. 统一打分排序：融合 BM25 + 精确命名/限定名/路径匹配 + 符号类型权重
+            score_tokens = list(dict.fromkeys([t.lower() for t in (raw_tokens + ident_tokens)]))
+            ranked: List[Dict[str, Any]] = []
+            for item in candidates.values():
+                score = 0.0
+                if item["fts_bm25"] is not None:
+                    score += 1.5 + min(3.5, abs(item["fts_bm25"]) * 0.5)
+
+                name_l = item["name"].lower()
+                qname_l = item["qualified_name"].lower()
+                fpath_l = item["file_path"].replace("\\", "/").lower()
+                for tl in score_tokens:
+                    if qname_l == tl:
+                        score += 8.0
+                    elif name_l == tl:
+                        score += 6.0
+                    elif tl in name_l:
+                        score += 2.5
+                    elif tl in qname_l:
+                        score += 1.5
+                    if tl in fpath_l:
+                        score += 2.0
+
+                kind = (item["kind"] or "").lower()
+                if kind in ("route", "method", "function", "class", "interface"):
+                    score += 1.0
+                elif kind == "component":
+                    score += 0.8
+
+                item["score"] = round(score, 3)
+                ranked.append(item)
+
+            ranked.sort(key=lambda x: (-x["score"], x["file_path"], x["start_line"]))
+            return ranked[:limit], used_fts5
+        finally:
+            if owns_conn:
+                db_conn.close()
+
+    def explore_node_graph(
+        self,
+        node: Dict[str, Any],
+        max_depth: int = 2,
+        max_outgoing: int = 12,
+        max_incoming: int = 4,
+        extra_ignore_patterns: Tuple[str, ...] = (),
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        复用 GraphSlicer 的同语言域递归 CTE、噪声方法过滤与接口->实现类反向补全能力，
+        为运行期 codegraph_explore 提供高质量邻接与 2 跳调用图。
+        """
+        empty = {"outgoing": [], "implementations": [], "incoming": []}
+        if not self.is_indexed() or not node or not node.get("id"):
+            return empty
+
+        node_id = str(node["id"])
+        allowed_langs = self.get_allowed_languages(node.get("language"), for_explore=True)
+        noise_methods = getattr(self, "_cte_noise_methods", self.CTE_NOISE_METHODS)
+
+        lang_clause = ""
+        lang_params: Tuple[str, ...] = ()
+        if allowed_langs:
+            l_ph = ",".join(["?"] * len(allowed_langs))
+            lang_clause = f"AND n.language IN ({l_ph})"
+            lang_params = tuple(allowed_langs)
+
+        noise_clause = ""
+        noise_params: Tuple[str, ...] = ()
+        if noise_methods:
+            n_ph = ",".join(["?"] * len(noise_methods))
+            noise_clause = f"AND n.name NOT IN ({n_ph})"
+            noise_params = tuple(noise_methods)
+
+        owns_conn = conn is None
+        db_conn = conn if conn is not None else sqlite3.connect(self.db_path)
+        try:
+            c = db_conn.cursor()
+
+            # 1. 同语言域多跳出边（calls / references / implements）
+            out_query = f"""
+            WITH RECURSIVE hop_tree(node_id, edge_kind, depth) AS (
+                SELECT e.target, e.kind, 1
+                FROM edges e
+                JOIN nodes n ON e.target = n.id
+                WHERE e.source = ?
+                  AND e.kind IN ('calls', 'references', 'implements')
+                  {lang_clause}
+                  {noise_clause}
+                  AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
+
+                UNION
+
+                SELECT e.target, e.kind, ht.depth + 1
+                FROM edges e
+                JOIN hop_tree ht ON e.source = ht.node_id
+                JOIN nodes n ON e.target = n.id
+                WHERE e.kind IN ('calls', 'references', 'implements')
+                  AND ht.depth < ?
+                  {lang_clause}
+                  {noise_clause}
+                  AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
+            )
+            SELECT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, n.language,
+                   MIN(ht.depth) AS min_depth, MIN(ht.edge_kind) AS edge_kind
+            FROM hop_tree ht
+            JOIN nodes n ON ht.node_id = n.id
+            WHERE n.id != ?
+            GROUP BY n.id
+            ORDER BY min_depth ASC, n.file_path ASC, n.start_line ASC
+            LIMIT ?
+            """
+            out_params = (
+                (node_id,)
+                + lang_params
+                + noise_params
+                + (max(1, int(max_depth)),)
+                + lang_params
+                + noise_params
+                + (node_id, max_outgoing * 3)
+            )
+            c.execute(out_query, out_params)
+            outgoing: List[Dict[str, Any]] = []
+            seen_out: Set[str] = set()
+            for nid, kind, name, fpath, sline, eline, lang, depth, ekind in c.fetchall():
+                if nid in seen_out or self.is_ignored_path(fpath, extra_patterns=extra_ignore_patterns):
+                    continue
+                seen_out.add(nid)
+                outgoing.append({
+                    "id": nid,
+                    "kind": kind,
+                    "name": name,
+                    "file_path": fpath,
+                    "start_line": int(sline or 1),
+                    "end_line": int(eline or sline or 1),
+                    "language": (lang or "").lower(),
+                    "depth": int(depth or 1),
+                    "edge_kind": ekind or "calls",
+                })
+                if len(outgoing) >= max_outgoing:
+                    break
+
+            # 2. 接口 -> 实现类反向补全 (Impl <-implements- Interface)
+            interface_ids: Set[str] = set()
+            if (node.get("kind") or "").lower() == "interface":
+                interface_ids.add(node_id)
+            for item in outgoing:
+                if (item.get("kind") or "").lower() == "interface":
+                    interface_ids.add(item["id"])
+
+            method_files: Set[str] = set()
+            if (node.get("kind") or "").lower() == "method" and node.get("file_path"):
+                method_files.add(node["file_path"])
+            for item in outgoing:
+                if item.get("depth", 1) <= 2 and (item.get("kind") or "").lower() == "method" and item.get("file_path"):
+                    method_files.add(item["file_path"])
+            if method_files:
+                mf_list = sorted(method_files)
+                f_ph = ",".join(["?"] * len(mf_list))
+                c.execute(f"SELECT id FROM nodes WHERE kind = 'interface' AND file_path IN ({f_ph})", tuple(mf_list))
+                for (iid,) in c.fetchall():
+                    interface_ids.add(iid)
+
+            implementations: List[Dict[str, Any]] = []
+            if interface_ids:
+                iid_list = sorted(interface_ids)
+                i_ph = ",".join(["?"] * len(iid_list))
+                impl_lang_clause = lang_clause.replace("n.", "impl.")
+                c.execute(
+                    f"""
+                    SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path,
+                                    impl.start_line, impl.end_line, impl.language
+                    FROM edges e
+                    JOIN nodes impl ON e.source = impl.id
+                    WHERE e.target IN ({i_ph})
+                      AND e.kind = 'implements'
+                      AND impl.id != ?
+                      {impl_lang_clause}
+                    ORDER BY impl.file_path ASC, impl.start_line ASC
+                    LIMIT 6
+                    """,
+                    tuple(iid_list) + (node_id,) + lang_params,
+                )
+                seen_impl: Set[str] = set()
+                for nid, kind, name, fpath, sline, eline, lang in c.fetchall():
+                    if nid in seen_impl or self.is_ignored_path(fpath, extra_patterns=extra_ignore_patterns):
+                        continue
+                    seen_impl.add(nid)
+                    implementations.append({
+                        "id": nid,
+                        "kind": kind,
+                        "name": name,
+                        "file_path": fpath,
+                        "start_line": int(sline or 1),
+                        "end_line": int(eline or sline or 1),
+                        "language": (lang or "").lower(),
+                    })
+
+            # 3. 同语言域 1 跳入边调用方（向上溯源）
+            incoming: List[Dict[str, Any]] = []
+            if max_incoming > 0:
+                src_lang_clause = lang_clause.replace("n.", "src.")
+                src_noise_clause = noise_clause.replace("n.", "src.")
+                c.execute(
+                    f"""
+                    SELECT DISTINCT src.id, src.kind, src.name, src.file_path,
+                                    src.start_line, src.end_line, src.language, e.kind
+                    FROM edges e
+                    JOIN nodes src ON e.source = src.id
+                    WHERE e.target = ?
+                      AND e.kind IN ('calls', 'references')
+                      AND src.id != ?
+                      {src_lang_clause}
+                      {src_noise_clause}
+                    ORDER BY src.file_path ASC, src.start_line ASC
+                    LIMIT ?
+                    """,
+                    (node_id, node_id) + lang_params + noise_params + (max_incoming * 3,),
+                )
+                seen_in: Set[str] = set()
+                for nid, kind, name, fpath, sline, eline, lang, ekind in c.fetchall():
+                    if nid in seen_in or self.is_ignored_path(fpath, extra_patterns=extra_ignore_patterns):
+                        continue
+                    seen_in.add(nid)
+                    incoming.append({
+                        "id": nid,
+                        "kind": kind,
+                        "name": name,
+                        "file_path": fpath,
+                        "start_line": int(sline or 1),
+                        "end_line": int(eline or sline or 1),
+                        "language": (lang or "").lower(),
+                        "edge_kind": ekind or "calls",
+                    })
+                    if len(incoming) >= max_incoming:
+                        break
+
+            return {
+                "outgoing": outgoing,
+                "implementations": implementations,
+                "incoming": incoming,
+            }
+        finally:
+            if owns_conn:
+                db_conn.close()
+
     @staticmethod
     def _is_test_route_file(file_path: str) -> bool:
         """过滤 src/test 测试目录与 Probe/Mock/Stub 探针路由，防止测试桩抢占生产 Controller 切片"""
@@ -151,7 +625,7 @@ class GraphSlicer:
             c.execute("SELECT id, name, file_path, start_line, language FROM nodes WHERE kind = 'route'")
             for row in c.fetchall():
                 node_id, name, file_path, start_line, language = row
-                if self._is_test_route_file(file_path):
+                if self._is_test_route_file(file_path) or self.is_ignored_path(file_path):
                     continue
                 parts = name.split(" ", 1)
                 method = parts[0] if len(parts) > 1 else "GET"
@@ -690,7 +1164,7 @@ class GraphSlicer:
             seen_ids: Set[str] = set()
             for r in rows:
                 nid, kind, name, fpath, sline, eline, depth = r
-                if nid in seen_ids:
+                if nid in seen_ids or self.is_ignored_path(fpath):
                     continue
                 seen_ids.add(nid)
                 snippet = self._read_source_snippet(fpath, sline, eline)
@@ -724,7 +1198,7 @@ class GraphSlicer:
                 """, tuple(interface_ids))
                 impl_files: List[str] = []
                 for nid, kind, name, fpath, sline, eline in c.fetchall():
-                    if nid not in seen_ids:
+                    if nid not in seen_ids and not self.is_ignored_path(fpath):
                         seen_ids.add(nid)
                         impl_files.append(fpath)
                         snippet = self._read_source_snippet(fpath, sline, eline)
@@ -753,7 +1227,7 @@ class GraphSlicer:
                         LIMIT 20
                     """, tuple(impl_files) + (tuple(allowed_langs) if allowed_langs else ()))
                     for nid, kind, name, fpath, sline, eline in c.fetchall():
-                        if nid not in seen_ids and (not called_method_names or kind in ("class", "interface") or name in called_method_names or "dao" in fpath.lower() or "mapper" in fpath.lower() or "repo" in fpath.lower()):
+                        if nid not in seen_ids and not self.is_ignored_path(fpath) and (not called_method_names or kind in ("class", "interface") or name in called_method_names or "dao" in fpath.lower() or "mapper" in fpath.lower() or "repo" in fpath.lower()):
                             seen_ids.add(nid)
                             snippet = self._read_source_snippet(fpath, sline, eline)
                             bslice.call_tree.append(CallTreeNode(
@@ -908,4 +1382,4 @@ class GraphSlicer:
                 if t_m:
                     _ensure_table(t_m.group(1), item.file_path, item.name)
 
-        bslice.table_schemas = list(tables.values())
+        bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]

@@ -20,7 +20,7 @@ PROFILE_SYSTEM_PROMPT = """你是资深全栈工程分析专家。你的任务�
 【输出 JSON Schema】
 {
   "version": 1,
-  "project": { "client_dir": null, "framework": null, "include_patterns": [], "exclude_patterns": [] },
+  "project": { "client_dir": null, "framework": null, "include_patterns": [], "exclude_patterns": [], "ignore_path_patterns": [] },
   "routing": { "gateway_prefixes": [], "context_paths": [], "strip_suffixes": [], "api_prefix_var_names": [], "ignore_unmatched_prefixes": [] },
   "ui_extraction": {
     "field_config_files": [],
@@ -310,6 +310,7 @@ class ProjectProfiler:
             merged.project.framework = extra.project.framework
         merged.project.include_patterns = _uniq(merged.project.include_patterns, extra.project.include_patterns)
         merged.project.exclude_patterns = _uniq(merged.project.exclude_patterns, extra.project.exclude_patterns)
+        merged.project.ignore_path_patterns = _uniq(merged.project.ignore_path_patterns, extra.project.ignore_path_patterns)
 
         merged.routing.gateway_prefixes = _uniq(merged.routing.gateway_prefixes, extra.routing.gateway_prefixes)
         merged.routing.context_paths = _uniq(merged.routing.context_paths, extra.routing.context_paths)
@@ -334,6 +335,8 @@ class ProjectProfiler:
             merged.backend_slicing.max_prompt_slice_chars = extra.backend_slicing.max_prompt_slice_chars
         if merged.backend_slicing.max_single_snippet_chars is None:
             merged.backend_slicing.max_single_snippet_chars = extra.backend_slicing.max_single_snippet_chars
+        if merged.backend_slicing.explore_backend is None:
+            merged.backend_slicing.explore_backend = extra.backend_slicing.explore_backend
 
         merged.baseline.extra_guard_globs = _uniq(merged.baseline.extra_guard_globs, extra.baseline.extra_guard_globs)
         merged.baseline.extra_backend_config_globs = _uniq(merged.baseline.extra_backend_config_globs, extra.baseline.extra_backend_config_globs)

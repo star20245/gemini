@@ -28,6 +28,16 @@ class TableSchemaEntity(BaseModel):
     constraints: str = Field(default="", description="唯一约束、逻辑删除或审计字段说明")
     source_anchor: str = Field(default="", description="源码锚点 (XML/Entity 文件)")
 
+    def __getitem__(self, key: str) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
+
 
 class ApiContractEntity(BaseModel):
     """接口契约明细"""

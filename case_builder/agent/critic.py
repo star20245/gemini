@@ -26,7 +26,7 @@ class CriticValidator:
     4. 关键网络端点覆盖度核查
     """
 
-    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_.-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))')
+    FILE_REF_REGEX = re.compile(r'([A-Za-z0-9_./\\-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))')
     PSEUDO_INPUT_REGEX = re.compile(
         r'(?:将|把|设置|输入)\s*(?:变量|字段|属性)?\s*'
         r'(?:width|height|show|loading|isLoading|spinning|visible|dialogVisible|modalVisible|drawerVisible|collapsed|activeTab|isEdit|showModal|showDialog|openModal)'
@@ -69,10 +69,11 @@ class CriticValidator:
         if require_test_cases and not asset.test_cases:
             issues.append("未生成任何测试用例 (test_cases 为空)。")
 
-        observed_basenames = {os.path.basename(p).lower() for p in observed_files}
-        observed_lower = {p.replace("\\", "/").lower() for p in observed_files}
+        observed_lower = {p.replace("\\", "/").lstrip("./").lower() for p in observed_files if p}
+        observed_full_paths = {p for p in observed_lower if "/" in p}
+        observed_basenames = {os.path.basename(p) for p in observed_lower}
 
-        # 1. 锚点真实性核查
+        # 1. 锚点真实性核查（带路径前缀的锚点按规范路径匹配，杜绝同名 index.vue / utils.js 蒙混过关）
         total_file_anchors = 0
         grounded_anchors = 0
         for i, rule in enumerate(asset.business_rules, 1):
@@ -80,9 +81,23 @@ class CriticValidator:
             anchor = rule.code_anchor or ""
             refs = cls.FILE_REF_REGEX.findall(anchor)
             for fname in refs:
+                norm_ref = fname.replace("\\", "/").lstrip("./").lower()
+                if not norm_ref:
+                    continue
                 total_file_anchors += 1
-                fl = fname.lower()
-                if fl in observed_basenames or any(obs.endswith("/" + fl) or obs == fl for obs in observed_lower):
+                if "/" in norm_ref and observed_full_paths:
+                    matched_anchor = any(
+                        obs == norm_ref or obs.endswith("/" + norm_ref) or norm_ref.endswith("/" + obs)
+                        for obs in observed_full_paths
+                    )
+                else:
+                    base_ref = os.path.basename(norm_ref)
+                    matched_anchor = (
+                        norm_ref in observed_lower
+                        or base_ref in observed_basenames
+                        or any(obs.endswith("/" + norm_ref) for obs in observed_lower)
+                    )
+                if matched_anchor:
                     grounded_anchors += 1
                 else:
                     issues.append(

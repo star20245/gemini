@@ -21,6 +21,7 @@ class ProjectSection(BaseModel):
     framework: Optional[str] = None
     include_patterns: List[str] = Field(default_factory=list)
     exclude_patterns: List[str] = Field(default_factory=list)
+    ignore_path_patterns: List[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -61,6 +62,7 @@ class BackendSlicingSection(BaseModel):
     max_slice_nodes: Optional[int] = None
     max_prompt_slice_chars: Optional[int] = None
     max_single_snippet_chars: Optional[int] = None
+    explore_backend: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -99,6 +101,7 @@ class ProjectDialectProfile(BaseModel):
             and not self.project.framework
             and not self.project.include_patterns
             and not self.project.exclude_patterns
+            and not self.project.ignore_path_patterns
             and not self.routing.gateway_prefixes
             and not self.routing.context_paths
             and not self.routing.strip_suffixes
@@ -115,6 +118,7 @@ class ProjectDialectProfile(BaseModel):
             and self.backend_slicing.max_slice_nodes is None
             and self.backend_slicing.max_prompt_slice_chars is None
             and self.backend_slicing.max_single_snippet_chars is None
+            and self.backend_slicing.explore_backend is None
             and not self.baseline.extra_guard_globs
             and not self.baseline.extra_backend_config_globs
             and not self.baseline.extra_redact_keys

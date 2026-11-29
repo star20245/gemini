@@ -59,6 +59,7 @@ class NetworkCall(BaseModel):
     callee_name: str = Field(default="", description="调用的 API 函数或方法名")
     api_file: Optional[str] = Field(default="", description="定义的 API 文件路径")
     params: List[str] = Field(default_factory=list, description="传递的关键参数列表")
+    source: str = Field(default="static", description="来源标识: static | memory")
 
 
 class GuardRuleSpec(BaseModel):

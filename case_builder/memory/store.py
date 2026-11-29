@@ -287,11 +287,8 @@ class ProjectMemoryStore:
         norm_rel, abs_p = resolved
         cur_hash = self._file_sha12(abs_p)
         wanted = {fn.strip() for fn in (func_names or []) if fn and fn.strip()}
-        norm_candidates = {
-            norm_rel.lower(),
-            (api_file_rel or "").replace("\\", "/").lstrip("./").lower(),
-            os.path.basename(norm_rel).lower(),
-        }
+        raw_norm = (api_file_rel or "").replace("\\", "/").lstrip("./").lower()
+        norm_rel_l = norm_rel.lower()
 
         matched_calls: List[NetworkCall] = []
         seen = set()
@@ -300,7 +297,16 @@ class ProjectMemoryStore:
             kept: List[ApiMappingFact] = []
             for fact in self._data.api_mappings:
                 f_norm = fact.api_file.replace("\\", "/").lstrip("./").lower()
-                same_file = (f_norm == norm_rel.lower()) or (f_norm in norm_candidates and os.path.basename(f_norm) == os.path.basename(norm_rel).lower())
+                # 按规范相对路径精确/后缀匹配，禁止不同目录下的同名文件（如 order/index.js 与 user/index.js）按 basename 串台
+                if "/" in f_norm:
+                    same_file = (
+                        f_norm == norm_rel_l
+                        or f_norm == raw_norm
+                        or norm_rel_l.endswith("/" + f_norm)
+                        or f_norm.endswith("/" + norm_rel_l)
+                    )
+                else:
+                    same_file = (f_norm == norm_rel_l) or (f_norm == raw_norm)
                 if same_file:
                     if fact.file_hash and fact.file_hash != cur_hash:
                         stale_found = True
@@ -317,6 +323,7 @@ class ProjectMemoryStore:
                                     path=fact.path,
                                     callee_name=fact.func_name if fact.func_name != "*" else (next(iter(wanted), "memory_api")),
                                     api_file=norm_rel,
+                                    source="memory",
                                 )
                             )
                 else:
@@ -530,6 +537,59 @@ class ProjectMemoryStore:
                 out.append((lid, rule))
         return out
 
+    @staticmethod
+    def _verify_api_mapping_in_source(api_text: str, func_name: str, path: str) -> bool:
+        """
+        低成本静态实证核验：确认目标路径字面量（或末段路径特征）确实出现在该 API 函数体内，
+        防止 LLM 上报或词元重叠兜底将错误路由写入快环记忆并污染后续页面。
+        """
+        if not api_text or not path:
+            return False
+        raw_path_l = path.strip().lower().rstrip("/")
+        clean_segs = [
+            re.sub(r"\.(?:do|action)$", "", s.lower())
+            for s in path.strip("/").split("/")
+            if s and not s.startswith("{")
+        ]
+        if not clean_segs:
+            return False
+
+        if not func_name or func_name == "*":
+            body = api_text.lower()
+        else:
+            def_re = re.compile(
+                rf"(?:export\s+(?:default\s+)?)?(?:(?:const|let|var|async\s+function|function)\s+)?"
+                rf"(?<![A-Za-z0-9_$]){re.escape(func_name)}(?![A-Za-z0-9_$])\s*(?:=|\(|:)"
+            )
+            m = def_re.search(api_text)
+            if not m:
+                return False
+            window = api_text[m.start():m.start() + 650]
+            # 截断到下一个顶层导出/函数声明或同级对象属性定义，避免串读相邻函数体
+            next_decl = re.search(
+                r"\n\s*(?:export\s+|(?:async\s+)?function\s+|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=)",
+                window[10:],
+            )
+            if next_decl:
+                window = window[:10 + next_decl.start()]
+            else:
+                next_prop = re.search(r",\s*\n\s*[A-Za-z_$][\w$]*\s*(?::|\()", window[10:])
+                if next_prop:
+                    window = window[:10 + next_prop.start() + 1]
+            body = window.lower()
+
+        if raw_path_l and raw_path_l in body:
+            return True
+        if len(clean_segs) >= 2 and f"{clean_segs[-2]}/{clean_segs[-1]}" in body:
+            return True
+        tail = clean_segs[-1]
+        if len(tail) >= 2 and re.search(
+            rf"""['"`/]{re.escape(tail)}(?:\.(?:do|action))?(?:['"`/?$]|$)""",
+            body,
+        ):
+            return True
+        return False
+
     def _upsert_api_fact(
         self,
         api_rel: str,
@@ -653,6 +713,8 @@ class ProjectMemoryStore:
                     continue
                 if raw_fn != "*" and raw_fn not in ftext:
                     continue
+                if not self._verify_api_mapping_in_source(ftext, raw_fn, raw_p):
+                    continue
                 matched_be = ""
                 if normalizer and registered_routes:
                     mr = normalizer.find_best_route_match(raw_p, raw_m, registered_routes)
@@ -712,7 +774,7 @@ class ProjectMemoryStore:
                             if overlap > best_score:
                                 best_score = overlap
                                 best_fn = fn
-                        if best_score >= 2 and best_fn:
+                        if best_score >= 2 and best_fn and self._verify_api_mapping_in_source(api_text, best_fn, cpath):
                             if self._upsert_api_fact(norm_af, best_fn, cmethod, cpath, fhash, backend_route=be_name):
                                 counts["api_mappings"] += 1
 
@@ -722,15 +784,20 @@ class ProjectMemoryStore:
                 if not bs.matched:
                     continue
                 for ts in bs.table_schemas:
-                    tname = (ts.get("table_name") or "").strip()
+                    if isinstance(ts, dict):
+                        tname = (ts.get("table_name") or "").strip()
+                        ename = str(ts.get("entity_name") or "")
+                        sanchor = str(ts.get("source_anchor") or ts.get("source_file") or "")
+                        pk_val = str(ts.get("primary_key") or "")
+                        cols_val = list(ts.get("key_columns") or ts.get("columns") or [])[:12]
+                    else:
+                        tname = (ts.table_name or "").strip()
+                        ename = str(ts.entity_name or "")
+                        sanchor = str(ts.source_anchor or "")
+                        pk_val = str(ts.primary_key or "")
+                        cols_val = list(ts.key_columns or [])[:12]
                     if tname:
-                        table_candidates.append((
-                            tname,
-                            str(ts.get("entity_name") or ""),
-                            str(ts.get("source_file") or ""),
-                            str(ts.get("primary_key") or ""),
-                            list(ts.get("columns") or [])[:12],
-                        ))
+                        table_candidates.append((tname, ename, sanchor, pk_val, cols_val))
             for ts in asset.table_schemas:
                 tname = (ts.table_name or "").strip()
                 if not tname or "推演" in tname or "推断" in tname:

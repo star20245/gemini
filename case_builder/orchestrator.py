@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, List, Optional, Dict, Set
+from typing import Any, List, Optional, Dict, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -415,7 +415,7 @@ class PipelineOrchestrator:
 
         client_rules_text = self._format_client_rules(ui_rules)
         client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_slice_text = self._format_backend_slices(backend_slices)
+        backend_slice_text, included_backend_files = self._format_backend_slices_with_files(backend_slices)
         net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
 
         # Phase 1 前置融合：收集本页字典编码、菜单归属层级与角色约束
@@ -447,6 +447,9 @@ class PipelineOrchestrator:
             client_snippets_text=client_snippets_text,
             backend_slice_text=backend_slice_text
         )
+        locked_skeleton_text = self._format_locked_skeleton(network_calls, backend_slices)
+        if locked_skeleton_text:
+            user_prompt += f"\n\n【已锁定的确定性主键骨架 (禁止改名或加括号注释，仅补齐语义字段)】\n{locked_skeleton_text}"
         if menu_breadcrumb:
             user_prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{menu_breadcrumb}`"
         if roles_context_text:
@@ -476,10 +479,16 @@ class PipelineOrchestrator:
             if not (self.dict_catalog.get(code) and self.dict_catalog.get(code).items)
         ]
 
-        toolkit = LocalCodeGraphToolkit(self.project_root, self.client_root)
+        toolkit = LocalCodeGraphToolkit(
+            self.project_root,
+            self.client_root,
+            dialect_profile=self.dialect_profile,
+            graph_slicer=self.slicer,
+        )
         toolkit.register_observed_file(entry.component_path)
-        for bfile in baseline.source_files:
-            toolkit.register_observed_file(bfile)
+        if baseline_text:
+            for bfile in baseline.source_files:
+                toolkit.register_observed_file(bfile)
         for agg_comp in ui_rules.aggregated_components:
             toolkit.register_observed_file(agg_comp)
         comp_dir = os.path.dirname(entry.component_path)
@@ -490,18 +499,24 @@ class PipelineOrchestrator:
         for call in network_calls:
             if call.api_file:
                 toolkit.register_observed_file(call.api_file)
-        for bs in backend_slices:
-            if bs.controller_file:
-                toolkit.register_observed_file(bs.controller_file)
-            for node in bs.call_tree:
-                if node.file_path:
-                    toolkit.register_observed_file(node.file_path)
+        # 仅登记实际送入 Prompt 源码切片的后端文件，防止被 18K 预算裁掉或 DTO 过滤掉的文件被误标为已查证
+        for inc_file in sorted(included_backend_files):
+            toolkit.register_observed_file(inc_file)
 
         expected_action_names = list(dict.fromkeys(
             a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
         ))
 
         raw_source_corpus = "\n\n".join(filter(None, [client_rules_text, client_snippets_text, backend_slice_text]))
+
+        def _pre_critic_merge(draft: FeatureAsset) -> None:
+            self._merge_deterministic_srs(
+                draft,
+                ui_rules,
+                network_calls,
+                backend_slices,
+                dict_catalog=self.dict_catalog,
+            )
 
         asset, critic_report = self.investigator.investigate_and_build(
             base_user_prompt=user_prompt,
@@ -516,7 +531,8 @@ class PipelineOrchestrator:
             unresolved_dict_codes=unresolved_dict_codes,
             expected_action_names=expected_action_names,
             known_roles=known_roles,
-            source_corpus=raw_source_corpus
+            source_corpus=raw_source_corpus,
+            deterministic_merger=_pre_critic_merge,
         )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
@@ -529,7 +545,7 @@ class PipelineOrchestrator:
             critic_report.grounding_score,
         )
 
-        # 确定性元信息与 SRS 骨架直通回填
+        # 确定性元信息回填（结构化骨架已在 Critic 前由 _pre_critic_merge 完成，此处仅补顶层路由元信息并保持幂等兜底）
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
@@ -540,7 +556,7 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
             asset.api_endpoint = net_summary
 
-        self._merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices, dict_catalog=self.dict_catalog)
+        _pre_critic_merge(asset)
         asset.agent_metadata["baseline_used"] = not baseline.is_empty()
         if menu_code:
             asset.agent_metadata["menu_code"] = menu_code
@@ -735,14 +751,15 @@ class PipelineOrchestrator:
         def _base_table_name(raw_t: str) -> str:
             return re.split(r'[（(\s]', (raw_t or "").strip(), maxsplit=1)[0].strip().lower()
 
-        det_tables: List[Dict[str, Any]] = []
+        det_tables: List[TableSchemaEntity] = []
         det_names_lower: Set[str] = set()
         for bs in backend_slices:
-            for ts in bs.table_schemas:
-                tname = (ts.get("table_name") or "").strip()
+            for raw_ts in bs.table_schemas:
+                ts_ent = raw_ts if isinstance(raw_ts, TableSchemaEntity) else TableSchemaEntity.model_validate(raw_ts)
+                tname = (ts_ent.table_name or "").strip()
                 if tname and tname.lower() not in det_names_lower:
                     det_names_lower.add(tname.lower())
-                    det_tables.append(ts)
+                    det_tables.append(ts_ent)
 
         # 将 LLM 输出的近似/带括号表名对齐到真实物理表名，消除重复条目
         existing_by_base: Dict[str, TableSchemaEntity] = {}
@@ -752,7 +769,7 @@ class PipelineOrchestrator:
                 existing_by_base[b] = t
 
         for ts in det_tables:
-            tname = ts["table_name"].strip()
+            tname = ts.table_name.strip()
             tl = tname.lower()
             matched_existing = existing_by_base.get(tl)
             if matched_existing is None:
@@ -765,17 +782,17 @@ class PipelineOrchestrator:
                         existing_by_base[tl] = llm_obj
                         break
             if matched_existing is not None:
-                if not matched_existing.primary_key and ts.get("primary_key"):
-                    matched_existing.primary_key = ts["primary_key"]
-                if not matched_existing.entity_name and ts.get("entity_name"):
-                    matched_existing.entity_name = ts["entity_name"]
-                if not matched_existing.source_anchor and ts.get("source_anchor"):
-                    matched_existing.source_anchor = ts["source_anchor"]
-                for col in (ts.get("key_columns") or []):
+                if not matched_existing.primary_key and ts.primary_key:
+                    matched_existing.primary_key = ts.primary_key
+                if not matched_existing.entity_name and ts.entity_name:
+                    matched_existing.entity_name = ts.entity_name
+                if not matched_existing.source_anchor and ts.source_anchor:
+                    matched_existing.source_anchor = ts.source_anchor
+                for col in (ts.key_columns or []):
                     if col not in matched_existing.key_columns:
                         matched_existing.key_columns.append(col)
             else:
-                new_ent = TableSchemaEntity.model_validate(ts)
+                new_ent = ts.model_copy(deep=True)
                 asset.table_schemas.append(new_ent)
                 existing_by_base[tl] = new_ent
 
@@ -821,8 +838,9 @@ class PipelineOrchestrator:
         safe_name = "".join([c if c.isalnum() or c in ("-", "_") else "_" for c in entry_title]).strip("_")
         return "_".join(filter(None, safe_name.split("_"))) or "feature"
 
-    def _load_cumulative_assets(self, all_json_path: str) -> Dict[str, FeatureAsset]:
+    def _load_cumulative_assets(self, all_json_path: str, feature_dir: Optional[str] = None) -> Dict[str, FeatureAsset]:
         cumulative_dict: Dict[str, FeatureAsset] = {}
+        all_mtime = os.path.getmtime(all_json_path) if os.path.exists(all_json_path) else -1.0
         if os.path.exists(all_json_path):
             try:
                 with open(all_json_path, "r", encoding="utf-8") as f:
@@ -833,6 +851,25 @@ class PipelineOrchestrator:
                     cumulative_dict[key] = asset_obj
             except Exception as e:
                 logger.warning("[Orchestrator] 读取历史用例总表失败: %s", e)
+
+        # 断点续跑容灾合并：若上次批量运行中途中断（尚未写入总表），自动从单页 features/*.json 恢复已完成模块
+        if feature_dir and os.path.isdir(feature_dir):
+            for fname in sorted(os.listdir(feature_dir)):
+                if not fname.endswith(".json"):
+                    continue
+                fpath = os.path.join(feature_dir, fname)
+                try:
+                    fmtime = os.path.getmtime(fpath)
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    asset_obj = FeatureAsset.model_validate(raw)
+                    key = asset_obj.menu_path or asset_obj.feature_name
+                    if not (asset_obj.agent_metadata or {}).get("feature_file"):
+                        asset_obj.agent_metadata["feature_file"] = f"features/{fname[:-5]}.md"
+                    if key not in cumulative_dict or fmtime > all_mtime:
+                        cumulative_dict[key] = asset_obj
+                except Exception:
+                    continue
         return cumulative_dict
 
     @staticmethod
@@ -891,7 +928,7 @@ class PipelineOrchestrator:
         data_dict_path = os.path.join(self.output_dir, "DATA_DICTIONARY.md")
         global_baseline_path = os.path.join(self.output_dir, "GLOBAL_BASELINE.md")
 
-        cumulative_dict = self._load_cumulative_assets(all_json_path)
+        cumulative_dict = self._load_cumulative_assets(all_json_path, feature_dir=feature_dir)
         if not cumulative_dict:
             logger.warning("[Export] 未在 %s 找到已生成的资产，请先执行 build 或 all。", all_json_path)
             return []
@@ -973,6 +1010,7 @@ class PipelineOrchestrator:
         csv_path: str,
         data_dict_path: Optional[str] = None
     ):
+        """O(1) 单页增量落盘：仅持久化当前模块单页 Markdown/JSON（断点续跑自动从 features/*.json 恢复），避免每页 O(N^2) 全量重写总表"""
         with self._export_lock:
             key = asset.menu_path or asset.feature_name
             used_files = {
@@ -992,19 +1030,42 @@ class PipelineOrchestrator:
             json_path = md_path[:-3] + ".json" if md_path.endswith(".md") else md_path + ".json"
             asset.agent_metadata["feature_file"] = cand_rel
             cumulative_dict[key] = asset
-            all_assets = list(cumulative_dict.values())
-            self.dict_catalog.assign_section_numbers(all_assets)
 
             MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
             JsonExporter.export_feature(asset, json_path)
 
-            MarkdownExporter.export_summary_catalog(
-                all_assets, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline
-            )
-            JsonExporter.export_all(all_assets, all_json_path)
-            CsvExporter.export_test_cases(all_assets, csv_path)
-            if data_dict_path:
-                MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
+    def _export_final_summary_bundle(
+        self,
+        cumulative_dict: Dict[str, FeatureAsset],
+        catalog_path: str,
+        all_json_path: str,
+        csv_path: str,
+        data_dict_path: Optional[str] = None,
+    ) -> None:
+        """批量任务收尾一次性导出全部汇总产物，并仅刷新 section_no 发生变化的单页文件"""
+        if not cumulative_dict:
+            return
+        all_assets_final = list(cumulative_dict.values())
+        prev_sections = {id(a): a.section_no for a in all_assets_final}
+        self.dict_catalog.assign_section_numbers(all_assets_final)
+
+        for a in all_assets_final:
+            rel_f = (a.agent_metadata or {}).get("feature_file")
+            if not rel_f:
+                continue
+            abs_md = os.path.join(self.output_dir, rel_f.replace("/", os.sep))
+            abs_json = abs_md[:-3] + ".json" if abs_md.endswith(".md") else abs_md + ".json"
+            if a.section_no != prev_sections.get(id(a)) or not os.path.isfile(abs_md) or not os.path.isfile(abs_json):
+                MarkdownExporter.export_feature(a, abs_md, dict_catalog=self.dict_catalog)
+                JsonExporter.export_feature(a, abs_json)
+
+        MarkdownExporter.export_summary_catalog(
+            all_assets_final, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline
+        )
+        JsonExporter.export_all(all_assets_final, all_json_path)
+        CsvExporter.export_test_cases(all_assets_final, csv_path)
+        if data_dict_path:
+            MarkdownExporter.export_data_dictionary(all_assets_final, self.dict_catalog, data_dict_path)
 
     def run_pipeline(
         self,
@@ -1044,7 +1105,7 @@ class PipelineOrchestrator:
         data_dict_path = os.path.join(self.output_dir, "DATA_DICTIONARY.md")
         global_baseline_path = os.path.join(self.output_dir, "GLOBAL_BASELINE.md")
 
-        cumulative_dict = self._load_cumulative_assets(all_json_path)
+        cumulative_dict = self._load_cumulative_assets(all_json_path, feature_dir=feature_dir)
 
         # 断点续跑过滤：跳过已有有效结果（Critic 通过且单模块文件存在）的入口
         pending_entries: List[ClientEntry] = []
@@ -1066,15 +1127,17 @@ class PipelineOrchestrator:
                         continue
             pending_entries.append(e)
 
-        # 并发波次排序：主列表/首页优先于同域详情/子页，让快环记忆在单次扫描中尽早被后续页面复用
+        # 两波并发排序：Wave 1 主列表/首页先完成并沉淀快环记忆，Wave 2 详情/编辑/报告子页随后并发复用
+        def _is_sub_entry(e: ClientEntry) -> bool:
+            low_all = f"{e.route_path or ''} {e.entry_title or ''}".lower()
+            return any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告"))
+
         if len(pending_entries) > 1:
             def _entry_wave_key(e: ClientEntry):
                 rp = (e.route_path or "").strip("/")
                 segs = [s for s in rp.split("/") if s]
                 parent_pfx = "/".join(segs[:-1]).lower() if len(segs) > 1 else rp.lower()
-                low_all = f"{rp} {e.entry_title}".lower()
-                is_sub = 1 if any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告")) else 0
-                return (parent_pfx, is_sub, rp.lower())
+                return (1 if _is_sub_entry(e) else 0, parent_pfx, rp.lower())
 
             pending_entries.sort(key=_entry_wave_key)
 
@@ -1098,7 +1161,9 @@ class PipelineOrchestrator:
 
         if not pending_entries:
             all_assets = list(cumulative_dict.values())
-            MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
+            self._export_final_summary_bundle(
+                cumulative_dict, catalog_path, all_json_path, csv_path, data_dict_path
+            )
             cached_baseline = self.project_baseline or BaselineDistiller.build_or_load(
                 project_root=self.project_root,
                 client_root=self.client_root,
@@ -1143,43 +1208,41 @@ class PipelineOrchestrator:
             finally:
                 cur_thread.name = orig_tname
 
-        if workers == 1 or len(pending_entries) == 1:
-            for idx, entry in enumerate(pending_entries, 1):
-                try:
-                    generated_assets.append(process_one(idx, entry))
-                except Exception as e:
-                    logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
-                    failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_map = {
-                    executor.submit(process_one, idx, entry): entry
-                    for idx, entry in enumerate(pending_entries, 1)
-                }
-                for fut in as_completed(future_map):
-                    entry = future_map[fut]
+        try:
+            if workers == 1 or len(pending_entries) == 1:
+                for idx, entry in enumerate(pending_entries, 1):
                     try:
-                        generated_assets.append(fut.result())
+                        generated_assets.append(process_one(idx, entry))
                     except Exception as e:
                         logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
                         failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
-
-        # 并发收尾统一同步章节号：防止多线程乱序落盘导致早期单页 features/*.md 的 section_no 与 README 漂移
-        if generated_assets and len(cumulative_dict) > 1:
-            all_assets_final = list(cumulative_dict.values())
-            self.dict_catalog.assign_section_numbers(all_assets_final)
-            for a in all_assets_final:
-                rel_f = (a.agent_metadata or {}).get("feature_file")
-                if not rel_f:
-                    continue
-                abs_md = os.path.join(self.output_dir, rel_f.replace("/", os.sep))
-                abs_json = abs_md[:-3] + ".json" if abs_md.endswith(".md") else abs_md + ".json"
-                MarkdownExporter.export_feature(a, abs_md, dict_catalog=self.dict_catalog)
-                JsonExporter.export_feature(a, abs_json)
-            MarkdownExporter.export_summary_catalog(
-                all_assets_final, catalog_path, dict_catalog=self.dict_catalog, project_baseline=self.project_baseline
-            )
-            JsonExporter.export_all(all_assets_final, all_json_path)
+            else:
+                # 真正按两波并发调度：Wave 1 (主列表/首页) 全部完成落盘记忆后，再并发提交 Wave 2 (详情/编辑/报告子页)
+                indexed = list(enumerate(pending_entries, 1))
+                wave1 = [(i, e) for i, e in indexed if not _is_sub_entry(e)]
+                wave2 = [(i, e) for i, e in indexed if _is_sub_entry(e)]
+                waves = [w for w in (wave1, wave2) if w]
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    for wave_idx, wave in enumerate(waves, 1):
+                        if len(waves) > 1:
+                            logger.info("[Orchestrator] 启动并发第 %s/%s 波 (%s 个入口)...", wave_idx, len(waves), len(wave))
+                        future_map = {
+                            executor.submit(process_one, idx, entry): entry
+                            for idx, entry in wave
+                        }
+                        for fut in as_completed(future_map):
+                            entry = future_map[fut]
+                            try:
+                                generated_assets.append(fut.result())
+                            except Exception as e:
+                                logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
+                                failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
+        finally:
+            # 统一在收尾一次性导出全部汇总产物 (README / all_test_cases.json / CSV / DATA_DICTIONARY)，消除 O(N^2) 写盘
+            if generated_assets:
+                self._export_final_summary_bundle(
+                    cumulative_dict, catalog_path, all_json_path, csv_path, data_dict_path
+                )
 
         # 计算本次运行账单并落盘轻量 run_summary.json
         elapsed_s = round(time.monotonic() - run_t0, 2)
@@ -1264,6 +1327,54 @@ class PipelineOrchestrator:
 
         return generated_assets
 
+    @staticmethod
+    def _format_locked_skeleton(
+        network_calls: List[NetworkCall],
+        backend_slices: List[BackendSlice],
+    ) -> str:
+        """构造确定性主键骨架提示，锁定 endpoint 与物理表名，让 LLM 聚焦语义槽位补全"""
+        lines: List[str] = []
+        if network_calls:
+            matched_map = {f"{s.route_method} {s.route_path}": s.matched for s in backend_slices}
+            seen_eps: Set[str] = set()
+            ep_lines: List[str] = []
+            for c in network_calls:
+                ep = f"{c.method} {c.path}"
+                if ep.lower() in seen_eps:
+                    continue
+                seen_eps.add(ep.lower())
+                is_matched = matched_map.get(ep, any(s.matched and c.path in s.route_path for s in backend_slices))
+                gtype = "源码实证" if is_matched else "契约推演"
+                src_tag = ", 来源=实证记忆" if getattr(c, "source", "static") == "memory" else ""
+                ep_lines.append(f"  * `{ep}` [{gtype}{src_tag}]")
+            if ep_lines:
+                lines.append("- 已锁定接口主键 (`api_contracts[].endpoint` 请原样复用，仅补齐用途/入参/响应/异常处理):")
+                lines.extend(ep_lines[:15])
+
+        seen_tables: Set[str] = set()
+        tbl_lines: List[str] = []
+        for bs in backend_slices:
+            for raw_ts in bs.table_schemas:
+                ts = raw_ts if isinstance(raw_ts, TableSchemaEntity) else TableSchemaEntity.model_validate(raw_ts)
+                tname = (ts.table_name or "").strip()
+                if not tname or tname.lower() in seen_tables:
+                    continue
+                seen_tables.add(tname.lower())
+                meta_parts = []
+                if ts.entity_name:
+                    meta_parts.append(f"entity={ts.entity_name}")
+                if ts.primary_key:
+                    meta_parts.append(f"pk={ts.primary_key}")
+                if ts.source_anchor:
+                    meta_parts.append(f"anchor={ts.source_anchor}")
+                suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                tbl_lines.append(f"  * `{tname}`{suffix}")
+        if tbl_lines:
+            lines.append("- 已锁定物理表主键 (`table_schemas[].table_name` 请原样复用，严禁加括号注释，仅补齐约束与业务语义):")
+            lines.extend(tbl_lines[:12])
+
+        return "\n".join(lines)
+
     def _format_client_rules(self, rules: UIRules) -> str:
         parts = []
         if rules.validation_rules:
@@ -1285,11 +1396,16 @@ class PipelineOrchestrator:
     MAX_SINGLE_SNIPPET_CHARS = 4000
 
     def _format_backend_slices(self, slices: List[BackendSlice]) -> str:
+        text, _included = self._format_backend_slices_with_files(slices)
+        return text
+
+    def _format_backend_slices_with_files(self, slices: List[BackendSlice]) -> Tuple[str, Set[str]]:
         if not slices:
-            return "未关联或未检测到后端调用切片。"
+            return "未关联或未检测到后端调用切片。", set()
 
         summary_lines = []
         unique_snippets = {}
+        included_files: Set[str] = set()
 
         for s in slices:
             if not s.matched:
@@ -1298,6 +1414,8 @@ class PipelineOrchestrator:
             summary_lines.append(f"- 接口端点: `{s.route_name}` (入口: `{s.controller_file}:{s.controller_line}`)")
             if s.notes:
                 summary_lines.append(f"  * {s.notes}")
+            if s.controller_file and not s.call_tree:
+                included_files.add(s.controller_file)
             for item in s.call_tree:
                 if item.name in self.noise_backend_symbols:
                     continue
@@ -1348,8 +1466,9 @@ class PipelineOrchestrator:
                     omitted += 1
                     continue
                 parts.append(block)
+                included_files.add(fpath)
                 used_chars += len(block)
             if omitted > 0:
                 parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
 
-        return "\n".join(parts)
+        return "\n".join(parts), included_files
