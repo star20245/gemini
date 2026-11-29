@@ -25,7 +25,7 @@ class HealerToolkit:
     )
     ALLOWED_ENGINE_EXACT = frozenset({
         "case_builder/graph/graph_slicer.py",
-        "case_builder/knowledge/dict_provider.py",
+        "case_builder/knowledge/dict_providers.py",
         "case_builder/tests/test_evolved_cases.py",
     })
     DISALLOWED_IN_ALLOWED_PREFIX = frozenset({

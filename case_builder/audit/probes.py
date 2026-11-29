@@ -12,13 +12,13 @@ _SKIP_DIRS = frozenset({
 })
 
 _FORM_HINT_RE = re.compile(
-    r"<el-(?:input|select|form|date-picker|radio|checkbox|switch)\b|"
-    r"<a-(?:input|select|form)\b|"
+    r"<(?:el|a|x|n|t)-(?:input|select|form|form-item|text-area|date-picker|radio|checkbox|switch)\b|"
     r"\bv-model\s*=|"
     r"\b(?:formlist|formCols|formItems|formConfig|formRules)\b|"
     r"\brequired\s*:\s*true\b",
     re.IGNORECASE,
 )
+_TABLE_TAG_STRIP_RE = re.compile(r"<(?:el|a|x|n|t|vxe)-table\b[^>]*>", re.IGNORECASE)
 
 _XML_VENDOR_RE = re.compile(r"_([a-z0-9]{2,12})\.xml$", re.IGNORECASE)
 _KNOWN_VENDORS = frozenset({
@@ -80,7 +80,8 @@ def has_form_hint_in_component(client_root: str, component_path: str, extra_file
         try:
             with open(p, "r", encoding="utf-8", errors="ignore") as f:
                 src = f.read(65536)
-            if _FORM_HINT_RE.search(src):
+            src_cleaned = _TABLE_TAG_STRIP_RE.sub("", src)
+            if _FORM_HINT_RE.search(src_cleaned):
                 return True
         except Exception:
             continue

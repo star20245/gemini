@@ -10,6 +10,11 @@
     "controller_survival_rate": 1.0,
     "anomaly_counts": {}
   },
+  "max_metrics": {
+    "total_fields": 6,
+    "total_unique_tables": 3,
+    "unique_dict_codes": 4
+  },
   "max_call_tree_nodes": 20,
   "max_prompt_slice_chars": 24000,
   "min_controller_survival": 1.0

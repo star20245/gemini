@@ -32,6 +32,8 @@ class RoutingSection(BaseModel):
     gateway_prefixes: List[str] = Field(default_factory=list)
     context_paths: List[str] = Field(default_factory=list)
     strip_suffixes: List[str] = Field(default_factory=list)
+    api_prefix_var_names: List[str] = Field(default_factory=list)
+    ignore_unmatched_prefixes: List[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -100,6 +102,8 @@ class ProjectDialectProfile(BaseModel):
             and not self.routing.gateway_prefixes
             and not self.routing.context_paths
             and not self.routing.strip_suffixes
+            and not self.routing.api_prefix_var_names
+            and not self.routing.ignore_unmatched_prefixes
             and not self.ui_extraction.field_config_files
             and not self.ui_extraction.form_config_array_names
             and not self.ui_extraction.dict_call_functions

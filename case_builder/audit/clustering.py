@@ -121,7 +121,13 @@ def build_clusters(
         )
 
     if not stale_index and metrics.registered_routes >= 5:
-        entries_with_calls = max(0, metrics.total_entries - metrics.zero_call_entries)
+        if entry_records:
+            entries_with_calls = sum(
+                1 for r in entry_records
+                if r.get("calls_count", 0) > 0 and not r.get("all_calls_ignored")
+            )
+        else:
+            entries_with_calls = max(0, metrics.total_entries - metrics.zero_call_entries)
         if entries_with_calls >= 3:
             match_rate = metrics.matched_be_entries / entries_with_calls
             if match_rate < 0.50:
@@ -135,7 +141,7 @@ def build_clusters(
                     cluster_id="INV01_LOW_ROUTE_MATCH_RATE",
                     probe_id="INV-01",
                     severity="HIGH",
-                    affected=entries_with_calls - metrics.matched_be_entries,
+                    affected=max(1, entries_with_calls - metrics.matched_be_entries),
                     recommended_layer="DIALECT_CONFIG",
                     suggested_targets=[".casebuilder.yml", "path_normalizer"],
                     summary=(
@@ -222,7 +228,7 @@ def build_clusters(
             probe_id="INV-04",
             severity="HIGH",
             affected=len(starved) or 1,
-            recommended_layer="ENGINE_HEAL",
+            recommended_layer="MANUAL",
             suggested_targets=["orchestrator"],
             summary=(
                 f"核心 Controller/Service 代码在最终 Prompt 中的留存率仅为 {metrics.controller_survival_rate:.0%} "
@@ -335,6 +341,7 @@ def compare_audit_reports(
     max_call_tree_nodes: int = 60,
     max_prompt_slice_chars: int = 36000,
     min_controller_survival: float = 0.90,
+    max_metrics: Optional[Dict[str, int]] = None,
 ) -> AuditDiffReport:
     """对比基线与当前体检报告，用于 CI 回归门禁与 Phase C 门禁 3（零退化校验）"""
     b = baseline.metrics
@@ -420,6 +427,20 @@ def compare_audit_reports(
             ))
         elif cv < bv:
             improvements.append(f"高危异常 `{code}` 减少: {bv} -> {cv}")
+
+    # 3.5 反误报精确率上限护栏 (Precision Guard：防止过于宽泛的正则通过过提取刷高分)
+    if max_metrics:
+        for mkey, upper_bound in max_metrics.items():
+            if upper_bound is None or not hasattr(c, mkey):
+                continue
+            cv = getattr(c, mkey)
+            if isinstance(cv, (int, float)) and cv > int(upper_bound):
+                regressions.append(MetricRegression(
+                    metric=f"max:{mkey}",
+                    before=int(upper_bound),
+                    after=cv,
+                    reason=f"{mkey} 疑似过提取/误报膨胀: {cv} > 上限 {int(upper_bound)}",
+                ))
 
     # 4. 集群对比
     b_clusters = {cl.cluster_id: cl.affected_entries for cl in baseline.clusters}

@@ -19,6 +19,25 @@ from .probes import (
 )
 
 
+def _matches_ignored_prefix(path: str, prefixes: List[str]) -> bool:
+    """判定未匹配接口路径是否属于 `.casebuilder.yml` 声明豁免的外部平台/底座前缀"""
+    norm_path = "/" + (path or "").strip().lstrip("/").lower()
+    if norm_path == "/":
+        return False
+    for raw in (prefixes or []):
+        p = (raw or "").strip().lower()
+        if not p:
+            continue
+        if not p.startswith("/"):
+            p = "/" + p
+        p_base = p.rstrip("/")
+        if not p_base:
+            continue
+        if norm_path == p_base or norm_path.startswith(p_base + "/"):
+            return True
+    return False
+
+
 class AuditRunner:
     """
     纯离线全仓体检执行器（零 LLM 调用，绝不触发耗时 codegraph init）。
@@ -65,6 +84,9 @@ class AuditRunner:
             entries = orch.scan_entries()
             routes = orch.registered_routes
             dialect_used = getattr(orch, "profile_source_path", None)
+            ignored_prefixes = list(
+                getattr(getattr(orch.dialect_profile, "routing", None), "ignore_unmatched_prefixes", None) or []
+            )
 
             anomalies = collections.Counter()
             total_fields = 0
@@ -146,10 +168,14 @@ class AuditRunner:
                         core_be_survived += 1
 
                 unmatched_list = []
+                ignored_unmatched_cnt = 0
                 for s in slices:
                     if not s.matched:
-                        unmatched_calls_total += 1
                         upath = s.route_path or ""
+                        if _matches_ignored_prefix(upath, ignored_prefixes):
+                            ignored_unmatched_cnt += 1
+                            continue
+                        unmatched_calls_total += 1
                         if upath.lstrip("/").startswith("{param}"):
                             param_prefix_unmatched += 1
                         unmatched_list.append({"method": s.route_method, "path": upath})
@@ -169,6 +195,12 @@ class AuditRunner:
                     "core_be_survived": survived_be,
                     "controller_files": controller_files,
                     "unmatched_calls": unmatched_list,
+                    "all_calls_ignored": (
+                        len(calls) > 0
+                        and len(matched_slices) == 0
+                        and len(unmatched_list) == 0
+                        and ignored_unmatched_cnt > 0
+                    ),
                     "anomaly_codes": anomaly_codes,
                     "anomaly_messages": anomaly_msgs,
                 })
@@ -352,6 +384,7 @@ def run_golden_suite(golden_root: str) -> Tuple[bool, Dict[str, Dict[str, Any]]]
             max_call_tree_nodes=int(expected_raw.get("max_call_tree_nodes", 60)),
             max_prompt_slice_chars=int(expected_raw.get("max_prompt_slice_chars", 36000)),
             min_controller_survival=float(expected_raw.get("min_controller_survival", 0.90)),
+            max_metrics=expected_raw.get("max_metrics"),
         )
         if not diff.passed:
             all_passed = False

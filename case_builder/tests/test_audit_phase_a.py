@@ -22,8 +22,9 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
         self.assertTrue(passed, f"Golden suite failed: {json.dumps(details, ensure_ascii=False, indent=2)}")
         self.assertEqual(
             set(details.keys()),
-            {"fixture_kb_dialect", "fixture_legacy_extend", "fixture_vue3_modern"},
+            {"fixture_kb_dialect", "fixture_legacy_extend", "fixture_precision_guard", "fixture_vue3_modern"},
         )
+        self.assertEqual(details["fixture_precision_guard"]["metrics"]["total_fields"], 0)
 
     def test_probes_inv01_to_inv06_and_root_cause_clustering(self):
         metrics = AuditMetrics(
@@ -83,6 +84,8 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
         self.assertIn("INV03_ZERO_TABLE_CONVERSION", cids)
         self.assertIn("INV04_FANOUT_OR_BUDGET_OVERFLOW", cids)
         self.assertIn("INV04_CONTROLLER_STARVATION", cids)
+        starv = next(c for c in clusters if c.cluster_id == "INV04_CONTROLLER_STARVATION")
+        self.assertEqual(starv.recommended_layer, "MANUAL")
         self.assertIn("INV05_ZERO_FIELD_WITH_FORM_HINT", cids)
         self.assertIn("INV05_ANOMALY_SHELL_COMPONENT", cids)
         self.assertIn("INV06_TELEMETRY_HOTSPOT_FILES", cids)
@@ -164,6 +167,56 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
                 cli_main(["audit", "--project", tmp, "--baseline", base_path, "--output", out_path, "--fail-on-regression"])
             self.assertEqual(ctx.exception.code, 1)
             self.assertTrue(os.path.isfile(out_path))
+
+    def test_precision_guard_max_metrics_and_ignore_unmatched_prefixes(self):
+        from case_builder.profile import ProjectDialectProfile, save_project_profile
+
+        base = AuditReport(
+            project_root="demo",
+            client_root="demo",
+            generated_at="2026-01-01",
+            metrics=AuditMetrics(total_entries=1, total_fields=0, controller_survival_rate=1.0),
+        )
+        inflated = base.model_copy(deep=True)
+        inflated.metrics.total_fields = 8
+        diff_over = compare_audit_reports(base, inflated, max_metrics={"total_fields": 0})
+        self.assertFalse(diff_over.passed)
+        self.assertEqual(diff_over.regressions[0].metric, "max:total_fields")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "p"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, ".codegraph"), exist_ok=True)
+            import sqlite3
+            conn = sqlite3.connect(os.path.join(tmp, ".codegraph", "codegraph.db"))
+            c = conn.cursor()
+            c.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+            c.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+            for i in range(6):
+                c.execute("INSERT INTO nodes VALUES (?, 'route', ?, 'q', 'Ctrl.java', 'java', 1, 1)", (f"r:{i}", f"POST /biz/m{i}"))
+            conn.commit()
+            conn.close()
+
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                routes = ", ".join(
+                    f"{{ path: '/p{i}', meta: {{ title: 'P{i}' }}, component: () => import('@/views/p/p{i}.vue') }}"
+                    for i in range(4)
+                )
+                f.write(f"export default [{routes}]")
+            for i in range(4):
+                with open(os.path.join(tmp, "src", "views", "p", f"p{i}.vue"), "w", encoding="utf-8") as f:
+                    f.write(f"<template><div/></template><script>request({{ url: '/common/workflow/step{i}', method: 'post' }})</script>")
+
+            rep_raw = AuditRunner.run(project_root=tmp)
+            self.assertEqual(rep_raw.metrics.unmatched_calls_total, 4)
+            self.assertIn("INV01_LOW_ROUTE_MATCH_RATE", {cl.cluster_id for cl in rep_raw.clusters})
+
+            prof = ProjectDialectProfile()
+            prof.routing.ignore_unmatched_prefixes = ["/common/"]
+            save_project_profile(prof, os.path.join(tmp, ".casebuilder.yml"))
+            rep_ign = AuditRunner.run(project_root=tmp)
+            self.assertEqual(rep_ign.metrics.unmatched_calls_total, 0)
+            self.assertNotIn("INV01_LOW_ROUTE_MATCH_RATE", {cl.cluster_id for cl in rep_ign.clusters})
 
 
 if __name__ == "__main__":

@@ -925,6 +925,95 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
         self.assertEqual(asset.table_schemas[0].primary_key, "id")
         self.assertEqual(asset.table_schemas[1].primary_key, "rel_id")
 
+    def test_p1_p2_x_ui_library_dynamic_is_var_and_js_ast_with_regex_fallback(self):
+        from case_builder.client import js_ast
+
+        # 1. 直接验证 js_ast 的 5 类 AST 提取能力（含嵌套注释、多行别名导入、正则字面量干扰数组）
+        api_js = """
+        const API = { BASE: '/kb' }
+        const MOD = API.BASE + '/ast'
+        export const helper = () => '/should/not/bleed'
+        export const fnA = (d) => request({ url: `${MOD}/detail/${d.id}`, method: 'post', data: d })
+        export async function fnB(id) { return http.get(MOD + '/list') }
+        """
+        consts = js_ast.extract_js_string_constants_ast(api_js)
+        self.assertEqual(consts.get("MOD"), "/kb/ast")
+        calls_ast = js_ast.extract_api_function_calls_ast(api_js, ["fnA", "fnB"], consts)
+        self.assertEqual(calls_ast.get("fnA"), ("POST", "/kb/ast/detail/{param}"))
+        self.assertEqual(calls_ast.get("fnB"), ("GET", "/kb/ast/list"))
+
+        imp_js = """
+        import {
+          fnA as localA, // 行内注释
+          fnB
+        } from '@/api/kbApis'
+        import nsApi from '../api/ns'
+        """
+        imps = js_ast.extract_es_imports_ast(imp_js)
+        self.assertEqual(imps["named"][0][0], "@/api/kbApis")
+        self.assertEqual(imps["named"][0][1], [("fnA", "localA"), ("fnB", "fnB")])
+        self.assertEqual(imps["default_or_ns"], [("nsApi", "../api/ns")])
+
+        arr_js = "const trickCols = [{ pattern: /[\\]a-z]/, label: '名称', prop: 'name', required: true }]\n"
+        arrs = js_ast.extract_object_arrays_ast(arr_js)
+        self.assertEqual(len(arrs), 1)
+        self.assertEqual(arrs[0][0], "trickCols")
+
+        # 2. 验证 x-form-item + dictName + x-table-column + x-button + XForm_*_RulesList + :is="varName" 薄壳穿透
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views", "graph"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "biz"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "biz", "custom.js"), "w", encoding="utf-8") as f:
+                f.write("""
+                export const XForm_QeT_RulesList = [
+                  { name: "issueTitle", rules: "required", msg: "问题标题为必填项" },
+                  { name: "issueType", rules: "required", msg: "问题类型为必填项" }
+                ]
+                """)
+            with open(os.path.join(tmp, "src", "views", "biz", "kbGraphDetail.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template>
+                  <x-page>
+                    <x-form>
+                      <x-form-item label="问题标题" prop="issueTitle"><x-input v-model="form.issueTitle" /></x-form-item>
+                      <x-form-item label="问题类型" prop="issueType"><x-select v-model="form.issueType" dictName="KB$QuestionType" /></x-form-item>
+                    </x-form>
+                    <x-table v-model="rows">
+                      <x-table-column prop="status" label="状态" dictName="KB$StatusEnum" />
+                    </x-table>
+                    <x-button @click="doSubmit" text="提交" type="primary"></x-button>
+                  </x-page>
+                </template>
+                <script>export default { name: "kbGraphDetail" }</script>
+                """)
+            with open(os.path.join(tmp, "src", "views", "graph", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template><x-page><component :is="componentName" /></x-page></template>
+                <script>
+                export default {
+                  data() { return { componentName: "kbGraphDetail" } }
+                }
+                </script>
+                """)
+
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/graph/index.vue")
+            self.assertIn("src/views/biz/kbGraphDetail.vue", ui.aggregated_components)
+            by_prop = {f.prop: f for f in ui.fields}
+            self.assertTrue(by_prop["issueTitle"].required)
+            self.assertTrue(by_prop["issueType"].required)
+            self.assertEqual(by_prop["issueType"].dict_code, "KB$QuestionType")
+            self.assertEqual(by_prop["status"].dict_code, "KB$StatusEnum")
+            self.assertEqual(set(ui.referenced_dict_codes), {"KB$QuestionType", "KB$StatusEnum"})
+            self.assertTrue(any(a.name == "提交" for a in ui.actions))
+
+            # 3. 禁用 AST 时验证正则平滑回退一致性
+            with patch.object(js_ast, "extract_object_arrays_ast", return_value=None), \
+                 patch.object(js_ast, "extract_component_string_bindings_ast", return_value=None):
+                ui_fb = VueAdapter().extract_ui_rules(tmp, "src/views/graph/index.vue")
+                self.assertIn("src/views/biz/kbGraphDetail.vue", ui_fb.aggregated_components)
+                self.assertTrue(any(f.prop == "issueTitle" and f.required for f in ui_fb.fields))
+
 
 if __name__ == "__main__":
     unittest.main()

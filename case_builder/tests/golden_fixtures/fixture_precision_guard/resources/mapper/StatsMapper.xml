@@ -1,0 +1,5 @@
+<mapper namespace="com.demo.StatsMapper">
+  <select id="selectSummary">
+    SELECT total_cnt, active_cnt FROM t_stats_summary
+  </select>
+</mapper>

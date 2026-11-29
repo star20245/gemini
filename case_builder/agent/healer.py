@@ -1,4 +1,5 @@
 import datetime
+import difflib
 import json
 import os
 from typing import Any, Dict, List, Optional
@@ -122,6 +123,7 @@ class HealClusterResult(BaseModel):
     bundle_dir: Optional[str] = None
     patch_path: Optional[str] = None
     report_path: Optional[str] = None
+    stacked_on_clusters: List[str] = Field(default_factory=list)
     message: str = ""
 
 
@@ -129,6 +131,7 @@ class HealSessionResult(BaseModel):
     project_root: str
     clusters_attempted: int = 0
     clusters_healed: int = 0
+    combined_patch_path: Optional[str] = None
     results: List[HealClusterResult] = Field(default_factory=list)
 
 
@@ -171,12 +174,65 @@ class OfflineHealer:
             project_root=audit_report.project_root,
             clusters_attempted=len(targets),
         )
+        stacked_files: Dict[str, str] = {}
+        stacked_clusters: List[str] = []
+        current_report = audit_report
+
         for cl in targets:
-            res = self.heal_single_cluster(audit_report, cl)
+            if stacked_clusters and current_report.clusters:
+                remaining_ids = {c.cluster_id for c in current_report.clusters}
+                if cl.cluster_id not in remaining_ids:
+                    session.results.append(HealClusterResult(
+                        cluster_id=cl.cluster_id,
+                        success=False,
+                        stacked_on_clusters=list(stacked_clusters),
+                        message="前置已叠加补丁已顺带消解该缺陷集群，自动跳过。",
+                    ))
+                    continue
+
+            res, changed_contents, after_rep = self._heal_single_cluster_internal(
+                current_report,
+                cl,
+                seed_files=stacked_files or None,
+                stacked_on=list(stacked_clusters),
+            )
             session.results.append(res)
             if res.success:
+                stacked_files.update(changed_contents)
+                stacked_clusters.append(cl.cluster_id)
                 session.clusters_healed += 1
+                if after_rep is not None:
+                    current_report = after_rep
+
+        if len(stacked_clusters) >= 2 and stacked_files:
+            session.combined_patch_path = self._export_combined_patch(stacked_files, stacked_clusters)
         return session
+
+    def _export_combined_patch(self, stacked_files: Dict[str, str], stacked_clusters: List[str]) -> str:
+        """为一次 heal --top K 多集群成功修复生成无冲突的合并 unified diff"""
+        os.makedirs(self.output_dir, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        out_path = os.path.join(self.output_dir, f"{ts}_session_combined.patch")
+        chunks: List[str] = []
+        for rel in sorted(stacked_files.keys()):
+            norm = rel.replace("\\", "/").lstrip("./")
+            orig_abs = os.path.join(self.engine_repo_root, norm.replace("/", os.sep))
+            orig_lines: List[str] = []
+            if os.path.isfile(orig_abs):
+                with open(orig_abs, "r", encoding="utf-8", errors="ignore", newline="") as f:
+                    orig_lines = f.read().splitlines(keepends=True)
+            new_lines = stacked_files[rel].splitlines(keepends=True)
+            udiff = "".join(difflib.unified_diff(
+                orig_lines,
+                new_lines,
+                fromfile=f"a/{norm}",
+                tofile=f"b/{norm}",
+            ))
+            if udiff:
+                chunks.append(udiff)
+        with open(out_path, "w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(chunks))
+        return out_path
 
     def _dispatch_tool(self, toolkit: HealerToolkit, tool_name: str, args: Dict[str, Any], before_report: AuditReport) -> str:
         name = (tool_name or "").strip()
@@ -277,6 +333,7 @@ class OfflineHealer:
             gate_info["errors"].append(f"门禁 3 失败: 沙箱 audit 评测执行失败: {payload.get('error')}")
         else:
             after_rep = AuditReport.model_validate(payload["target_report"])
+            gate_info["after_report"] = after_rep
             diff = compare_audit_reports(before_report, after_rep)
             gate_info["target_diff"] = diff
             golden_ok = bool(payload.get("golden_passed", True))
@@ -384,9 +441,22 @@ class OfflineHealer:
         return {"bundle_dir": bdir, "patch_path": patch_path, "report_path": report_path}
 
     def heal_single_cluster(self, before_report: AuditReport, cluster: RootCauseCluster) -> HealClusterResult:
-        res = HealClusterResult(cluster_id=cluster.cluster_id)
+        res, _changed, _after_rep = self._heal_single_cluster_internal(before_report, cluster)
+        return res
 
-        with WorktreeSandbox(self.engine_repo_root) as sandbox:
+    def _heal_single_cluster_internal(
+        self,
+        before_report: AuditReport,
+        cluster: RootCauseCluster,
+        seed_files: Optional[Dict[str, str]] = None,
+        stacked_on: Optional[List[str]] = None,
+    ) -> tuple:
+        res = HealClusterResult(
+            cluster_id=cluster.cluster_id,
+            stacked_on_clusters=list(stacked_on or []),
+        )
+
+        with WorktreeSandbox(self.engine_repo_root, seed_files=seed_files) as sandbox:
             toolkit = HealerToolkit(
                 sandbox=sandbox,
                 target_project_root=before_report.project_root,
@@ -477,12 +547,13 @@ class OfflineHealer:
                         bundle = self._export_pr_bundle(
                             cluster, sandbox, toolkit, gate_info, decision.root_cause_summary or decision.thought
                         )
+                        changed_contents = sandbox.read_changed_file_contents()
                         res.success = True
                         res.bundle_dir = bundle["bundle_dir"]
                         res.patch_path = bundle["patch_path"]
                         res.report_path = bundle["report_path"]
                         res.message = f"三层硬门禁全部通过，审阅包已导出至 {bundle['bundle_dir']}"
-                        return res
+                        return res, changed_contents, gate_info.get("after_report")
 
                     err_txt = "\n".join(f"- {e}" for e in gate_info["errors"])
                     print(f"    -> SUBMIT 被三层门禁驳回: {'; '.join(gate_info['errors'][:2])}", flush=True)
@@ -496,4 +567,4 @@ class OfflineHealer:
 
             if not res.success and not res.message:
                 res.message = f"达到最大步数 ({self.max_steps_per_cluster}) 仍未通过全部门禁，已清理沙箱并放弃。"
-            return res
+            return res, {}, None

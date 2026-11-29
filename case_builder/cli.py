@@ -174,6 +174,8 @@ def main(argv: Optional[Sequence[str]] = None):
             client_dir=args.client_dir,
             framework=args.framework,
             include_standalone=args.include_standalone,
+            include_patterns=_split_csv_arg(args.include),
+            exclude_patterns=_split_csv_arg(args.exclude),
             write_path=write_target,
         )
         print(f"\n[Profile] 自验结果: {'PASS' if res.accepted else 'REJECTED'} | {res.notes}")

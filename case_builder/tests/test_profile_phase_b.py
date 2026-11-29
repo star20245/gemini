@@ -240,6 +240,49 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
             self.assertNotIn("MY_SECRET_SM4_VALUE", captured_prompts[0])
             self.assertIn("***REDACTED***", captured_prompts[0])
 
+    def test_profiler_enhanced_sampling_and_external_prefix_heuristic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "resources", "mapper"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, ".codegraph"), exist_ok=True)
+
+            conn = sqlite3.connect(os.path.join(tmp, ".codegraph", "codegraph.db"))
+            c = conn.cursor()
+            c.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+            c.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+            for i in range(6):
+                c.execute("INSERT INTO nodes VALUES (?, 'route', ?, 'q', 'BizController.java', 'java', 1, 1)", (f"r:{i}", f"POST /biz/op{i}"))
+            conn.commit()
+            conn.close()
+
+            with open(os.path.join(tmp, "src", "api", "common.js"), "w", encoding="utf-8") as f:
+                f.write("export const wfCall = () => request({ url: '/common/workflowCall/run', method: 'post' })\n")
+            with open(os.path.join(tmp, "resources", "mapper", "BizMapper_customdb.xml"), "w", encoding="utf-8") as f:
+                f.write('<mapper namespace="com.demo.BizMapper"/>')
+
+            route_items = []
+            for i in range(11):
+                vdir = os.path.join(tmp, "src", "views", f"v{i}")
+                os.makedirs(vdir, exist_ok=True)
+                with open(os.path.join(vdir, "custom.js"), "w", encoding="utf-8") as f:
+                    f.write("export const XForm_Rules = [{ name: 'title', rules: 'required' }]\n")
+                with open(os.path.join(vdir, "index.vue"), "w", encoding="utf-8") as f:
+                    f.write('<template><x-form-item label="标题" prop="title"><x-input v-model="form.title"/></x-form-item></template><script>request({ url: "/common/workflowCall/run", method: "post" })</script>')
+                route_items.append(f"{{ path: '/v{i}', meta: {{ title: 'V{i}' }}, component: () => import('@/views/v{i}/index.vue') }}")
+
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write(f"export default [{', '.join(route_items)}]")
+
+            res = ProjectProfiler.discover_and_verify(project_root=tmp, model_provider=None)
+            self.assertIn("/common/", res.profile.routing.ignore_unmatched_prefixes)
+            self.assertIn("_customdb", res.profile.backend_slicing.xml_vendor_suffixes)
+
+            sample_txt = ProjectProfiler._collect_llm_samples(tmp, tmp, res.before_report)
+            self.assertIn("API 模块样本: src/api/common.js", sample_txt)
+            self.assertIn("后端 XML Mapper 文件名清单", sample_txt)
+            self.assertIn("BizMapper_customdb.xml", sample_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

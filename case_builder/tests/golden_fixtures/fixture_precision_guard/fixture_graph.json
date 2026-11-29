@@ -1,0 +1,11 @@
+{
+  "nodes": [
+    {"id": "r:summary", "kind": "route", "name": "GET /api/stats/summary", "file_path": "backend/StatsController.java", "language": "java", "start_line": 4, "end_line": 8},
+    {"id": "m:summary", "kind": "method", "name": "summary", "file_path": "backend/StatsController.java", "language": "java", "start_line": 5, "end_line": 7},
+    {"id": "m:mapper", "kind": "method", "name": "selectSummary", "file_path": "resources/mapper/StatsMapper.xml", "language": "xml", "start_line": 2, "end_line": 4}
+  ],
+  "edges": [
+    {"source": "r:summary", "target": "m:summary", "kind": "references"},
+    {"source": "m:summary", "target": "m:mapper", "kind": "calls"}
+  ]
+}

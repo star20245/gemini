@@ -55,7 +55,7 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
             "case_builder/client/vue_adapter.py",
             "case_builder/normalizer/path_normalizer.py",
             "case_builder/graph/graph_slicer.py",
-            "case_builder/knowledge/dict_provider.py",
+            "case_builder/knowledge/dict_providers.py",
             "case_builder/tests/test_evolved_cases.py",
         ):
             ok, reason = HealerToolkit.check_write_permission(rel)
@@ -452,6 +452,115 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
             # 验证 Step 2 在 RED_GATE_WARNING 后触发安全短路，未执行 edit_engine_file
             self.assertIn("安全短路", seen_prompts[2])
             self.assertNotIn("已更新 `case_builder/client/generic_adapter.py`", seen_prompts[2])
+
+    def test_heal_from_audit_sequential_patch_stacking_no_conflict(self):
+        """验证 heal_from_audit 多集群顺延叠合：两个集群先后修改同一个文件 vue_adapter.py 时无冲突且导出 combined patch"""
+        self._skip_if_nested_sandbox()
+        real_engine = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with tempfile.TemporaryDirectory() as tmp:
+            eng_repo = os.path.join(tmp, "engine_repo")
+            os.makedirs(eng_repo, exist_ok=True)
+            shutil.copytree(
+                os.path.join(real_engine, "case_builder"),
+                os.path.join(eng_repo, "case_builder"),
+                ignore=shutil.ignore_patterns(
+                    "__pycache__", "test_case_builder.py", "test_dict_provider.py",
+                    "test_agentic_loops.py", "test_project_baseline.py", "test_srs_upgrade.py",
+                    "test_blind_spot_fixes.py", "test_audit_phase_a.py", "test_profile_phase_b.py",
+                    "test_healer_phase_c.py",
+                ),
+            )
+            subprocess.run(["git", "init"], cwd=eng_repo, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "ci@test.local"], cwd=eng_repo, capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=eng_repo, capture_output=True, check=True)
+            subprocess.run(["git", "add", "."], cwd=eng_repo, capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "baseline"], cwd=eng_repo, capture_output=True, check=True)
+
+            target_repo = os.path.join(tmp, "target_app")
+            os.makedirs(os.path.join(target_repo, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(target_repo, "src", "views", "m1"), exist_ok=True)
+            os.makedirs(os.path.join(target_repo, "src", "views", "m2"), exist_ok=True)
+            with open(os.path.join(target_repo, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("""export default [
+                  { path: '/m1', meta: { title: 'M1' }, component: () => import('@/views/m1/index.vue') },
+                  { path: '/m2', meta: { title: 'M2' }, component: () => import('@/views/m2/index.vue') }
+                ]""")
+            with open(os.path.join(target_repo, "src", "views", "m1", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>this.$http.customCallA('/a/x')</script>")
+            with open(os.path.join(target_repo, "src", "views", "m2", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>export default { methods: { del() { customConfirm('确定删除') }, meta: { validate: fn } } }</script>")
+
+            rep = AuditRunner.run(project_root=target_repo)
+            self.assertIn("INV05_ANOMALY_ZERO_API", {c.cluster_id for c in rep.clusters})
+            self.assertIn("INV05_ANOMALY_ZERO_UI_RULES", {c.cluster_id for c in rep.clusters})
+
+            anchor1 = (
+                "            # 1. 模板直接写的 url=\"/...\" 或 action=\"/...\"\n"
+                "            for m in re.finditer(r'(?:url|action)\\s*=\\s*[\\'\"`]([^\\'\"`]+)[\\'\"`]', comp_content):"
+            )
+            anchor2 = "        for m in re.finditer(r'this\\.\\$confirm\\s*\\(\\s*[\\'\"`]([^\\'\"`]+)[\\'\"`]', text):"
+            repro1 = (
+                "def test_evolved_stack_c1(self):\n"
+                "    import os, tempfile\n"
+                "    from case_builder.client.vue_adapter import VueAdapter\n"
+                "    with tempfile.TemporaryDirectory() as td:\n"
+                "        p = os.path.join(td, 'a.vue')\n"
+                "        open(p, 'w').write(\"<script>customCallA('/a/x')</script>\")\n"
+                "        self.assertTrue(any(c.path == '/a/x' for c in VueAdapter().extract_network_calls(td, 'a.vue')))\n"
+            )
+            repro2 = (
+                "def test_evolved_stack_c2(self):\n"
+                "    import os, tempfile\n"
+                "    from case_builder.client.vue_adapter import VueAdapter\n"
+                "    with tempfile.TemporaryDirectory() as td:\n"
+                "        p = os.path.join(td, 'b.vue')\n"
+                "        open(p, 'w', encoding='utf-8').write(\"<script>customConfirm('确定删除')</script>\")\n"
+                "        ui = VueAdapter().extract_ui_rules(td, 'b.vue')\n"
+                "        self.assertTrue(any('确定删除' in s for s in ui.state_controls))\n"
+            )
+            patch1 = (
+                "            for rm in re.finditer(r'customCallA\\(\\s*[\\'\"]([^\\'\"]+)[\\'\"]', comp_content):\n"
+                "                calls.append(NetworkCall(callee_name='customCallA', method='POST', path=rm.group(1), api_file=vrel))\n\n"
+                + anchor1
+            )
+            patch2 = (
+                "        for cm2 in re.finditer(r'customConfirm\\s*\\(\\s*[\\'\"]([^\\'\"]+)[\\'\"]', text):\n"
+                "            rules.state_controls.append(f'[{source_name}] 确认: {cm2.group(1)}')\n"
+                + anchor2
+            )
+            from case_builder.agent.healer import ToolCallItem
+            decisions = [
+                HealerStepDecision(action="CALL_TOOL", thought="r1", tool_name="add_repro_test", tool_args={"test_method_name": "test_evolved_stack_c1", "test_method_code": repro1}),
+                HealerStepDecision(action="CALL_TOOL", thought="e1", tool_calls=[
+                    ToolCallItem(tool_name="edit_engine_file", tool_args={"rel_path": "case_builder/client/vue_adapter.py", "old_block": anchor1, "new_block": patch1}),
+                    ToolCallItem(tool_name="run_audit_benchmark", tool_args={"include_golden": True}),
+                ]),
+                HealerStepDecision(action="SUBMIT", thought="s1", root_cause_summary="c1"),
+                HealerStepDecision(action="CALL_TOOL", thought="r2", tool_name="add_repro_test", tool_args={"test_method_name": "test_evolved_stack_c2", "test_method_code": repro2}),
+                HealerStepDecision(action="CALL_TOOL", thought="e2", tool_calls=[
+                    ToolCallItem(tool_name="edit_engine_file", tool_args={"rel_path": "case_builder/client/vue_adapter.py", "old_block": anchor2, "new_block": patch2}),
+                    ToolCallItem(tool_name="run_audit_benchmark", tool_args={"include_golden": True}),
+                ]),
+                HealerStepDecision(action="SUBMIT", thought="s2", root_cause_summary="c2"),
+            ]
+
+            healer = OfflineHealer(
+                engine_repo_root=eng_repo,
+                model_provider=_ScriptedHealerProvider(decisions),
+                golden_dir=os.path.join(eng_repo, "case_builder", "tests", "golden_fixtures"),
+                max_steps_per_cluster=6,
+                output_dir=os.path.join(tmp, "heal_out"),
+            )
+            sess = healer.heal_from_audit(rep, top_k=2, cluster_ids=["INV05_ANOMALY_ZERO_API", "INV05_ANOMALY_ZERO_UI_RULES"])
+            self.assertEqual(sess.clusters_healed, 2, f"results={sess.results}")
+            self.assertEqual(sess.results[1].stacked_on_clusters, ["INV05_ANOMALY_ZERO_API"])
+            self.assertTrue(sess.combined_patch_path and os.path.isfile(sess.combined_patch_path))
+
+            # 验证两份顺序增量补丁 + combined_patch 均可在干净工作树上无冲突应用
+            subprocess.run(["git", "apply", "--check", sess.results[0].patch_path], cwd=eng_repo, check=True)
+            subprocess.run(["git", "apply", "--check", sess.combined_patch_path], cwd=eng_repo, check=True)
+            subprocess.run(["git", "apply", sess.results[0].patch_path], cwd=eng_repo, check=True)
+            subprocess.run(["git", "apply", "--check", sess.results[1].patch_path], cwd=eng_repo, check=True)
 
 
 if __name__ == "__main__":

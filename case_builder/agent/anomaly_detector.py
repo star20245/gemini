@@ -252,6 +252,12 @@ class AnomalyDetector:
                 ))
 
         # 3. ANOMALY_ORPHAN_BACKEND: 有调用且全部未命中本地路由，但后端明显有对应前缀的 Route
+        routing_d = getattr(dialect_profile, "routing", None) if dialect_profile else None
+        ignored_prefixes = [
+            "/" + p.strip().strip("/").lower()
+            for p in (getattr(routing_d, "ignore_unmatched_prefixes", None) or [])
+            if p and p.strip()
+        ]
         if network_calls and backend_slices and all(not s.matched for s in backend_slices):
             route_prefixes = set()
             for r in registered_routes:
@@ -262,6 +268,9 @@ class AnomalyDetector:
                         route_prefixes.add(f"{segs[0]}/{segs[1]}")
 
             for c in network_calls:
+                c_norm = "/" + (c.path or "").strip().lstrip("/").lower()
+                if any(c_norm == ip or c_norm.startswith(ip + "/") for ip in ignored_prefixes):
+                    continue
                 c_segs = [seg for seg in c.path.strip("/").lower().split("/") if seg]
                 if len(c_segs) >= 2 and f"{c_segs[0]}/{c_segs[1]}" in route_prefixes:
                     signals.append(AnomalySignal(

@@ -18,7 +18,7 @@ PROFILE_SYSTEM_PROMPT = """你是资深全栈工程分析专家。你的任务�
 {
   "version": 1,
   "project": { "client_dir": null, "framework": null, "include_patterns": [], "exclude_patterns": [] },
-  "routing": { "gateway_prefixes": [], "context_paths": [], "strip_suffixes": [] },
+  "routing": { "gateway_prefixes": [], "context_paths": [], "strip_suffixes": [], "api_prefix_var_names": [], "ignore_unmatched_prefixes": [] },
   "ui_extraction": {
     "field_config_files": [],
     "form_config_array_names": [],
@@ -45,6 +45,8 @@ PROFILE_SYSTEM_PROMPT = """你是资深全栈工程分析专家。你的任务�
 1. 只输出合法 JSON，禁止输出 Markdown 解释。
 2. 仅填入在样本中**真实观察到**的方言命名，禁止臆造未出现的函数名、前缀或文件名。
 3. 未发现特殊方言的字段请留空数组 `[]` 或 `null`。
+4. 禁止将 Vue 内置 `<component>` 标签填入 `shell_component_tags`（引擎已内置支持 `<component :is=...>`）。
+5. 严格区分 `gateway_prefixes`（剥离前缀后能命中本仓库后端 Controller 路由）与 `ignore_unmatched_prefixes`（如 `/common/` 等外部公共平台/工作流底座接口，不在本仓库后端实现）。
 """
 
 
@@ -67,8 +69,13 @@ class ProjectProfiler:
     """
 
     @staticmethod
-    def _heuristic_detect(project_root: str, client_root: str) -> ProjectDialectProfile:
-        """纯本地零 LLM 启发式方言探测，自动捕捉非常规字典函数、表单数组名与厂商 XML 后缀"""
+    def _heuristic_detect(
+        project_root: str,
+        client_root: str,
+        before_report: Optional[AuditReport] = None,
+        registered_routes: Optional[List[Dict[str, Any]]] = None,
+    ) -> ProjectDialectProfile:
+        """纯本地零 LLM 启发式方言探测，自动捕捉非常规字典函数、表单数组名、厂商 XML 后缀与外部底座路由前缀"""
         profile = ProjectDialectProfile()
         ignore_dirs = {"node_modules", ".git", ".codegraph", "target", "build", "dist", "__pycache__"}
 
@@ -143,9 +150,45 @@ class ProjectProfiler:
                     except Exception:
                         pass
 
+        # 3. 识别外部公共底座/工作流未命中前缀（在大量页面出现，但本仓库后端既无该前缀路由、剥离第一段后也无对应路由）
+        ignore_prefix_hits = set()
+        if before_report is not None and before_report.metrics.registered_routes >= 5:
+            inv01 = next(
+                (cl for cl in before_report.clusters if cl.cluster_id == "INV01_LOW_ROUTE_MATCH_RATE"),
+                None,
+            )
+            if inv01:
+                if registered_routes is None:
+                    try:
+                        from ..graph.graph_slicer import GraphSlicer
+                        registered_routes = GraphSlicer(before_report.project_root, auto_index=False).get_all_routes()
+                    except Exception:
+                        registered_routes = []
+                route_paths = {
+                    "/" + (r.get("path") or "").strip().strip("/").lower()
+                    for r in (registered_routes or [])
+                    if (r.get("path") or "").strip()
+                }
+                for pm in re.finditer(r"`(/[^`]+?)/\*`\s*\((\d+)页\)", inv01.summary or ""):
+                    prefix_path, page_cnt = pm.group(1), int(pm.group(2))
+                    if page_cnt < 10:
+                        continue
+                    segs = [s.lower() for s in prefix_path.strip("/").split("/") if s]
+                    if not segs:
+                        continue
+                    seg1 = segs[0]
+                    if seg1 in ("api", "v1", "v2", "{param}"):
+                        continue
+                    direct_hit = any(rp == f"/{seg1}" or rp.startswith(f"/{seg1}/") for rp in route_paths)
+                    rest = "/" + "/".join(segs[1:]) if len(segs) > 1 else ""
+                    stripped_hit = bool(rest) and any(rp == rest or rp.startswith(rest + "/") for rp in route_paths)
+                    if not direct_hit and not stripped_hit:
+                        ignore_prefix_hits.add(f"/{seg1}/")
+
         profile.ui_extraction.dict_call_functions = sorted(dict_fn_hits)[:10]
         profile.ui_extraction.form_config_array_names = sorted(arr_name_hits)[:10]
         profile.backend_slicing.xml_vendor_suffixes = sorted(xml_suffix_hits)[:8]
+        profile.routing.ignore_unmatched_prefixes = sorted(ignore_prefix_hits)[:8]
         return profile
 
     @staticmethod
@@ -180,6 +223,56 @@ class ProjectProfiler:
                     parts.append(f"### 样本组件: {rel}\n```vue\n{txt}\n```")
                 except Exception:
                     pass
+                comp_dir = os.path.dirname(full)
+                for cfg_name in ("custom.js", "custom.ts"):
+                    cfg_p = os.path.join(comp_dir, cfg_name)
+                    if os.path.isfile(cfg_p):
+                        try:
+                            with open(cfg_p, "r", encoding="utf-8", errors="ignore") as cf:
+                                ctxt = cf.read(1500)
+                            cfg_rel = os.path.relpath(cfg_p, client_root).replace("\\", "/")
+                            parts.append(f"### 样本配置: {cfg_rel}\n```javascript\n{ctxt}\n```")
+                        except Exception:
+                            pass
+                        break
+
+        # 抽样代表性 API 模块文件 (优先 common.js 或 src/api 下的模块，最多 2 个)
+        api_dir = os.path.join(client_root, "src", "api")
+        if os.path.isdir(api_dir):
+            api_candidates: List[str] = []
+            for root, _dirs, files in os.walk(api_dir):
+                for fn in sorted(files):
+                    if fn.endswith((".js", ".ts")):
+                        api_candidates.append(os.path.join(root, fn))
+            api_candidates.sort(key=lambda p: (0 if os.path.basename(p).startswith("common.") else 1, len(p)))
+            for ap in api_candidates[:2]:
+                try:
+                    with open(ap, "r", encoding="utf-8", errors="ignore") as af:
+                        atxt = af.read(1500)
+                    arel = os.path.relpath(ap, client_root).replace("\\", "/")
+                    parts.append(f"### API 模块样本: {arel}\n```javascript\n{atxt}\n```")
+                except Exception:
+                    pass
+
+        # 抽样后端 XML Mapper 文件名清单 (最多 15 份)
+        if project_root and os.path.isdir(project_root):
+            xml_names: List[str] = []
+            ignore_dirs = {"node_modules", ".git", ".codegraph", "target", "build", "dist", "__pycache__"}
+            for root, dirs, files in os.walk(project_root):
+                dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".xml"):
+                        continue
+                    low = fn.lower()
+                    if any(k in low for k in ("pom.xml", "logback", "log4j", "mybatis-config", "web.xml")):
+                        continue
+                    xml_names.append(os.path.relpath(os.path.join(root, fn), project_root).replace("\\", "/"))
+                    if len(xml_names) >= 15:
+                        break
+                if len(xml_names) >= 15:
+                    break
+            if xml_names:
+                parts.append("### 后端 XML Mapper 文件名清单\n" + "\n".join(f"- {x}" for x in xml_names))
 
         # 抽样前端代理配置 (脱敏)
         for cfg in ("vue.config.js", "vite.config.js", "vite.config.ts"):
@@ -217,6 +310,10 @@ class ProjectProfiler:
         merged.routing.gateway_prefixes = _uniq(merged.routing.gateway_prefixes, extra.routing.gateway_prefixes)
         merged.routing.context_paths = _uniq(merged.routing.context_paths, extra.routing.context_paths)
         merged.routing.strip_suffixes = _uniq(merged.routing.strip_suffixes, extra.routing.strip_suffixes)
+        merged.routing.api_prefix_var_names = _uniq(merged.routing.api_prefix_var_names, extra.routing.api_prefix_var_names)
+        merged.routing.ignore_unmatched_prefixes = _uniq(
+            merged.routing.ignore_unmatched_prefixes, extra.routing.ignore_unmatched_prefixes
+        )
 
         merged.ui_extraction.field_config_files = _uniq(merged.ui_extraction.field_config_files, extra.ui_extraction.field_config_files)
         merged.ui_extraction.form_config_array_names = _uniq(merged.ui_extraction.form_config_array_names, extra.ui_extraction.form_config_array_names)
@@ -247,6 +344,8 @@ class ProjectProfiler:
         client_dir: Optional[str] = None,
         framework: str = "vue",
         include_standalone: bool = False,
+        include_patterns: Optional[List[str]] = None,
+        exclude_patterns: Optional[List[str]] = None,
         write_path: Optional[str] = None,
     ) -> ProfileRunResult:
         # 1. 基线无配置体检
@@ -255,10 +354,16 @@ class ProjectProfiler:
             client_dir=client_dir,
             framework=framework,
             include_standalone=include_standalone,
+            include_patterns=include_patterns,
+            exclude_patterns=exclude_patterns,
         )
 
         # 2. 确定性启发式探测 + 可选 1 次受限 LLM 提炼
-        candidate = cls._heuristic_detect(before_report.project_root, before_report.client_root)
+        candidate = cls._heuristic_detect(
+            before_report.project_root,
+            before_report.client_root,
+            before_report=before_report,
+        )
         if model_provider is not None:
             try:
                 sample_prompt = cls._collect_llm_samples(before_report.project_root, before_report.client_root, before_report)
@@ -285,6 +390,8 @@ class ProjectProfiler:
                     client_dir=client_dir,
                     framework=framework,
                     include_standalone=include_standalone,
+                    include_patterns=include_patterns,
+                    exclude_patterns=exclude_patterns,
                     profile_path=tmp_cfg,
                 )
 

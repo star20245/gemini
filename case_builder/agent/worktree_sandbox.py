@@ -14,8 +14,9 @@ class WorktreeSandbox:
     - 退出时无条件清理临时 worktree 与目录（兼容 Windows 文件句柄释放）。
     """
 
-    def __init__(self, engine_repo_root: str):
+    def __init__(self, engine_repo_root: str, seed_files: Optional[Dict[str, str]] = None):
         self.engine_repo_root = os.path.abspath(engine_repo_root)
+        self._seed_files: Dict[str, str] = dict(seed_files or {})
         self.sandbox_root: Optional[str] = None
         self._tmp_parent: Optional[str] = None
         self._use_git_worktree: bool = False
@@ -58,6 +59,7 @@ class WorktreeSandbox:
             if proc.returncode == 0 and os.path.isdir(wt_dir):
                 self._use_git_worktree = True
                 self.sandbox_root = wt_dir
+                self._apply_seed_files()
                 return self
 
         # 非 Git 或 worktree 创建失败时的安全临时拷贝兜底
@@ -68,7 +70,51 @@ class WorktreeSandbox:
         shutil.copytree(self.engine_repo_root, wt_dir, ignore=_ignore)
         self._use_git_worktree = False
         self.sandbox_root = wt_dir
+        self._apply_seed_files()
         return self
+
+    def _apply_seed_files(self) -> None:
+        """顺序叠合补丁模式：将前置集群已通过门禁的改动预置到沙箱基线，使本次 diff 仅计量增量改动"""
+        if not self._seed_files or not self.sandbox_root:
+            return
+        for rel, content in self._seed_files.items():
+            norm = rel.replace("\\", "/").lstrip("./")
+            full = os.path.join(self.sandbox_root, norm.replace("/", os.sep))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="") as f:
+                f.write(content)
+        if self._use_git_worktree:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=self.sandbox_root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if st.returncode == 0 and (st.stdout or "").strip():
+                subprocess.run(["git", "add", "-A"], cwd=self.sandbox_root, capture_output=True, text=True, timeout=15)
+                subprocess.run(
+                    [
+                        "git", "-c", "user.name=Code2ReqHealer", "-c", "user.email=healer@local",
+                        "commit", "--no-verify", "-m", "stack-prior-cluster-patches",
+                    ],
+                    cwd=self.sandbox_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+    def read_changed_file_contents(self) -> Dict[str, str]:
+        """读取沙箱内当前集群所有已变更文件的最新源码，供下一集群顺序叠加使用"""
+        out: Dict[str, str] = {}
+        if not self.sandbox_root:
+            return out
+        for rel in self.get_changed_files():
+            full = os.path.join(self.sandbox_root, rel.replace("/", os.sep))
+            if os.path.isfile(full):
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    out[rel] = f.read()
+        return out
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self._use_git_worktree and self.sandbox_root:
