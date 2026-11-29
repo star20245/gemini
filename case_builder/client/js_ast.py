@@ -11,29 +11,17 @@ try:
 except Exception:
     tsts = None  # type: ignore
 
-try:
-    import tree_sitter_javascript as tsjs  # type: ignore
-except Exception:
-    tsjs = None  # type: ignore
-
 _TS_LANGUAGE = None
 _TSX_LANGUAGE = None
-_JS_LANGUAGE = None
-if tree_sitter is not None:
-    if tsts is not None:
-        try:
-            _TS_LANGUAGE = tree_sitter.Language(tsts.language_typescript())
-            _TSX_LANGUAGE = tree_sitter.Language(tsts.language_tsx())
-        except Exception:
-            _TS_LANGUAGE = None
-            _TSX_LANGUAGE = None
-    if tsjs is not None:
-        try:
-            _JS_LANGUAGE = tree_sitter.Language(tsjs.language())
-        except Exception:
-            _JS_LANGUAGE = None
+if tree_sitter is not None and tsts is not None:
+    try:
+        _TS_LANGUAGE = tree_sitter.Language(tsts.language_typescript())
+        _TSX_LANGUAGE = tree_sitter.Language(tsts.language_tsx())
+    except Exception:
+        _TS_LANGUAGE = None
+        _TSX_LANGUAGE = None
 
-AST_AVAILABLE = bool(_TS_LANGUAGE or _JS_LANGUAGE)
+AST_AVAILABLE = bool(_TS_LANGUAGE)
 
 _THREAD_LOCAL = threading.local()
 
@@ -57,12 +45,6 @@ def _get_parser(is_tsx: bool = False) -> Optional[Any]:
         if parser is None:
             parser = tree_sitter.Parser(_TS_LANGUAGE)
             _THREAD_LOCAL.ts_parser = parser
-        return parser
-    if _JS_LANGUAGE is not None:
-        parser = getattr(_THREAD_LOCAL, "js_parser", None)
-        if parser is None:
-            parser = tree_sitter.Parser(_JS_LANGUAGE)
-            _THREAD_LOCAL.js_parser = parser
         return parser
     return None
 

@@ -11,7 +11,6 @@ from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from case_builder.agent.critic import CriticValidator
 from case_builder.agent.investigator import AgenticInvestigator
-from case_builder.agent.maintainer import AdapterMaintainer
 from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.orchestrator import PipelineOrchestrator
 
@@ -212,33 +211,6 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertIsNone(mock.recorded_efforts[1])
         self.assertIn("src/store/user.js", mock.recorded_prompts[1])
         self.assertIn("NotExistFile.java", mock.recorded_prompts[2])
-
-
-class TestAdapterMaintainerSafetyGates(unittest.TestCase):
-    def test_whitelist_and_anti_oscillation_cap(self):
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        mock = MockDualModeProvider([
-            {
-                "analysis": "try illegal edit",
-                "target_file": "case_builder/orchestrator.py",
-                "search_block": "class PipelineOrchestrator",
-                "replace_block": "class Hacked",
-                "test_method_name": "test_bad",
-                "test_method_code": "def test_bad(self): pass"
-            }
-        ] * 3)
-        maintainer = AdapterMaintainer(repo_root, mock, max_attempts=1, max_evolutions_per_signal=1)
-        sig = AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="test", target_file="a.vue", repair_target="vue_adapter")
-
-        res1 = maintainer.evolve_and_hot_reload(sig, "<script></script>")
-        self.assertFalse(res1.success)
-        self.assertTrue(res1.quarantined)
-        self.assertIn("白名单", res1.error)
-
-        # 第二次相同信号应被防振荡上限直接拦截
-        res2 = maintainer.evolve_and_hot_reload(sig, "<script></script>")
-        self.assertFalse(res2.success)
-        self.assertIn("防振荡熔断", res2.error)
 
 
 class TestBatchResumeWorkersAndObservability(unittest.TestCase):

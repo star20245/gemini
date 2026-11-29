@@ -7,7 +7,6 @@ import sys
 import textwrap
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .maintainer import AdapterMaintainer
 from .worktree_sandbox import WorktreeSandbox
 
 
@@ -18,6 +17,13 @@ class HealerToolkit:
     - 硬锁裁判与安全围栏路径（防 Reward Hacking）；
     - 强制整文件 AST 差集安全审计、修改文件数上限与无 shell 子进程执行。
     """
+
+    FORBIDDEN_IMPORTS = frozenset({
+        "subprocess", "socket", "http", "urllib", "requests", "ctypes", "shutil", "webbrowser", "ftplib", "smtplib", "importlib"
+    })
+    FORBIDDEN_CALLS = frozenset({
+        "eval", "exec", "compile", "__import__", "import_module", "system", "popen", "spawn", "rmtree", "unlink"
+    })
 
     ALLOWED_ENGINE_PREFIXES = (
         "case_builder/client/",
@@ -42,7 +48,6 @@ class HealerToolkit:
     FORBIDDEN_REFEREE_EXACT = frozenset({
         "case_builder/agent/critic.py",
         "case_builder/agent/anomaly_detector.py",
-        "case_builder/agent/maintainer.py",
         "case_builder/agent/healer.py",
         "case_builder/agent/healer_toolkit.py",
         "case_builder/agent/worktree_sandbox.py",
@@ -76,6 +81,68 @@ class HealerToolkit:
         self.repro_test_name: Optional[str] = None
         self.repro_test_red_verified: bool = False
         self.engine_edited_after_repro: bool = False
+
+    @classmethod
+    def _collect_ast_symbols(cls, tree: ast.AST) -> Tuple[Set[str], Set[str]]:
+        imports: Set[str] = set()
+        calls: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = (alias.name or "").split(".")[0]
+                    if root_mod:
+                        imports.add(root_mod)
+            elif isinstance(node, ast.ImportFrom):
+                root_mod = (node.module or "").split(".")[0]
+                if root_mod:
+                    imports.add(root_mod)
+            elif isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name:
+                    calls.add(fn_name)
+        return imports, calls
+
+    @classmethod
+    def validate_python_safety(cls, code: str, label: str, strict_imports: bool = False) -> None:
+        """在写盘/执行前执行 AST 语法与危险调用安全审计"""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as e:
+            raise ValueError(f"{label} 存在 Python 语法错误: {e}")
+
+        imports, calls = cls._collect_ast_symbols(tree)
+        if strict_imports:
+            bad_imps = sorted(imports & cls.FORBIDDEN_IMPORTS)
+            if bad_imps:
+                raise ValueError(f"{label} 包含安全策略禁止的导入模块: {', '.join(bad_imps)}")
+        bad_calls = sorted(calls & cls.FORBIDDEN_CALLS)
+        if bad_calls:
+            raise ValueError(f"{label} 包含安全策略禁止的危险调用: {', '.join(f'{c}()' for c in bad_calls)}")
+
+    @classmethod
+    def validate_patch_ast_diff(cls, orig_code: str, new_code: str, label: str) -> None:
+        """基于完整源码的 AST 差集审计：支持 elif/else 等局部补丁片段，同时严防新增危险导入或调用"""
+        try:
+            new_tree = ast.parse(new_code)
+        except SyntaxError as e:
+            raise ValueError(f"{label} 合入补丁后存在 Python 语法错误: {e}")
+        try:
+            orig_tree = ast.parse(orig_code)
+            orig_imports, orig_calls = cls._collect_ast_symbols(orig_tree)
+        except SyntaxError:
+            orig_imports, orig_calls = set(), set()
+
+        new_imports, new_calls = cls._collect_ast_symbols(new_tree)
+        added_bad_imps = sorted((new_imports - orig_imports) & cls.FORBIDDEN_IMPORTS)
+        if added_bad_imps:
+            raise ValueError(f"{label} 补丁新增了安全策略禁止的导入模块: {', '.join(added_bad_imps)}")
+        added_bad_calls = sorted((new_calls - orig_calls) & cls.FORBIDDEN_CALLS)
+        if added_bad_calls:
+            raise ValueError(f"{label} 补丁新增了安全策略禁止的危险调用: {', '.join(f'{c}()' for c in added_bad_calls)}")
 
     @classmethod
     def normalize_rel_path(cls, rel_path: str) -> str:
@@ -187,7 +254,7 @@ class HealerToolkit:
             return "[ERROR] test_method_name 必须以 `test_` 开头且仅包含字母数字下划线"
 
         try:
-            AdapterMaintainer._validate_python_safety(test_method_code or "", "test_method_code", strict_imports=True)
+            self.validate_python_safety(test_method_code or "", "test_method_code", strict_imports=True)
         except ValueError as ve:
             return f"[ERROR] 安全审计拦截: {ve}"
 
@@ -286,7 +353,7 @@ class HealerToolkit:
 
         new_src = orig_src.replace(old_block, new_block, 1)
         try:
-            AdapterMaintainer._validate_patch_ast_diff(orig_src, new_src, norm)
+            self.validate_patch_ast_diff(orig_src, new_src, norm)
         except ValueError as ve:
             return f"[ERROR] AST 差集安全审计拦截: {ve}"
 

@@ -292,8 +292,8 @@ python run_builder.py profile --project /path/to/new_repo --write
 
 ### 5.1 与 `docs/02` 旧版在线 `--self-heal` 的关系
 
-- 旧版 `build/all --self-heal`（默认 `--self-heal-mode patch`）**保留向后兼容**，定位降级为轻量单页快速补丁建议；
-- **主力自愈入口升级为离线命令**：
+- 旧版 `build/all --self-heal`（`AdapterMaintainer` 线上热修）**已正式下线清理**，不再在主流程中修改引擎代码或持有热重载锁；
+- **唯一引擎自愈入口统一为离线命令**：
 
 ```bash
 python run_builder.py heal \

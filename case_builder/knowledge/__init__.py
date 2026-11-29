@@ -6,9 +6,7 @@ from .base import (
     RoleBinding,
     WorkflowSpec,
     DictCatalog,
-    RuntimeMetadataCatalog,
     IDictProvider,
-    IMetadataProvider,
 )
 from .dict_providers import (
     StaticRepoDictProvider,
@@ -25,9 +23,7 @@ __all__ = [
     "RoleBinding",
     "WorkflowSpec",
     "DictCatalog",
-    "RuntimeMetadataCatalog",
     "IDictProvider",
-    "IMetadataProvider",
     "StaticRepoDictProvider",
     "SnapshotDictProvider",
     "CompositeDictProvider",

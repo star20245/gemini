@@ -35,8 +35,9 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
         forbidden_samples = [
             "case_builder/agent/critic.py",
             "case_builder/agent/anomaly_detector.py",
-            "case_builder/agent/maintainer.py",
             "case_builder/agent/healer.py",
+            "case_builder/agent/healer_toolkit.py",
+            "case_builder/agent/worktree_sandbox.py",
             "case_builder/audit/probes.py",
             "case_builder/audit/clustering.py",
             "case_builder/tests/golden_fixtures/fixture_kb_dialect/expected_baseline.json",

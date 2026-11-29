@@ -150,8 +150,7 @@ class ProjectProfiler:
                     except Exception:
                         pass
 
-        # 3. 识别外部公共底座/工作流未命中前缀（在大量页面出现，但本仓库后端既无该前缀路由、剥离第一段后也无对应路由）
-        #    直接消费 AuditMetrics.unmatched_prefix_counts（不再依赖 INV01 < 50% 阈值，同时保留 inv01.summary 回退）
+        # 3. 识别外部公共底座/工作流未命中前缀（直接消费 AuditMetrics.unmatched_prefix_counts）
         ignore_prefix_hits = set()
         if before_report is not None and before_report.metrics.registered_routes >= 5:
             prefix_candidates: List[tuple] = []
@@ -159,13 +158,6 @@ class ProjectProfiler:
                 clean_p = "/" + pfx.strip("/").rstrip("*").strip("/")
                 if clean_p and clean_p != "/":
                     prefix_candidates.append((clean_p, int(page_cnt)))
-            inv01 = next(
-                (cl for cl in before_report.clusters if cl.cluster_id == "INV01_LOW_ROUTE_MATCH_RATE"),
-                None,
-            )
-            if inv01:
-                for pm in re.finditer(r"`(/[^`]+?)/\*`\s*\((\d+)页\)", inv01.summary or ""):
-                    prefix_candidates.append((pm.group(1), int(pm.group(2))))
 
             if prefix_candidates:
                 if registered_routes is None:

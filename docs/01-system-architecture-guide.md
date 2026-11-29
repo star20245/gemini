@@ -45,7 +45,7 @@ flowchart TD
 
     subgraph GraphLayer ["3. 代码关系图谱与切片层 (CodeGraph Engine)"]
         direction TB
-        GraphDB[(".codegraph/graph.db (SQLite 拓扑图)")]:::be
+        GraphDB[(".codegraph/codegraph.db (SQLite 拓扑图)")]:::be
         Slicer["深度链路切片器 (Graph Slicer)"]:::be --> GraphDB
         GraphDB --> SliceOutput["端到端垂直代码切片 (Context Slice)"]:::be
     end

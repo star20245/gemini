@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -12,7 +14,7 @@ import requests
 from case_builder.agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from case_builder.agent.critic import CriticValidator
 from case_builder.agent.investigator import AgenticInvestigator
-from case_builder.agent.maintainer import AdapterMaintainer
+from case_builder.agent.healer_toolkit import HealerToolkit
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.cli import build_parser
 from case_builder.client.base import ClientEntry, FieldSpec, NetworkCall, ProjectBaseline, UIRules
@@ -525,63 +527,29 @@ class TestBatch2CoreUpgrades(unittest.TestCase):
 
 
 class TestBatch3SafetyAndArchitecture(unittest.TestCase):
-    def test_maintainer_ast_safety_blocks_rce_and_patch_mode_keeps_repo_clean(self):
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        # 1. 尝试在 test_method_code 中注入 subprocess，必须在写盘与执行前被 AST 闸门拦截
-        malicious_mock = _SeqMockProvider([
-            {
-                "analysis": "rce",
-                "target_file": "case_builder/client/generic_adapter.py",
-                "search_block": 'PAGE_EXTS = (".vue", ".tsx", ".jsx", ".ts", ".js", ".html")',
-                "replace_block": 'PAGE_EXTS = (".vue", ".tsx", ".jsx", ".ts", ".js", ".html")',
-                "test_method_name": "test_evil",
-                "test_method_code": "def test_evil(self):\n    import subprocess\n    subprocess.run(['echo', 'pwned'])\n",
-            }
-        ])
-        m = AdapterMaintainer(repo_root, malicious_mock, max_attempts=1, apply_mode="patch")
-        sig = AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="x", target_file="a.vue", repair_target="generic_adapter")
-        res = m.evolve_and_hot_reload(sig, "<script/>")
-        self.assertFalse(res.success)
-        self.assertIn("安全策略禁止", res.error)
+    def test_healer_toolkit_ast_safety_blocks_rce_and_cli_flag_isolation(self):
+        # 1. 在测试代码或补丁中注入 subprocess / eval / importlib 必须被 AST 闸门拦截
+        evil_test = "def test_evil(self):\n    import subprocess\n    subprocess.run(['echo', 'pwned'])\n"
+        with self.assertRaises(ValueError) as ctx:
+            HealerToolkit.validate_python_safety(evil_test, "test_method_code", strict_imports=True)
+        self.assertIn("安全策略禁止", str(ctx.exception))
 
-        # 2. 在独立临时仓库验证 patch 审阅模式：生成 .patch 文件且主文件保持原样
-        with tempfile.TemporaryDirectory() as tmp_repo:
-            os.makedirs(os.path.join(tmp_repo, "case_builder", "client"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_repo, "case_builder", "normalizer"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_repo, "case_builder", "tests"), exist_ok=True)
-            for pkg_dir in ("case_builder", "case_builder/client", "case_builder/normalizer", "case_builder/tests"):
-                with open(os.path.join(tmp_repo, pkg_dir, "__init__.py"), "w", encoding="utf-8") as f:
-                    f.write("")
-            with open(os.path.join(tmp_repo, "case_builder", "client", "vue_adapter.py"), "w", encoding="utf-8") as f:
-                f.write("class VueAdapter:\n    pass\n")
-            with open(os.path.join(tmp_repo, "case_builder", "normalizer", "path_normalizer.py"), "w", encoding="utf-8") as f:
-                f.write("class PathNormalizer:\n    pass\n")
-            orig_code = "class Dummy:\n    VAL = 1\n"
-            target_f = os.path.join(tmp_repo, "case_builder", "client", "generic_adapter.py")
-            with open(target_f, "w", encoding="utf-8") as f:
-                f.write(orig_code)
-            with open(os.path.join(tmp_repo, "case_builder", "tests", "test_ok.py"), "w", encoding="utf-8") as f:
-                f.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n")
-
-            good_mock = _SeqMockProvider([
-                {
-                    "analysis": "bump VAL to 2",
-                    "target_file": "case_builder/client/generic_adapter.py",
-                    "search_block": "    VAL = 1",
-                    "replace_block": "    VAL = 2",
-                    "test_method_name": "test_evolved_val",
-                    "test_method_code": "def test_evolved_val(self):\n    self.assertEqual(2, 2)\n",
-                }
-            ])
-            patch_dir = os.path.join(tmp_repo, "patches")
-            m2 = AdapterMaintainer(tmp_repo, good_mock, max_attempts=1, apply_mode="patch", patch_output_dir=patch_dir)
-            with patch.object(m2, "_hot_reload_modules"):
-                res2 = m2.evolve_and_hot_reload(sig, "<script/>", reverify_fn=lambda: True)
-            self.assertTrue(res2.success, res2.error)
-            self.assertFalse(res2.applied_live)
-            self.assertTrue(os.path.isfile(res2.patch_file))
-            with open(target_f, "r", encoding="utf-8") as f:
-                self.assertEqual(f.read(), orig_code)
+        # 2. CLI 子命令参数隔离：非构建类命令不再背无关的 LLM / 记忆 / 并发 / 旧 --self-heal 参数
+        p = build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                p.parse_args(["scan", "--workers", "4"])
+            with self.assertRaises(SystemExit):
+                p.parse_args(["export", "--max-steps", "3"])
+            with self.assertRaises(SystemExit):
+                p.parse_args(["audit", "--model", "demo"])
+            with self.assertRaises(SystemExit):
+                p.parse_args(["all", "--self-heal"])
+        # 合法命令及前后置共享参数保持完全兼容
+        a_scan = p.parse_args(["--project", ".", "scan", "--changed-since", "HEAD~1", "--only-menu"])
+        self.assertEqual(a_scan.command, "scan")
+        self.assertEqual(a_scan.changed_since, "HEAD~1")
+        self.assertTrue(a_scan.only_menu)
 
     def test_backend_phase0_baseline_discovery_secret_redaction_and_cli_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,8 +593,7 @@ class TestBatch3SafetyAndArchitecture(unittest.TestCase):
 
         # CLI 参数检查
         p = build_parser()
-        args = p.parse_args(["all", "--self-heal", "--changed-since", "HEAD~1"])
-        self.assertEqual(args.self_heal_mode, "patch")
+        args = p.parse_args(["all", "--changed-since", "HEAD~1"])
         self.assertEqual(args.changed_since, "HEAD~1")
 
     def test_git_changed_since_incremental_filter(self):
@@ -663,16 +630,16 @@ class TestBatch3SafetyAndArchitecture(unittest.TestCase):
 
 
 class TestBatch4SecondRoundFixes(unittest.TestCase):
-    def test_batch4_maintainer_ast_diff_allows_partial_elif_and_blocks_new_danger(self):
+    def test_batch4_healer_ast_diff_allows_partial_elif_and_blocks_new_danger(self):
         orig = "def f(x):\n    if x == 1:\n        return 'a'\n    return 'z'\n"
         good_new = "def f(x):\n    if x == 1:\n        return 'a'\n    elif x == 2:\n        return 'b'\n    return 'z'\n"
         # 合法局部 elif 补丁必须放行
-        AdapterMaintainer._validate_patch_ast_diff(orig, good_new, "test")
+        HealerToolkit.validate_patch_ast_diff(orig, good_new, "test")
 
         # 新增危险导入 importlib / 调用 import_module 必须被拦截
         bad_new = "import importlib\ndef f(x):\n    return importlib.import_module('os')\n"
         with self.assertRaises(ValueError):
-            AdapterMaintainer._validate_patch_ast_diff(orig, bad_new, "test")
+            HealerToolkit.validate_patch_ast_diff(orig, bad_new, "test")
 
     def test_batch4_git_porcelain_leading_space_preserves_first_char(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -287,8 +287,8 @@ classDiagram
    * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 5` 与 `--max-critic-retries 1` 探索/修正双预算解耦，单轮最多 4 并发工具调用）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
 2. **Phase 2（可观测与探测器）— ✅ 已落地**：
    * 上线 `AnomalyDetector`，在批量扫描时自动计算多类确定性异常信号（含零接口 / 局部 API 丢失 / 字典与规则守恒 / 孤立后端 / 薄壳与截断）并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；`README.md` 汇总表输出每个模块的规则数、用例数、实证分（`grounding_score`）与 `Critic` 通过轮次。
-3. **Phase 3（内循环 II 自进化）— ✅ 已落地（`--self-heal` 显式开关）**：
-   * 上线 `AdapterMaintainer`，针对 `ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES` / `ANOMALY_ORPHAN_BACKEND` 自动生成白名单内最小补丁并追加回归单测到 `case_builder/tests/test_evolved_cases.py`，经全量 `unittest` 与热加载复核通过后继续扫描（失败则原子回滚）。
+3. **Phase 3（内循环 II 线上单步自进化）— 🗄️ 已退役并由 Phase C 离线 `heal` 替代**：
+   * 早期线上热修 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode`）因单页视野受限、缺乏跨仓防退化门禁且耦合主扫描并发锁，已正式从 `case_builder/` 清理移除；其 AST 安全审计能力已收口至 `HealerToolkit`，引擎级自演化统一走 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 的 `audit -> profile -> heal` 隔离 `git worktree` 闭环。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 5. **实证项目记忆与自适应三速学习闭环 — ✅ 已落地**：
@@ -296,6 +296,5 @@ classDiagram
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可，已移除旧版 `--no-agentic` 双分支），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **内循环 II 自改代码权限策略**：默认关闭（`--self-heal` 默认 `False`）；显式传入 `--self-heal` 时，默认以 `--self-heal-mode patch` 导出待审阅 `.patch` 并还原工作区（仅显式传入 `--self-heal-mode apply` 时才直接热更新并保留修改），且全流程受白名单路径限制 + AST 差集安全审计 + 全量 `unittest` + 热加载复验四重门禁保护，任一环节失败立即原子回滚并熔断降级。
-   > **下一代演进**：针对多仓库推广过程中暴露的“单页探针盲区”与“正则打地鼠”问题，内循环 II 的后续架构演进（全仓守恒体检 `audit` + `.casebuilder.yml` 项目方言配置 + 隔离 `git worktree` 离线 SWE-Agent 自愈环与三层硬门禁）详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**。
+2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**（旧版 `--self-heal` 线上热修已下线）；确需修复引擎解析/切片逻辑时，统一通过离线 `audit -> heal` 在隔离 `git worktree` 内执行 AST 差集安全审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化三层硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
 3. **模型路由与容错策略**：当前默认使用 `Qoder-dsf4.1` 单模型双模态运行（`reasoning_effort="none"` 快速探查 + 默认深度思考推理），并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。

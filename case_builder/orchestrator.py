@@ -24,9 +24,8 @@ from .exporter.markdown_exporter import MarkdownExporter
 from .exporter.json_exporter import JsonExporter
 from .exporter.csv_exporter import CsvExporter
 from .agent.toolkit import LocalCodeGraphToolkit
-from .agent.anomaly_detector import AnomalyDetector, AnomalySignal
+from .agent.anomaly_detector import AnomalyDetector
 from .agent.investigator import AgenticInvestigator
-from .agent.maintainer import AdapterMaintainer
 from .knowledge import (
     DictCatalog,
     IDictProvider,
@@ -44,8 +43,7 @@ class PipelineOrchestrator:
     核心调度微内核 (Pipeline Orchestrator)
     支持：
     - 确定性快路径 + 内循环 I (Allow-Ask 按需补查与 Critic 自检)
-    - 内循环 II (异常自进化与热更新，带并发互斥锁)
-    - 断点续跑 (resume) + 增量实时落盘 + ThreadPoolExecutor 并发加速 (workers)
+    - 实证项目记忆复用 + 断点续跑 (resume) + 增量实时落盘 + ThreadPoolExecutor 并发加速 (workers)
     """
 
     NOISE_BACKEND_SYMBOLS = frozenset({
@@ -60,11 +58,8 @@ class PipelineOrchestrator:
         framework: Optional[str] = None,
         output_dir: Optional[str] = None,
         auto_index: bool = True,
-        self_heal: bool = False,
-        self_heal_mode: str = "patch",
         max_steps: int = 5,
         max_critic_retries: int = 1,
-        repo_root: Optional[str] = None,
         mode: str = "full",
         include_standalone: bool = False,
         dict_file: Optional[str] = None,
@@ -88,11 +83,8 @@ class PipelineOrchestrator:
         self.model_provider = model_provider
         self.framework = framework or self.dialect_profile.project.framework or "vue"
         self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
-        self.self_heal = self_heal
-        self.self_heal_mode = self_heal_mode if self_heal_mode in ("patch", "apply") else "patch"
         self.max_steps = max(1, max_steps)
         self.max_critic_retries = max(0, max_critic_retries)
-        self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.mode = mode if mode in ("full", "srs") else "full"
         self.include_standalone = include_standalone
         self.dict_file = dict_file
@@ -116,7 +108,6 @@ class PipelineOrchestrator:
         if self.dialect_profile.backend_slicing.max_single_snippet_chars:
             self.MAX_SINGLE_SNIPPET_CHARS = int(self.dialect_profile.backend_slicing.max_single_snippet_chars)
 
-        self._heal_lock = threading.Lock()
         self._export_lock = threading.Lock()
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
@@ -150,15 +141,6 @@ class PipelineOrchestrator:
                 clear=clear_memory,
             )
             if use_memory else None
-        )
-        self.maintainer = (
-            AdapterMaintainer(
-                repo_root=self.repo_root,
-                model_provider=model_provider,
-                apply_mode=self.self_heal_mode,
-                patch_output_dir=os.path.join(self.output_dir, "self_heal_patches")
-            )
-            if self_heal else None
         )
 
         # 4. 预先拉取后端所有 Route 节点与静态/快照字典目录 (纯本地离线，不触发 LLM)
@@ -420,92 +402,11 @@ class PipelineOrchestrator:
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
-    def _try_self_heal(self, entry: ClientEntry, anomalies: List[AnomalySignal]) -> Optional[tuple]:
-        if not self.maintainer:
-            return None
-
-        repairable = [a for a in anomalies if a.repair_target in ("vue_adapter", "generic_adapter", "path_normalizer")]
-        if not repairable:
-            return None
-
-        with self._heal_lock:
-            # 二次检查：如果其他并发线程刚刚热更新了适配器，先重跑提取看盲区是否已经消除
-            re_ui, re_calls, re_slices, re_anoms = self._extract_and_slice(entry)
-            re_repairable = [a for a in re_anoms if a.repair_target in ("vue_adapter", "generic_adapter", "path_normalizer")]
-            if not re_repairable:
-                return (re_ui, re_calls, re_slices, re_anoms)
-
-            comp_full = os.path.join(self.client_root, entry.component_path)
-            sample_parts = []
-            if os.path.isfile(comp_full):
-                with open(comp_full, "r", encoding="utf-8", errors="ignore") as f:
-                    comp_src = f.read()
-                sample_parts.append(f"// === {entry.component_path} ===\n{comp_src}")
-                comp_dir = os.path.dirname(comp_full)
-                for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-                    ep = os.path.join(comp_dir, extra)
-                    if os.path.isfile(ep):
-                        with open(ep, "r", encoding="utf-8", errors="ignore") as ef:
-                            sample_parts.append(f"// === {extra} ===\n{ef.read()}")
-                for imp in re.finditer(r'from\s+[\'"`](@/[^\'"`]+)[\'"`]', comp_src):
-                    mod = imp.group(1).replace("@/", "src/").replace("/", os.sep)
-                    for cand in (mod, mod + ".js", mod + ".ts"):
-                        ap = os.path.join(self.client_root, cand)
-                        if os.path.isfile(ap):
-                            with open(ap, "r", encoding="utf-8", errors="ignore") as af:
-                                sample_parts.append(f"// === {cand} ===\n{af.read()}")
-                            break
-            sample_src = "\n\n".join(sample_parts)
-
-            reloaded_tuple = None
-            for sig in re_repairable:
-                if not self.maintainer.can_evolve(sig.code):
-                    continue
-                print(f"  [InnerLoop II] 检测到静态解析盲区 [{sig.code}]，唤醒修复智能体...")
-
-                def reverify() -> bool:
-                    nonlocal reloaded_tuple
-                    # 热更新后同步刷新 PathNormalizer 与 client_adapter 实例，确保补丁立即生效
-                    import case_builder.normalizer.path_normalizer as pn_mod
-                    self.normalizer = pn_mod.PathNormalizer.from_project(
-                        self.project_root,
-                        self.client_root,
-                        extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
-                        extra_context_paths=self.dialect_profile.routing.context_paths,
-                        extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
-                    )
-                    self.client_adapter = self._make_client_adapter()
-                    new_ui, new_calls, new_slices, new_anoms = self._extract_and_slice(entry)
-                    reloaded_tuple = (new_ui, new_calls, new_slices, new_anoms)
-                    return all(na.code != sig.code for na in new_anoms)
-
-                res = self.maintainer.evolve_and_hot_reload(sig, sample_src, reverify_fn=reverify)
-                # 无论成功还是 patch 审阅模式回滚，均同步回最新模块实例
-                import case_builder.normalizer.path_normalizer as pn_mod
-                self.normalizer = pn_mod.PathNormalizer.from_project(
-                    self.project_root,
-                    self.client_root,
-                    extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
-                    extra_context_paths=self.dialect_profile.routing.context_paths,
-                    extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
-                )
-                self.client_adapter = self._make_client_adapter()
-                if res.success and res.applied_live and reloaded_tuple is not None:
-                    return reloaded_tuple
-
-        return None
-
     def build_feature(self, entry: ClientEntry) -> FeatureAsset:
         """
         端到端构建单个业务功能点的业务规则矩阵与测试用例
         """
         ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self._extract_and_slice_full(entry)
-
-        if self.self_heal and anomalies:
-            healed = self._try_self_heal(entry, anomalies)
-            if healed is not None:
-                ui_rules, network_calls, backend_slices, anomalies = healed
-                unresolved_api_imports = {}
 
         client_rules_text = self._format_client_rules(ui_rules)
         client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
@@ -1163,7 +1064,7 @@ class PipelineOrchestrator:
 
         workers = max(1, workers)
         mem_desc = "ON" if self.memory_store else "OFF"
-        mode_desc = f"MaxSteps={self.max_steps} | Memory={mem_desc} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
+        mode_desc = f"MaxSteps={self.max_steps} | Memory={mem_desc} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
         print(
             f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | "

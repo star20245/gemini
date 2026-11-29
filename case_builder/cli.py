@@ -12,91 +12,166 @@ from .agent.healer import OfflineHealer
 DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 
 
-def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
-    d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
-    d_none = None if with_defaults else argparse.SUPPRESS
-    d_fw = None if with_defaults else argparse.SUPPRESS
-    d_url = (
+def _default_llm_config():
+    base_url = (
         os.environ.get("CODEGRAPH_LLM_BASE_URL")
         or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
-    ) if with_defaults else argparse.SUPPRESS
-    d_model = (
+    )
+    model = (
         os.environ.get("CODEGRAPH_LLM_MODEL")
         or os.environ.get("OPENAI_MODEL", "Qoder-dsf4.1")
-    ) if with_defaults else argparse.SUPPRESS
-    d_key = (
+    )
+    api_key = (
         os.environ.get("CODEGRAPH_LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY", "")
-    ) if with_defaults else argparse.SUPPRESS
-    d_false = False if with_defaults else argparse.SUPPRESS
-    d_steps = 5 if with_defaults else argparse.SUPPRESS
-    d_critic_retries = 1 if with_defaults else argparse.SUPPRESS
-    d_workers = 3 if with_defaults else argparse.SUPPRESS
-    d_mode = "full" if with_defaults else argparse.SUPPRESS
-    d_heal_mode = "patch" if with_defaults else argparse.SUPPRESS
+    )
+    return base_url, model, api_key
+
+
+def _make_project_parser(
+    with_defaults: bool,
+    include_frontend_opts: bool = True,
+    include_output: bool = True,
+) -> argparse.ArgumentParser:
+    d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
+    d_none = None if with_defaults else argparse.SUPPRESS
 
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--project", default=d_proj, help="待分析的目标工程根目录 (默认当前目录，可用 CODEGRAPH_PROJECT 覆盖)")
-    p.add_argument("--client-dir", default=d_none, help="前端客户端子目录相对路径 (默认自动探测)")
-    p.add_argument("--framework", default=d_fw, help="客户端技术栈 (vue / generic 等，默认 vue)")
-    p.add_argument("--base-url", default=d_url, help="大模型网关基础 URL (默认读 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL)")
-    p.add_argument("--model", default=d_model, help="大模型模型名称 (默认读 CODEGRAPH_LLM_MODEL / OPENAI_MODEL)")
-    p.add_argument("--api-key", default=d_key, help="大模型 API Key (默认读 CODEGRAPH_LLM_API_KEY / OPENAI_API_KEY)")
-    p.add_argument("--output", default=d_none, help="交付资产输出目录 (默认在项目根目录 output_cases)")
-    p.add_argument("--dict-file", default=d_none, help="外部系统字典快照 JSON 文件路径 (可选)")
-    p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典与运行开关 (可选)")
-    p.add_argument("--profile", default=d_none, help="项目方言配置文件 .casebuilder.yml 路径 (默认自动探测项目根目录下 .casebuilder.yml)")
-    p.add_argument("--mode", choices=["full", "srs"], default=d_mode, help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
-    p.add_argument("--include-standalone", action="store_true", default=d_false, help="扫描并包含未被路由引用的独立顶层视图")
-    p.add_argument("--include", default=d_none, help="仅保留路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /EntKnowledgeBase/,/chat/)")
-    p.add_argument("--exclude", default=d_none, help="排除路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /Common/,/demo)")
-    p.add_argument("--only-menu", action="store_true", default=d_false, help="仅保留能匹配到已解析系统菜单树的入口")
-    p.add_argument("--changed-since", default=d_none, help="增量变更筛选：仅扫描/重跑相对指定 Git 引用 (如 HEAD~1 / origin/main) 有代码变更影响的入口")
-    p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
-    p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁与回归单测)")
-    p.add_argument("--self-heal-mode", choices=["patch", "apply"], default=d_heal_mode, help="内循环 II 应用策略: patch (默认，校验通过后导出 .patch 供审阅) | apply (直接写盘并热重载)")
-    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大总步数（默认 5，即最多 4 轮探索；设为 1 即单轮快速直出）")
-    p.add_argument("--max-critic-retries", type=int, default=d_critic_retries, help="Critic 裁判独立修正配额（默认 1，与探索轮次解耦）")
-    p.add_argument("--no-memory", action="store_true", default=d_false, help="禁用项目实证记忆（.codegraph/project_memory.json）")
-    p.add_argument("--clear-memory", action="store_true", default=d_false, help="清空已有自动记忆后重新构建（保留 human_feedback.md）")
-    p.add_argument("--memory-file", default=d_none, help="自定义项目记忆 JSON 文件路径 (默认 .codegraph/project_memory.json)")
-    p.add_argument("--resume", action="store_true", default=d_false, help="断点续跑：跳过已成功生成的模块")
-    p.add_argument("--workers", type=int, default=d_workers, help="批量扫描并发线程数 (默认 3)")
+    g = p.add_argument_group("工程与路径选项")
+    g.add_argument("--project", default=d_proj, help="待分析的目标工程根目录 (默认当前目录，可用 CODEGRAPH_PROJECT 覆盖)")
+    if include_frontend_opts:
+        g.add_argument("--client-dir", default=d_none, help="前端客户端子目录相对路径 (默认自动探测)")
+        g.add_argument("--framework", default=d_none, help="客户端技术栈 (vue / generic 等，默认 vue)")
+        g.add_argument("--profile", default=d_none, help="项目方言配置文件 .casebuilder.yml 路径 (默认自动探测项目根目录)")
+    if include_output:
+        g.add_argument("--output", default=d_none, help="产物输出目录或文件路径 (默认在项目根目录 output_cases)")
+    return p
+
+
+def _make_knowledge_parser(with_defaults: bool) -> argparse.ArgumentParser:
+    d_none = None if with_defaults else argparse.SUPPRESS
+
+    p = argparse.ArgumentParser(add_help=False)
+    g = p.add_argument_group("先验数据选项")
+    g.add_argument("--dict-file", default=d_none, help="外部系统字典快照 JSON 文件路径 (可选)")
+    g.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 文件路径，含字典/菜单/角色/流程/运行开关 (可选)")
+    return p
+
+
+def _make_filter_parser(
+    include_only_menu: bool = True,
+    include_changed_since: bool = False,
+) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False)
+    g = p.add_argument_group("入口筛选选项")
+    g.add_argument("--include-standalone", action="store_true", default=False, help="扫描并包含未被路由引用的独立顶层视图")
+    g.add_argument("--include", default=None, help="仅保留路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /EntKnowledgeBase/,/chat/)")
+    g.add_argument("--exclude", default=None, help="排除路径或标题命中指定关键字的入口 (多个用逗号分隔，如 /Common/,/demo)")
+    if include_only_menu:
+        g.add_argument("--only-menu", action="store_true", default=False, help="仅保留能匹配到已解析系统菜单树的入口")
+    if include_changed_since:
+        g.add_argument("--changed-since", default=None, help="增量变更筛选：仅扫描/重跑相对指定 Git 引用 (如 HEAD~1 / origin/main) 有代码变更影响的入口")
+    return p
+
+
+def _make_llm_parser() -> argparse.ArgumentParser:
+    d_url, d_model, d_key = _default_llm_config()
+
+    p = argparse.ArgumentParser(add_help=False)
+    g = p.add_argument_group("大模型网关选项")
+    g.add_argument("--base-url", default=d_url, help="大模型网关基础 URL (默认读 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL)")
+    g.add_argument("--model", default=d_model, help="大模型模型名称 (默认读 CODEGRAPH_LLM_MODEL / OPENAI_MODEL)")
+    g.add_argument("--api-key", default=d_key, help="大模型 API Key (默认读 CODEGRAPH_LLM_API_KEY / OPENAI_API_KEY)")
+    return p
+
+
+def _make_pipeline_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(add_help=False)
+    g = p.add_argument_group("运行与记忆选项")
+    g.add_argument("--mode", choices=["full", "srs"], default="full", help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
+    g.add_argument("--no-auto-index", action="store_true", default=False, help="禁用未索引时自动执行 codegraph init")
+    g.add_argument("--max-steps", type=int, default=5, help="内循环 I 最大总步数（默认 5，即最多 4 轮探索；设为 1 即单轮快速直出）")
+    g.add_argument("--max-critic-retries", type=int, default=1, help="Critic 裁判独立修正配额（默认 1，与探索轮次解耦）")
+    g.add_argument("--no-memory", action="store_true", default=False, help="禁用项目实证记忆（.codegraph/project_memory.json）")
+    g.add_argument("--clear-memory", action="store_true", default=False, help="清空已有自动记忆后重新构建（保留 human_feedback.md）")
+    g.add_argument("--memory-file", default=None, help="自定义项目记忆 JSON 文件路径 (默认 .codegraph/project_memory.json)")
+    g.add_argument("--resume", action="store_true", default=False, help="断点续跑：跳过已成功生成的模块")
+    g.add_argument("--workers", type=int, default=3, help="批量扫描并发线程数 (默认 3)")
     return p
 
 
 def build_parser() -> argparse.ArgumentParser:
-    root_common = _make_common_parser(with_defaults=True)
-    sub_common = _make_common_parser(with_defaults=False)
+    # 根解析器仅承载跨子命令的公共工程与先验数据参数，兼容“参数写在子命令前/后”两种习惯
+    root_project = _make_project_parser(with_defaults=True, include_frontend_opts=True, include_output=True)
+    root_knowledge = _make_knowledge_parser(with_defaults=True)
+
+    sub_project_full = _make_project_parser(with_defaults=False, include_frontend_opts=True, include_output=True)
+    sub_project_no_out = _make_project_parser(with_defaults=False, include_frontend_opts=True, include_output=False)
+    sub_project_min = _make_project_parser(with_defaults=False, include_frontend_opts=False, include_output=True)
+    sub_knowledge = _make_knowledge_parser(with_defaults=False)
+
+    filter_scan_build = _make_filter_parser(include_only_menu=True, include_changed_since=True)
+    filter_audit = _make_filter_parser(include_only_menu=True, include_changed_since=False)
+    filter_profile = _make_filter_parser(include_only_menu=False, include_changed_since=False)
+    llm_opts = _make_llm_parser()
+    pipeline_opts = _make_pipeline_parser()
 
     parser = argparse.ArgumentParser(
-        description="CodeGraph 智能体双闭环端到端业务规则与功能测试用例自动构建系统",
-        parents=[root_common]
+        description="CodeGraph 代码拓扑驱动的端到端业务规则与功能测试用例自动构建系统",
+        parents=[root_project, root_knowledge],
     )
 
     subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / heal")
 
-    subparsers.add_parser("scan", parents=[sub_common], help="扫描前端业务菜单与功能入口列表")
+    subparsers.add_parser(
+        "scan",
+        parents=[sub_project_no_out, sub_knowledge, filter_scan_build],
+        help="纯本地扫描前端业务菜单与功能入口列表",
+    )
 
-    build_parser_sub = subparsers.add_parser("build", parents=[sub_common], help="构建指定功能入口的规则与用例")
+    build_parser_sub = subparsers.add_parser(
+        "build",
+        parents=[sub_project_full, sub_knowledge, filter_scan_build, llm_opts, pipeline_opts],
+        help="构建指定功能入口的需求规格与测试用例",
+    )
     build_parser_sub.add_argument("--entry", required=True, help="功能入口标题或路径匹配关键字")
 
-    all_parser = subparsers.add_parser("all", parents=[sub_common], help="批量构建全部或前 N 个功能")
+    all_parser = subparsers.add_parser(
+        "all",
+        parents=[sub_project_full, sub_knowledge, filter_scan_build, llm_opts, pipeline_opts],
+        help="批量构建全部或前 N 个功能",
+    )
     all_parser.add_argument("--limit", type=int, default=None, help="限制处理的最大入口数量")
 
-    subparsers.add_parser("export", parents=[sub_common], help="纯离线重新导出：不调大模型，按最新菜单树/字典/模板刷新全部文档与统一导航")
+    subparsers.add_parser(
+        "export",
+        parents=[sub_project_full, sub_knowledge],
+        help="纯离线重新导出：不调大模型，按最新菜单树/字典/模板刷新全部文档与统一导航",
+    )
 
-    audit_parser = subparsers.add_parser("audit", parents=[sub_common], help="纯离线全仓体检：计算 6 类守恒不变量、根因聚类并支持基线回归门禁")
+    audit_parser = subparsers.add_parser(
+        "audit",
+        parents=[sub_project_full, sub_knowledge, filter_audit],
+        help="纯离线全仓体检：计算 6 类守恒不变量、根因聚类并支持基线回归门禁",
+    )
     audit_parser.add_argument("--assets", default=None, help="可选：已生成的 all_test_cases.json 路径，用于叠加 INV-06 产后遥测分析")
     audit_parser.add_argument("--baseline", default=None, help="可选：历史基线 audit_report.json 路径，执行零退化对比")
     audit_parser.add_argument("--fail-on-regression", action="store_true", default=False, help="若相对基线发生指标退化（或无基线时存在 HIGH 级根因），以退出码 1 失败")
     audit_parser.add_argument("--golden-dir", default=None, help="可选：批量执行指定脱敏黄金基准集目录的离线回归体检")
 
-    profile_parser = subparsers.add_parser("profile", parents=[sub_common], help="Phase 0 项目方言探测：自动生成 .casebuilder.yml 并执行 audit 零退化自验")
+    profile_parser = subparsers.add_parser(
+        "profile",
+        parents=[sub_project_full, filter_profile, llm_opts],
+        help="Phase 0 项目方言探测：自动生成 .casebuilder.yml 并执行 audit 零退化自验",
+    )
     profile_parser.add_argument("--write", action="store_true", default=False, help="自验通过后将 .casebuilder.yml 写入目标工程根目录（或 --output 指定路径）")
     profile_parser.add_argument("--offline", action="store_true", default=False, help="纯本地启发式探测模式（不调用大模型）")
 
-    heal_parser = subparsers.add_parser("heal", parents=[sub_common], help="Phase C 离线沙箱自愈：基于 audit_report.json 在隔离 git worktree 内多轮调试并过三层硬门禁导出 PR 审阅包")
+    heal_parser = subparsers.add_parser(
+        "heal",
+        parents=[sub_project_min, llm_opts],
+        help="Phase C 离线沙箱自愈：基于 audit_report.json 在隔离 git worktree 内多轮调试并过三层硬门禁导出 PR 审阅包",
+    )
     heal_parser.add_argument("--audit", required=True, help="输入的 audit_report.json 路径")
     heal_parser.add_argument("--top", type=int, default=3, help="最多尝试修复的 Top-K 高影响 ENGINE_HEAL 根因集群 (默认 3)")
     heal_parser.add_argument("--cluster", default=None, help="可选：指定要修复的 cluster_id（逗号分隔）")
@@ -106,6 +181,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvider:
+    d_url, d_model, d_key = _default_llm_config()
+    return UniversalOpenAICompatibleProvider(
+        base_url=getattr(args, "base_url", d_url),
+        api_key=getattr(args, "api_key", d_key),
+        model_name=getattr(args, "model", d_model),
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -113,12 +197,6 @@ def main(argv: Optional[Sequence[str]] = None):
     if not args.command:
         parser.print_help()
         return
-
-    provider = UniversalOpenAICompatibleProvider(
-        base_url=args.base_url,
-        api_key=args.api_key,
-        model_name=args.model
-    )
 
     def _split_csv_arg(val: Optional[str]):
         if not val:
@@ -172,7 +250,7 @@ def main(argv: Optional[Sequence[str]] = None):
         write_target = None
         if getattr(args, "write", False):
             write_target = args.output or os.path.join(os.path.abspath(args.project), ".casebuilder.yml")
-        use_provider = None if getattr(args, "offline", False) else provider
+        use_provider = None if getattr(args, "offline", False) else _build_provider(args)
         res = ProjectProfiler.discover_and_verify(
             project_root=args.project,
             model_provider=use_provider,
@@ -194,7 +272,7 @@ def main(argv: Optional[Sequence[str]] = None):
         engine_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         healer = OfflineHealer(
             engine_repo_root=engine_repo,
-            model_provider=provider,
+            model_provider=_build_provider(args),
             golden_dir=getattr(args, "golden_dir", None),
             max_steps_per_cluster=getattr(args, "max_heal_steps", 10),
             output_dir=args.output,
@@ -212,8 +290,11 @@ def main(argv: Optional[Sequence[str]] = None):
             print(f"[Heal] 多集群无冲突合并补丁已导出至: {session.combined_patch_path}")
         return
 
-    # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init
-    should_auto_index = (not args.no_auto_index) and (args.command in ("build", "all"))
+    is_build_cmd = args.command in ("build", "all")
+    provider = _build_provider(args)
+
+    # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init，也不读写项目记忆
+    should_auto_index = is_build_cmd and (not getattr(args, "no_auto_index", False))
 
     orchestrator = PipelineOrchestrator(
         project_root=args.project,
@@ -222,21 +303,19 @@ def main(argv: Optional[Sequence[str]] = None):
         framework=args.framework,
         output_dir=args.output,
         auto_index=should_auto_index,
-        self_heal=args.self_heal,
-        self_heal_mode=args.self_heal_mode,
-        max_steps=args.max_steps,
-        max_critic_retries=args.max_critic_retries,
-        mode=args.mode,
-        include_standalone=args.include_standalone,
+        max_steps=getattr(args, "max_steps", 5),
+        max_critic_retries=getattr(args, "max_critic_retries", 1),
+        mode=getattr(args, "mode", "full"),
+        include_standalone=getattr(args, "include_standalone", False),
         dict_file=args.dict_file,
         context_file=args.context_file,
-        include_patterns=_split_csv_arg(args.include),
-        exclude_patterns=_split_csv_arg(args.exclude),
-        only_menu=args.only_menu,
-        changed_since=args.changed_since,
+        include_patterns=_split_csv_arg(getattr(args, "include", None)),
+        exclude_patterns=_split_csv_arg(getattr(args, "exclude", None)),
+        only_menu=getattr(args, "only_menu", False),
+        changed_since=getattr(args, "changed_since", None),
         profile_path=getattr(args, "profile", None),
-        use_memory=(not args.no_memory),
-        clear_memory=args.clear_memory,
+        use_memory=(is_build_cmd and not getattr(args, "no_memory", False)),
+        clear_memory=(is_build_cmd and getattr(args, "clear_memory", False)),
         memory_path=getattr(args, "memory_file", None),
     )
 
@@ -254,14 +333,14 @@ def main(argv: Optional[Sequence[str]] = None):
         orchestrator.run_pipeline(
             target_entry_id=args.entry,
             resume=args.resume,
-            workers=args.workers
+            workers=args.workers,
         )
 
     elif args.command == "all":
         orchestrator.run_pipeline(
             max_entries=args.limit,
             resume=args.resume,
-            workers=args.workers
+            workers=args.workers,
         )
 
     elif args.command == "export":

@@ -47,7 +47,7 @@ HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline S
 5. 全部通过后输出 `action = "SUBMIT"`。若确认无法安全修复，输出 `action = "ABORT"`。
 
 【红线约束】
-- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`maintainer.py`、`healer*.py`、`audit/`、`golden_fixtures/` 或既有核心测试文件。
+- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`healer*.py`、`audit/`、`golden_fixtures/` 或既有核心测试文件。
 - 严禁在补丁或测试中引入 `subprocess`/`eval`/`exec`/`importlib`/网络调用。
 
 【输出 JSON 格式】

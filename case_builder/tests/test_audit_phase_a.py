@@ -137,7 +137,7 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
                     {"feature_name": f"M{i}", "agent_metadata": {
                         "critic_passed": i != 0,
                         "tool_calls_count": 2,
-                        "observed_files": ["src/common/constants.js", f"src/views/m{i}.vue"],
+                        "tool_queried_files": ["src/common/constants.js", f"src/views/m{i}.vue"],
                         "critic_warnings": ["缺少删除按钮覆盖"],
                     }}
                     for i in range(4)

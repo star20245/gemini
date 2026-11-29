@@ -508,14 +508,9 @@ class DictCatalog(BaseModel):
 
 
 class IDictProvider(ABC):
-    """外部/静态运行时元数据提供者 SPI (统一承载字典、菜单树、角色权限与运行开关)"""
+    """外部/静态运行时元数据提供者 SPI (统一承载字典、菜单树、角色权限、工作流与运行开关)"""
 
     @abstractmethod
     def load(self, project_root: str) -> DictCatalog:
-        """从指定数据源加载并构建 RuntimeMetadataCatalog (DictCatalog)"""
+        """从指定数据源加载并构建 DictCatalog"""
         pass
-
-
-# 语义别名，向后兼容既有 IDictProvider / DictCatalog 引用
-RuntimeMetadataCatalog = DictCatalog
-IMetadataProvider = IDictProvider

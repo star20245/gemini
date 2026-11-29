@@ -167,8 +167,7 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
 
         # 统计真正通过工具主动补查的高频源码文件：
         # 1) 优先使用精确登记的 tool_queried_files；
-        # 2) 否则解析 tool_calls 中的 file_path/file（不混入 Phase 0 基座 observed_files）；
-        # 3) 仅在无 tool_calls 记录的历史旧产物上回退 observed_files。
+        # 2) 否则解析 tool_calls 中的 file_path/file（绝不混入 Phase 0 基座 observed_files）。
         if tool_cnt > 0:
             per_entry_files = set()
             queried_list = meta.get("tool_queried_files")
@@ -181,17 +180,13 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
                     tc_str = str(tc_entry)
                     for fm in re.finditer(r"['\"](?:file_path|file)['\"]\s*:\s*['\"]([^'\"]+)['\"]", tc_str):
                         per_entry_files.add(fm.group(1).replace("\\", "/"))
-            else:
-                for obs in (meta.get("observed_files") or []):
-                    if isinstance(obs, str) and obs.strip():
-                        per_entry_files.add(obs.replace("\\", "/"))
             for fpath in per_entry_files:
                 file_counter[fpath] += 1
 
         for warn in (meta.get("critic_warnings") or []):
             if isinstance(warn, str) and warn.strip():
                 reason_counter[warn[:80]] += 1
-        for rej in (meta.get("critic_issues") or meta.get("critic_rejections") or []):
+        for rej in (meta.get("critic_issues") or []):
             if isinstance(rej, str) and rej.strip():
                 reason_counter[rej[:80]] += 1
 

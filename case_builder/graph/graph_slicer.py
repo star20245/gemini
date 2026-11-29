@@ -461,10 +461,6 @@ class GraphSlicer:
             self._xml_by_stem = by_stem
             self._entity_file_index = entity_idx
 
-    def _get_xml_index(self) -> Dict[str, List[str]]:
-        self._ensure_xml_catalog()
-        return self._xml_index or {}
-
     def _append_mybatis_xml(self, module_prefix: str, bslice: BackendSlice, max_xmls: int = 3) -> int:
         self._ensure_xml_catalog()
         xml_index = self._xml_index or {}
