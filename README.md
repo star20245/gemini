@@ -1,6 +1,6 @@
 # 编码需求映射 (Code to Requirements)
 
-基于 **CodeGraph 代码拓扑图谱** 与 **智能体双闭环（Agentic Dual Closed-Loop）** 的自动化业务规则提炼与端到端测试用例构建系统。
+基于 **CodeGraph 代码拓扑图谱** 与 **运行期实证智能体 + 离线质量护栏** 的自动化业务规则提炼与端到端测试用例构建系统。
 
 系统从前端业务菜单与页面入口出发，穿透网关路由与反向代理差异，结合 CodeGraph 的后端源码调用链切片（Controller $\rightarrow$ Service $\rightarrow$ DAO / MyBatis SQL），通过大模型的双模态推理与程序化自检门禁，自动沉淀结构化的**业务规则矩阵**与**多维度测试用例库**，实现**“代码即文档、代码即测试资产”**。
 
@@ -54,7 +54,7 @@
 code_to_requirements/
 ├── docs/
 │   ├── 01-system-architecture-guide.md                        # 总体架构与领域模型设计书
-│   ├── 02-agentic-self-healing-architecture.md                # 智能体双闭环自愈架构设计方案
+│   ├── 02-agentic-self-healing-architecture.md                # 智能体运行期自检与自愈演进方案
 │   ├── 03-global-baseline-and-dict-spi.md                     # 工程全局基座与外部先验字典 SPI 设计方案
 │   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案
 │   └── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
@@ -129,23 +129,23 @@ python run_builder.py build \
 
 ### 4. CLI 关键参数说明
 
-| 参数 | 说明 | 默认值 |
+> CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
+
+| 参数 | 适用范围 / 说明 | 默认值 |
 | :--- | :--- | :--- |
-| `--project` | 待分析的目标全栈工程根目录（默认当前目录，可用 `CODEGRAPH_PROJECT` 覆盖） | `.` |
-| `--framework` | 客户端适配器标识（`vue` / `vue2` / `vue3` / `generic`） | `vue` |
-| `--model` | OpenAI 兼容大模型名称（可用 `CODEGRAPH_LLM_MODEL` / `OPENAI_MODEL` 覆盖） | `Qoder-dsf4.1` |
-| `--mode` | 生成模式：`full`（标准功能用例规格 + 附录 + 验收测试用例）或 `srs`（仅沉淀需求规格资产，两阶段加速） | `full` |
-| `--include-standalone` | 扫描并包含未被路由引用的独立顶层视图（已归属子组件与 demo 仍自动过滤） | `False` |
-| `--include` / `--exclude` | 按路径或标题关键字过滤业务入口（逗号分隔）；可叠加 `--only-menu` 仅保留菜单树节点 | `None` |
-| `--changed-since` | 增量变更筛选：仅扫描/重跑相对指定 Git 引用（如 `HEAD~1`）有代码变更影响的入口 | `None` |
-| `--workers` | 批量构建并发线程数 | `3` |
-| `--resume` | 断点续跑：自动跳过 `all_test_cases.json` 中已通过 Critic 且文件完整的模块 | `False` |
-| `--max-steps` | 内循环 I 最大总步数（`max_steps - 1` 轮探索；设为 `1` 即单轮快速直出） | `5` |
-| `--max-critic-retries` | Critic 裁判独立修正配额（与探索轮次解耦） | `1` |
-| `--no-memory` / `--clear-memory` | 禁用或重建 `.codegraph/project_memory.json` 实证记忆（`--memory-file` 可指定路径） | `False` |
-| `--dict-file` | 外部系统字典快照 JSON 文件路径（小字典内联展开，大字典生成全局附录） | `None` |
-| `--context-file` | 外部先验上下文包 JSON 文件路径（可同时包含 `dictionaries` 与 `runtime_configs`） | `None` |
-| `--output` | 交付资产输出目录 | `<project>/output_cases` |
+| `--project` | 全部子命令：待分析的目标全栈工程根目录（可用 `CODEGRAPH_PROJECT` 覆盖） | `.` |
+| `--framework` / `--client-dir` / `--profile` | 除 `heal` 外：客户端适配器（`vue`/`generic`）、前端子目录与 `.casebuilder.yml` 路径 | `vue` / 自动探测 |
+| `-v` / `--verbose`、`-q` / `--quiet` | 全部子命令：日志级别控制（`DEBUG` 详细日志 / `WARNING` 静默模式，仅输出告警与最终汇总） | `False` |
+| `--model` / `--base-url` / `--api-key` | `build`/`all`/`profile`/`heal`：OpenAI 兼容大模型网关配置（支持 `CODEGRAPH_LLM_*` / `OPENAI_*`） | `Qoder-dsf4.1` |
+| `--mode` | `build`/`all`：生成模式 `full`（SRS + 测试用例）或 `srs`（仅需求规格） | `full` |
+| `--include-standalone` | `scan`/`build`/`all`/`audit`/`profile`：包含未被路由引用的独立顶层视图 | `False` |
+| `--include` / `--exclude` / `--only-menu` | 入口关键字过滤（逗号分隔）；`--only-menu` 仅保留菜单树节点（不含 `profile`） | `None` / `False` |
+| `--changed-since` | `scan`/`build`/`all`：增量变更筛选，仅扫描/重跑相对指定 Git 引用（如 `HEAD~1`）受影响的入口 | `None` |
+| `--workers` / `--resume` | `build`/`all`：批量构建并发线程数；断点续跑跳过已通过 Critic 且文件完整的模块 | `3` / `False` |
+| `--max-steps` / `--max-critic-retries` | `build`/`all`：内循环 I 最大总步数（`1` 为单轮直出）与 Critic 独立修正配额 | `5` / `1` |
+| `--no-memory` / `--clear-memory` / `--memory-file` | `build`/`all`：禁用、清空重建或指定 `.codegraph/project_memory.json` 路径 | `False` / `None` |
+| `--dict-file` / `--context-file` | `scan`/`build`/`all`/`export`/`audit`：外部字典快照或综合先验上下文包 JSON | `None` |
+| `--output` | 交付资产输出目录或体检报告输出路径 | `<project>/output_cases` |
 
 ---
 
@@ -158,8 +158,9 @@ output_cases/
 ├── README.md                 # 全系统汇总表（含规则数、用例数、实证置信度、Critic 通过率与全局基线/字典入口）
 ├── GLOBAL_BASELINE.md        # 工程全局基座与通用规范（路由守卫、公共组件契约、状态索引、外部运行参数）
 ├── DATA_DICTIONARY.md        # 全局数据字典全量附录（已解析枚举表、引用模块反查与未解析编码清单）
-├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含 agent_metadata 溯源信息）
+├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含 agent_metadata 完整溯源与 critic_history）
 ├── test_cases_matrix.csv     # 兼容 Excel 的测试用例矩阵（UTF-8 BOM 编码）
+├── run_summary.json          # 本次运行轻量账单（总耗时、Token/重试/修复统计、Critic 首过率、失败明细与 Top-5 最慢模块）
 └── features/                 # 按功能拆分的专属规格书与 JSON 文件
     ├── 配置管理_-_项目工程类型.md
     ├── 配置管理_-_项目工程类型.json

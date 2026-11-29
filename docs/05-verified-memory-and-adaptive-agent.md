@@ -80,7 +80,7 @@ flowchart TD
 
 ### 4.2 自适应 `AgenticInvestigator`（`case_builder/agent/investigator.py`）
 - **解耦双预算**：将探索步数 `explore_budget = max_steps - 1`（默认 `max_steps=5`，支持 `--max-steps 1` 单轮快速直出）与 Critic 修正步数 `critic_retry_budget = max_critic_retries`（默认 `1`）分离。简单页或命中记忆页可在 Turn 1 直接 `READY` 早停；复杂页耗尽探索轮次后，仍保留独立的 Critic 驳回修正机会。
-- **单轮 4 并发工具 + 零额外调用回流**：每轮最多并发执行 4 个工具请求；`READY` JSON 新增可选 `memory_discoveries` 字段，单轮顺带回收新发现，零额外 LLM 开销。
+- **单轮 4 并发工具 + 零额外调用回流 + 逐轮 Critic 轨迹**：每轮最多并发执行 4 个工具请求；`READY` JSON 新增可选 `memory_discoveries` 字段，单轮顺带回收新发现，零额外 LLM 开销；每轮 Critic 校验结果独立追加至 `agent_metadata.critic_history` 并产出 `critic_first_pass` 与 `duration_ms`，配合运行结束的 `output_cases/run_summary.json` 支撑 Cold vs Warm 指标对照。
 
 ### 4.3 闭合“反馈账本 → 离线自愈”断点
 - **`ANOMALY_PARTIAL_API_LOSS`**（[vue_adapter.py](../case_builder/client/vue_adapter.py)、[anomaly_detector.py](../case_builder/agent/anomaly_detector.py)、[clustering.py](../case_builder/audit/clustering.py)）：当页面/子组件从有效 HTTP API 模块导入函数但未解析出 URL 时抛出高危异常并路由至 `ENGINE_HEAL`，避免被 `/common/` 等外部豁免调用掩盖。

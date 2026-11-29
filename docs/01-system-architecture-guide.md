@@ -109,14 +109,14 @@ flowchart TD
 
     subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
         E_Fast["确定性快路径\nPathNormalizer 网关对齐\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
-        E_Loop["智能体双闭环 (InnerLoop I)\nAllow-Ask 按需取证\nCritic 防幻觉与实证门禁"]:::loop
+        E_Loop["运行期智能体闭环 (InnerLoop I)\nAllow-Ask 按需取证\nCritic 七项防幻觉与实证门禁"]:::loop
         E_Heal["离线沙箱自演化 (OfflineHealer)\ngit worktree 顺延叠合补丁\nRed->Green / 全量单测 / 黄金基准门禁"]:::loop
     end
 
     subgraph L5 ["5. 交付资产与产后遥测 (Output Assets & Telemetry)"]
         A_Srs["核心需求与用例文档\nREADME.md (菜单树导航 & 章节编排)\nfeatures/*.md & *.json"]:::asset
         A_Base["全局基座与字典手册\nGLOBAL_BASELINE.md (全局守卫)\nDATA_DICTIONARY.md (含未解析清单)"]:::asset
-        A_Tel["测试矩阵与自愈遥测包\nall_test_cases.json & .csv\nheal_reports/ (供下轮 INV-06 遥测复用)"]:::asset
+        A_Tel["测试矩阵、运行账单与自愈包\nall_test_cases.json & .csv · run_summary.json\nheal_reports/ (供下轮 INV-06 遥测复用)"]:::asset
     end
 
     S_Code --> P_Code
@@ -145,7 +145,7 @@ flowchart TD
 
 #### 1.2.2 初始化数据与运行时元数据支撑详图 (Init & Runtime Metadata Detail)
 
-针对系统初始化数据（**字典、菜单、角色、流程数据、其他初始化数据与运行开关**），系统通过 `IDictProvider`（`StaticRepoDictProvider` 仓库静态扫描 + `SnapshotDictProvider` 外部快照覆盖）汇聚至统一的 `RuntimeMetadataCatalog (DictCatalog)`，按五条垂直数据主线支撑下游生成与实证校验：
+针对系统初始化数据（**字典、菜单、角色、流程数据、其他初始化数据与运行开关**），系统通过 `IDictProvider`（`StaticRepoDictProvider` 仓库静态扫描 + `SnapshotDictProvider` 外部快照覆盖）汇聚至统一的 `DictCatalog`，按五条垂直数据主线支撑下游生成与实证校验：
 
 ```mermaid
 flowchart TD
@@ -166,11 +166,11 @@ flowchart TD
         P_Dict["字典多源提取与覆盖合并\n外部快照 > 仓库 SQL/Enum > 字面量\n跨 SQL 文件主子表 dict_id 聚合"]:::spi
         P_Menu["菜单拓扑解析与状态回放\nCREATE TABLE 列对齐 + INSERT 解析\n回放 UPDATE 显隐与停用语句"]:::spi
         P_Role["角色-菜单跨表关联聚合\n解析 role_id <-> menu_id 映射\n合并路由 URL / menu_code / 权限码"]:::spi
-        P_Flow["流程底座豁免与上下文挂载\n.casebuilder.yml 外部流程前缀识别\nRuntimeMetadataCatalog 流程扩展槽"]:::spi
+        P_Flow["流程底座豁免与上下文挂载\n.casebuilder.yml 外部流程前缀识别\nDictCatalog.workflows 流程扩展槽"]:::spi
         P_Cfg["运行参数提取与敏感脱敏\nSnapshotDictProvider 参数加载\nBaselineDistiller 密钥/URI 脱敏"]:::spi
     end
 
-    subgraph M3 ["3. 统一运行时元数据目录 (RuntimeMetadataCatalog / DictCatalog)"]
+    subgraph M3 ["3. 统一运行时元数据目录 (DictCatalog)"]
         C_Dict[("dictionaries\nDictDefinition / DictItem\n含来源标签与锚点 slug")]:::cat
         C_Menu[("menus\nMenuNode 多级有序树\nparent_id / url / visible")]:::cat
         C_Role[("roles\nRoleBinding 角色绑定模型\ntarget_menus / permissions")]:::cat
@@ -217,7 +217,7 @@ flowchart TD
 | **流程与工作流数据** | 外部流程定义快照 / BPMN / 工作流配置（可通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
 | **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
 | **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.codegraph/baseline_cache.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
-| **体检、黄金基准与遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`heal_reports/` | `ProjectProfiler`、`OfflineHealer` 三层硬门禁、CI 回归对比 | ✅ 已落地 |
+| **体检、黄金基准与运行账单** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`run_summary.json`、`heal_reports/` | `ProjectProfiler`、`OfflineHealer` 三层硬门禁、人工排障与 CI 回归对比 | ✅ 已落地 |
 | **实证项目记忆与人工反馈** | 运行期 Critic PASS 事实、`.codegraph/human_feedback.md` | `ProjectMemoryStore`（`.codegraph/project_memory.json`，`SHA256[:12]` 防腐化） | `PipelineOrchestrator` API 快路径、`AgenticInvestigator` 精准上下文（详见 [05 文档](05-verified-memory-and-adaptive-agent.md)） | ✅ 已落地 |
 
 ---
@@ -359,7 +359,7 @@ class PathNormalizer:
 
 ## 四、 基于 CodeGraph 的后端图谱切片引擎
 
-后端依托 CodeGraph 的拓扑图数据库（`.codegraph/graph.db`），无论后端是 Java、Go、Python 还是 C#，均依托其统一的图模型：
+后端依托 CodeGraph 的拓扑图数据库（`.codegraph/codegraph.db`），无论后端是 Java、Go、Python 还是 C#，均依托其统一的图模型：
 * **节点（Nodes）**：`route`, `class`, `method`, `interface`, `constant` 等。
 * **关系（Edges）**：`calls`, `references`, `implements`, `contains`。
 
@@ -367,7 +367,7 @@ class PathNormalizer:
 sequenceDiagram
     participant Normalizer as 归一化对齐器
     participant Slicer as 图谱切片器 (Graph Slicer)
-    participant SQLite as .codegraph/graph.db
+    participant SQLite as .codegraph/codegraph.db
     participant FS as 源码文件系统
 
     Normalizer->>Slicer: 提供候选 API 路径列表 (如 ['/api/orders', '/orders'])
@@ -422,10 +422,25 @@ class IModelProvider(ABC):
     """大模型提供商统一接口"""
 
     @abstractmethod
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
+                 max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
         """接收标准 Prompt，返回模型推理文本"""
         pass
+
+    @abstractmethod
+    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
+                      max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+        """返回结构化 JSON 字典（带围栏剥离与容错修复）"""
+        pass
+
+    def generate_feature_asset(self, system_prompt: str, user_prompt: str) -> FeatureAsset: ...
+    def generate_structured_json(self, system_prompt: str, user_prompt: str, schema: Type[BaseModel]) -> BaseModel: ...
+    def get_usage_stats(self) -> Dict[str, int]:
+        """返回线程安全累计用量：calls / prompt_tokens / completion_tokens / total_tokens / retries / length_truncations / json_repairs"""
+        ...
 ```
+
+> **极简可观测与日志边界**：全部内部模块统一使用标准库 `logging.getLogger(__name__)` 输出至 `stderr`（由 `cli.py` 配置 `"case_builder"` 命名空间，并发时自动带 `[模块名]` 线程标识，支持 `-v`/`-q`）；`stdout` 仅用于用户表格与结束横幅。运行结束原子落盘 `<output>/run_summary.json`（总耗时、Token/重试/截断/修复增量、Critic 首过率/终过率/平均轮次、失败明细与 Top-5 最慢模块）。
 
 ### 5.2 统一配置支持（OpenAI 兼容协议作为通用底座）
 由于当前几乎所有大模型框架（Ollama, vLLM, DeepSeek, 阿里云百炼, OneAPI, OpenAI）均全面兼容 `/v1/chat/completions` 协议，因此我们提供一套通用的通用适配实现：

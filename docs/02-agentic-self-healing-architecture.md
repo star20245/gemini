@@ -74,24 +74,24 @@ flowchart TD
         Critic -->|"驳回并指明缺口"| Investigator
     end
 
-    subgraph InnerLoop2 ["4. 内循环 II: 工程期适配器自进化 (Agent-as-Maintainer)"]
+    subgraph InnerLoop2 ["4. 工程期离线自演化 (已由 docs/04 的 audit -> heal 替代)"]
         direction TB
-        RepairAgent["修复智能体\n(分析盲区样本 + 适配器源码)"]:::loop2
-        PatchGen["生成代码补丁 + 回归单元测试"]:::loop2
-        SandboxTest{"沙箱回归门禁\n(unittest 全量通过?)"}:::loop2
+        RepairAgent["离线修复智能体 OfflineHealer\n(隔离 git worktree + 7 个受控工具)"]:::loop2
+        PatchGen["复现单测 + 引擎补丁 (AST 安全差集审计)"]:::loop2
+        SandboxTest{"三层硬验收门禁\n(Red->Green + 全量单测 + 4 套黄金基准)"}:::loop2
 
         RepairAgent --> PatchGen --> SandboxTest
         SandboxTest -->|"失败: 自我修正"| RepairAgent
     end
 
     subgraph Delivery ["5. 资产交付层 (Asset Exporter)"]
-        Out["Markdown / JSON / CSV + 置信度报告"]:::asset
+        Out["Markdown / JSON / CSV + run_summary.json"]:::asset
     end
 
     FastPath --> SignalCheck
     SignalCheck -->|"正常 / 局部存疑"| Investigator
-    SignalCheck -->|"触发模式级盲区信号"| RepairAgent
-    SandboxTest -->|"通过: 更新适配器 / 待确认合入"| ClientSPI
+    SignalCheck -.->|"离线 audit 聚类触发"| RepairAgent
+    SandboxTest -->|"通过: 导出 heal_reports/ 审阅包"| ClientSPI
     Critic -->|"通过校验"| Out
 ```
 
@@ -156,13 +156,14 @@ sequenceDiagram
     Orch->>Orch: 导出 MD / JSON / CSV
 ```
 
-**Critic 的 6 条硬性核查与召回门禁（`CriticValidator.verify`，兼顾 Precision 防幻觉与 Recall 防遗漏）**：
+**Critic 的 7 条硬性核查与召回门禁（`CriticValidator.verify`，兼顾 Precision 防幻觉与 Recall 防遗漏；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`，不再被末轮覆盖）**：
 1. **代码锚点真实性核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名，是否在已读取/已检索的 `observed_files`（含 Phase 0 基线源文件）中真实存在。
 2. **伪用例拦截（Precision）**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
-3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
-4. **关键写操作/认证接口覆盖提示（Recall）**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），若未在规则与用例中体现则记录 `warnings`（在 `--mode full` 下检查）。
+3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）且未通过工具读到后端源码时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
+4. **关键写操作/认证接口覆盖与规则引用一致性（Recall & Integrity）**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），检查其在规则与用例正文中的覆盖情况，并核查测试用例 `related_rules` 与 `business_rules.rule_id` 的引用一致性。
 5. **未解析字典防幻觉告警（Precision）**：当表单字段关联未提供快照的 `dict_code` 时，若业务规则中疑似臆造具体枚举示例，输出 `warnings` 提示复核。
 6. **静态要素召回率门禁（Recall Gate）**：对照静态提取已实证的关键字段（必填或带 `dict_code`）与操作按钮，若 `sub_use_cases` 遗漏 `>= 2` 个关键字段则直接**驳回要求补齐**，遗漏单个关键字段或静态按钮则记录 `warnings`。
+7. **参与者角色反向实证核查（Precision）**：隔离纯源码 `source_corpus`（消除 Prompt 反面示例污染），逐词核查参与者角色——无角色快照时禁止编造岗位名，有快照时禁止编造超出实证集合的越权角色。
 
 ---
 
@@ -182,9 +183,12 @@ sequenceDiagram
 | `ANOMALY_PARTIAL_DICT_LOSS` | 源码守恒对账：去注释后的源码声明了多个 `dicCode`/`dictCode`/`dictType`，但结构化提取丢失了部分编码 | 遇到了同名字段去重覆盖或新型字典声明写法（可触发内循环 II 自愈） |
 | `ANOMALY_PARTIAL_RULE_LOSS` | 源码守恒对账：源码中 `required: true` 数量 (`>=2`) 高于结构化提取捕获数 | 遇到了部分表单配置块未被适配器完整解析（可触发内循环 II 自愈） |
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
+| `ANOMALY_SHELL_COMPONENT` | 入口为薄壳包装组件（如低代码壳或桶注册组件），静态提取未能穿透底层业务组件 | 需配置 `shell_component_tags` 或由内循环 I 追踪底层业务组件 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
-### 4.2 沙箱进化与回归门禁（严守安全边界）
+### 4.2 沙箱进化与回归门禁（历史演进说明：线上热修已退役）
+
+> **⚠️ 实现状态更新**：本节原设计的线上单步热修模块 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode` / `self_heal_patches/`）**已正式从 `case_builder/` 退役清理**，其静态 AST 安全审计能力已迁入 `HealerToolkit`。现行引擎级自演化统一采用 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 中的离线 `audit -> heal` 隔离 `git worktree` 闭环（三层硬门禁 + 裁判只读锁 + 导出 `heal_reports/`）。以下保留原始状态机作为演进背景参考。
 
 为了让“自我修改代码”可控且不引入回归破坏，内循环 II 遵循严格的**状态机流转与测试门禁**：
 
@@ -238,7 +242,7 @@ classDiagram
         +GraphSlicer slicer
         +AnomalyDetector detector
         +AgenticInvestigator investigator
-        +AdapterMaintainer maintainer
+        +ProjectMemoryStore memory_store
         +build_feature(entry) FeatureAsset
     }
 
@@ -249,6 +253,7 @@ classDiagram
     class AgenticInvestigator {
         +IModelProvider model_provider
         +int max_steps
+        +int max_critic_retries
         +investigate_and_build(base_user_prompt, entry, toolkit, anomalies, network_calls, backend_slices, mode, prefused_data_dictionary, dict_context_text, unresolved_dict_codes) Tuple
         -_generate_stage2_test_cases(asset, prefused_data_dictionary, dict_context_text)
     }
@@ -265,15 +270,16 @@ classDiagram
         +verify(asset, observed_files, network_calls, backend_slices, require_test_cases) CriticReport
     }
 
-    class AdapterMaintainer {
-        +evolve_and_hot_reload(signal, sample_source, reverify_fn) PatchResult
+    class OfflineHealer {
+        <<offline CLI: heal>>
+        +heal_from_audit(audit_report, top_k) List~HealResult~
     }
 
     PipelineOrchestrator --> AnomalyDetector
     PipelineOrchestrator --> AgenticInvestigator
-    PipelineOrchestrator --> AdapterMaintainer
     AgenticInvestigator --> IInvestigationToolkit
     AgenticInvestigator --> CriticValidator
+    OfflineHealer ..> AnomalyDetector : 离线消费 audit_report.json
 ```
 
 ---
@@ -286,7 +292,7 @@ classDiagram
 1. **Phase 1（内循环 I 原型）— ✅ 已落地**：
    * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 5` 与 `--max-critic-retries 1` 探索/修正双预算解耦，单轮最多 4 并发工具调用）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
 2. **Phase 2（可观测与探测器）— ✅ 已落地**：
-   * 上线 `AnomalyDetector`，在批量扫描时自动计算多类确定性异常信号（含零接口 / 局部 API 丢失 / 字典与规则守恒 / 孤立后端 / 薄壳与截断）并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；`README.md` 汇总表输出每个模块的规则数、用例数、实证分（`grounding_score`）与 `Critic` 通过轮次。
+   * 上线 `AnomalyDetector`（8 类确定性异常信号），并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；同时全仓内部模块已统一采用标准库 `logging`（`stderr` 带 `[模块名]` 线程前缀，支持 `-v`/`-q`），`agent_metadata` 新增 `duration_ms`、`critic_first_pass`、`critic_history`（逐轮完整轨迹），运行结束原子落盘轻量账单 `output_cases/run_summary.json`（耗时、Token/重试/截断/修复增量、Critic 首过率、失败明细与 Top-5 最慢模块）。
 3. **Phase 3（内循环 II 线上单步自进化）— 🗄️ 已退役并由 Phase C 离线 `heal` 替代**：
    * 早期线上热修 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode`）因单页视野受限、缺乏跨仓防退化门禁且耦合主扫描并发锁，已正式从 `case_builder/` 清理移除；其 AST 安全审计能力已收口至 `HealerToolkit`，引擎级自演化统一走 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 的 `audit -> profile -> heal` 隔离 `git worktree` 闭环。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：

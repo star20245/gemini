@@ -278,6 +278,7 @@ output_cases/
 ├── DATA_DICTIONARY.md        # [新增] 全局数据字典全量附录 + 未解析字典编码清单
 ├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含全局基线与字典溯源元数据）
 ├── test_cases_matrix.csv     # 兼容 Excel 的测试用例矩阵
+├── run_summary.json          # 本次运行轻量账单（总耗时、Token/重试统计、Critic 首过率与失败摘要）
 └── features/                 # 按业务入口拆分的专属 SRS 与 JSON
     └── ...
 ```
@@ -317,7 +318,7 @@ output_cases/
 - 同步更新 [01-system-architecture-guide.md](01-system-architecture-guide.md)、本文档与 [README.md](../README.md)。
 
 ### Phase 4：运行时元数据统一扩展（菜单树 + 角色防幻觉 + 低代码壳穿透）— ✅ 已落地
-- **标准内部模型解耦（`case_builder/knowledge/base.py`）**：在 `DictCatalog`（别名 `RuntimeMetadataCatalog`）中新增 `MenuNode` 与 `RoleBinding`，使下游 `Orchestrator`、`CriticValidator` 与 `MarkdownExporter` 与具体业务系统的表名/架构彻底解耦；
+- **标准内部模型解耦（`case_builder/knowledge/base.py`）**：在 `DictCatalog` 中新增 `MenuNode`、`RoleBinding` 与 `WorkflowSpec`，使下游 `Orchestrator`、`CriticValidator` 与 `MarkdownExporter` 与具体业务系统的表名/架构彻底解耦；
 - **双轨零侵入扩展（`case_builder/knowledge/dict_providers.py`）**：
   - **轨道 A（外部快照）**：`--context-file` 平滑支持 `menus`（兼容扁平 `id/parent_id` 列表与嵌套 `children` 树）与 `roles`（兼容 `menu->roles` 映射与角色对象列表），对接任意第三方权限/门户系统零改码；
   - **轨道 B（仓库零配置语义识别）**：`StaticRepoDictProvider` 升级平衡括号 SQL 元组解析器（兼容 `NOW()`/`CONCAT()` 嵌套函数、MySQL `\'` 转义与 `#` 注释），不硬编码表名，支持字典主子表 `dict_id` 外键关联、菜单表限定 `UPDATE` 回放与角色-菜单关联表解析；

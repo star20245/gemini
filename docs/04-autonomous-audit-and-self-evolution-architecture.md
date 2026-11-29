@@ -155,6 +155,9 @@ class AuditMetrics(BaseModel):
     max_call_tree_nodes: int = 0
     max_prompt_slice_chars: int = 0
     controller_survival_rate: float = 1.0
+    unmatched_calls_total: int = 0
+    param_prefix_unmatched_calls: int = 0
+    unmatched_prefix_counts: Dict[str, int] = Field(default_factory=dict)
     anomaly_counts: Dict[str, int] = Field(default_factory=dict)
 
 
@@ -191,6 +194,7 @@ class AuditReport(BaseModel):
     client_root: str
     generated_at: str
     dialect_profile_used: Optional[str] = None
+    run_options: AuditRunOptions = Field(default_factory=AuditRunOptions)
     metrics: AuditMetrics
     clusters: List[RootCauseCluster] = Field(default_factory=list)
     telemetry_hotspots: List[Dict[str, Any]] = Field(default_factory=list)
@@ -231,8 +235,11 @@ routing:
   gateway_prefixes:                         # 额外网关/微服务前缀剥离
     - "/knowledgebasemodule"
     - "/api"
+  context_paths: []                         # 后端 ContextPath 补齐/剥离
   strip_suffixes: [".do", ".action"]        # 请求后缀归一化
   api_prefix_var_names: ["PREFIX", "BASE_URL", "API_PREFIX"]
+  ignore_unmatched_prefixes:                # 跨服务公共网关路由豁免（不计入未匹配告警）
+    - "/common/workflowCall"
 
 ui_extraction:
   field_config_files: ["custom.js", "custom.ts", "config.js", "rules.js"]
@@ -332,34 +339,34 @@ sequenceDiagram
 
 ### 5.3 受限工具箱（Sandboxed Healer Toolkit）
 
-与旧版“单轮直接吐 JSON”不同，离线 Healer 通过结构化 ReAct 循环调用 6 个受控工具（**不开放任意 bash/shell 执行权限**）：
+与旧版“单轮直接吐 JSON”不同，离线 Healer 通过结构化 ReAct 循环（支持单轮多工具批处理 `tool_calls`）调用 7 个受控工具（**不开放任意 bash/shell 执行权限**）：
 
 | 工具名 | 权限 | 安全约束与职责 |
 | :--- | :---: | :--- |
-| `read_target_sample(rel_path, start, end)` | 只读 | 限定在目标仓库 `project_root` 内，单次最多 200 行，查看触发盲区的真实源码（如 `assistantApis.js`、`*_mysql.xml`） |
-| `read_engine_file(rel_path, start, end)` | 只读 | 读取 `code_to_requirements` 自身模块源码 |
+| `read_target_sample(rel_path, start_line, end_line)` | 只读 | 限定在目标仓库 `project_root` 内，查看触发盲区的真实源码（如 `assistantApis.js`、`*_mysql.xml`） |
+| `read_engine_file(rel_path, start_line, end_line)` | 只读 | 读取 `code_to_requirements` 自身模块源码 |
 | `search_engine_code(keyword, path_prefix)` | 只读 | 在自身仓库内按关键字定位相关函数 |
+| `add_repro_test(test_method_name, test_method_code)` | 受控写 | 仅向 `case_builder/tests/test_evolved_cases.py` 追加最小复现单测并做 AST 安全检查 |
 | `edit_engine_file(rel_path, old_block, new_block)` | 受控写 | 仅写入隔离 `worktree`；受**白名单 + 裁判锁 + 整文件 AST 差集审计**三重拦截 |
-| `run_unit_tests(test_target)` | 受控执行 | 仅允许执行 `python -m unittest <safe_target>`，带 60s 超时与无网络环境变量约束 |
-| `run_audit_benchmark(include_golden)` | 受控执行 | 在 `worktree` 代码上以子进程运行目标仓与 Golden Fixtures 的 `audit`，返回指标 diff |
+| `run_unit_tests(test_target)` | 受控执行 | 仅允许执行 `python -m unittest <safe_target>`，带超时与无网络环境变量约束 |
+| `run_audit_in_sandbox(include_golden)` | 受控执行 | 在 `worktree` 代码上以子进程运行目标仓与 Golden Fixtures 的 `audit`，返回指标 diff |
 
 ### 5.4 安全与防作弊红线（防 Reward Hacking）
 
 任何具备“自改代码”能力的智能体，最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案通过**硬编码路径黑名单 + `git diff` 终审**强隔离“运动员”与“裁判”：
 
 1. **允许修改列表（运动员模块）**：
-   - `case_builder/client/*.py`（`base.py` 接口签名变更需人工审核，默认仅放行具体适配器实现）
+   - `case_builder/client/*.py`（显式排除 `base.py`、`registry.py`、`__init__.py`）
    - `case_builder/normalizer/*.py`
    - `case_builder/graph/graph_slicer.py`
    - `case_builder/knowledge/dict_providers.py`
    - `case_builder/tests/test_evolved_cases.py`（仅允许追加新测试方法，禁止删除既有测试）
 2. **绝对禁止修改列表（只读裁判与安全围栏）**：
-   - `case_builder/agent/critic.py`
-   - `case_builder/agent/anomaly_detector.py`
-   - `case_builder/agent/maintainer.py`、`case_builder/agent/healer.py`
+   - `case_builder/agent/critic.py`、`case_builder/agent/anomaly_detector.py`
+   - `case_builder/agent/healer.py`、`case_builder/agent/healer_toolkit.py`、`case_builder/agent/worktree_sandbox.py`
    - `case_builder/audit/**`
-   - `case_builder/tests/golden_fixtures/**`、`case_builder/tests/test_case_builder.py`、`case_builder/tests/test_blind_spot_fixes.py`
-3. **AST 静态安全审计**：沿用并强化 Batch 4 已落地的整文件 AST 差集校验 `_validate_patch_ast_diff(orig, new)`，禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`os.system`/`eval`/`exec`/`importlib`/`urllib`/`requests`/`socket`）。
+   - `case_builder/tests/golden_fixtures/**`、`test_case_builder.py`、`test_blind_spot_fixes.py`、`test_audit_phase_a.py`、`test_profile_phase_b.py`、`test_healer_phase_c.py`
+3. **AST 静态安全审计**：由 `HealerToolkit.validate_python_safety` 与 `validate_patch_ast_diff(orig, new)` 校验，禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`socket`/`http`/`urllib`/`requests`/`ctypes`/`shutil`/`webbrowser`/`ftplib`/`smtplib`/`importlib` 及 `eval`/`exec`/`compile`/`__import__`/`import_module`/`system`/`popen`/`spawn`/`rmtree`/`unlink`）。
 4. **成本与变更半径熔断**：单个根因集群最多 10 轮工具调用、最多修改 3 个引擎文件、净变更不超过 250 行；超限自动中止并清理 `worktree`，降级输出“人工诊断建议报告”。
 
 ### 5.5 三层硬验收门禁（缺一不可）
