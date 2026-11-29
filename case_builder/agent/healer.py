@@ -1,6 +1,7 @@
 import datetime
 import difflib
 import json
+import logging
 import os
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, model_validator
@@ -9,6 +10,8 @@ from ..audit import AuditDiffReport, AuditReport, AuditRunner, RootCauseCluster,
 from ..model.provider import IModelProvider
 from .healer_toolkit import HealerToolkit
 from .worktree_sandbox import WorktreeSandbox
+
+logger = logging.getLogger(__name__)
 
 
 HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline SWE-Healer）。
@@ -500,7 +503,14 @@ class OfflineHealer:
                     consecutive_parse_errors = 0
                 except Exception as exc:
                     consecutive_parse_errors += 1
-                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] 解析/调用异常 ({consecutive_parse_errors}/3): {exc}")
+                    logger.warning(
+                        "[Healer %s Step %s/%s] 解析/调用异常 (%s/3): %s",
+                        cluster.cluster_id,
+                        step,
+                        self.max_steps_per_cluster,
+                        consecutive_parse_errors,
+                        exc,
+                    )
                     if consecutive_parse_errors >= 3 or step >= self.max_steps_per_cluster:
                         res.message = f"第 {step} 步模型调用/结构化解析失败: {exc}"
                         break
@@ -509,7 +519,7 @@ class OfflineHealer:
 
                 act = (decision.action or "").upper().strip()
                 if act == "ABORT":
-                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=ABORT", flush=True)
+                    logger.info("[Healer %s Step %s/%s] action=ABORT", cluster.cluster_id, step, self.max_steps_per_cluster)
                     res.message = f"智能体主动中止: {decision.root_cause_summary or decision.thought}"
                     break
 
@@ -521,13 +531,16 @@ class OfflineHealer:
                         calls_to_run = [ToolCallItem(tool_name=decision.tool_name, tool_args=decision.tool_args or {})]
 
                     if not calls_to_run:
-                        print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=CALL_TOOL (空调用)", flush=True)
+                        logger.info("[Healer %s Step %s/%s] action=CALL_TOOL (空调用)", cluster.cluster_id, step, self.max_steps_per_cluster)
                         history_blocks.append(f"### Step {step} CALL_TOOL 缺少有效 tool_calls 或 tool_name，请补齐工具参数。")
                         continue
 
-                    print(
-                        f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=CALL_TOOL tools={[c.tool_name for c in calls_to_run]}",
-                        flush=True,
+                    logger.info(
+                        "[Healer %s Step %s/%s] action=CALL_TOOL tools=%s",
+                        cluster.cluster_id,
+                        step,
+                        self.max_steps_per_cluster,
+                        [c.tool_name for c in calls_to_run],
                     )
                     step_obs_parts: List[str] = [f"### Step {step} Thought: {decision.thought}"]
                     for idx, tc in enumerate(calls_to_run, 1):
@@ -542,7 +555,7 @@ class OfflineHealer:
                     continue
 
                 if act == "SUBMIT":
-                    print(f"  [Healer {cluster.cluster_id} Step {step}/{self.max_steps_per_cluster}] action=SUBMIT", flush=True)
+                    logger.info("[Healer %s Step %s/%s] action=SUBMIT", cluster.cluster_id, step, self.max_steps_per_cluster)
                     gate_info = self._run_three_hard_gates(toolkit, before_report, cluster)
                     res.gate1_red_to_green = gate_info["gate1"]
                     res.gate2_unittest_passed = gate_info["gate2"]
@@ -566,7 +579,7 @@ class OfflineHealer:
                         return res, changed_contents, gate_info.get("after_report")
 
                     err_txt = "\n".join(f"- {e}" for e in gate_info["errors"])
-                    print(f"    -> SUBMIT 被三层门禁驳回: {'; '.join(gate_info['errors'][:2])}", flush=True)
+                    logger.warning("SUBMIT 被三层门禁驳回: %s", "; ".join(gate_info["errors"][:2]))
                     history_blocks.append(
                         f"### Step {step} SUBMIT 被三层门禁驳回\n{err_txt}\n请根据上述精确诊断继续修复后再次提交。"
                     )

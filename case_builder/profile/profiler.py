@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import tempfile
@@ -10,6 +11,8 @@ from ..knowledge.baseline_distiller import BaselineDistiller
 from ..model.provider import IModelProvider
 from .loader import save_project_profile
 from .schema import ProjectDialectProfile
+
+logger = logging.getLogger(__name__)
 
 
 PROFILE_SYSTEM_PROMPT = """你是资深全栈工程分析专家。你的任务是根据给定目标仓库的【静态抽样片段与初检摘要】，提炼一份严格符合 Schema 的 `.casebuilder.yml` 项目方言配置（JSON 格式）。
@@ -377,7 +380,7 @@ class ProjectProfiler:
                 if isinstance(llm_obj, ProjectDialectProfile):
                     candidate = cls._merge_profiles(candidate, llm_obj)
             except Exception as e:
-                print(f"[Profile] 提示: LLM 方言精炼失败，继续使用确定性启发式结果: {e}")
+                logger.info("[Profile] LLM 方言精炼失败，继续使用确定性启发式结果: %s", e)
 
         # 3. 闭环本地 audit 自验（若候选方言为空，直接复用基线体检，避免无意义二次全仓扫描）
         if candidate.is_empty():

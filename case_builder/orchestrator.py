@@ -1,11 +1,16 @@
+import datetime
+import logging
 import os
 import re
 import json
 import inspect
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Dict, Set
+from typing import Any, List, Optional, Dict, Set
+
+logger = logging.getLogger(__name__)
 
 from .client.base import ClientEntry, UIRules, NetworkCall, ProjectBaseline
 from .client.registry import ClientAdapterRegistry
@@ -220,7 +225,7 @@ class PipelineOrchestrator:
             ]
         if self.only_menu:
             if not self.dict_catalog.menus:
-                print("[Orchestrator] 警告: 已指定 --only-menu，但当前未从 SQL 或 --context-file 解析到任何系统菜单节点，返回空列表。")
+                logger.warning("[Orchestrator] 已指定 --only-menu，但当前未从 SQL 或 --context-file 解析到任何系统菜单节点，返回空列表。")
                 return []
             entries = [
                 e for e in entries
@@ -291,7 +296,7 @@ class PipelineOrchestrator:
         """结合前端组件/子组件/API 文件及后端调用链切片，筛选受 Git 代码变更影响的功能入口"""
         changed_files = self._get_git_changed_files(git_ref)
         if not changed_files:
-            print(f"[Orchestrator] 提示: 相对 `{git_ref}` 未检测到变更文件。")
+            logger.info("[Orchestrator] 相对 `%s` 未检测到变更文件。", git_ref)
             return []
 
         client_prefix = os.path.relpath(self.client_root, self.project_root).replace("\\", "/")
@@ -332,7 +337,7 @@ class PipelineOrchestrator:
             ):
                 affected.append(entry)
 
-        print(f"[Orchestrator] 增量变更筛选 (`{git_ref}`): 变更文件 {len(changed_files)} 个 -> 受影响入口 {len(affected)}/{len(entries)} 个")
+        logger.info("[Orchestrator] 增量变更筛选 (`%s`): 变更文件 %s 个 -> 受影响入口 %s/%s 个", git_ref, len(changed_files), len(affected), len(entries))
         return affected
 
     def _make_client_adapter(self):
@@ -515,7 +520,14 @@ class PipelineOrchestrator:
         )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
-        print(f"  [{entry.entry_title}] InnerLoop I: 轮次={steps} | 补查={tools_used} | Critic={'PASS' if critic_report.passed else 'WARN'} (实证分={critic_report.grounding_score})")
+        logger.info(
+            "[%s] InnerLoop I: 轮次=%s | 补查=%s | Critic=%s (实证分=%s)",
+            entry.entry_title,
+            steps,
+            tools_used,
+            "PASS" if critic_report.passed else "WARN",
+            critic_report.grounding_score,
+        )
 
         # 确定性元信息与 SRS 骨架直通回填
         if not asset.feature_name or asset.feature_name == "功能名称":
@@ -820,7 +832,7 @@ class PipelineOrchestrator:
                     key = asset_obj.menu_path or asset_obj.feature_name
                     cumulative_dict[key] = asset_obj
             except Exception as e:
-                print(f"[Orchestrator] 读取历史用例总表失败: {e}")
+                logger.warning("[Orchestrator] 读取历史用例总表失败: %s", e)
         return cumulative_dict
 
     @staticmethod
@@ -881,7 +893,7 @@ class PipelineOrchestrator:
 
         cumulative_dict = self._load_cumulative_assets(all_json_path)
         if not cumulative_dict:
-            print(f"[Export] 未在 {all_json_path} 找到已生成的资产，请先执行 build 或 all。")
+            logger.warning("[Export] 未在 %s 找到已生成的资产，请先执行 build 或 all。", all_json_path)
             return []
 
         # 建立 menu_path -> 实际 features/*.md 路径映射，确保已有文件名不漂移
@@ -947,7 +959,7 @@ class PipelineOrchestrator:
         CsvExporter.export_test_cases(all_assets, csv_path)
         MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, data_dict_path)
 
-        print(f"[Export] 纯离线重导出完成：共刷新 {len(all_assets)} 份单页文档与统一导航 -> {catalog_path}")
+        logger.info("[Export] 纯离线重导出完成：共刷新 %s 份单页文档与统一导航 -> %s", len(all_assets), catalog_path)
         return all_assets
 
     def _persist_asset_incremental(
@@ -1002,9 +1014,13 @@ class PipelineOrchestrator:
         workers: int = 1
     ) -> List[FeatureAsset]:
         """执行端到端处理流水线并导出交付资产 (支持断点续跑与可控并发)"""
+        run_t0 = time.monotonic()
+        usage_fn = getattr(self.model_provider, "get_usage_stats", None)
+        usage_before: Dict[str, int] = dict(usage_fn()) if callable(usage_fn) else {}
+
         entries = self.scan_entries()
         if not entries:
-            print("[Orchestrator] 未发现任何业务入口，请检查客户端路径与适配器配置。")
+            logger.warning("[Orchestrator] 未发现任何业务入口，请检查客户端路径与适配器配置。")
             return []
 
         if target_entry_id:
@@ -1015,7 +1031,7 @@ class PipelineOrchestrator:
                 or target_entry_id in e.route_path
             ]
             if not entries:
-                print(f"[Orchestrator] 未找到指定的入口: {target_entry_id}")
+                logger.warning("[Orchestrator] 未找到指定的入口: %s", target_entry_id)
                 return []
         elif max_entries:
             entries = entries[:max_entries]
@@ -1065,12 +1081,19 @@ class PipelineOrchestrator:
         workers = max(1, workers)
         mem_desc = "ON" if self.memory_store else "OFF"
         mode_desc = f"MaxSteps={self.max_steps} | Memory={mem_desc} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
-        print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
-        print(
-            f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | "
-            f"已加载字典: {len(self.dict_catalog.dictionaries)} / 菜单节点: {len(self.dict_catalog.menus)} / "
-            f"角色: {len(self.dict_catalog.roles)} / 流程: {len(self.dict_catalog.workflows)} | "
-            f"总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}"
+        logger.info("[Orchestrator] 目标工程: %s | 客户端目录: %s", self.project_root, self.client_root)
+        logger.info(
+            "[Orchestrator] 后端已索引路由数: %s | 已加载字典: %s / 菜单节点: %s / 角色: %s / 流程: %s | "
+            "总入口: %s | 断点跳过: %s | 待处理: %s | 模式: %s",
+            len(self.registered_routes),
+            len(self.dict_catalog.dictionaries),
+            len(self.dict_catalog.menus),
+            len(self.dict_catalog.roles),
+            len(self.dict_catalog.workflows),
+            len(entries),
+            skipped_cnt,
+            len(pending_entries),
+            mode_desc,
         )
 
         if not pending_entries:
@@ -1086,7 +1109,7 @@ class PipelineOrchestrator:
             )
             if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
                 MarkdownExporter.export_global_baseline(cached_baseline, self.dict_catalog, global_baseline_path)
-            print("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
+            logger.info("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
             return all_assets
 
         # Phase 0 懒加载：存在待处理入口时，在并发处理前构建/加载一次工程全局基座
@@ -1095,24 +1118,38 @@ class PipelineOrchestrator:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
 
         generated_assets: List[FeatureAsset] = []
-        failed_entries: List[str] = []
+        failed_entries: List[Dict[str, str]] = []
 
         def process_one(idx: int, entry: ClientEntry):
-            print(f"\n[{idx}/{len(pending_entries)}] 正在分析: {entry.entry_title} ({entry.route_path})...")
-            asset = self.build_feature(entry)
-            self._persist_asset_incremental(
-                entry, asset, feature_dir, cumulative_dict, catalog_path, all_json_path, csv_path, data_dict_path
-            )
-            print(f"  ✓ [{entry.entry_title}] 完成: {len(asset.business_rules)} 条规则, {len(asset.test_cases)} 条测试用例")
-            return asset
+            cur_thread = threading.current_thread()
+            orig_tname = cur_thread.name
+            cur_thread.name = (entry.entry_title or entry.route_path or f"entry-{idx}")[:24]
+            entry_t0 = time.monotonic()
+            try:
+                logger.info("[%s/%s] 正在分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
+                asset = self.build_feature(entry)
+                asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
+                self._persist_asset_incremental(
+                    entry, asset, feature_dir, cumulative_dict, catalog_path, all_json_path, csv_path, data_dict_path
+                )
+                logger.info(
+                    "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
+                    entry.entry_title,
+                    len(asset.business_rules),
+                    len(asset.test_cases),
+                    asset.agent_metadata["duration_ms"],
+                )
+                return asset
+            finally:
+                cur_thread.name = orig_tname
 
         if workers == 1 or len(pending_entries) == 1:
             for idx, entry in enumerate(pending_entries, 1):
                 try:
                     generated_assets.append(process_one(idx, entry))
                 except Exception as e:
-                    print(f"  ✗ [{entry.entry_title}] 处理失败: {e}")
-                    failed_entries.append(f"{entry.entry_title}: {e}")
+                    logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
+                    failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
         else:
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 future_map = {
@@ -1124,8 +1161,8 @@ class PipelineOrchestrator:
                     try:
                         generated_assets.append(fut.result())
                     except Exception as e:
-                        print(f"  ✗ [{entry.entry_title}] 处理失败: {e}")
-                        failed_entries.append(f"{entry.entry_title}: {e}")
+                        logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
+                        failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
 
         # 并发收尾统一同步章节号：防止多线程乱序落盘导致早期单页 features/*.md 的 section_no 与 README 漂移
         if generated_assets and len(cumulative_dict) > 1:
@@ -1144,8 +1181,72 @@ class PipelineOrchestrator:
             )
             JsonExporter.export_all(all_assets_final, all_json_path)
 
+        # 计算本次运行账单并落盘轻量 run_summary.json
+        elapsed_s = round(time.monotonic() - run_t0, 2)
+        usage_after: Dict[str, int] = dict(usage_fn()) if callable(usage_fn) else {}
+        usage_keys = ("calls", "prompt_tokens", "completion_tokens", "total_tokens", "retries", "length_truncations", "json_repairs")
+        usage_delta = {k: max(0, int(usage_after.get(k, 0)) - int(usage_before.get(k, 0))) for k in usage_keys}
+
+        gen_cnt = len(generated_assets)
+        first_pass_cnt = sum(1 for a in generated_assets if (a.agent_metadata or {}).get("critic_first_pass"))
+        final_pass_cnt = sum(1 for a in generated_assets if (a.agent_metadata or {}).get("critic_passed"))
+        avg_steps = round(
+            sum(int((a.agent_metadata or {}).get("steps_taken") or 1) for a in generated_assets) / gen_cnt, 2
+        ) if gen_cnt else 0.0
+        top_slow = [
+            {
+                "entry": a.feature_name,
+                "route": a.menu_path,
+                "duration_ms": int((a.agent_metadata or {}).get("duration_ms") or 0),
+                "steps": int((a.agent_metadata or {}).get("steps_taken") or 1),
+            }
+            for a in sorted(
+                generated_assets,
+                key=lambda x: int((x.agent_metadata or {}).get("duration_ms") or 0),
+                reverse=True,
+            )[:5]
+        ]
+
+        summary_path = os.path.join(self.output_dir, "run_summary.json")
+        summary_payload: Dict[str, Any] = {
+            "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "project_root": self.project_root,
+            "mode": self.mode,
+            "workers": workers,
+            "elapsed_seconds": elapsed_s,
+            "entries": {
+                "total": len(entries),
+                "skipped_resume": skipped_cnt,
+                "succeeded": gen_cnt,
+                "failed": len(failed_entries),
+            },
+            "usage": usage_delta,
+            "quality": {
+                "critic_first_pass": first_pass_cnt,
+                "critic_final_pass": final_pass_cnt,
+                "avg_steps": avg_steps,
+            },
+            "failed_entries": failed_entries,
+            "top_slow_entries": top_slow,
+        }
+        try:
+            tmp_sum = f"{summary_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_sum, "w", encoding="utf-8") as sf:
+                json.dump(summary_payload, sf, ensure_ascii=False, indent=2)
+            os.replace(tmp_sum, summary_path)
+        except Exception as exc:
+            logger.warning("[Orchestrator] 写入 run_summary.json 失败: %s", exc)
+
         print(f"\n==========================================")
-        print(f"🎉 处理完成！本次成功 {len(generated_assets)} 个，失败 {len(failed_entries)} 个，累计总计 {len(cumulative_dict)} 个功能导出至: {self.output_dir}")
+        print(f"🎉 处理完成！本次成功 {gen_cnt} 个，失败 {len(failed_entries)} 个，累计总计 {len(cumulative_dict)} 个功能 | 耗时 {elapsed_s:.2f}s | 导出至: {self.output_dir}")
+        if usage_delta["calls"] > 0:
+            print(
+                f"  - 模型用量: 调用 {usage_delta['calls']} 次 | "
+                f"Tokens={usage_delta['total_tokens']} (in={usage_delta['prompt_tokens']}, out={usage_delta['completion_tokens']}) | "
+                f"重试={usage_delta['retries']} | 截断={usage_delta['length_truncations']} | JSON修复={usage_delta['json_repairs']}"
+            )
+        if gen_cnt > 0:
+            print(f"  - 质量概览: Critic 首过 {first_pass_cnt}/{gen_cnt} | 终过 {final_pass_cnt}/{gen_cnt} | 平均轮次 {avg_steps}")
         print(f"  - 总览文档: {catalog_path}")
         if os.path.isfile(global_baseline_path):
             print(f"  - 全局基线: {global_baseline_path}")
@@ -1153,8 +1254,12 @@ class PipelineOrchestrator:
             print(f"  - 全局字典: {data_dict_path}")
         print(f"  - 完整 JSON: {all_json_path}")
         print(f"  - Excel/CSV: {csv_path}")
+        if os.path.isfile(summary_path):
+            print(f"  - 运行账单: {summary_path}")
         if failed_entries:
             print(f"  - 失败清单 (可用 --resume 续跑): {len(failed_entries)} 项")
+            for fe in failed_entries[:10]:
+                print(f"    * {fe['entry']} ({fe['route']}): {fe['error'][:120]}")
         print(f"==========================================")
 
         return generated_assets

@@ -1,9 +1,12 @@
 import json
+import logging
 import os
 import threading
 from typing import Optional, Tuple
 
 from .schema import ProjectDialectProfile
+
+logger = logging.getLogger(__name__)
 
 try:
     import yaml  # type: ignore
@@ -63,7 +66,7 @@ def load_project_profile(
         profile = ProjectDialectProfile.model_validate(raw)
         return profile, fpath
     except Exception as e:
-        print(f"[Profile] 警告: 解析 {fpath} 失败，已回退默认配置: {e}")
+        logger.warning("[Profile] 解析 %s 失败，已回退默认配置: %s", fpath, e)
         return ProjectDialectProfile(), None
 
 

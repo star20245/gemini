@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 import sys
 from typing import Optional, Sequence
@@ -28,6 +29,30 @@ def _default_llm_config():
     return base_url, model, api_key
 
 
+def _configure_logging(verbose: bool = False, quiet: bool = False) -> logging.Logger:
+    """仅配置 case_builder 命名空间日志至 stderr，避免污染根 logger 或重复注册 handler"""
+    pkg_logger = logging.getLogger("case_builder")
+    pkg_logger.propagate = False
+    level = logging.DEBUG if verbose else (logging.WARNING if quiet else logging.INFO)
+    pkg_logger.setLevel(level)
+
+    for old_h in list(pkg_logger.handlers):
+        pkg_logger.removeHandler(old_h)
+        try:
+            old_h.close()
+        except Exception:
+            pass
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setLevel(level)
+    handler.setFormatter(logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+        datefmt="%H:%M:%S",
+    ))
+    pkg_logger.addHandler(handler)
+    return pkg_logger
+
+
 def _make_project_parser(
     with_defaults: bool,
     include_frontend_opts: bool = True,
@@ -35,6 +60,7 @@ def _make_project_parser(
 ) -> argparse.ArgumentParser:
     d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
     d_none = None if with_defaults else argparse.SUPPRESS
+    d_false = False if with_defaults else argparse.SUPPRESS
 
     p = argparse.ArgumentParser(add_help=False)
     g = p.add_argument_group("工程与路径选项")
@@ -45,6 +71,8 @@ def _make_project_parser(
         g.add_argument("--profile", default=d_none, help="项目方言配置文件 .casebuilder.yml 路径 (默认自动探测项目根目录)")
     if include_output:
         g.add_argument("--output", default=d_none, help="产物输出目录或文件路径 (默认在项目根目录 output_cases)")
+    g.add_argument("-v", "--verbose", action="store_true", default=d_false, help="输出 DEBUG 级详细运行日志")
+    g.add_argument("-q", "--quiet", action="store_true", default=d_false, help="静默模式：仅输出告警与最终结果汇总")
     return p
 
 
@@ -197,6 +225,11 @@ def main(argv: Optional[Sequence[str]] = None):
     if not args.command:
         parser.print_help()
         return
+
+    _configure_logging(
+        verbose=bool(getattr(args, "verbose", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
 
     def _split_csv_arg(val: Optional[str]):
         if not val:

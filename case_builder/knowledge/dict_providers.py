@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 from typing import Dict, List, Optional, Tuple
@@ -13,6 +14,8 @@ from .base import (
     RuntimeConfigSpec,
     WorkflowSpec,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class StaticRepoDictProvider(IDictProvider):
@@ -706,13 +709,13 @@ class SnapshotDictProvider(IDictProvider):
     ) -> None:
         path = raw_path if os.path.isabs(raw_path) else os.path.join(project_root, raw_path)
         if not os.path.isfile(path):
-            print(f"[DictProvider] 警告: 指定的快照文件不存在，已跳过: {path}")
+            logger.warning("[DictProvider] 指定的快照文件不存在，已跳过: %s", path)
             return
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as e:
-            print(f"[DictProvider] 警告: 解析快照文件失败 ({path}): {e}")
+            logger.warning("[DictProvider] 解析快照文件失败 (%s): %s", path, e)
             return
 
         if is_context and isinstance(data, dict):

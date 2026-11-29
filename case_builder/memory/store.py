@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import logging
 import os
 import re
 import threading
@@ -16,6 +17,8 @@ from .models import (
     ProjectMemoryData,
     TableFact,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -87,7 +90,7 @@ class ProjectMemoryStore:
                 if raw.strip():
                     self._data = ProjectMemoryData.model_validate_json(raw)
             except Exception as exc:
-                print(f"[Memory] 警告: 加载记忆文件失败，将从空白记忆重建 ({exc})")
+                logger.warning("[Memory] 加载记忆文件失败，将从空白记忆重建 (%s)", exc)
                 self._data = ProjectMemoryData()
 
     def _load_human_feedback(self) -> None:

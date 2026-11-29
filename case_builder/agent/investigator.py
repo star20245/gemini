@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import List, Dict, Any, Tuple, Optional
 
 from ..model.provider import IModelProvider
@@ -9,6 +10,8 @@ from ..graph.graph_slicer import BackendSlice
 from .toolkit import IInvestigationToolkit
 from .anomaly_detector import AnomalySignal
 from .critic import CriticValidator, CriticReport
+
+logger = logging.getLogger(__name__)
 
 
 AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品需求分析师与全栈架构专家（Agent-as-Investigator）。
@@ -186,6 +189,29 @@ class AgenticInvestigator:
         critic_retries = 0
         total_turns = 0
         max_total_turns = max(1, explore_budget + critic_retry_budget + 2)
+        critic_history: List[Dict[str, Any]] = []
+
+        def _build_metadata() -> Dict[str, Any]:
+            meta_dict: Dict[str, Any] = {
+                "mode": mode,
+                "steps_taken": total_turns,
+                "explore_steps": explore_steps,
+                "critic_retries": critic_retries,
+                "tool_calls": tool_history,
+                "tool_calls_count": len(tool_history),
+                "tool_queried_files": sorted(tool_queried_files),
+                "observed_files": sorted(toolkit.get_observed_files()),
+                "anomalies_detected": [a.model_dump() for a in anomalies],
+                "critic_passed": last_critic.passed,
+                "critic_first_pass": bool(critic_history and critic_history[0]["passed"]),
+                "critic_history": critic_history,
+                "grounding_score": last_critic.grounding_score,
+                "critic_issues": last_critic.issues,
+                "critic_warnings": last_critic.warnings,
+            }
+            if raw_discoveries:
+                meta_dict["memory_discoveries"] = raw_discoveries
+            return meta_dict
 
         while total_turns < max_total_turns:
             total_turns += 1
@@ -221,7 +247,7 @@ class AgenticInvestigator:
                 explore_steps += 1
                 reqs = resp_dict.get("requests") or []
                 reasoning = resp_dict.get("reasoning", "")
-                print(f"    [AgenticLoop 探索第 {explore_steps}/{explore_budget} 轮] 主动请求补查: {reasoning[:80]}...")
+                logger.info("[AgenticLoop 探索第 %s/%s 轮] 主动请求补查: %s...", explore_steps, explore_budget, reasoning[:80])
                 new_evidence = []
                 for req in reqs[:4]:
                     if not isinstance(req, dict):
@@ -269,7 +295,15 @@ class AgenticInvestigator:
                 if is_hard_final_turn:
                     raise
                 critic_retries += 1
-                print(f"    [Schema 校验驳回 Turn {total_turns}] 字段契约不符合 Pydantic 定义，要求修正...")
+                critic_history.append({
+                    "turn": total_turns,
+                    "stage": "SCHEMA_VALIDATE",
+                    "passed": False,
+                    "grounding_score": 0.0,
+                    "issues": [str(val_err)[:300]],
+                    "warnings": [],
+                })
+                logger.warning("[Schema 校验驳回 Turn %s] 字段契约不符合 Pydantic 定义，要求修正...", total_turns)
                 evidence_blocks.append(
                     f"### [JSON Schema 校验失败 - 请修正字段类型与结构]\n{str(val_err)[:1000]}"
                 )
@@ -301,6 +335,14 @@ class AgenticInvestigator:
                 known_roles=known_roles,
                 source_corpus=clean_corpus
             )
+            critic_history.append({
+                "turn": total_turns,
+                "stage": "STAGE1_SRS",
+                "passed": last_critic.passed,
+                "grounding_score": last_critic.grounding_score,
+                "issues": list(last_critic.issues),
+                "warnings": list(last_critic.warnings),
+            })
 
             if last_critic.passed or critic_retries >= critic_retry_budget:
                 # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），生成可追溯测试用例并纳入 Critic 纠错闭环
@@ -326,6 +368,15 @@ class AgenticInvestigator:
                             known_roles=known_roles,
                             source_corpus=clean_corpus
                         )
+                        critic_history.append({
+                            "turn": total_turns,
+                            "stage": "STAGE2_CASES",
+                            "attempt": s2_attempt,
+                            "passed": last_critic.passed,
+                            "grounding_score": last_critic.grounding_score,
+                            "issues": list(last_critic.issues),
+                            "warnings": list(last_critic.warnings),
+                        })
                         # 检查是否有仅由 Stage 2 导致的硬性问题（空用例或伪状态变量）
                         s2_issues = [
                             iss for iss in last_critic.issues
@@ -333,32 +384,15 @@ class AgenticInvestigator:
                         ]
                         if not s2_issues or s2_attempt >= 2:
                             break
-                        print(f"    [Stage 2 Critic 驳回 第 {s2_attempt}/2 次] 发现 {len(s2_issues)} 个用例问题，自动重写...")
+                        logger.warning("[Stage 2 Critic 驳回 第 %s/2 次] 发现 %s 个用例问题，自动重写...", s2_attempt, len(s2_issues))
                         stage2_feedback = "\n".join(f"- {iss}" for iss in s2_issues)
 
-                meta_dict: Dict[str, Any] = {
-                    "mode": mode,
-                    "steps_taken": total_turns,
-                    "explore_steps": explore_steps,
-                    "critic_retries": critic_retries,
-                    "tool_calls": tool_history,
-                    "tool_calls_count": len(tool_history),
-                    "tool_queried_files": sorted(tool_queried_files),
-                    "observed_files": sorted(toolkit.get_observed_files()),
-                    "anomalies_detected": [a.model_dump() for a in anomalies],
-                    "critic_passed": last_critic.passed,
-                    "grounding_score": last_critic.grounding_score,
-                    "critic_issues": last_critic.issues,
-                    "critic_warnings": last_critic.warnings,
-                }
-                if raw_discoveries:
-                    meta_dict["memory_discoveries"] = raw_discoveries
-                last_asset.agent_metadata = meta_dict
+                last_asset.agent_metadata = _build_metadata()
                 return last_asset, last_critic
 
             # Critic 驳回，独立消耗 Critic 修正配额，将具体问题喂回下一轮修正
             critic_retries += 1
-            print(f"    [Critic 驳回 修正 {critic_retries}/{critic_retry_budget}] 发现 {len(last_critic.issues)} 个问题，正在要求修正...")
+            logger.warning("[Critic 驳回 修正 %s/%s] 发现 %s 个问题，正在要求修正...", critic_retries, critic_retry_budget, len(last_critic.issues))
             feedback = "### [Critic 裁判驳回意见 - 请立即修正以下问题]\n" + "\n".join(
                 f"- {iss}" for iss in last_critic.issues
             )
@@ -366,24 +400,7 @@ class AgenticInvestigator:
 
         # 兜底返回
         assert last_asset is not None
-        meta_dict = {
-            "mode": mode,
-            "steps_taken": total_turns,
-            "explore_steps": explore_steps,
-            "critic_retries": critic_retries,
-            "tool_calls": tool_history,
-            "tool_calls_count": len(tool_history),
-            "tool_queried_files": sorted(tool_queried_files),
-            "observed_files": sorted(toolkit.get_observed_files()),
-            "anomalies_detected": [a.model_dump() for a in anomalies],
-            "critic_passed": last_critic.passed,
-            "grounding_score": last_critic.grounding_score,
-            "critic_issues": last_critic.issues,
-            "critic_warnings": last_critic.warnings,
-        }
-        if raw_discoveries:
-            meta_dict["memory_discoveries"] = raw_discoveries
-        last_asset.agent_metadata = meta_dict
+        last_asset.agent_metadata = _build_metadata()
         return last_asset, last_critic
 
     @staticmethod
@@ -468,7 +485,7 @@ class AgenticInvestigator:
             raw_cases = tc_resp.get("test_cases") or []
             asset.test_cases = [TestCaseEntity.model_validate(item) for item in raw_cases]
         except Exception as e:
-            print(f"    [Stage 2 测试用例生成警告] {e}")
+            logger.warning("[Stage 2 测试用例生成警告] %s", e)
 
     @staticmethod
     def _execute_tool(toolkit: IInvestigationToolkit, tool_name: str, args: Dict[str, Any]) -> str:

@@ -1,10 +1,13 @@
 import fnmatch
+import logging
 import os
 import re
 import threading
 from typing import List, Dict, Any, Optional, Tuple, Set
 from .base import IClientAdapter, ClientEntry, UIRules, NetworkCall, FieldSpec, UIActionSpec, BaselineSourceBundle
 from . import js_ast
+
+logger = logging.getLogger(__name__)
 
 
 class VueAdapter(IClientAdapter):
@@ -499,7 +502,7 @@ class VueAdapter(IClientAdapter):
                     content = f.read()
                 entries.extend(self._parse_router_content(content, rf, client_root, seen_components))
             except Exception as e:
-                print(f"[VueAdapter] 警告: 读取路由文件 {rf} 失败: {e}")
+                logger.warning("[VueAdapter] 读取路由文件 %s 失败: %s", rf, e)
 
         # 追踪路由入口所引用的子组件，避免重复作为孤立视图扫描
         for e in entries:
@@ -720,7 +723,7 @@ class VueAdapter(IClientAdapter):
                         c, os.path.basename(fpath), rules, seen_field_keys, seen_action_keys
                     )
                 except Exception as e:
-                    print(f"[VueAdapter] 读取规则文件 {fpath} 失败: {e}")
+                    logger.warning("[VueAdapter] 读取规则文件 %s 失败: %s", fpath, e)
 
             # 收集高价值源码切片 (主组件及薄壳穿透后的主业务子组件保留 8000 字符，其余子组件保留 4000 字符)
             limit = 8000 if (vrel == component_path or vrel in promoted_children) else 4000
@@ -1388,7 +1391,7 @@ class VueAdapter(IClientAdapter):
                             store_content, os.path.dirname(store_file), client_root, calls, unresolved_out=unresolved
                         )
                     except Exception as e:
-                        print(f"[VueAdapter] 追踪 store {store_file} 失败: {e}")
+                        logger.warning("[VueAdapter] 追踪 store %s 失败: %s", store_file, e)
 
         # 去重
         unique_calls = []
@@ -1654,7 +1657,7 @@ class VueAdapter(IClientAdapter):
                 if nc:
                     results.append(nc)
         except Exception as e:
-            print(f"[VueAdapter] 解析 API 文件 {api_file_path} 出错: {e}")
+            logger.warning("[VueAdapter] 解析 API 文件 %s 出错: %s", api_file_path, e)
 
         return results
 

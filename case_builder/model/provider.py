@@ -1,13 +1,16 @@
 import json
+import logging
 import re
 import threading
 import time
 import requests
 from abc import ABC, abstractmethod
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 import json_repair
 
 from .entities import FeatureAsset
+
+logger = logging.getLogger(__name__)
 
 
 class IModelProvider(ABC):
@@ -66,6 +69,10 @@ class IModelProvider(ABC):
         )
         return schema_model.model_validate(raw)
 
+    def get_usage_stats(self) -> Dict[str, int]:
+        """返回累计模型调用与 Token 用量统计（供运行结束账单使用）"""
+        return {}
+
 
 class UniversalOpenAICompatibleProvider(IModelProvider):
     """
@@ -83,8 +90,24 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         self.max_retries = max(1, max_retries)
         self._local = threading.local()
         self._usage_lock = threading.Lock()
+        self.total_calls = 0
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
+        self.total_retries = 0
+        self.total_length_truncations = 0
+        self.total_json_repairs = 0
+
+    def get_usage_stats(self) -> Dict[str, int]:
+        with self._usage_lock:
+            return {
+                "calls": self.total_calls,
+                "prompt_tokens": self.total_prompt_tokens,
+                "completion_tokens": self.total_completion_tokens,
+                "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
+                "retries": self.total_retries,
+                "length_truncations": self.total_length_truncations,
+                "json_repairs": self.total_json_repairs,
+            }
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._local, "session", None)
@@ -98,13 +121,17 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         resp.raise_for_status()
         data = resp.json()
         usage = data.get("usage")
-        if isinstance(usage, dict):
-            with self._usage_lock:
+        choice = data["choices"][0]
+        truncated = choice.get("finish_reason") == "length"
+        with self._usage_lock:
+            self.total_calls += 1
+            if isinstance(usage, dict):
                 self.total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
                 self.total_completion_tokens += int(usage.get("completion_tokens") or 0)
-        choice = data["choices"][0]
-        if choice.get("finish_reason") == "length":
-            print(f"[ModelProvider] 警告: 模型响应因达到 max_tokens={max_tokens} 被截断，将尝试修复 JSON。")
+            if truncated:
+                self.total_length_truncations += 1
+        if truncated:
+            logger.warning("[ModelProvider] 模型响应因达到 max_tokens=%s 被截断，将尝试修复 JSON。", max_tokens)
         return choice["message"].get("content", "")
 
     def complete(
@@ -140,28 +167,34 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                 status = e.response.status_code if e.response is not None else 0
                 # 若网关不支持 reasoning_effort 返回 400，移除该字段立即重试
                 if status == 400 and "reasoning_effort" in payload:
-                    print("[ModelProvider] 提示: 网关不支持 reasoning_effort 参数 (HTTP 400)，移除后重试...")
+                    logger.info("[ModelProvider] 网关不支持 reasoning_effort 参数 (HTTP 400)，移除后重试...")
                     payload.pop("reasoning_effort", None)
+                    with self._usage_lock:
+                        self.total_retries += 1
                     continue
                 if status in self.RETRYABLE_HTTP_STATUS and attempt < self.max_retries:
+                    with self._usage_lock:
+                        self.total_retries += 1
                     if status in (502, 504) and payload.get("reasoning_effort") not in ("low", "none"):
-                        print(f"[ModelProvider] 提示: 网关异常 HTTP {status}，切换 reasoning_effort='low' 第 {attempt + 1} 次重试...")
+                        logger.info("[ModelProvider] 网关异常 HTTP %s，切换 reasoning_effort='low' 第 %s 次重试...", status, attempt + 1)
                         payload["reasoning_effort"] = "low"
                     else:
                         backoff = min(2 ** (attempt - 1), 8)
-                        print(f"[ModelProvider] 提示: 网关返回 HTTP {status}，{backoff}s 后第 {attempt + 1} 次重试...")
+                        logger.info("[ModelProvider] 网关返回 HTTP %s，%ss 后第 %s 次重试...", status, backoff, attempt + 1)
                         time.sleep(backoff)
                     continue
                 raise RuntimeError(f"调用大模型网关失败 ({self.endpoint}): {str(e)}")
             except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
                 last_err = e
                 if attempt < self.max_retries:
+                    with self._usage_lock:
+                        self.total_retries += 1
                     if isinstance(e, requests.exceptions.ReadTimeout) and payload.get("reasoning_effort") not in ("low", "none"):
-                        print(f"[ModelProvider] 提示: 默认思考模式超时 ({type(e).__name__})，切换 reasoning_effort='low' 第 {attempt + 1} 次重试...")
+                        logger.info("[ModelProvider] 默认思考模式超时 (%s)，切换 reasoning_effort='low' 第 %s 次重试...", type(e).__name__, attempt + 1)
                         payload["reasoning_effort"] = "low"
                     else:
                         backoff = min(2 ** (attempt - 1), 8)
-                        print(f"[ModelProvider] 提示: 网络异常 ({type(e).__name__})，{backoff}s 后第 {attempt + 1} 次重试...")
+                        logger.info("[ModelProvider] 网络异常 (%s)，%ss 后第 %s 次重试...", type(e).__name__, backoff, attempt + 1)
                         time.sleep(backoff)
                     continue
                 raise RuntimeError(f"调用大模型网关失败 ({self.endpoint}): {str(e)}")
@@ -188,11 +221,17 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                 reasoning_effort=reasoning_effort
             )
             try:
-                return self._clean_and_parse_dict(raw_text)
+                parsed, used_repair = self._parse_dict_with_meta(raw_text)
+                if used_repair:
+                    with self._usage_lock:
+                        self.total_json_repairs += 1
+                return parsed
             except ValueError as ve:
                 last_val_err = ve
                 if attempt == 0:
-                    print(f"[ModelProvider] 警告: 模型返回非合法 JSON 对象 ({ve})，自动重试一次...")
+                    with self._usage_lock:
+                        self.total_retries += 1
+                    logger.warning("[ModelProvider] 模型返回非合法 JSON 对象 (%s)，自动重试一次...", ve)
         assert last_val_err is not None
         raise last_val_err
 
@@ -208,6 +247,12 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     @staticmethod
     def _clean_and_parse_dict(raw_text: str) -> Dict[str, Any]:
         """剥离思考内容、外层 Markdown 围栏（兼容内嵌 ```mermaid``` 块）与修复常见 JSON 语法瑕疵"""
+        parsed, _ = UniversalOpenAICompatibleProvider._parse_dict_with_meta(raw_text)
+        return parsed
+
+    @staticmethod
+    def _parse_dict_with_meta(raw_text: str) -> Tuple[Dict[str, Any], bool]:
+        """解析模型 JSON 输出并返回 (字典, 是否触发了 json_repair 修复)"""
         text = raw_text.strip()
 
         # 1. 过滤思考标签 <think>...</think>
@@ -237,6 +282,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             text = text[first_brace:]
 
         parsed_dict = None
+        used_repair = False
 
         # 3. 尝试直接标准反序列化
         try:
@@ -246,10 +292,11 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             # 4. 使用 json_repair 修复不完整或存在截断的 JSON 串
             try:
                 parsed_dict = json_repair.loads(text)
+                used_repair = True
             except Exception as e:
                 raise ValueError(f"大模型输出未满足合法 JSON 契约且自动修复失败: {e}\n原始输出片段:\n{text[:500]}")
 
         if not isinstance(parsed_dict, dict):
             raise ValueError(f"解析后的 JSON 结构不是字典对象: {type(parsed_dict)}")
 
-        return parsed_dict
+        return parsed_dict, used_repair

@@ -1,6 +1,7 @@
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -12,6 +13,8 @@ from ..client.base import (
     ProjectBaseline,
 )
 from ..model.provider import IModelProvider
+
+logger = logging.getLogger(__name__)
 
 
 BASELINE_DISTILL_SYSTEM_PROMPT = """你是一个资深全栈架构与需求分析专家。
@@ -189,7 +192,7 @@ class BaselineDistiller:
                 json.dump(baseline.model_dump(), f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, cpath)
         except Exception as e:
-            print(f"[BaselineDistiller] 警告: 写入基线缓存失败 ({cpath}): {e}")
+            logger.warning("[BaselineDistiller] 写入基线缓存失败 (%s): %s", cpath, e)
 
     @classmethod
     def _prioritize_widgets(cls, rel_list: List[str]) -> List[str]:
@@ -345,5 +348,5 @@ class BaselineDistiller:
             cls._save_cache(project_root, distilled)
             return distilled
         except Exception as e:
-            print(f"[BaselineDistiller] 警告: Phase 0 基线浓缩失败，已降级为确定性基线: {e}")
+            logger.warning("[BaselineDistiller] Phase 0 基线浓缩失败，已降级为确定性基线: %s", e)
             return det_baseline

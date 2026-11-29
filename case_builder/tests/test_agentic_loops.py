@@ -1,9 +1,12 @@
+import json
+import logging
 import os
 import tempfile
 import unittest
 from typing import Optional, Dict, Any, List
+from unittest.mock import MagicMock, patch
 
-from case_builder.model.provider import IModelProvider
+from case_builder.model.provider import IModelProvider, UniversalOpenAICompatibleProvider
 from case_builder.model.entities import FeatureAsset
 from case_builder.client.base import ClientEntry, UIRules, NetworkCall
 from case_builder.graph.graph_slicer import BackendSlice
@@ -207,6 +210,11 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         asset, critic = inv.investigate_and_build("base prompt", entry, tk, anomalies, [], [])
         self.assertTrue(critic.passed)
         self.assertEqual(asset.agent_metadata["steps_taken"], 3)
+        self.assertFalse(asset.agent_metadata["critic_first_pass"])
+        self.assertEqual(len(asset.agent_metadata["critic_history"]), 2)
+        self.assertFalse(asset.agent_metadata["critic_history"][0]["passed"])
+        self.assertIn("NotExistFile.java", asset.agent_metadata["critic_history"][0]["issues"][0])
+        self.assertTrue(asset.agent_metadata["critic_history"][1]["passed"])
         self.assertEqual(mock.recorded_efforts[0], "none")
         self.assertIsNone(mock.recorded_efforts[1])
         self.assertIn("src/store/user.js", mock.recorded_prompts[1])
@@ -292,6 +300,76 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
             assets2 = orch.run_pipeline(workers=2, resume=True)
             self.assertEqual(len(assets2), 2)
             self.assertEqual(calls_count, 2)
+
+            # run_summary.json 应落盘并包含耗时、质量与单页 duration_ms
+            summary_path = os.path.join(tmp, "output_cases", "run_summary.json")
+            self.assertTrue(os.path.isfile(summary_path))
+            with open(summary_path, "r", encoding="utf-8") as sf:
+                summary = json.load(sf)
+            self.assertEqual(summary["entries"]["succeeded"], 2)
+            self.assertEqual(summary["entries"]["failed"], 0)
+            self.assertIn("elapsed_seconds", summary)
+            self.assertEqual(summary["quality"]["critic_first_pass"], 2)
+            self.assertEqual(len(summary["top_slow_entries"]), 2)
+            self.assertIn("duration_ms", assets1[0].agent_metadata)
+
+    def test_provider_usage_stats_tracks_tokens_retries_truncation_and_json_repair(self):
+        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", max_retries=2)
+        import requests
+
+        # 第 1 次 HTTP 400 移除 reasoning_effort 重试；第 2 次返回非法 JSON 触发 complete_json 重试；
+        # 第 3 次返回截断 JSON（finish_reason=length）触发 json_repair 修复
+        bad_400_resp = MagicMock(status_code=400)
+        http_400 = requests.exceptions.HTTPError("400", response=bad_400_resp)
+        resp_not_json = MagicMock()
+        resp_not_json.raise_for_status = MagicMock()
+        resp_not_json.json.return_value = {
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            "choices": [{"finish_reason": "stop", "message": {"content": "not json"}}],
+        }
+        resp_repaired = MagicMock()
+        resp_repaired.raise_for_status = MagicMock()
+        resp_repaired.json.return_value = {
+            "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+            "choices": [{"finish_reason": "length", "message": {"content": '{"status": "READY", "x": 1'}}],
+        }
+
+        sess = MagicMock()
+        sess.post.side_effect = [http_400, resp_not_json, resp_repaired]
+        with patch.object(provider, "_get_session", return_value=sess):
+            out = provider.complete_json("sys", "usr", reasoning_effort="none")
+
+        self.assertEqual(out["status"], "READY")
+        stats = provider.get_usage_stats()
+        self.assertEqual(stats["calls"], 2)
+        self.assertEqual(stats["prompt_tokens"], 30)
+        self.assertEqual(stats["completion_tokens"], 20)
+        self.assertEqual(stats["total_tokens"], 50)
+        self.assertEqual(stats["retries"], 2)
+        self.assertEqual(stats["length_truncations"], 1)
+        self.assertEqual(stats["json_repairs"], 1)
+
+    def test_cli_logging_flags_and_handler_dedup(self):
+        from case_builder.cli import _configure_logging, build_parser
+
+        p = build_parser()
+        a_quiet = p.parse_args(["-q", "scan", "--project", "."])
+        self.assertTrue(a_quiet.quiet)
+        self.assertFalse(a_quiet.verbose)
+
+        a_verbose = p.parse_args(["all", "-v"])
+        self.assertTrue(a_verbose.verbose)
+        self.assertFalse(a_verbose.quiet)
+
+        lg = _configure_logging(verbose=True, quiet=False)
+        self.assertEqual(lg.level, logging.DEBUG)
+        self.assertFalse(lg.propagate)
+        self.assertEqual(len(lg.handlers), 1)
+
+        # 反复调用不可叠加重复 handler
+        lg2 = _configure_logging(verbose=False, quiet=True)
+        self.assertEqual(lg2.level, logging.WARNING)
+        self.assertEqual(len(lg2.handlers), 1)
 
 
 if __name__ == "__main__":

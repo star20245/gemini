@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import sqlite3
@@ -5,6 +6,8 @@ import subprocess
 import threading
 from typing import List, Dict, Any, Optional, Set
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class CallTreeNode(BaseModel):
@@ -101,7 +104,7 @@ class GraphSlicer:
     def ensure_indexed(self) -> bool:
         if self.is_indexed():
             return True
-        print(f"[GraphSlicer] 未检测到图谱索引，正在对 {self.project_root} 执行 codegraph init ...")
+        logger.info("[GraphSlicer] 未检测到图谱索引，正在对 %s 执行 codegraph init ...", self.project_root)
         try:
             proc = subprocess.run(
                 ["codegraph", "init", self.project_root],
@@ -111,11 +114,15 @@ class GraphSlicer:
                 shell=(os.name == "nt")
             )
             if proc.returncode == 0 and self.is_indexed():
-                print(f"[GraphSlicer] CodeGraph 索引构建完成: {self.db_path}")
+                logger.info("[GraphSlicer] CodeGraph 索引构建完成: %s", self.db_path)
                 return True
-            print(f"[GraphSlicer] 警告: codegraph init 执行未生成数据库 (code={proc.returncode}): {proc.stderr or proc.stdout}")
+            logger.warning(
+                "[GraphSlicer] codegraph init 执行未生成数据库 (code=%s): %s",
+                proc.returncode,
+                proc.stderr or proc.stdout,
+            )
         except Exception as e:
-            print(f"[GraphSlicer] 警告: 无法自动运行 codegraph init: {e}")
+            logger.warning("[GraphSlicer] 无法自动运行 codegraph init: %s", e)
         return False
 
     @staticmethod
@@ -134,7 +141,7 @@ class GraphSlicer:
     def get_all_routes(self) -> List[Dict[str, Any]]:
         """获取图数据库中索引的所有生产 Route 节点（自动过滤 src/test 测试探针路由）"""
         if not self.is_indexed():
-            print(f"[GraphSlicer] 提示: {self.db_path} 不存在，无法读取后端路由。")
+            logger.info("[GraphSlicer] %s 不存在，无法读取后端路由。", self.db_path)
             return []
 
         routes = []
@@ -162,7 +169,7 @@ class GraphSlicer:
             if len(routes) <= 2:
                 self._warn_if_index_stale(len(routes))
         except Exception as e:
-            print(f"[GraphSlicer] 警告: 查询 Route 节点失败: {e}")
+            logger.warning("[GraphSlicer] 查询 Route 节点失败: %s", e)
 
         return routes
 
@@ -176,9 +183,12 @@ class GraphSlicer:
                 if f.endswith(("Controller.java", "Controller.kt", "Router.go", "Handler.go")):
                     ctrl_hits += 1
                     if ctrl_hits >= 5:
-                        print(
-                            f"[GraphSlicer] 警告: 图谱 {self.db_path} 仅索引到 {route_count} 条后端路由，"
-                            f"但工程内检测到 >= {ctrl_hits} 个后端控制器文件；索引可能不完整或已陈旧，建议重新执行 `codegraph index`。"
+                        logger.warning(
+                            "[GraphSlicer] 图谱 %s 仅索引到 %s 条后端路由，但工程内检测到 >= %s 个后端控制器文件；"
+                            "索引可能不完整或已陈旧，建议重新执行 `codegraph index`。",
+                            self.db_path,
+                            route_count,
+                            ctrl_hits,
                         )
                         return
 
@@ -229,7 +239,7 @@ class GraphSlicer:
                             "superclass": ext_m.group(1) if ext_m else None
                         })
             except Exception as e:
-                print(f"[GraphSlicer] 扫描 Controller 前缀失败: {e}")
+                logger.warning("[GraphSlicer] 扫描 Controller 前缀失败: %s", e)
 
             # 按前缀长度降序，优先匹配更具体的 Controller
             result.sort(key=lambda x: len(x["prefix"]), reverse=True)
@@ -392,7 +402,7 @@ class GraphSlicer:
                     code_snippet=snippet
                 ))
         except Exception as e:
-            print(f"[GraphSlicer] 追踪模块链路失败: {e}")
+            logger.warning("[GraphSlicer] 追踪模块链路失败: %s", e)
 
         # 查找对应 MyBatis XML 文件中的 SQL 定义摘要
         self._append_mybatis_xml(prefix, bslice)
@@ -767,7 +777,7 @@ class GraphSlicer:
                 self._route_slice_cache[cache_key] = bslice.model_copy(deep=True)
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {str(e)}"
-            print(f"[GraphSlicer] 切片失败: {e}")
+            logger.warning("[GraphSlicer] 切片失败: %s", e)
 
         return bslice
 
