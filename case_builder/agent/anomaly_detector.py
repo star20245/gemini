@@ -1,6 +1,6 @@
 import os
 import re
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 
 from ..client.base import ClientEntry, UIRules, NetworkCall
@@ -118,6 +118,7 @@ class AnomalyDetector:
         backend_slices: List[BackendSlice],
         registered_routes: List[Dict[str, Any]],
         dialect_profile: Any = None,
+        unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
     ) -> List[AnomalySignal]:
         signals: List[AnomalySignal] = []
         comp_full = os.path.join(client_root, entry.component_path)
@@ -157,6 +158,22 @@ class AnomalyDetector:
                 target_file=entry.component_path,
                 repair_target="vue_adapter"
             ))
+
+        # 1.2 ANOMALY_PARTIAL_API_LOSS: 业务 API 文件中已显式导入的函数未被静态解析出 HTTP URL
+        if unresolved_api_imports:
+            summary_parts = [
+                f"{af}({', '.join(fns[:4])}{'...' if len(fns) > 4 else ''})"
+                for af, fns in unresolved_api_imports.items() if fns
+            ]
+            if summary_parts:
+                first_api = next((af for af, fns in unresolved_api_imports.items() if fns), entry.component_path)
+                signals.append(AnomalySignal(
+                    code="ANOMALY_PARTIAL_API_LOSS",
+                    severity="HIGH",
+                    message=f"源码守恒对账发现业务 API 封装漏提取：{'；'.join(summary_parts[:3])}（已显式导入但未解析出 HTTP 路径）",
+                    target_file=first_api,
+                    repair_target="vue_adapter",
+                ))
 
         # 1.5 ANOMALY_SHELL_COMPONENT: 入口为低代码/动态薄壳 (<component is=...>、<x-page> 或方言自定义壳标签) 且未能穿透聚合出真实子组件
         shell_tags = ["x-page"]

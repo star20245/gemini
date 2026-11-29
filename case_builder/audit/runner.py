@@ -74,6 +74,7 @@ class AuditRunner:
                 include_patterns=include_patterns,
                 exclude_patterns=exclude_patterns,
                 only_menu=only_menu,
+                use_memory=False,
             )
             # 预留 Phase B profile_path 透传兼容
             import inspect

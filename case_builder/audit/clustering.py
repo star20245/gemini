@@ -267,6 +267,7 @@ def build_clusters(
 
     anomaly_layer_map = {
         "ANOMALY_ZERO_API": ("HIGH", "ENGINE_HEAL", ["vue_adapter"]),
+        "ANOMALY_PARTIAL_API_LOSS": ("HIGH", "ENGINE_HEAL", ["vue_adapter", "js_ast"]),
         "ANOMALY_ZERO_UI_RULES": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
         "ANOMALY_SHELL_COMPONENT": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
         "ANOMALY_PARTIAL_DICT_LOSS": ("MEDIUM", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
@@ -415,7 +416,7 @@ def compare_audit_reports(
         ))
 
     # 3. 关键高危异常不允许新增
-    for code in ("ANOMALY_ZERO_API", "ANOMALY_ZERO_UI_RULES", "ANOMALY_SHELL_COMPONENT"):
+    for code in ("ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_ZERO_UI_RULES", "ANOMALY_SHELL_COMPONENT"):
         bv = b.anomaly_counts.get(code, 0)
         cv = c.anomaly_counts.get(code, 0)
         if cv > bv:

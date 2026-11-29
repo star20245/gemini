@@ -36,6 +36,7 @@ from .knowledge import (
     BaselineDistiller,
 )
 from .profile import load_project_profile
+from .memory import ProjectMemoryStore
 
 
 class PipelineOrchestrator:
@@ -61,7 +62,8 @@ class PipelineOrchestrator:
         auto_index: bool = True,
         self_heal: bool = False,
         self_heal_mode: str = "patch",
-        max_steps: int = 4,
+        max_steps: int = 5,
+        max_critic_retries: int = 1,
         repo_root: Optional[str] = None,
         mode: str = "full",
         include_standalone: bool = False,
@@ -73,7 +75,10 @@ class PipelineOrchestrator:
         only_menu: bool = False,
         changed_since: Optional[str] = None,
         noise_backend_symbols: Optional[List[str]] = None,
-        profile_path: Optional[str] = None
+        profile_path: Optional[str] = None,
+        use_memory: bool = True,
+        clear_memory: bool = False,
+        memory_path: Optional[str] = None,
     ):
         raw_abs_root = os.path.abspath(project_root)
         self.project_root = self._resolve_project_root(raw_abs_root)
@@ -86,6 +91,7 @@ class PipelineOrchestrator:
         self.self_heal = self_heal
         self.self_heal_mode = self_heal_mode if self_heal_mode in ("patch", "apply") else "patch"
         self.max_steps = max(1, max_steps)
+        self.max_critic_retries = max(0, max_critic_retries)
         self.repo_root = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.mode = mode if mode in ("full", "srs") else "full"
         self.include_standalone = include_standalone
@@ -130,8 +136,21 @@ class PipelineOrchestrator:
         )
         self.slicer = GraphSlicer(self.project_root, auto_index=auto_index, dialect_profile=self.dialect_profile)
 
-        # 3. 初始化智能体引擎 (统一走 AgenticInvestigator，max_steps=1 即单轮快速直出)
-        self.investigator = AgenticInvestigator(model_provider=model_provider, max_steps=self.max_steps)
+        # 3. 初始化智能体引擎与实证项目记忆底座
+        self.investigator = AgenticInvestigator(
+            model_provider=model_provider,
+            max_steps=self.max_steps,
+            max_critic_retries=self.max_critic_retries,
+        )
+        self.memory_store = (
+            ProjectMemoryStore(
+                self.project_root,
+                self.client_root,
+                memory_path=memory_path,
+                clear=clear_memory,
+            )
+            if use_memory else None
+        )
         self.maintainer = (
             AdapterMaintainer(
                 repo_root=self.repo_root,
@@ -344,10 +363,36 @@ class PipelineOrchestrator:
         return base_adapter
 
     def _extract_and_slice(self, entry: ClientEntry):
+        return self._extract_and_slice_full(entry)[:4]
+
+    def _extract_and_slice_full(self, entry: ClientEntry):
         # 复用当前 PipelineOrchestrator 持有的隔离 adapter 实例，保留 _global_comp_cache 避免每页重复全盘扫描
         adapter = self.client_adapter
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
-        network_calls = adapter.extract_network_calls(self.client_root, entry.component_path)
+        network_calls, unresolved_api_imports = adapter.extract_network_calls_with_unresolved(
+            self.client_root, entry.component_path
+        )
+
+        # 快环记忆回流：若存在已实证且指纹有效的 ApiMappingFact，直接补充为确定性 NetworkCall 命中后端切片
+        if self.memory_store and unresolved_api_imports:
+            seen_call_keys = {f"{c.method.upper()}:{c.path}" for c in network_calls}
+            for api_rel, funcs in list(unresolved_api_imports.items()):
+                mem_calls = self.memory_store.lookup_api_mappings(api_rel, funcs)
+                if not mem_calls:
+                    continue
+                resolved_names = set()
+                for mc in mem_calls:
+                    if mc.callee_name:
+                        resolved_names.add(mc.callee_name)
+                    ckey = f"{mc.method.upper()}:{mc.path}"
+                    if ckey not in seen_call_keys:
+                        seen_call_keys.add(ckey)
+                        network_calls.append(mc)
+                remaining = [fn for fn in funcs if fn not in resolved_names]
+                if not remaining:
+                    unresolved_api_imports.pop(api_rel, None)
+                else:
+                    unresolved_api_imports[api_rel] = remaining
 
         backend_slices: List[BackendSlice] = []
         seen_slice_keys = set()
@@ -371,8 +416,9 @@ class PipelineOrchestrator:
             backend_slices=backend_slices,
             registered_routes=self.registered_routes,
             dialect_profile=self.dialect_profile,
+            unresolved_api_imports=unresolved_api_imports,
         )
-        return ui_rules, network_calls, backend_slices, anomalies
+        return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
     def _try_self_heal(self, entry: ClientEntry, anomalies: List[AnomalySignal]) -> Optional[tuple]:
         if not self.maintainer:
@@ -453,12 +499,13 @@ class PipelineOrchestrator:
         """
         端到端构建单个业务功能点的业务规则矩阵与测试用例
         """
-        ui_rules, network_calls, backend_slices, anomalies = self._extract_and_slice(entry)
+        ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self._extract_and_slice_full(entry)
 
         if self.self_heal and anomalies:
             healed = self._try_self_heal(entry, anomalies)
             if healed is not None:
                 ui_rules, network_calls, backend_slices, anomalies = healed
+                unresolved_api_imports = {}
 
         client_rules_text = self._format_client_rules(ui_rules)
         client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
@@ -504,6 +551,19 @@ class PipelineOrchestrator:
             user_prompt += f"\n\n【工程全局基线提示 (前置守卫与通用契约摘要)】\n{baseline_text}"
         if dict_context_text:
             user_prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{dict_context_text}"
+
+        memory_context_text = ""
+        if self.memory_store:
+            memory_context_text = self.memory_store.format_context_for_prompt(
+                entry=entry,
+                ui_rules=ui_rules,
+                network_calls=network_calls,
+                backend_slices=backend_slices,
+                unresolved_api_imports=unresolved_api_imports,
+                max_chars=2500,
+            )
+            if memory_context_text:
+                user_prompt += f"\n\n【项目实证记忆与历史避坑参考 (经源码指纹与 Critic 核验)】\n{memory_context_text}"
 
         unresolved_dict_codes = [
             code for code in referenced_dict_codes
@@ -577,6 +637,24 @@ class PipelineOrchestrator:
                 code: (self.dict_catalog.get(code).source if self.dict_catalog.get(code) else "UNRESOLVED")
                 for code in referenced_dict_codes
             }
+
+        if self.memory_store:
+            raw_disc = asset.agent_metadata.get("memory_discoveries")
+            queried_set = set(asset.agent_metadata.get("tool_queried_files") or [])
+            mem_stats = self.memory_store.record_from_run(
+                entry=entry,
+                asset=asset,
+                critic_report=critic_report,
+                observed_files=toolkit.get_observed_files(),
+                tool_queried_files=queried_set,
+                unresolved_api_imports=unresolved_api_imports,
+                backend_slices=backend_slices,
+                registered_routes=self.registered_routes,
+                normalizer=self.normalizer,
+                raw_discoveries=raw_disc if isinstance(raw_disc, dict) else None,
+            )
+            asset.agent_metadata["memory_context_injected"] = bool(memory_context_text)
+            asset.agent_metadata["memory_learned"] = mem_stats
 
         return asset
 
@@ -1071,8 +1149,21 @@ class PipelineOrchestrator:
                         continue
             pending_entries.append(e)
 
+        # 并发波次排序：主列表/首页优先于同域详情/子页，让快环记忆在单次扫描中尽早被后续页面复用
+        if len(pending_entries) > 1:
+            def _entry_wave_key(e: ClientEntry):
+                rp = (e.route_path or "").strip("/")
+                segs = [s for s in rp.split("/") if s]
+                parent_pfx = "/".join(segs[:-1]).lower() if len(segs) > 1 else rp.lower()
+                low_all = f"{rp} {e.entry_title}".lower()
+                is_sub = 1 if any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告")) else 0
+                return (parent_pfx, is_sub, rp.lower())
+
+            pending_entries.sort(key=_entry_wave_key)
+
         workers = max(1, workers)
-        mode_desc = f"MaxSteps={self.max_steps} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
+        mem_desc = "ON" if self.memory_store else "OFF"
+        mode_desc = f"MaxSteps={self.max_steps} | Memory={mem_desc} | SelfHeal={'ON' if self.self_heal else 'OFF'} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
         print(
             f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | "

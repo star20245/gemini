@@ -29,7 +29,8 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
         or os.environ.get("OPENAI_API_KEY", "")
     ) if with_defaults else argparse.SUPPRESS
     d_false = False if with_defaults else argparse.SUPPRESS
-    d_steps = 4 if with_defaults else argparse.SUPPRESS
+    d_steps = 5 if with_defaults else argparse.SUPPRESS
+    d_critic_retries = 1 if with_defaults else argparse.SUPPRESS
     d_workers = 3 if with_defaults else argparse.SUPPRESS
     d_mode = "full" if with_defaults else argparse.SUPPRESS
     d_heal_mode = "patch" if with_defaults else argparse.SUPPRESS
@@ -54,7 +55,11 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--no-auto-index", action="store_true", default=d_false, help="禁用未索引时自动执行 codegraph init")
     p.add_argument("--self-heal", action="store_true", default=d_false, help="开启内循环 II (发现适配器盲区时自动生成补丁与回归单测)")
     p.add_argument("--self-heal-mode", choices=["patch", "apply"], default=d_heal_mode, help="内循环 II 应用策略: patch (默认，校验通过后导出 .patch 供审阅) | apply (直接写盘并热重载)")
-    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大迭代轮次 (默认 4；设为 1 即单轮快速直出)")
+    p.add_argument("--max-steps", type=int, default=d_steps, help="内循环 I 最大总步数（默认 5，即最多 4 轮探索；设为 1 即单轮快速直出）")
+    p.add_argument("--max-critic-retries", type=int, default=d_critic_retries, help="Critic 裁判独立修正配额（默认 1，与探索轮次解耦）")
+    p.add_argument("--no-memory", action="store_true", default=d_false, help="禁用项目实证记忆（.codegraph/project_memory.json）")
+    p.add_argument("--clear-memory", action="store_true", default=d_false, help="清空已有自动记忆后重新构建（保留 human_feedback.md）")
+    p.add_argument("--memory-file", default=d_none, help="自定义项目记忆 JSON 文件路径 (默认 .codegraph/project_memory.json)")
     p.add_argument("--resume", action="store_true", default=d_false, help="断点续跑：跳过已成功生成的模块")
     p.add_argument("--workers", type=int, default=d_workers, help="批量扫描并发线程数 (默认 3)")
     return p
@@ -220,6 +225,7 @@ def main(argv: Optional[Sequence[str]] = None):
         self_heal=args.self_heal,
         self_heal_mode=args.self_heal_mode,
         max_steps=args.max_steps,
+        max_critic_retries=args.max_critic_retries,
         mode=args.mode,
         include_standalone=args.include_standalone,
         dict_file=args.dict_file,
@@ -229,6 +235,9 @@ def main(argv: Optional[Sequence[str]] = None):
         only_menu=args.only_menu,
         changed_since=args.changed_since,
         profile_path=getattr(args, "profile", None),
+        use_memory=(not args.no_memory),
+        clear_memory=args.clear_memory,
+        memory_path=getattr(args, "memory_file", None),
     )
 
     if args.command == "scan":

@@ -104,6 +104,7 @@ flowchart TD
         D_Graph[(".codegraph/codegraph.db\nNodes / Edges / FTS5 拓扑图库")]:::store
         D_Meta[("DictCatalog & baseline_cache\n字典 / MenuNode / RoleBinding\nProjectBaseline / state_action_index")]:::store
         D_Gov[(".casebuilder.yml & audit_report\nProjectDialectProfile 方言契约\n全仓指标快照 / 根因聚类")]:::store
+        D_Mem[(".codegraph/project_memory.json\n& human_feedback.md\n实证记忆(SHA256) / 反馈账本")]:::store
     end
 
     subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
@@ -132,6 +133,8 @@ flowchart TD
     D_Meta --> E_Loop
     D_Gov --> E_Fast
     D_Gov --> E_Heal
+    D_Mem --> E_Fast
+    D_Mem --> E_Loop
 
     E_Fast --> A_Srs
     E_Loop --> A_Srs
@@ -215,6 +218,7 @@ flowchart TD
 | **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
 | **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.codegraph/baseline_cache.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
 | **体检、黄金基准与遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`heal_reports/` | `ProjectProfiler`、`OfflineHealer` 三层硬门禁、CI 回归对比 | ✅ 已落地 |
+| **实证项目记忆与人工反馈** | 运行期 Critic PASS 事实、`.codegraph/human_feedback.md` | `ProjectMemoryStore`（`.codegraph/project_memory.json`，`SHA256[:12]` 防腐化） | `PipelineOrchestrator` API 快路径、`AgenticInvestigator` 精准上下文（详见 [05 文档](05-verified-memory-and-adaptive-agent.md)） | ✅ 已落地 |
 
 ---
 

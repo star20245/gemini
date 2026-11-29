@@ -122,6 +122,7 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
         "critic_failed_count": 0,
         "critic_rejection_rate": 0.0,
         "avg_tool_calls": 0.0,
+        "avg_steps_taken": 0.0,
         "hotspots": [],
         "rejection_reasons": [],
     }
@@ -142,6 +143,8 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
     file_counter = collections.Counter()
     reason_counter = collections.Counter()
     tool_calls_sum = 0
+    steps_sum = 0
+    steps_cnt = 0
     critic_failed = 0
 
     for item in assets:
@@ -150,6 +153,9 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
         meta = item.get("agent_metadata") or {}
         if meta.get("critic_passed") is False:
             critic_failed += 1
+        if meta.get("steps_taken") is not None:
+            steps_sum += int(meta.get("steps_taken") or 0)
+            steps_cnt += 1
         raw_tc = meta.get("tool_calls")
         if "tool_calls_count" in meta and meta.get("tool_calls_count") is not None:
             tool_cnt = int(meta.get("tool_calls_count") or 0)
@@ -159,17 +165,26 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
             tool_cnt = 0
         tool_calls_sum += tool_cnt
 
-        # 统计需要工具补查的模块中高频出现的源码文件（兼容新版 observed_files 与历史 tool_calls 字符串记录）
+        # 统计真正通过工具主动补查的高频源码文件：
+        # 1) 优先使用精确登记的 tool_queried_files；
+        # 2) 否则解析 tool_calls 中的 file_path/file（不混入 Phase 0 基座 observed_files）；
+        # 3) 仅在无 tool_calls 记录的历史旧产物上回退 observed_files。
         if tool_cnt > 0:
             per_entry_files = set()
-            for obs in (meta.get("observed_files") or []):
-                if isinstance(obs, str) and obs.strip():
-                    per_entry_files.add(obs.replace("\\", "/"))
-            if isinstance(raw_tc, list):
+            queried_list = meta.get("tool_queried_files")
+            if isinstance(queried_list, list):
+                for qf in queried_list:
+                    if isinstance(qf, str) and qf.strip():
+                        per_entry_files.add(qf.replace("\\", "/"))
+            elif isinstance(raw_tc, list) and len(raw_tc) > 0:
                 for tc_entry in raw_tc:
                     tc_str = str(tc_entry)
-                    for fm in re.finditer(r"['\"]file['\"]\s*:\s*['\"]([^'\"]+)['\"]", tc_str):
+                    for fm in re.finditer(r"['\"](?:file_path|file)['\"]\s*:\s*['\"]([^'\"]+)['\"]", tc_str):
                         per_entry_files.add(fm.group(1).replace("\\", "/"))
+            else:
+                for obs in (meta.get("observed_files") or []):
+                    if isinstance(obs, str) and obs.strip():
+                        per_entry_files.add(obs.replace("\\", "/"))
             for fpath in per_entry_files:
                 file_counter[fpath] += 1
 
@@ -183,6 +198,7 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
     result["critic_failed_count"] = critic_failed
     result["critic_rejection_rate"] = round(critic_failed / len(assets), 4)
     result["avg_tool_calls"] = round(tool_calls_sum / len(assets), 2)
+    result["avg_steps_taken"] = round(steps_sum / steps_cnt, 2) if steps_cnt else 0.0
     result["hotspots"] = [
         {"file": fpath, "queried_entries": cnt}
         for fpath, cnt in file_counter.most_common(10)

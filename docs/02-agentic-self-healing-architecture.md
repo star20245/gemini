@@ -177,6 +177,7 @@ sequenceDiagram
 | 异常信号码 | 触发条件（纯代码确定性判定） | 反映的深层问题 |
 | :--- | :--- | :--- |
 | `ANOMALY_ZERO_API` | 组件脚本出现 `axios`/`request`/`fetch`/`dispatch` 或 `@/api` 导入，但 `extract_network_calls()` 返回 0 条 | 遇到了未支持的新 API 封装写法（如 `this.$api.post`、新别名形式） |
+| `ANOMALY_PARTIAL_API_LOSS` | 组件/子组件从有效 HTTP API 模块导入函数，但存在未解析出 URL 的导入函数（即使同页混有 `/common/` 等其他调用） | 局部自定义 HTTP 包装函数（如 `post()`）未被静态解析器展开，可触发 `ENGINE_HEAL` 或跨页实证记忆复用 |
 | `ANOMALY_ZERO_UI_RULES` | 组件或同级配置文件出现 `required`/`rules`/`validate`/`v-permission` 关键字，但 `extract_ui_rules()` 返回空 | 遇到了未支持的表单定义风格（如 `el-form :rules="rules"` 对象形式、TS 装饰器） |
 | `ANOMALY_PARTIAL_DICT_LOSS` | 源码守恒对账：去注释后的源码声明了多个 `dicCode`/`dictCode`/`dictType`，但结构化提取丢失了部分编码 | 遇到了同名字段去重覆盖或新型字典声明写法（可触发内循环 II 自愈） |
 | `ANOMALY_PARTIAL_RULE_LOSS` | 源码守恒对账：源码中 `required: true` 数量 (`>=2`) 高于结构化提取捕获数 | 遇到了部分表单配置块未被适配器完整解析（可触发内循环 II 自愈） |
@@ -283,13 +284,15 @@ classDiagram
 
 ### 各阶段落地状态
 1. **Phase 1（内循环 I 原型）— ✅ 已落地**：
-   * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 4`）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
+   * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 5` 与 `--max-critic-retries 1` 探索/修正双预算解耦，单轮最多 4 并发工具调用）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
 2. **Phase 2（可观测与探测器）— ✅ 已落地**：
-   * 上线 `AnomalyDetector`，在批量扫描时自动计算 4 类确定性异常信号并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；`README.md` 汇总表输出每个模块的规则数、用例数、实证分（`grounding_score`）与 `Critic` 通过轮次。
+   * 上线 `AnomalyDetector`，在批量扫描时自动计算多类确定性异常信号（含零接口 / 局部 API 丢失 / 字典与规则守恒 / 孤立后端 / 薄壳与截断）并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；`README.md` 汇总表输出每个模块的规则数、用例数、实证分（`grounding_score`）与 `Critic` 通过轮次。
 3. **Phase 3（内循环 II 自进化）— ✅ 已落地（`--self-heal` 显式开关）**：
    * 上线 `AdapterMaintainer`，针对 `ANOMALY_ZERO_API` / `ANOMALY_ZERO_UI_RULES` / `ANOMALY_ORPHAN_BACKEND` 自动生成白名单内最小补丁并追加回归单测到 `case_builder/tests/test_evolved_cases.py`，经全量 `unittest` 与热加载复核通过后继续扫描（失败则原子回滚）。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
+5. **实证项目记忆与自适应三速学习闭环 — ✅ 已落地**：
+   * 跨页实证记忆复用（`.codegraph/project_memory.json` + `.codegraph/human_feedback.md`）、自适应早停/重试解耦及反馈账本细节，详见 **[实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md)**。
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可，已移除旧版 `--no-agentic` 双分支），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。

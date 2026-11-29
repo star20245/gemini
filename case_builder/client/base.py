@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from pydantic import BaseModel, Field
 
 
@@ -171,6 +171,12 @@ class IClientAdapter(ABC):
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         """提炼该页面组件触发的网络请求特征"""
         pass
+
+    def extract_network_calls_with_unresolved(
+        self, client_root: str, component_path: str
+    ) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
+        """可选：同时返回已解析的网络请求与导入自 API 模块但未解析出 URL 的函数清单"""
+        return self.extract_network_calls(client_root, component_path), {}
 
     def discover_baseline_sources(self, client_root: str) -> BaselineSourceBundle:
         """可选：定位工程内路由守卫、全局状态、公共组件及配置文件"""

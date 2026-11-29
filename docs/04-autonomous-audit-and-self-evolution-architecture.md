@@ -1,7 +1,7 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
 > **文档状态**：✅ 已落地实现（Phase A `audit` + 4 套黄金基准集（含负面精确率上限基准）、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + 三层硬门禁均已合入 `case_builder/` 并通过全量单元测试）  
-> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**。
+> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**；并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为三速闭环提供向离线自愈编译的反馈账本）。
 
 ---
 
@@ -115,8 +115,8 @@ python run_builder.py audit --project /path/to/repo --baseline prev_audit.json -
 | **INV-02** | **图谱索引陈旧度** | 后端 Controller 文件数 vs `codegraph.db` 已索引路由数 | `controllers >= 5` 且 `routes <= 2` | `.codegraph/codegraph.db` 过期、未索引或 `project_root` 指向子目录 |
 | **INV-03** | **后端抽表转化率** | `entries_with_tables / entries_with_matched_be` | 有后端命中 `>= 5` 页但抽表转化率 `< 0.30` | MyBatis XML 命名变体（如 `*_mysql.xml`）、Mapper namespace 或 JPA/MyBatis-Plus 实体未关联 |
 | **INV-04** | **Prompt 预算与核心代码留存率** | 单路由最大节点数 `max_call_tree_nodes`；单页最终 Prompt 字节数 `max_prompt_slice_chars`；**`controller_survival_rate`**（最终切片包含至少 1 段 depth 0/1 Controller/Service 源码的匹配页占比） | `max_call_tree_nodes > 60` 或 `max_prompt_slice_chars > 36000` 或 `controller_survival_rate < 0.90` | 公共方法/DTO 高扇出爆炸、巨型 XML 独占预算饿死业务代码 |
-| **INV-05** | **前端表单/字典/薄壳覆盖度** | 源码含表单控件但 `fields == 0` 的占比 `zero_field_with_hint_rate`；`ANOMALY_PARTIAL_DICT_LOSS` / `ANOMALY_PARTIAL_RULE_LOSS` / `ANOMALY_SHELL_COMPONENT` 聚合计数 | `zero_field_with_hint_rate > 0.25` 或任意守恒异常 `>= 3` 页 | 新表单定义方式（如 `this.formlist`）、新字典调用封装、桶文件全局注册薄壳 |
-| **INV-06** | **产后运行遥测（可选）** | 读取 `all_test_cases.json`：统计 InnerLoop I `read_code_lines`/`search_code` 高频补查文件（出现 `>= 3` 页）、Critic 驳回原因 Top-N、平均补查轮次 | 同一类文件被 `>= 3` 个模块重复补查，或 Critic 首次驳回率 `> 0.30` | 静态切片系统性漏掉了某类通用文件（如全局常量、公共 Service、枚举文件） |
+| **INV-05** | **前端表单/字典/薄壳覆盖度** | 源码含表单控件但 `fields == 0` 的占比 `zero_field_with_hint_rate`；`ANOMALY_PARTIAL_API_LOSS` / `ANOMALY_PARTIAL_DICT_LOSS` / `ANOMALY_PARTIAL_RULE_LOSS` / `ANOMALY_SHELL_COMPONENT` 聚合计数 | `zero_field_with_hint_rate > 0.25` 或任意守恒异常 `>= 3` 页 | 新表单定义方式（如 `this.formlist`）、局部自定义 HTTP 包装失效、新字典调用封装、桶文件全局注册薄壳 |
+| **INV-06** | **产后运行遥测（可选）** | 读取 `all_test_cases.json`：优先从 `tool_queried_files` / `tool_calls`（`file_path`/`file`）而非 Phase 0 `observed_files` 统计主动补查热点（出现 `>= 3` 页），并统计 Critic 驳回原因 Top-N 与 `avg_steps_taken` | 同一类文件被 `>= 3` 个模块重复补查，或 Critic 首次驳回率 `> 0.30` | 静态切片系统性漏掉了某类通用文件（如全局常量、公共 Service、枚举文件） |
 
 ### 3.3 根因指纹聚类（Root-Cause Clustering）
 
@@ -203,6 +203,7 @@ class AuditReport(BaseModel):
 1. **`fixture_kb_dialect/`**（抽象自 `entKnowledgeBase`）：包含 `const PREFIX = '/kb/ast'` 模板拼接、`loadDict("Mod$Enum")` + `codeList`、`src/components/sys/index.js` 桶注册薄壳、`v-if="a > 0"` 按钮、独立 `v-model="form.name"`、`*_mysql.xml` 映射及超大 XML 预算压力样本。
 2. **`fixture_legacy_extend/`**（抽象自 `demo_new`）：包含 `this.formlist = [...]`、`custom.js` + `index.vue` 新增/编辑双声明去重、`ExtendController` 继承型路由、`@RequestMapping` + `.do` 后缀。
 3. **`fixture_vue3_modern/`**：包含 `<script setup>`、Vue 3 `reactive`/`ref` `rules`、默认导出 + 命名空间 API 导入、多路由复用组件。
+4. **`fixture_precision_guard/`**：负面精确率防误报上限基准，校验 `max_metrics` 防止正则过度扩张误提取假字段、假按钮或伪 API 调用。
 
 每个 fixture 附带一份 `expected_baseline.json`（最低指标下限），作为 CI 与 Phase C 门禁 3 的**零退化基准尺**。
 
@@ -280,7 +281,7 @@ python run_builder.py profile --project /path/to/new_repo --write
 
 ### 4.4 与现有代码的兼容策略及 AST 渐进迁移
 
-- **100% 向后兼容**：目标仓库无 `.casebuilder.yml` 时，所有模块使用默认 `ProjectDialectProfile()`，既有行为与 57 项单测完全不受影响。
+- **100% 向后兼容**：目标仓库无 `.casebuilder.yml` 时，所有模块使用默认 `ProjectDialectProfile()`，既有行为与全量回归单测完全不受影响。
 - **渐进式 AST 替代高风险正则（已落地并持续扩展）**：针对 `vue_adapter.py` 中最容易因语法变体失效的逻辑——① JS/TS 常量与 API URL 表达式解析、② `<script>` 导出对象与对象数组提取、③ ES Module `import`/`export` 组件注册追踪、④ 函数边界内 HTTP 调用定位——已落地 `case_builder/client/js_ast.py`（基于 `tree-sitter-typescript`，同时兼容 JS/TS/TSX），并保留正则作为零依赖兜底。
 
 ---
@@ -392,7 +393,7 @@ heal_reports/20261127_INV03_ZERO_TABLE_XML_MYSQL/
 
 | 阶段 | 核心新增/改造模块 | 交付能力 | 阶段验收标准（Definition of Done） |
 | :--- | :--- | :--- | :--- |
-| **Phase A：全仓体检与黄金基准**（最高 ROI，优先落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` 新增 `audit` 子命令 | `case_builder audit` 纯离线 10 秒体检 + 6 类不变量 + 根因聚类 Top-K + 3 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对 `entKnowledgeBase` / `demo_new` 输出完整 `audit_report.json`，无 LLM 调用。<br>2. 人工破坏 1 项规则（如撤回 `*_mysql.xml` 匹配），`audit` 自动产出 `INV-03` 告警且 `--fail-on-regression` 返回非零退出码。<br>3. 全量 `unittest` 通过。 |
+| **Phase A：全仓体检与黄金基准**（最高 ROI，优先落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` 新增 `audit` 子命令 | `case_builder audit` 纯离线 10 秒体检 + 6 类不变量 + 根因聚类 Top-K + 4 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对 `entKnowledgeBase` / `demo_new` 输出完整 `audit_report.json`，无 LLM 调用。<br>2. 人工破坏 1 项规则（如撤回 `*_mysql.xml` 匹配），`audit` 自动产出 `INV-03` 告警且 `--fail-on-regression` 返回非零退出码。<br>3. 全量 `unittest` 通过。 |
 | **Phase B：项目方言配置与自动探测**（治本降维） | `case_builder/profile/`（`schema.py`、`loader.py`、`profiler.py`）<br>`VueAdapter` / `PathNormalizer` / `GraphSlicer` / `BaselineDistiller` 接入配置<br>`case_builder/cli.py` 新增 `profile` 子命令 | `.casebuilder.yml` 声明式契约 + `case_builder profile` 自动采样生成与 `audit` 自验闭环 | 1. 无 `.casebuilder.yml` 时 100% 向后兼容现有行为。<br>2. 新增一个含自定义方言（如自定义字典函数 `fetchEnum` + 自定义表单数组 `customCols`）的测试工程，仅靠 `.casebuilder.yml`（零改引擎代码）即可实现完整字段/字典/路由提取。<br>3. `profile` 在模拟 provider 下能端到端生成并通过 `audit` 校验。 |
 | **Phase C：离线沙箱 SWE-Agent 自愈环**（自动修复闭环） | `case_builder/agent/healer.py`、`healer_toolkit.py`、`worktree_sandbox.py`<br>`case_builder/cli.py` 新增 `heal` 子命令 | 隔离 `git worktree` 多轮 ReAct 调试 + 裁判只读硬锁 + 三层硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `anomaly_detector.py` / `audit/` 或注入危险 AST 调用时被硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 端到端构造 1 个解析盲区样本，`heal` 能在隔离 `worktree` 内完成复现、修复、全门禁通过、导出 `fix.patch` + `REPORT.md` 且主工作区保持 100% 洁净。 |
 

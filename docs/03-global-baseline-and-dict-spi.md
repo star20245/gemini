@@ -7,9 +7,7 @@
 
 ## 一、 演进背景：单页切片模式的两大结构性边界
 
-在现有 `Client SPI -> PathNormalizer -`
-
-`> GraphSlicer -> AgenticInvestigator -> Exporters` 链路中，系统能够高保真还原单个功能页面及其直连后端接口的业务逻辑；但在从“单页闭环”走向“完整系统级需求规格说明书（SRS）与可执行级测试资产”时，暴露出两类**与具体技术栈无关的通用数据源边界**：
+在现有 `Client SPI -> PathNormalizer -> GraphSlicer -> AgenticInvestigator -> Exporters` 链路中，系统能够高保真还原单个功能页面及其直连后端接口的业务逻辑；但在从“单页闭环”走向“完整系统级需求规格说明书（SRS）与可执行级测试资产”时，暴露出两类**与具体技术栈无关的通用数据源边界**：
 
 | 边界类型 | 典型缺失要素 | 根本症结 | 纯单页扫描的局限 |
 | :--- | :--- | :--- | :--- |
@@ -266,7 +264,7 @@ class IDictProvider(ABC):
 
 ### 5.2 `CriticValidator` 护栏协同
 
-现有 [critic.py](file:///E:/project/code_to_requirements/case_builder/agent/critic.py) 的核心职责是防止“编造不存在的代码行号”与“把内部 UI 状态变量当成用户输入”。接入本方案后，护栏规则做以下轻量协同增强：
+现有 [critic.py](../case_builder/agent/critic.py) 的核心职责是防止“编造不存在的代码行号”与“把内部 UI 状态变量当成用户输入”。接入本方案后，护栏规则做以下轻量协同增强：
 1. **源码锚点校验不变**：`business_rules.code_anchor` 中引用的所有源码文件仍必须真实存在于 `observed_files`（或 `ProjectBaseline` 记录的真实基线源锚点集合 `baseline_observed_files`）中。
 2. **新增字典来源校验（防幻觉）**：当字段存在未解析的 `dict_code` 时，若大模型在 `form_fields` 或测试用例中擅自编造了不在源码、也不在 `DictCatalog` 中的具体枚举中文名，可由 `CriticValidator` 给出告警或驳回修正。
 3. **全量元信息溯源**：在 `FeatureAsset.agent_metadata` 中新增 `baseline_used: bool` 与 `dict_sources: Dict[str, str]`，保证每一份交付 JSON 都可追溯“哪些结论来自代码，哪些来自字典快照”。

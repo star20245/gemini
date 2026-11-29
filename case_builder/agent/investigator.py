@@ -18,7 +18,7 @@ AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品�
 你可以按需采取两种输出状态之一（必须严格输出合法 JSON，不要附带额外解释）：
 
 1. **当上下文存在盲区、关键方法/SQL被截断、或存在间接调用（如 store.dispatch、未知封装 API）时**：
-   输出 `NEED_CONTEXT`，通过只读工具主动取证：
+   输出 `NEED_CONTEXT`，通过只读工具主动取证（每轮最多可并行请求 4 个工具；若已有实证记忆且关键逻辑已清晰，请直接输出 `READY`，避免重复分页读取）：
    {
      "status": "NEED_CONTEXT",
      "reasoning": "简要说明缺什么上下文以及为什么要查",
@@ -109,10 +109,19 @@ AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品�
          "code_anchor": "真实存在的文件名:行号或符号名",
          "description": "用清晰业务语言描述规则，避免暴露内部变量名"
        }
-     ]
+     ],
+     "memory_discoveries": {
+       "api_mappings": [
+         {"api_file": "src/api/xxx.js", "func_name": "fnName", "method": "POST", "path": "/a/b"}
+       ],
+       "module_summaries": [
+         {"file_path": "backend/.../FooService.java", "summary": "核心规则一句话摘要(<=150字)", "key_rules": ["规则1"]}
+       ]
+     }
    }
 
 【严格实证与面向对象（需求人员）规范】
+- **`memory_discoveries`（可选，最多各 3 条）**：仅记录本轮通过真实读取源码新查明的 API 封装映射或高频共享服务摘要，供后续页面零成本复用；严禁臆测，无新发现可省略或留空。
 - **去技术黑话**：`summary` 与 `sub_use_cases` 全文面向需求人员阅读，**禁止出现 `modelPop`、`where`、`BwResult`、`authFilterType` 等代码变量/包装类名**；所有源码细节放进附录的 `business_rules.code_anchor`、`table_schemas` 和 `api_contracts`。
 - **界面字段与技术字段分离**：`form_fields` / `list_columns` / `filters` **只保留用户在界面可见或可输入的业务字段**；`id`、`deptId`、`createUserId`、`updateTime` 等隐藏主键/外键/技术审计字段统一归入 `table_schemas`。
 - **严禁伪造代码锚点**：`code_anchor` 中出现的文件名必须真实存在于本轮已展示或工具读取过的文件中；无本地后端源码的外部依赖接口，请注明“【契约推演】”且不要编造 `.java:行号`。
@@ -123,15 +132,18 @@ AGENTIC_SYSTEM_PROMPT = """你是一个具备自主源码调查能力的产品�
 
 class AgenticInvestigator:
     """
-    内循环 I 引擎：运行期按需补全 + Critic 自检闭环
-    利用单模型双模态切换 (reasoning_effort="none" 用于快速调查决策，默认深度思考用于最终规则推理)
+    内循环 I 引擎（自适应调查循环）：
+    - 解耦“探索步数 (explore_budget)”与“Critic 修正步数 (critic_retry_budget)”，末轮探索耗尽后仍保留 Critic 驳回修正机会；
+    - 支持简单页/命中记忆页首轮早停 READY，复杂页单轮最多并行 4 个工具调用；
+    - 顺带收集经源码实证的新发现 (memory_discoveries) 回流至 ProjectMemoryStore。
     """
 
     MAX_TOOL_OUTPUT_CHARS = 8000
 
-    def __init__(self, model_provider: IModelProvider, max_steps: int = 4):
+    def __init__(self, model_provider: IModelProvider, max_steps: int = 5, max_critic_retries: int = 1):
         self.model_provider = model_provider
-        self.max_steps = max(1, max_steps)
+        self.max_steps = max(1, int(max_steps))
+        self.max_critic_retries = max(0, int(max_critic_retries))
 
     def investigate_and_build(
         self,
@@ -153,6 +165,8 @@ class AgenticInvestigator:
         # 仅收录真实源码切片与工具查证返回，排除系统提示/反面示例/Critic反馈，防止污染角色反向核查
         observed_corpus_parts: List[str] = [source_corpus] if source_corpus is not None else []
         tool_history: List[str] = []
+        tool_queried_files: set = set()
+        raw_discoveries: Dict[str, Any] = {}
         seen_calls = set()
 
         if anomalies:
@@ -166,21 +180,32 @@ class AgenticInvestigator:
         last_asset: Optional[FeatureAsset] = None
         last_critic = CriticReport(passed=False, issues=["未执行校验"])
 
-        for step in range(1, self.max_steps + 1):
-            is_final_step = (step == self.max_steps)
+        explore_budget = 0 if self.max_steps == 1 else (self.max_steps - 1)
+        critic_retry_budget = 0 if self.max_steps == 1 else self.max_critic_retries
+        explore_steps = 0
+        critic_retries = 0
+        total_turns = 0
+        max_total_turns = max(1, explore_budget + critic_retry_budget + 2)
 
-            # 单模型双模态策略:
-            # - 若有明确异常信号且第 1 步尚未补充证据，先用 reasoning_effort="none" 快速决定查什么工具
-            # - 若是最后一步或常规快路径直出，关闭 reasoning_effort="none" 以启用完整深度思考
-            use_fast_mode = (step == 1 and len(anomalies) > 0 and any(a.severity == "HIGH" for a in anomalies) and not is_final_step)
+        while total_turns < max_total_turns:
+            total_turns += 1
+            can_explore = (explore_steps < explore_budget)
+            is_hard_final_turn = (not can_explore and critic_retries >= critic_retry_budget)
+
+            use_fast_mode = (
+                total_turns == 1
+                and can_explore
+                and len(anomalies) > 0
+                and any(a.severity == "HIGH" for a in anomalies)
+            )
             effort = "none" if use_fast_mode else None
 
             turn_prompt = base_user_prompt
             if evidence_blocks:
                 turn_prompt += "\n\n【四、智能体内循环调查补充证据与反馈】\n" + "\n\n".join(evidence_blocks)
 
-            if is_final_step:
-                turn_prompt += "\n\n【重要指令】已达最大调查轮次，本轮必须直接输出 `\"status\": \"READY\"` 的完整业务规则与测试用例 JSON，不得再请求 NEED_CONTEXT。"
+            if not can_explore and self.max_steps > 1:
+                turn_prompt += "\n\n【重要指令】探索轮次配额已用尽，本轮必须直接输出 `\"status\": \"READY\"` 的完整业务规则与测试用例 JSON，不得再请求 NEED_CONTEXT。"
             elif use_fast_mode:
                 turn_prompt += "\n\n【快速调查提示】检测到静态提取存在高优先级盲区，请先用 `NEED_CONTEXT` 请求必要的工具查证以补全接口或规则。"
 
@@ -192,12 +217,13 @@ class AgenticInvestigator:
 
             status = str(resp_dict.get("status", "READY")).upper()
 
-            if status == "NEED_CONTEXT" and not is_final_step:
+            if status == "NEED_CONTEXT" and can_explore:
+                explore_steps += 1
                 reqs = resp_dict.get("requests") or []
                 reasoning = resp_dict.get("reasoning", "")
-                print(f"    [AgenticLoop 第 {step}/{self.max_steps} 轮] 主动请求补查: {reasoning[:80]}...")
+                print(f"    [AgenticLoop 探索第 {explore_steps}/{explore_budget} 轮] 主动请求补查: {reasoning[:80]}...")
                 new_evidence = []
-                for req in reqs[:3]:
+                for req in reqs[:4]:
                     if not isinstance(req, dict):
                         continue
                     tname = str(req.get("tool", "")).strip()
@@ -206,9 +232,20 @@ class AgenticInvestigator:
                         new_evidence.append(f"[重复调用已跳过] {tname}")
                         continue
                     seen_calls.add(call_sig)
-                    tool_history.append(f"Step{step}:{tname}({req})")
+                    tool_history.append(f"Step{total_turns}:{tname}({req})")
 
+                    before_obs = toolkit.get_observed_files()
                     res_text = self._execute_tool(toolkit, tname, req)
+                    after_obs = toolkit.get_observed_files()
+                    if tname == "read_code_lines":
+                        fp = str(req.get("file_path") or req.get("file") or "").strip().replace("\\", "/")
+                        if fp and not res_text.startswith("[read_code_lines]"):
+                            tool_queried_files.add(fp)
+                    else:
+                        for nf in (after_obs - before_obs):
+                            if "/" in nf or "." in nf:
+                                tool_queried_files.add(nf.replace("\\", "/"))
+
                     if len(res_text) > self.MAX_TOOL_OUTPUT_CHARS:
                         res_text = res_text[:self.MAX_TOOL_OUTPUT_CHARS] + "\n... (工具输出过长已截断)"
                     observed_corpus_parts.append(res_text)
@@ -220,14 +257,19 @@ class AgenticInvestigator:
                     evidence_blocks.extend(new_evidence)
                 continue
 
-            # 解析 READY 资产并过 Critic 门禁 (Pydantic 校验异常可在未达末轮时回喂模型自修正)
-            asset_payload = {k: v for k, v in resp_dict.items() if k != "status"}
+            # 提取可选 memory_discoveries 副产物，不干扰 FeatureAsset 强校验
+            disc_val = resp_dict.get("memory_discoveries")
+            if isinstance(disc_val, dict):
+                raw_discoveries = disc_val
+
+            asset_payload = {k: v for k, v in resp_dict.items() if k not in ("status", "memory_discoveries")}
             try:
                 last_asset = FeatureAsset.model_validate(asset_payload)
             except Exception as val_err:
-                if is_final_step:
+                if is_hard_final_turn:
                     raise
-                print(f"    [Schema 校验驳回 第 {step}/{self.max_steps} 轮] 字段契约不符合 Pydantic 定义，要求修正...")
+                critic_retries += 1
+                print(f"    [Schema 校验驳回 Turn {total_turns}] 字段契约不符合 Pydantic 定义，要求修正...")
                 evidence_blocks.append(
                     f"### [JSON Schema 校验失败 - 请修正字段类型与结构]\n{str(val_err)[:1000]}"
                 )
@@ -260,7 +302,7 @@ class AgenticInvestigator:
                 source_corpus=clean_corpus
             )
 
-            if last_critic.passed or is_final_step:
+            if last_critic.passed or critic_retries >= critic_retry_budget:
                 # Stage 2: 若为 full 模式且 Stage 1 只产出了 SRS（未产出 test_cases），生成可追溯测试用例并纳入 Critic 纠错闭环
                 if mode == "full" and not last_asset.test_cases:
                     stage2_feedback = ""
@@ -294,22 +336,29 @@ class AgenticInvestigator:
                         print(f"    [Stage 2 Critic 驳回 第 {s2_attempt}/2 次] 发现 {len(s2_issues)} 个用例问题，自动重写...")
                         stage2_feedback = "\n".join(f"- {iss}" for iss in s2_issues)
 
-                last_asset.agent_metadata = {
+                meta_dict: Dict[str, Any] = {
                     "mode": mode,
-                    "steps_taken": step,
+                    "steps_taken": total_turns,
+                    "explore_steps": explore_steps,
+                    "critic_retries": critic_retries,
                     "tool_calls": tool_history,
                     "tool_calls_count": len(tool_history),
+                    "tool_queried_files": sorted(tool_queried_files),
                     "observed_files": sorted(toolkit.get_observed_files()),
                     "anomalies_detected": [a.model_dump() for a in anomalies],
                     "critic_passed": last_critic.passed,
                     "grounding_score": last_critic.grounding_score,
                     "critic_issues": last_critic.issues,
-                    "critic_warnings": last_critic.warnings
+                    "critic_warnings": last_critic.warnings,
                 }
+                if raw_discoveries:
+                    meta_dict["memory_discoveries"] = raw_discoveries
+                last_asset.agent_metadata = meta_dict
                 return last_asset, last_critic
 
-            # Critic 驳回，将具体问题喂回下一轮重写或补充查证
-            print(f"    [Critic 驳回 第 {step}/{self.max_steps} 轮] 发现 {len(last_critic.issues)} 个问题，正在要求修正...")
+            # Critic 驳回，独立消耗 Critic 修正配额，将具体问题喂回下一轮修正
+            critic_retries += 1
+            print(f"    [Critic 驳回 修正 {critic_retries}/{critic_retry_budget}] 发现 {len(last_critic.issues)} 个问题，正在要求修正...")
             feedback = "### [Critic 裁判驳回意见 - 请立即修正以下问题]\n" + "\n".join(
                 f"- {iss}" for iss in last_critic.issues
             )
@@ -317,18 +366,24 @@ class AgenticInvestigator:
 
         # 兜底返回
         assert last_asset is not None
-        last_asset.agent_metadata = {
+        meta_dict = {
             "mode": mode,
-            "steps_taken": self.max_steps,
+            "steps_taken": total_turns,
+            "explore_steps": explore_steps,
+            "critic_retries": critic_retries,
             "tool_calls": tool_history,
             "tool_calls_count": len(tool_history),
+            "tool_queried_files": sorted(tool_queried_files),
             "observed_files": sorted(toolkit.get_observed_files()),
             "anomalies_detected": [a.model_dump() for a in anomalies],
             "critic_passed": last_critic.passed,
             "grounding_score": last_critic.grounding_score,
             "critic_issues": last_critic.issues,
-            "critic_warnings": last_critic.warnings
+            "critic_warnings": last_critic.warnings,
         }
+        if raw_discoveries:
+            meta_dict["memory_discoveries"] = raw_discoveries
+        last_asset.agent_metadata = meta_dict
         return last_asset, last_critic
 
     @staticmethod

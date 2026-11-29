@@ -1303,7 +1303,14 @@ class VueAdapter(IClientAdapter):
     # 3. 网络请求提取 (支持别名、标准函数、Vuex store.dispatch、子组件聚合)
     # ------------------------------------------------------------------
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
+        calls, _unresolved = self.extract_network_calls_with_unresolved(client_root, component_path)
+        return calls
+
+    def extract_network_calls_with_unresolved(
+        self, client_root: str, component_path: str
+    ) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
         calls: List[NetworkCall] = []
+        unresolved: Dict[str, List[str]] = {}
         child_rels = self._collect_child_vue_components(client_root, component_path, max_depth=2)
         for vrel in [component_path] + child_rels:
             full_comp_path = os.path.join(client_root, vrel)
@@ -1365,7 +1372,9 @@ class VueAdapter(IClientAdapter):
                         ))
 
             # 2. 解析组件脚本中的 API 导入 (支持命名/默认/命名空间导入与相对路径)
-            self._collect_api_imports_from_source(comp_content, os.path.dirname(full_comp_path), client_root, calls)
+            self._collect_api_imports_from_source(
+                comp_content, os.path.dirname(full_comp_path), client_root, calls, unresolved_out=unresolved
+            )
 
             # 3. 追踪 Vuex store.dispatch('user/Login', ...)
             for m in re.finditer(r'store\.dispatch\s*\(\s*[\'"`]([A-Za-z_]\w*)/([A-Za-z_]\w*)[\'"`]', comp_content):
@@ -1375,7 +1384,9 @@ class VueAdapter(IClientAdapter):
                     try:
                         with open(store_file, "r", encoding="utf-8", errors="ignore") as sf:
                             store_content = sf.read()
-                        self._collect_api_imports_from_source(store_content, os.path.dirname(store_file), client_root, calls)
+                        self._collect_api_imports_from_source(
+                            store_content, os.path.dirname(store_file), client_root, calls, unresolved_out=unresolved
+                        )
                     except Exception as e:
                         print(f"[VueAdapter] 追踪 store {store_file} 失败: {e}")
 
@@ -1388,7 +1399,7 @@ class VueAdapter(IClientAdapter):
                 seen_calls.add(key)
                 unique_calls.append(c)
 
-        return unique_calls
+        return unique_calls, unresolved
 
     def _resolve_module_path(self, client_root: str, current_dir: str, import_spec: str) -> Optional[str]:
         if import_spec.startswith("@/"):
@@ -1411,7 +1422,74 @@ class VueAdapter(IClientAdapter):
         bname = os.path.basename(ml)
         return any(k in bname for k in ("api", "service", "request", "http")) or api_module.startswith(".")
 
-    def _collect_api_imports_from_source(self, source_text: str, current_dir: str, client_root: str, calls: List[NetworkCall]):
+    def _record_unresolved_api_funcs(
+        self,
+        api_full: str,
+        api_rel: str,
+        target_funcs: List[str],
+        parsed: List[NetworkCall],
+        unresolved_out: Optional[Dict[str, List[str]]],
+    ) -> None:
+        """零误报守恒核对：记录确实由 HTTP API 模块导出、但未能静态解析出 URL 的导入函数"""
+        if unresolved_out is None or not target_funcs:
+            return
+        parsed_names = {c.callee_name for c in parsed if c.callee_name}
+        missing = [fn for fn in target_funcs if fn and fn not in parsed_names]
+        if not missing:
+            return
+
+        rd = self._get_routing_dialect()
+        ignored_prefixes = [
+            "/" + p.strip().strip("/").lower()
+            for p in (getattr(rd, "ignore_unmatched_prefixes", None) or [])
+            if p and p.strip()
+        ]
+        if parsed and ignored_prefixes:
+            if all(
+                any(
+                    ("/" + (c.path or "").strip().lstrip("/").lower()) == ip
+                    or ("/" + (c.path or "").strip().lstrip("/").lower()).startswith(ip + "/")
+                    for ip in ignored_prefixes
+                )
+                for c in parsed
+            ):
+                return
+
+        try:
+            with open(api_full, "r", encoding="utf-8", errors="ignore") as af:
+                clean_api = self._strip_js_comments(af.read())
+        except Exception:
+            return
+
+        if not re.search(r'(?:\$http|\b(?:request|axios|http|fetch|defHttp|service)\b)', clean_api, re.IGNORECASE):
+            return
+
+        bucket = unresolved_out.setdefault(api_rel, [])
+        seen = set(bucket)
+        for fn in missing:
+            if fn in seen:
+                continue
+            if re.search(rf'\bexport\s+(?:type|interface)\s+{re.escape(fn)}\b', clean_api):
+                continue
+            is_value_export = bool(
+                re.search(rf'\bexport\s+(?:const|let|var|async\s+function|function)\s+{re.escape(fn)}\b', clean_api)
+                or re.search(rf'(?:^|[,;\n])\s*{re.escape(fn)}\s*:\s*(?:async\s*)?\(', clean_api, re.MULTILINE)
+                or re.search(rf'(?:^|[,;\n])\s*(?:async\s+)?{re.escape(fn)}\s*\([^)]*\)\s*\{{', clean_api, re.MULTILINE)
+            )
+            if is_value_export:
+                seen.add(fn)
+                bucket.append(fn)
+        if not bucket:
+            unresolved_out.pop(api_rel, None)
+
+    def _collect_api_imports_from_source(
+        self,
+        source_text: str,
+        current_dir: str,
+        client_root: str,
+        calls: List[NetworkCall],
+        unresolved_out: Optional[Dict[str, List[str]]] = None,
+    ):
         clean_src = self._strip_js_comments(source_text)
         script_src = self._extract_script_block(clean_src)
         ast_imp = js_ast.extract_es_imports_ast(script_src)
@@ -1429,7 +1507,9 @@ class VueAdapter(IClientAdapter):
                 api_full = self._resolve_module_path(client_root, current_dir, api_module)
                 if api_full:
                     api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                    calls.extend(self._parse_api_file_functions(api_full, api_rel, orig_funcs))
+                    parsed = self._parse_api_file_functions(api_full, api_rel, orig_funcs)
+                    calls.extend(parsed)
+                    self._record_unresolved_api_funcs(api_full, api_rel, orig_funcs, parsed, unresolved_out)
 
             for alias, api_module in ast_imp.get("default_or_ns", []):
                 if not self._is_probable_api_module(api_module) or api_module.endswith(".vue"):
@@ -1442,7 +1522,9 @@ class VueAdapter(IClientAdapter):
                 ))
                 if used_methods:
                     api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                    calls.extend(self._parse_api_file_functions(api_full, api_rel, used_methods))
+                    parsed = self._parse_api_file_functions(api_full, api_rel, used_methods)
+                    calls.extend(parsed)
+                    self._record_unresolved_api_funcs(api_full, api_rel, used_methods, parsed, unresolved_out)
             return
 
         # 1. 命名导入回退正则: import { add as addApi, update } from '@/api/dept'
@@ -1465,7 +1547,9 @@ class VueAdapter(IClientAdapter):
             api_full = self._resolve_module_path(client_root, current_dir, api_module)
             if api_full:
                 api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                calls.extend(self._parse_api_file_functions(api_full, api_rel, orig_funcs))
+                parsed = self._parse_api_file_functions(api_full, api_rel, orig_funcs)
+                calls.extend(parsed)
+                self._record_unresolved_api_funcs(api_full, api_rel, orig_funcs, parsed, unresolved_out)
 
         # 2. 默认导入或命名空间导入: import userApi from '@/api/user' | import * as userApi from '@/api/user'
         ns_import_regex = re.compile(r'import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]')
@@ -1483,7 +1567,9 @@ class VueAdapter(IClientAdapter):
             ))
             if used_methods:
                 api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                calls.extend(self._parse_api_file_functions(api_full, api_rel, used_methods))
+                parsed = self._parse_api_file_functions(api_full, api_rel, used_methods)
+                calls.extend(parsed)
+                self._record_unresolved_api_funcs(api_full, api_rel, used_methods, parsed, unresolved_out)
 
     def _extract_request_object_call(
         self,
