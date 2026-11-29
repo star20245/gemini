@@ -1,6 +1,6 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
-> **文档状态**：✅ 已落地实现（Phase A `audit` + 3 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + 三层硬门禁均已合入 `case_builder/` 并通过全量单元测试）  
+> **文档状态**：✅ 已落地实现（Phase A `audit` + 4 套黄金基准集（含负面精确率上限基准）、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + 三层硬门禁均已合入 `case_builder/` 并通过全量单元测试）  
 > **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**。
 
 ---
@@ -281,7 +281,7 @@ python run_builder.py profile --project /path/to/new_repo --write
 ### 4.4 与现有代码的兼容策略及 AST 渐进迁移
 
 - **100% 向后兼容**：目标仓库无 `.casebuilder.yml` 时，所有模块使用默认 `ProjectDialectProfile()`，既有行为与 57 项单测完全不受影响。
-- **渐进式 AST 替代高风险正则（中长期减债）**：针对 `vue_adapter.py` 中最容易因语法变体失效的 3 块逻辑——① JS 常量与 API URL 表达式解析、② `<script>` 导出对象与 `rules` 块提取、③ ES Module `import`/`export` 组件注册追踪——后续可通过可选依赖 `tree-sitter-javascript`（或直接复用 CodeGraph 已构建的 JS/TS 符号表）渐进替换手工正则状态机，保留正则作为零依赖兜底。
+- **渐进式 AST 替代高风险正则（已落地并持续扩展）**：针对 `vue_adapter.py` 中最容易因语法变体失效的逻辑——① JS/TS 常量与 API URL 表达式解析、② `<script>` 导出对象与对象数组提取、③ ES Module `import`/`export` 组件注册追踪、④ 函数边界内 HTTP 调用定位——已落地 `case_builder/client/js_ast.py`（基于 `tree-sitter-typescript`，同时兼容 JS/TS/TSX），并保留正则作为零依赖兜底。
 
 ---
 
@@ -350,7 +350,7 @@ sequenceDiagram
    - `case_builder/client/*.py`（`base.py` 接口签名变更需人工审核，默认仅放行具体适配器实现）
    - `case_builder/normalizer/*.py`
    - `case_builder/graph/graph_slicer.py`
-   - `case_builder/knowledge/dict_provider.py`
+   - `case_builder/knowledge/dict_providers.py`
    - `case_builder/tests/test_evolved_cases.py`（仅允许追加新测试方法，禁止删除既有测试）
 2. **绝对禁止修改列表（只读裁判与安全围栏）**：
    - `case_builder/agent/critic.py`

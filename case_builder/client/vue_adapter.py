@@ -25,6 +25,13 @@ class VueAdapter(IClientAdapter):
     def _get_ui_dialect(self) -> Any:
         return getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
 
+    def _get_routing_dialect(self) -> Any:
+        return getattr(self.dialect_profile, "routing", None) if self.dialect_profile else None
+
+    def _get_api_prefix_vars(self) -> List[str]:
+        rd = self._get_routing_dialect()
+        return list(getattr(rd, "api_prefix_var_names", None) or []) if rd else []
+
     # ------------------------------------------------------------------
     # 通用平衡符号工具 (忽略字符串字面量)
     # ------------------------------------------------------------------
@@ -128,26 +135,37 @@ class VueAdapter(IClientAdapter):
                 i += 1
 
     @staticmethod
-    def _extract_js_string_constants(clean_code: str) -> Dict[str, str]:
-        """提取文件内顶层/局部字符串常量映射（优先使用 tree-sitter AST，失败时平滑回退正则）"""
+    def _extract_js_string_constants(clean_code: str, extra_prefix_vars: Optional[List[str]] = None) -> Dict[str, str]:
+        """提取文件内顶层/局部字符串常量映射（优先使用 tree-sitter TS/JS AST，失败或声明式前缀变量时平滑回退正则）"""
         consts: Dict[str, str] = {}
         ast_consts = js_ast.extract_js_string_constants_ast(clean_code)
         if ast_consts is not None:
             consts.update(ast_consts)
         for cm in re.finditer(
-            r'\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[\'"`]([^\'"`\r\n]+)[\'"`]',
+            r'\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\r\n]+?)?\s*=\s*[\'"`]([^\'"`\r\n]+)[\'"`]',
             clean_code
         ):
             name, val = cm.group(1), cm.group(2).strip()
             if name and val and "${" not in val and name not in consts:
                 consts[name] = val
+        for raw_var in (extra_prefix_vars or []):
+            vname = (raw_var or "").strip()
+            if not vname or not re.match(r'^[A-Za-z_$][\w$.]*$', vname):
+                continue
+            vm = re.search(
+                rf'(?:^|[,;\s{{])(?:this\.|[A-Za-z_$][\w$]*\.)?{re.escape(vname)}\s*[:=]\s*[\'"`]([^\'"`\r\n]+)[\'"`]',
+                clean_code,
+                re.MULTILINE,
+            )
+            if vm and vm.group(1).strip() and vname not in consts:
+                consts[vname] = vm.group(1).strip()
         return consts
 
     @staticmethod
     def _extract_script_block(content: str) -> str:
-        """从 .vue 文件提取 <script> 内容；纯 JS/TS 内容原样返回"""
-        m = re.search(r'<script[^>]*>([\s\S]*?)</script>', content or "", re.IGNORECASE)
-        return m.group(1) if m else (content or "")
+        """从 .vue 文件提取全部 <script> / <script setup> 内容；纯 JS/TS 内容原样返回"""
+        blocks = re.findall(r'<script[^>]*>([\s\S]*?)</script>', content or "", re.IGNORECASE)
+        return "\n\n".join(b for b in blocks if b is not None) if blocks else (content or "")
 
     @staticmethod
     def _extract_template_block(content: str) -> str:
@@ -167,7 +185,7 @@ class VueAdapter(IClientAdapter):
                 if expr in const_map:
                     return const_map[expr]
                 return m.group(0)
-            url = re.sub(r'\$\{\s*([A-Za-z_$][\w$]*)\s*\}', _sub_const, url)
+            url = re.sub(r'\$\{\s*([A-Za-z_$][\w$.]*)\s*\}', _sub_const, url)
         if "${" in url:
             url = re.sub(r'\$\{[^}]*\}?', '{param}', url)
         return url
@@ -359,7 +377,10 @@ class VueAdapter(IClientAdapter):
             script_src = self._extract_script_block(content)
             import_specs: List[str] = []
             ast_imp = js_ast.extract_es_imports_ast(script_src)
-            if ast_imp is not None:
+            has_ast_imp = bool(
+                ast_imp and (ast_imp.get("named") or ast_imp.get("default_or_ns") or ast_imp.get("dynamic"))
+            )
+            if has_ast_imp:
                 for _alias, mod in ast_imp.get("default_or_ns", []):
                     import_specs.append(mod)
                 for mod, _specs in ast_imp.get("named", []):
@@ -759,14 +780,14 @@ class VueAdapter(IClientAdapter):
         js_part = self._extract_script_block(text) if ("<template" in text or "<script" in text) else text
         ast_arrays = js_ast.extract_object_arrays_ast(js_part)
         extracted_arrays: List[Tuple[str, List[str]]] = []
-        if ast_arrays is not None:
+        if ast_arrays:
             extracted_arrays.extend(ast_arrays)
         else:
             arr_name_group = r'[A-Za-z_$][\w$]*'
             if extra_arr_names:
                 arr_name_group = rf'(?:{arr_name_group}|{"|".join(extra_arr_names)})'
             arr_pattern = re.compile(
-                rf'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)({arr_name_group})\s*[:=]\s*\[',
+                rf'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)({arr_name_group})(?:\s*:\s*[^=:\r\n]+?)?\s*[:=]\s*\[',
                 re.MULTILINE
             )
             for m in arr_pattern.finditer(text):
@@ -1210,7 +1231,7 @@ class VueAdapter(IClientAdapter):
 
         # 6. 动态字典函数调用与对象参数识别 (支持含 $/./: 的编码、codeList 数组、文件内常量变量及 .casebuilder.yml 方言扩展)
         clean_text = self._strip_js_comments(text)
-        local_consts = self._extract_js_string_constants(clean_text)
+        local_consts = self._extract_js_string_constants(clean_text, extra_prefix_vars=self._get_api_prefix_vars())
         dict_code_pat = r'[A-Za-z0-9_$.:-]{2,}'
         dict_candidates: List[str] = list(attr_dict_codes)
 
@@ -1394,8 +1415,11 @@ class VueAdapter(IClientAdapter):
         clean_src = self._strip_js_comments(source_text)
         script_src = self._extract_script_block(clean_src)
         ast_imp = js_ast.extract_es_imports_ast(script_src)
+        has_ast_imp = bool(
+            ast_imp and (ast_imp.get("named") or ast_imp.get("default_or_ns"))
+        )
 
-        if ast_imp is not None:
+        if has_ast_imp:
             for api_module, specs in ast_imp.get("named", []):
                 if not self._is_probable_api_module(api_module):
                     continue
@@ -1517,7 +1541,7 @@ class VueAdapter(IClientAdapter):
             with open(api_file_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = self._strip_js_comments(f.read())
 
-            const_map = self._extract_js_string_constants(content)
+            const_map = self._extract_js_string_constants(content, extra_prefix_vars=self._get_api_prefix_vars())
             ast_calls = js_ast.extract_api_function_calls_ast(content, target_funcs, const_map=const_map) or {}
 
             for func in target_funcs:

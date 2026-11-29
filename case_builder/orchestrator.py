@@ -56,7 +56,7 @@ class PipelineOrchestrator:
         project_root: str,
         model_provider: IModelProvider,
         client_dir: Optional[str] = None,
-        framework: str = "vue",
+        framework: Optional[str] = None,
         output_dir: Optional[str] = None,
         auto_index: bool = True,
         self_heal: bool = False,
@@ -476,6 +476,9 @@ class PipelineOrchestrator:
         roles_context_text = self.dict_catalog.format_roles_for_prompt(
             entry.route_path, menu_code=menu_code, menu_name=entry.entry_title
         )
+        workflows_context_text = self.dict_catalog.format_workflows_for_prompt(
+            entry.route_path, menu_code=menu_code, menu_name=entry.entry_title
+        )
         referenced_dict_codes = self._collect_dict_codes(ui_rules)
         dict_context_text = self.dict_catalog.format_for_prompt(referenced_dict_codes) if referenced_dict_codes else ""
         prefused_fields = self._build_prefused_fields(ui_rules, self.dict_catalog)
@@ -495,6 +498,8 @@ class PipelineOrchestrator:
             user_prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{menu_breadcrumb}`"
         if roles_context_text:
             user_prompt += f"\n\n【参与者角色实证约束】\n{roles_context_text}"
+        if workflows_context_text:
+            user_prompt += f"\n\n### 关联流程与工作流先验契约\n{workflows_context_text}"
         if baseline_text:
             user_prompt += f"\n\n【工程全局基线提示 (前置守卫与通用契约摘要)】\n{baseline_text}"
         if dict_context_text:
@@ -953,7 +958,7 @@ class PipelineOrchestrator:
             use_llm=False,
             dialect_profile=self.dialect_profile,
         )
-        if not baseline.is_empty() or self.dict_catalog.runtime_configs:
+        if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
 
         MarkdownExporter.export_summary_catalog(
@@ -1071,7 +1076,8 @@ class PipelineOrchestrator:
         print(f"[Orchestrator] 目标工程: {self.project_root} | 客户端目录: {self.client_root}")
         print(
             f"[Orchestrator] 后端已索引路由数: {len(self.registered_routes)} | "
-            f"已加载字典: {len(self.dict_catalog.dictionaries)} / 菜单节点: {len(self.dict_catalog.menus)} / 角色: {len(self.dict_catalog.roles)} | "
+            f"已加载字典: {len(self.dict_catalog.dictionaries)} / 菜单节点: {len(self.dict_catalog.menus)} / "
+            f"角色: {len(self.dict_catalog.roles)} / 流程: {len(self.dict_catalog.workflows)} | "
             f"总入口: {len(entries)} | 断点跳过: {skipped_cnt} | 待处理: {len(pending_entries)} | 模式: {mode_desc}"
         )
 
@@ -1086,14 +1092,14 @@ class PipelineOrchestrator:
                 use_llm=False,
                 dialect_profile=self.dialect_profile,
             )
-            if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs:
+            if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
                 MarkdownExporter.export_global_baseline(cached_baseline, self.dict_catalog, global_baseline_path)
             print("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
             return all_assets
 
         # Phase 0 懒加载：存在待处理入口时，在并发处理前构建/加载一次工程全局基座
         baseline = self._ensure_project_baseline()
-        if not baseline.is_empty() or self.dict_catalog.runtime_configs:
+        if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, global_baseline_path)
 
         generated_assets: List[FeatureAsset] = []

@@ -58,12 +58,27 @@ class RoleBinding(BaseModel):
     source: str = Field(default="REPO_STATIC", description="来源标识: REPO_STATIC | CONTEXT_SNAPSHOT")
 
 
+class WorkflowSpec(BaseModel):
+    """标准业务流程与工作流先验契约模型"""
+    workflow_code: str = Field(description="流程唯一编码或标识")
+    workflow_name: str = Field(default="", description="流程名称")
+    trigger_menus: List[str] = Field(
+        default_factory=list,
+        description="关联的触发菜单编码、菜单名称或路由路径列表 (为空表示全局通用流程)"
+    )
+    nodes: List[str] = Field(default_factory=list, description="有序审批/状态节点列表")
+    transitions: List[str] = Field(default_factory=list, description="关键状态流转或分支约束规则")
+    description: str = Field(default="", description="流程业务说明")
+    source: str = Field(default="CONTEXT_SNAPSHOT", description="来源标识: REPO_STATIC | CONTEXT_SNAPSHOT")
+
+
 class DictCatalog(BaseModel):
-    """全局解析后的运行时元数据目录 (统一承载字典、菜单树、角色权限与运行开关)"""
+    """全局解析后的运行时元数据目录 (统一承载字典、菜单树、角色权限、工作流与运行开关)"""
     dictionaries: Dict[str, DictDefinition] = Field(default_factory=dict)
     runtime_configs: List[RuntimeConfigSpec] = Field(default_factory=list)
     menus: List[MenuNode] = Field(default_factory=list)
     roles: List[RoleBinding] = Field(default_factory=list)
+    workflows: List[WorkflowSpec] = Field(default_factory=list)
     unresolved_codes: Dict[str, List[str]] = Field(
         default_factory=dict,
         description="未命中编码 -> 引用它的功能名称列表"
@@ -136,6 +151,30 @@ class DictCatalog(BaseModel):
             else:
                 existing_role_keys[rkey] = len(self.roles)
                 self.roles.append(r)
+
+        existing_wf_keys = {
+            w.workflow_code.strip().lower(): idx
+            for idx, w in enumerate(self.workflows)
+            if w.workflow_code.strip()
+        }
+        for w in other.workflows:
+            wkey = w.workflow_code.strip().lower()
+            if not wkey:
+                continue
+            if wkey in existing_wf_keys:
+                prev = self.workflows[existing_wf_keys[wkey]]
+                self.workflows[existing_wf_keys[wkey]] = w.model_copy(
+                    update={
+                        "workflow_name": w.workflow_name or prev.workflow_name,
+                        "trigger_menus": list(dict.fromkeys(prev.trigger_menus + w.trigger_menus)),
+                        "nodes": list(dict.fromkeys(prev.nodes + w.nodes)),
+                        "transitions": list(dict.fromkeys(prev.transitions + w.transitions)),
+                        "description": w.description or prev.description,
+                    }
+                )
+            else:
+                existing_wf_keys[wkey] = len(self.workflows)
+                self.workflows.append(w)
 
     @staticmethod
     def _norm_route(path: str) -> str:
@@ -220,33 +259,66 @@ class DictCatalog(BaseModel):
         roots.sort(key=lambda x: (0 if x.visible else 1, x.order, x.menu_name))
         return [_build(r, set()) for r in roots]
 
+    @classmethod
+    def _entry_matches_targets(
+        cls, targets: List[str], route_path: str, menu_code: str = "", menu_name: str = ""
+    ) -> bool:
+        if not targets:
+            return False
+        norm_r = cls._norm_route(route_path)
+        tail_seg = norm_r.split("/")[-1] if norm_r else ""
+        code_l = (menu_code or "").strip().lower()
+        name_l = (menu_name or "").strip().lower()
+        for tgt in targets:
+            tl = cls._norm_route(tgt)
+            if not tl:
+                continue
+            if (
+                (norm_r and (tl == norm_r or norm_r.endswith("/" + tl)))
+                or (code_l and tl == code_l)
+                or (tail_seg and tl == tail_seg)
+                or (name_l and tl == name_l)
+            ):
+                return True
+        return False
+
     def resolve_roles_for_entry(self, route_path: str, menu_code: str = "", menu_name: str = "") -> List[str]:
         """返回与当前菜单/路由存在明确绑定关系的角色名称列表"""
         if not self.roles:
             return []
-        norm_r = self._norm_route(route_path)
-        tail_seg = norm_r.split("/")[-1] if norm_r else ""
-        code_l = (menu_code or "").strip().lower()
-        name_l = (menu_name or "").strip().lower()
-
         matched: List[str] = []
         for rb in self.roles:
-            if not rb.target_menus:
-                continue
-            for tgt in rb.target_menus:
-                tl = self._norm_route(tgt)
-                if not tl:
-                    continue
-                if (
-                    (norm_r and (tl == norm_r or norm_r.endswith("/" + tl)))
-                    or (code_l and tl == code_l)
-                    or (tail_seg and tl == tail_seg)
-                    or (name_l and tl == name_l)
-                ):
-                    if rb.role_name not in matched:
-                        matched.append(rb.role_name)
-                    break
+            if self._entry_matches_targets(rb.target_menus, route_path, menu_code=menu_code, menu_name=menu_name):
+                if rb.role_name not in matched:
+                    matched.append(rb.role_name)
         return matched
+
+    def resolve_workflows_for_entry(self, route_path: str, menu_code: str = "", menu_name: str = "") -> List[WorkflowSpec]:
+        """返回与当前菜单/路由存在绑定关系的流程契约列表"""
+        if not self.workflows:
+            return []
+        return [
+            wf for wf in self.workflows
+            if self._entry_matches_targets(wf.trigger_menus, route_path, menu_code=menu_code, menu_name=menu_name)
+        ]
+
+    def format_workflows_for_prompt(self, route_path: str, menu_code: str = "", menu_name: str = "") -> str:
+        """将当前入口命中的工作流先验节点与状态流转规则格式化为 Prompt 上下文"""
+        matched = self.resolve_workflows_for_entry(route_path, menu_code=menu_code, menu_name=menu_name)
+        if not matched:
+            return ""
+        lines: List[str] = []
+        for wf in matched:
+            title = f"{wf.workflow_name} (`{wf.workflow_code}`)" if wf.workflow_name else f"`{wf.workflow_code}`"
+            parts = [f"- **{title}**"]
+            if wf.nodes:
+                parts.append(f"节点顺序: {' -> '.join(wf.nodes)}")
+            if wf.transitions:
+                parts.append(f"流转约束: {'；'.join(wf.transitions)}")
+            if wf.description:
+                parts.append(f"说明: {wf.description}")
+            lines.append(" | ".join(parts))
+        return "\n".join(lines)
 
     def format_roles_for_prompt(self, route_path: str, menu_code: str = "", menu_name: str = "") -> str:
         """为 Prompt 生成参与者角色的实证约束说明 (优先使用菜单树中的中文菜单名而非英文路由代码)"""

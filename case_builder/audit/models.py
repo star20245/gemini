@@ -21,6 +21,7 @@ class AuditMetrics(BaseModel):
     controller_survival_rate: float = 1.0
     unmatched_calls_total: int = 0
     param_prefix_unmatched_calls: int = 0
+    unmatched_prefix_counts: Dict[str, int] = Field(default_factory=dict)
     anomaly_counts: Dict[str, int] = Field(default_factory=dict)
 
 
@@ -54,7 +55,7 @@ class RootCauseCluster(BaseModel):
 class AuditRunOptions(BaseModel):
     """记录生成 AuditReport 时的扫描过滤口径，确保离线 Healer 门禁 3 同口径复跑对比"""
     client_dir: Optional[str] = None
-    framework: str = "vue"
+    framework: Optional[str] = None
     include_standalone: bool = False
     include_patterns: List[str] = Field(default_factory=list)
     exclude_patterns: List[str] = Field(default_factory=list)

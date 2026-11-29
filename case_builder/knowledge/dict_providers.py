@@ -13,6 +13,7 @@ from .base import (
     RoleBinding,
     RuntimeConfigSpec,
     RuntimeMetadataCatalog,
+    WorkflowSpec,
 )
 
 
@@ -727,6 +728,8 @@ class SnapshotDictProvider(IDictProvider):
                 self._ingest_menus_payload(data["menus"], catalog)
             if data.get("roles"):
                 self._ingest_roles_payload(data["roles"], catalog)
+            if data.get("workflows"):
+                self._ingest_workflows_payload(data["workflows"], catalog)
         else:
             # 即使传给 --dict-file 的文件包含顶层 dictionaries 包装，也兼容解析
             if isinstance(data, dict) and "dictionaries" in data and isinstance(data["dictionaries"], (dict, list)):
@@ -738,6 +741,8 @@ class SnapshotDictProvider(IDictProvider):
                     self._ingest_menus_payload(data["menus"], catalog)
                 if data.get("roles"):
                     self._ingest_roles_payload(data["roles"], catalog)
+                if data.get("workflows"):
+                    self._ingest_workflows_payload(data["workflows"], catalog)
             else:
                 self._ingest_dict_payload(data, catalog)
 
@@ -806,6 +811,49 @@ class SnapshotDictProvider(IDictProvider):
                     permissions=perms,
                     source="CONTEXT_SNAPSHOT"
                 ))
+
+    def _ingest_workflows_payload(self, payload, catalog: DictCatalog) -> None:
+        """支持 [{workflow_code, workflow_name, trigger_menus, nodes, transitions, description}] 或 {code: {...}}"""
+        items: List[dict] = []
+        if isinstance(payload, dict):
+            for code, entry in payload.items():
+                if isinstance(entry, dict):
+                    row = dict(entry)
+                    row.setdefault("workflow_code", str(code).strip())
+                    items.append(row)
+        elif isinstance(payload, list):
+            items = [x for x in payload if isinstance(x, dict)]
+
+        for item in items:
+            wcode = str(item.get("workflow_code") or item.get("code") or item.get("id") or "").strip()
+            if not wcode:
+                continue
+            wname = str(item.get("workflow_name") or item.get("name") or item.get("title") or "").strip()
+            tmenus = [
+                str(x).strip()
+                for x in (item.get("trigger_menus") or item.get("menus") or item.get("routes") or [])
+                if str(x).strip()
+            ]
+            nodes = [
+                str(x).strip()
+                for x in (item.get("nodes") or item.get("steps") or [])
+                if str(x).strip()
+            ]
+            transitions = [
+                str(x).strip()
+                for x in (item.get("transitions") or item.get("rules") or [])
+                if str(x).strip()
+            ]
+            desc = str(item.get("description") or item.get("desc") or "").strip()
+            catalog.workflows.append(WorkflowSpec(
+                workflow_code=wcode,
+                workflow_name=wname,
+                trigger_menus=tmenus,
+                nodes=nodes,
+                transitions=transitions,
+                description=desc,
+                source="CONTEXT_SNAPSHOT",
+            ))
 
     def _ingest_dict_payload(self, payload, catalog: DictCatalog) -> None:
         if isinstance(payload, dict):

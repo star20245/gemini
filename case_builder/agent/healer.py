@@ -179,8 +179,8 @@ class OfflineHealer:
         current_report = audit_report
 
         for cl in targets:
-            if stacked_clusters and current_report.clusters:
-                remaining_ids = {c.cluster_id for c in current_report.clusters}
+            if stacked_clusters:
+                remaining_ids = {c.cluster_id for c in (current_report.clusters or [])}
                 if cl.cluster_id not in remaining_ids:
                     session.results.append(HealClusterResult(
                         cluster_id=cl.cluster_id,
@@ -369,6 +369,7 @@ class OfflineHealer:
         toolkit: HealerToolkit,
         gate_info: Dict[str, Any],
         root_cause_summary: str,
+        stacked_on: Optional[List[str]] = None,
     ) -> Dict[str, str]:
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
         safe_cid = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in cluster.cluster_id)[:48]
@@ -427,6 +428,14 @@ class OfflineHealer:
         md_lines.extend([
             "",
             "## 5. 人工审阅与合入命令",
+        ])
+        if stacked_on:
+            md_lines.append(
+                f"> ⚠️ **顺序叠加补丁提示**：本补丁（`fix.patch`）是在前置集群 `{', '.join(stacked_on)}` "
+                f"已合入的基础上生成的增量修改，切勿直接对主干 `HEAD` 单独执行 `git apply`。"
+                f"请直接使用本次会话输出的合并补丁 `*_session_combined.patch`，或按前置顺序依次应用各集群补丁。"
+            )
+        md_lines.extend([
             "```bash",
             f"git apply --check {patch_path}",
             f"git apply {patch_path}",
@@ -545,7 +554,8 @@ class OfflineHealer:
 
                     if gate_info["passed"]:
                         bundle = self._export_pr_bundle(
-                            cluster, sandbox, toolkit, gate_info, decision.root_cause_summary or decision.thought
+                            cluster, sandbox, toolkit, gate_info, decision.root_cause_summary or decision.thought,
+                            stacked_on=stacked_on,
                         )
                         changed_contents = sandbox.read_changed_file_contents()
                         res.success = True

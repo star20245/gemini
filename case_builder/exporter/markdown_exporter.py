@@ -392,7 +392,8 @@ class MarkdownExporter:
         """生成工程全局基座与通用规范文档 (GLOBAL_BASELINE.md)"""
         has_baseline = baseline is not None and not baseline.is_empty()
         runtime_configs = dict_catalog.runtime_configs if dict_catalog else []
-        if not has_baseline and not runtime_configs:
+        workflows = dict_catalog.workflows if dict_catalog else []
+        if not has_baseline and not runtime_configs and not workflows:
             return False
 
         md: List[str] = []
@@ -456,6 +457,23 @@ class MarkdownExporter:
                     f"| {cls._escape_cell(cfg.description or '-')} "
                     f"| `{cls._escape_cell(cfg.default_or_value or '-')}` "
                     f"| `{cls._escape_cell(cfg.source)}` |"
+                )
+            md.append("")
+
+        if workflows:
+            md.append("## 七、 流程与工作流先验契约\n")
+            md.append("| 流程编码 | 流程名称 | 关联触发菜单 | 审批/状态节点 | 流转约束 |")
+            md.append("| :--- | :--- | :--- | :--- | :--- |")
+            for wf in workflows:
+                triggers = ", ".join(wf.trigger_menus) if wf.trigger_menus else "全局通用"
+                nodes_str = " -> ".join(wf.nodes) if wf.nodes else "-"
+                trans_str = "；".join(wf.transitions) if wf.transitions else (wf.description or "-")
+                md.append(
+                    f"| `{cls._escape_cell(wf.workflow_code)}` "
+                    f"| {cls._escape_cell(wf.workflow_name or '-')} "
+                    f"| {cls._escape_cell(triggers)} "
+                    f"| {cls._escape_cell(nodes_str)} "
+                    f"| {cls._escape_cell(trans_str)} |"
                 )
             md.append("")
 

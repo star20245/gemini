@@ -1015,5 +1015,238 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
                 self.assertTrue(any(f.prop == "issueTitle" and f.required for f in ui_fb.fields))
 
 
+class TestPhase1Hardening(unittest.TestCase):
+    """Phase 1 收口专项回归测试（TS AST、双 <script>、死配置接线、Healer 叠合边界、离线前缀探测与 WorkflowSpec）"""
+
+    def test_ts_ast_constants_arrays_api_imports_and_defhttp(self):
+        from case_builder.client import js_ast
+
+        ts_code = """
+        import type { FormRules } from 'element-plus'
+        import { saveOrder, type OrderReq } from '@/api/order'
+        const PREFIX: string = '/api/orders'
+        const API = { PREFIX: '/api/v2' } as const
+        const formCols: Array<any> = [
+          { label: '订单号', prop: 'orderNo', required: true }
+        ] as const
+        export async function createOrder(data: OrderReq): Promise<any> {
+          return defHttp({ url: `${PREFIX}/create`, method: 'post', data })
+        }
+        export const listOrders = (params: any) => defHttp({ url: `${API.PREFIX}/list`, method: 'get', params })
+        """
+        consts = js_ast.extract_js_string_constants_ast(ts_code) or {}
+        self.assertEqual(consts.get("PREFIX"), "/api/orders")
+        self.assertEqual(consts.get("API.PREFIX"), "/api/v2")
+
+        imp = js_ast.extract_es_imports_ast(ts_code) or {}
+        self.assertEqual(imp.get("named"), [("@/api/order", [("saveOrder", "saveOrder")])])
+
+        arrays = js_ast.extract_object_arrays_ast(ts_code) or []
+        self.assertTrue(any(name == "formCols" and len(objs) == 1 for name, objs in arrays))
+
+        calls = js_ast.extract_api_function_calls_ast(ts_code, ["createOrder", "listOrders"], const_map=consts) or {}
+        self.assertEqual(calls.get("createOrder"), ("POST", "/api/orders/create"))
+        self.assertEqual(calls.get("listOrders"), ("GET", "/api/v2/list"))
+
+    def test_vue3_dual_script_sfc_extraction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "order"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "api", "orderApi.ts"), "w", encoding="utf-8") as f:
+                f.write("""
+                const BASE_URL: string = '/orders'
+                export async function submitOrder(data: any): Promise<any> {
+                  return request({ url: `${BASE_URL}/submit`, method: 'post', data })
+                }
+                """)
+            with open(os.path.join(tmp, "src", "views", "order", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("""
+                <template>
+                  <el-form><el-form-item label="金额" prop="amount"><el-input v-model="form.amount" /></el-form-item></el-form>
+                </template>
+                <script lang="ts">
+                export default { name: 'OrderPage' }
+                </script>
+                <script setup lang="ts">
+                import { submitOrder } from '@/api/orderApi'
+                const formCols: Array<any> = [
+                  { label: '订单编号', prop: 'orderCode', required: true }
+                ]
+                const onOk = () => submitOrder({})
+                </script>
+                """)
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/order/index.vue")
+            props = {f.prop for f in ui.fields}
+            self.assertIn("orderCode", props)
+            self.assertIn("amount", props)
+
+            calls = va.extract_network_calls(tmp, "src/views/order/index.vue")
+            self.assertTrue(any(c.method == "POST" and c.path == "/orders/submit" for c in calls))
+
+    def test_profile_api_prefix_var_names_and_framework_override(self):
+        from case_builder.orchestrator import PipelineOrchestrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views"), exist_ok=True)
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write('{"name": "demo"}')
+            with open(os.path.join(tmp, ".casebuilder.yml"), "w", encoding="utf-8") as f:
+                f.write(
+                    "version: 1\n"
+                    "project:\n"
+                    "  framework: generic\n"
+                    "routing:\n"
+                    "  api_prefix_var_names:\n"
+                    "    - CUSTOM_SVC_PREFIX\n"
+                )
+            with open(os.path.join(tmp, "src", "api", "svcApi.js"), "w", encoding="utf-8") as f:
+                f.write(
+                    "const cfg = { CUSTOM_SVC_PREFIX: '/svc/v3' }\n"
+                    "export function ping() { return request({ url: `${CUSTOM_SVC_PREFIX}/ping`, method: 'get' }) }\n"
+                )
+            with open(os.path.join(tmp, "src", "views", "home.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div/></template><script>import { ping } from '@/api/svcApi'</script>")
+
+            parser = build_parser()
+            args = parser.parse_args(["scan", "--project", tmp])
+            self.assertIsNone(args.framework)
+
+            orch = PipelineOrchestrator(project_root=tmp, model_provider=MagicMock(), auto_index=False)
+            self.assertEqual(orch.framework, "generic")
+
+            va = VueAdapter(dialect_profile=orch.dialect_profile)
+            calls = va.extract_network_calls(tmp, "src/views/home.vue")
+            self.assertTrue(any(c.path == "/svc/v3/ping" for c in calls))
+
+    def test_healer_skips_when_prior_patch_clears_all_clusters_and_warns_stacked_bundle(self):
+        from case_builder.agent.healer import OfflineHealer
+        from case_builder.audit.models import AuditMetrics, AuditReport, RootCauseCluster, SampleEvidence
+
+        c1 = RootCauseCluster(
+            cluster_id="C1_FIRST",
+            probe_id="INV-05",
+            severity="HIGH",
+            impact_score=6,
+            affected_entries=2,
+            recommended_layer="ENGINE_HEAL",
+            suggested_targets=["vue_adapter"],
+            summary="first",
+            samples=[SampleEvidence(entry_title="P1", route_path="/p1", component_path="a.vue", detail="d1")],
+        )
+        c2 = RootCauseCluster(
+            cluster_id="C2_SECOND",
+            probe_id="INV-05",
+            severity="MEDIUM",
+            impact_score=2,
+            affected_entries=1,
+            recommended_layer="ENGINE_HEAL",
+            suggested_targets=["vue_adapter"],
+            summary="second",
+            samples=[SampleEvidence(entry_title="P2", route_path="/p2", component_path="b.vue", detail="d2")],
+        )
+        rep = AuditReport(project_root="/tmp", client_root="/tmp", generated_at="now", metrics=AuditMetrics(), clusters=[c1, c2])
+        cleared_rep = AuditReport(project_root="/tmp", client_root="/tmp", generated_at="now", metrics=AuditMetrics(), clusters=[])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            healer = OfflineHealer(engine_repo_root=tmp, model_provider=MagicMock(), output_dir=tmp)
+            mock_res = MagicMock()
+            mock_res.success = True
+            from case_builder.agent.healer import HealClusterResult
+            r1 = HealClusterResult(cluster_id="C1_FIRST", success=True, steps_used=3, message="ok")
+            with patch.object(healer, "_heal_single_cluster_internal", return_value=(r1, {"a.py": "x"}, cleared_rep)) as m_heal:
+                sess = healer.heal_from_audit(rep, top_k=2)
+                self.assertEqual(m_heal.call_count, 1)
+                self.assertEqual(len(sess.results), 2)
+                self.assertIn("顺带消解", sess.results[1].message)
+
+            # 验证堆叠集群的 REPORT.md 给出增量合入警示
+            sandbox = MagicMock()
+            sandbox.generate_unified_diff.return_value = "--- a/x.py\n+++ b/x.py\n"
+            sandbox.get_changed_files.return_value = ["x.py"]
+            toolkit = MagicMock()
+            toolkit.repro_test_name = "test_evolved_demo"
+            bundle = healer._export_pr_bundle(
+                c2, sandbox, toolkit,
+                {"gate1": True, "gate2": True, "gate3": True, "target_diff": None, "golden_details": {}},
+                "summary",
+                stacked_on=["C1_FIRST"],
+            )
+            with open(bundle["report_path"], "r", encoding="utf-8") as rf:
+                md_text = rf.read()
+            self.assertIn("顺序叠加补丁提示", md_text)
+            self.assertIn("*_session_combined.patch", md_text)
+
+    def test_profiler_detects_external_prefix_above_50_percent_match_rate(self):
+        from case_builder.audit.models import AuditMetrics, AuditReport
+        from case_builder.profile.profiler import ProjectProfiler
+
+        rep = AuditReport(
+            project_root="/tmp",
+            client_root="/tmp",
+            generated_at="now",
+            metrics=AuditMetrics(
+                total_entries=40,
+                registered_routes=100,
+                matched_be_entries=25,
+                unmatched_prefix_counts={"/common/*": 20, "/local/*": 12},
+            ),
+            clusters=[],
+        )
+        routes = [{"path": "/local/save"}, {"path": "/kb/list"}]
+        prof = ProjectProfiler._heuristic_detect("/tmp", "/tmp", before_report=rep, registered_routes=routes)
+        self.assertIn("/common/", prof.routing.ignore_unmatched_prefixes)
+        self.assertNotIn("/local/", prof.routing.ignore_unmatched_prefixes)
+
+    def test_workflow_spec_ingestion_merge_prompt_and_baseline_export(self):
+        from case_builder.knowledge import SnapshotDictProvider, WorkflowSpec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx_path = os.path.join(tmp, "context.json")
+            with open(ctx_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "workflows": [
+                        {
+                            "workflow_code": "KB_PUBLISH_FLOW",
+                            "workflow_name": "知识库发布审批流",
+                            "trigger_menus": ["/kb/publish", "kbPublish"],
+                            "nodes": ["草稿提交", "部门复核", "发布生效"],
+                            "transitions": ["仅复核通过后允许对外检索"],
+                            "description": "发布前合规校验",
+                        }
+                    ]
+                }, f, ensure_ascii=False)
+
+            cat1 = SnapshotDictProvider(context_file=ctx_path).load(tmp)
+            self.assertEqual(len(cat1.workflows), 1)
+            self.assertEqual(cat1.workflows[0].workflow_code, "KB_PUBLISH_FLOW")
+
+            cat2 = DictCatalog(workflows=[
+                WorkflowSpec(
+                    workflow_code="KB_PUBLISH_FLOW",
+                    trigger_menus=["/kb/archive"],
+                    nodes=["发布生效", "归档"],
+                    transitions=["归档前校验无进行中任务"],
+                )
+            ])
+            cat1.merge_from(cat2)
+            self.assertEqual(len(cat1.workflows), 1)
+            self.assertIn("/kb/archive", cat1.workflows[0].trigger_menus)
+            self.assertEqual(cat1.workflows[0].nodes, ["草稿提交", "部门复核", "发布生效", "归档"])
+
+            prompt_txt = cat1.format_workflows_for_prompt("/kb/publish", menu_code="kbPublish", menu_name="发布管理")
+            self.assertIn("知识库发布审批流", prompt_txt)
+            self.assertIn("草稿提交 -> 部门复核 -> 发布生效 -> 归档", prompt_txt)
+
+            out_md = os.path.join(tmp, "GLOBAL_BASELINE.md")
+            ok = MarkdownExporter.export_global_baseline(None, cat1, out_md)
+            self.assertTrue(ok)
+            with open(out_md, "r", encoding="utf-8") as mf:
+                baseline_md = mf.read()
+            self.assertIn("七、 流程与工作流先验契约", baseline_md)
+            self.assertIn("KB_PUBLISH_FLOW", baseline_md)
+
+
 if __name__ == "__main__":
     unittest.main()

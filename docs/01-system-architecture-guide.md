@@ -15,6 +15,8 @@
 
 ## 一、 系统全景架构设计 (System Architecture)
 
+### 1.1 系统计算与插件分层全景 (Microkernel & SPI)
+
 系统采用典型的**微内核 + 插件化（Microkernel & SPI）架构**，分为：客户端适配层、拓扑切片层、大模型网关层、资产交付层。
 
 ```mermaid
@@ -70,6 +72,149 @@ flowchart TD
     Validator ==> Rules & Cases
     Rules & Cases --> ExportIF
 ```
+
+### 1.2 数据支撑体系架构 (Data Support Architecture)
+
+除计算与插件分层外，系统运行高度依赖四类基础数据的采集、清洗、物化与闭环回流：**代码静态与图谱数据**、**系统初始化先验数据（字典 / 菜单 / 角色 / 流程 / 运行开关）**、**工程全局基座与方言契约**、以及**全仓体检与产后遥测数据**。
+
+#### 1.2.1 全局数据支撑五层主干图
+
+```mermaid
+flowchart TD
+    classDef raw fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e;
+    classDef ext fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f;
+    classDef proc fill:#eff6ff,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a;
+    classDef store fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95;
+    classDef loop fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#88123e;
+    classDef asset fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;
+
+    subgraph L1 ["1. 多源原始输入数据层 (Raw Data Sources)"]
+        S_Code["静态代码与配置源\n前端路由/.vue/custom.js/API/Store/守卫\n后端 Controller/DAO/MyBatis XML/yml"]:::raw
+        S_Init["系统初始化与先验数据 (--dict-file / --context-file)\n数据字典 · 系统菜单树 · 角色权限\n流程与工作流数据 (SPI扩展) · 运行开关"]:::ext
+        S_Gov["方言契约与黄金基准输入\n.casebuilder.yml 项目方言配置\ngolden_fixtures 4套基准 (含防误报上限)"]:::raw
+    end
+
+    subgraph L2 ["2. 确定性解析、脱敏与汇聚层 (Deterministic Ingestion)"]
+        P_Code["CodeGraph Indexer + VueAdapter\nTree-sitter 多语言建图\njs_ast / 多组件库 / 动态薄壳穿透"]:::proc
+        P_Meta["CompositeDictProvider + BaselineDistiller\nSQL/Enum 扫描与快照合并\n密钥脱敏 + 哈希指纹缓存"]:::proc
+        P_Audit["AuditRunner + ProjectProfiler\n全仓 INV-01..06 守恒体检\n方言启发式探测与闭环自验"]:::proc
+    end
+
+    subgraph L3 ["3. 核心数据底座与中间缓存 (Data Foundation & Cache)"]
+        D_Graph[(".codegraph/codegraph.db\nNodes / Edges / FTS5 拓扑图库")]:::store
+        D_Meta[("DictCatalog & baseline_cache\n字典 / MenuNode / RoleBinding\nProjectBaseline / state_action_index")]:::store
+        D_Gov[(".casebuilder.yml & audit_report\nProjectDialectProfile 方言契约\n全仓指标快照 / 根因聚类")]:::store
+    end
+
+    subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
+        E_Fast["确定性快路径\nPathNormalizer 网关对齐\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
+        E_Loop["智能体双闭环 (InnerLoop I)\nAllow-Ask 按需取证\nCritic 防幻觉与实证门禁"]:::loop
+        E_Heal["离线沙箱自演化 (OfflineHealer)\ngit worktree 顺延叠合补丁\nRed->Green / 全量单测 / 黄金基准门禁"]:::loop
+    end
+
+    subgraph L5 ["5. 交付资产与产后遥测 (Output Assets & Telemetry)"]
+        A_Srs["核心需求与用例文档\nREADME.md (菜单树导航 & 章节编排)\nfeatures/*.md & *.json"]:::asset
+        A_Base["全局基座与字典手册\nGLOBAL_BASELINE.md (全局守卫)\nDATA_DICTIONARY.md (含未解析清单)"]:::asset
+        A_Tel["测试矩阵与自愈遥测包\nall_test_cases.json & .csv\nheal_reports/ (供下轮 INV-06 遥测复用)"]:::asset
+    end
+
+    S_Code --> P_Code
+    S_Code --> P_Meta
+    S_Init --> P_Meta
+    S_Gov --> P_Audit
+
+    P_Code --> D_Graph
+    P_Meta --> D_Meta
+    P_Code --> P_Audit
+    P_Audit --> D_Gov
+
+    D_Graph --> E_Fast
+    D_Meta --> E_Loop
+    D_Gov --> E_Fast
+    D_Gov --> E_Heal
+
+    E_Fast --> A_Srs
+    E_Loop --> A_Srs
+    E_Loop --> A_Base
+    E_Loop --> A_Tel
+    E_Heal --> A_Tel
+```
+
+#### 1.2.2 初始化数据与运行时元数据支撑详图 (Init & Runtime Metadata Detail)
+
+针对系统初始化数据（**字典、菜单、角色、流程数据、其他初始化数据与运行开关**），系统通过 `IDictProvider`（`StaticRepoDictProvider` 仓库静态扫描 + `SnapshotDictProvider` 外部快照覆盖）汇聚至统一的 `RuntimeMetadataCatalog (DictCatalog)`，按五条垂直数据主线支撑下游生成与实证校验：
+
+```mermaid
+flowchart TD
+    classDef init fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f;
+    classDef spi fill:#eff6ff,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a;
+    classDef cat fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95;
+    classDef use fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;
+
+    subgraph M1 ["1. 五类系统初始化与先验数据源 (Initialization Data Sources)"]
+        I_Dict["数据字典\n字典主表与明细表 .sql\nJava Enum / 前端常量 / --dict-file"]:::init
+        I_Menu["系统菜单树\n菜单初始化 .sql (INSERT/UPDATE)\n--context-file 菜单快照"]:::init
+        I_Role["角色与权限数据\n角色表与 role_menu 关联 .sql\n--context-file 角色授权快照"]:::init
+        I_Flow["流程与工作流数据\n公共工作流接口 / 审批流配置\nBPMN 与状态流转 (SPI 扩展位)"]:::init
+        I_Cfg["其他初始化数据与开关\n系统参数表 / 默认配置快照\n验证码 / 上传阈值 (--context-file)"]:::init
+    end
+
+    subgraph M2 ["2. 双通道采集、关联回放与优先级合并层 (CompositeDictProvider SPI)"]
+        P_Dict["字典多源提取与覆盖合并\n外部快照 > 仓库 SQL/Enum > 字面量\n跨 SQL 文件主子表 dict_id 聚合"]:::spi
+        P_Menu["菜单拓扑解析与状态回放\nCREATE TABLE 列对齐 + INSERT 解析\n回放 UPDATE 显隐与停用语句"]:::spi
+        P_Role["角色-菜单跨表关联聚合\n解析 role_id <-> menu_id 映射\n合并路由 URL / menu_code / 权限码"]:::spi
+        P_Flow["流程底座豁免与上下文挂载\n.casebuilder.yml 外部流程前缀识别\nRuntimeMetadataCatalog 流程扩展槽"]:::spi
+        P_Cfg["运行参数提取与敏感脱敏\nSnapshotDictProvider 参数加载\nBaselineDistiller 密钥/URI 脱敏"]:::spi
+    end
+
+    subgraph M3 ["3. 统一运行时元数据目录 (RuntimeMetadataCatalog / DictCatalog)"]
+        C_Dict[("dictionaries\nDictDefinition / DictItem\n含来源标签与锚点 slug")]:::cat
+        C_Menu[("menus\nMenuNode 多级有序树\nparent_id / url / visible")]:::cat
+        C_Role[("roles\nRoleBinding 角色绑定模型\ntarget_menus / permissions")]:::cat
+        C_Flow[("ignore_unmatched_prefixes\n& 流程元数据扩展槽\n外部工作流路由豁免与节点契约")]:::cat
+        C_Cfg[("runtime_configs\nRuntimeConfigSpec\nkey / default_or_value / 说明")]:::cat
+    end
+
+    subgraph M4 ["4. 下游引擎消费、防幻觉门禁与交付产物 (Downstream Support)"]
+        U_Dict["字段枚举注入与防猜值门禁\n小字典(<=8项)内联 · 大字典代表项\n未命中禁猜 + DATA_DICTIONARY.md"]:::use
+        U_Menu["入口过滤与文档章节编排\n--only-menu 过滤 · 3.x.x 自动编号\nREADME.md 多级可点击导航树"]:::use
+        U_Role["参与者(Actors)实证防幻觉\n有快照用实证角色 · 无快照禁编岗位名\nCriticValidator 角色反向核查"]:::use
+        U_Flow["跨服务流程降噪与流转规则\n豁免 /common/workflowCall 等未匹配告警\n补充审批流转前置条件与状态约束"]:::use
+        U_Cfg["全局前置条件与边界值用例\n注入上传限制/开关等真实系统参数\n驱动正向/边界/异常测试用例生成"]:::use
+    end
+
+    I_Dict --> P_Dict
+    I_Menu --> P_Menu
+    I_Role --> P_Role
+    I_Flow --> P_Flow
+    I_Cfg --> P_Cfg
+
+    P_Dict --> C_Dict
+    P_Menu --> C_Menu
+    P_Role --> C_Role
+    P_Flow --> C_Flow
+    P_Cfg --> C_Cfg
+
+    C_Dict --> U_Dict
+    C_Menu --> U_Menu
+    C_Role --> U_Role
+    C_Flow --> U_Flow
+    C_Cfg --> U_Cfg
+```
+
+#### 1.2.3 数据支撑资产清单与接入状态
+
+| 数据域 | 原始来源 / CLI 入口 | 汇聚组件与内存/落盘模型 | 主要消费方 | 当前状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **代码拓扑图谱数据** | 仓库多语言源码（`codegraph init`） | `CodeGraph` → `.codegraph/codegraph.db`（Nodes/Edges/FTS5） | `GraphSlicer`、`LocalCodeGraphToolkit`、`AuditRunner` | ✅ 已落地 |
+| **前端结构化 UI/API 数据** | 路由/`.vue`/`custom.js`/`src/api`/Store | `VueAdapter` + `js_ast` → `ClientEntry` / `UIRules` / `NetworkCall` | `PathNormalizer`、`PipelineOrchestrator`、`AuditRunner` | ✅ 已落地 |
+| **数据字典** | 仓库 `.sql`/Enum/JS 常量、`--dict-file`、`--context-file` | `CompositeDictProvider` → `DictCatalog.dictionaries`（`DictDefinition`） | Prompt 上下文、`DATA_DICTIONARY.md`、`CriticValidator` | ✅ 已落地 |
+| **系统菜单树** | 初始化 SQL（`INSERT`/`UPDATE`）或 `--context-file` | `CompositeDictProvider` → `DictCatalog.menus`（`MenuNode`） | `--only-menu` 过滤、`README.md` 层级导航与章节号编排 | ✅ 已落地 |
+| **角色与权限绑定** | 初始化 SQL（角色/角色-菜单关联）或 `--context-file` | `CompositeDictProvider` → `DictCatalog.roles`（`RoleBinding`） | 参与者实证约束（无快照时防编造岗位名） | ✅ 已落地 |
+| **流程与工作流数据** | 外部流程定义快照 / BPMN / 工作流配置（可通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
+| **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
+| **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.codegraph/baseline_cache.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
+| **体检、黄金基准与遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`heal_reports/` | `ProjectProfiler`、`OfflineHealer` 三层硬门禁、CI 回归对比 | ✅ 已落地 |
 
 ---
 

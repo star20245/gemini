@@ -48,7 +48,7 @@ class AuditRunner:
     def run(
         project_root: str,
         client_dir: Optional[str] = None,
-        framework: str = "vue",
+        framework: Optional[str] = None,
         include_standalone: bool = False,
         include_patterns: Optional[List[str]] = None,
         exclude_patterns: Optional[List[str]] = None,
@@ -104,6 +104,7 @@ class AuditRunner:
             core_be_survived = 0
             unmatched_calls_total = 0
             param_prefix_unmatched = 0
+            unmatched_seg1_entries: Dict[str, set] = collections.defaultdict(set)
 
             entry_records: List[Dict[str, Any]] = []
 
@@ -178,6 +179,10 @@ class AuditRunner:
                         unmatched_calls_total += 1
                         if upath.lstrip("/").startswith("{param}"):
                             param_prefix_unmatched += 1
+                        else:
+                            segs = [seg for seg in upath.strip().split("/") if seg]
+                            if segs and segs[0] != "{param}":
+                                unmatched_seg1_entries[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
                         unmatched_list.append({"method": s.route_method, "path": upath})
 
                 entry_records.append({
@@ -210,6 +215,12 @@ class AuditRunner:
             xml_stats = scan_xml_mapper_stats(orch.project_root)
             telemetry = analyze_post_generation_telemetry(assets_json_path) if assets_json_path else {}
 
+            top_unmatched_prefixes = dict(
+                sorted(
+                    ((pfx, len(pset)) for pfx, pset in unmatched_seg1_entries.items()),
+                    key=lambda kv: (-kv[1], kv[0]),
+                )[:20]
+            )
             metrics = AuditMetrics(
                 total_entries=len(entries),
                 registered_routes=len(routes),
@@ -228,6 +239,7 @@ class AuditRunner:
                 controller_survival_rate=survival_rate,
                 unmatched_calls_total=unmatched_calls_total,
                 param_prefix_unmatched_calls=param_prefix_unmatched,
+                unmatched_prefix_counts=top_unmatched_prefixes,
                 anomaly_counts=dict(anomalies),
             )
 

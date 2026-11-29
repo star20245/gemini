@@ -15,7 +15,7 @@ DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     d_proj = DEFAULT_PROJECT if with_defaults else argparse.SUPPRESS
     d_none = None if with_defaults else argparse.SUPPRESS
-    d_fw = "vue" if with_defaults else argparse.SUPPRESS
+    d_fw = None if with_defaults else argparse.SUPPRESS
     d_url = (
         os.environ.get("CODEGRAPH_LLM_BASE_URL")
         or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
@@ -203,6 +203,8 @@ def main(argv: Optional[Sequence[str]] = None):
         for r in session.results:
             flag = "PASS" if r.success else "SKIP/FAIL"
             print(f"  - {r.cluster_id}: [{flag}] steps={r.steps_used} | {r.message}")
+        if session.combined_patch_path:
+            print(f"[Heal] 多集群无冲突合并补丁已导出至: {session.combined_patch_path}")
         return
 
     # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init

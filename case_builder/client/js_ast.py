@@ -3,41 +3,102 @@ from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import tree_sitter  # type: ignore
-    import tree_sitter_javascript as tsjs  # type: ignore
-
-    _JS_LANGUAGE = tree_sitter.Language(tsjs.language())
-    AST_AVAILABLE = True
 except Exception:
     tree_sitter = None  # type: ignore
+
+try:
+    import tree_sitter_typescript as tsts  # type: ignore
+except Exception:
+    tsts = None  # type: ignore
+
+try:
+    import tree_sitter_javascript as tsjs  # type: ignore
+except Exception:
     tsjs = None  # type: ignore
-    _JS_LANGUAGE = None
-    AST_AVAILABLE = False
+
+_TS_LANGUAGE = None
+_TSX_LANGUAGE = None
+_JS_LANGUAGE = None
+if tree_sitter is not None:
+    if tsts is not None:
+        try:
+            _TS_LANGUAGE = tree_sitter.Language(tsts.language_typescript())
+            _TSX_LANGUAGE = tree_sitter.Language(tsts.language_tsx())
+        except Exception:
+            _TS_LANGUAGE = None
+            _TSX_LANGUAGE = None
+    if tsjs is not None:
+        try:
+            _JS_LANGUAGE = tree_sitter.Language(tsjs.language())
+        except Exception:
+            _JS_LANGUAGE = None
+
+AST_AVAILABLE = bool(_TS_LANGUAGE or _JS_LANGUAGE)
 
 _THREAD_LOCAL = threading.local()
 
 _HTTP_CLIENT_NAMES = frozenset({"request", "axios", "http", "service"})
+_HTTP_CLIENT_HINTS = ("http", "req", "fetch", "ajax", "api", "client")
 _HTTP_METHOD_PROPS = frozenset({"send", "request", "post", "get", "put", "delete", "patch"})
 _DIRECT_HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
 
 
-def _get_parser() -> Optional[Any]:
-    if not AST_AVAILABLE or _JS_LANGUAGE is None or tree_sitter is None:
+def _get_parser(is_tsx: bool = False) -> Optional[Any]:
+    if not AST_AVAILABLE or tree_sitter is None:
         return None
-    parser = getattr(_THREAD_LOCAL, "js_parser", None)
-    if parser is None:
-        parser = tree_sitter.Parser(_JS_LANGUAGE)
-        _THREAD_LOCAL.js_parser = parser
-    return parser
+    if is_tsx and _TSX_LANGUAGE is not None:
+        parser = getattr(_THREAD_LOCAL, "tsx_parser", None)
+        if parser is None:
+            parser = tree_sitter.Parser(_TSX_LANGUAGE)
+            _THREAD_LOCAL.tsx_parser = parser
+        return parser
+    if _TS_LANGUAGE is not None:
+        parser = getattr(_THREAD_LOCAL, "ts_parser", None)
+        if parser is None:
+            parser = tree_sitter.Parser(_TS_LANGUAGE)
+            _THREAD_LOCAL.ts_parser = parser
+        return parser
+    if _JS_LANGUAGE is not None:
+        parser = getattr(_THREAD_LOCAL, "js_parser", None)
+        if parser is None:
+            parser = tree_sitter.Parser(_JS_LANGUAGE)
+            _THREAD_LOCAL.js_parser = parser
+        return parser
+    return None
 
 
-def _parse_tree(js_code: str) -> Optional[Any]:
-    parser = _get_parser()
+def _parse_tree(js_code: str, is_tsx: bool = False) -> Optional[Any]:
+    parser = _get_parser(is_tsx=is_tsx)
     if parser is None or not js_code:
         return None
     try:
         return parser.parse(js_code.encode("utf-8", errors="ignore"))
     except Exception:
         return None
+
+
+def _unwrap_ts_expr(node: Any) -> Any:
+    """递归剥离 TS/JS 外层包装表达式 (as / satisfies / 非空断言 / 尖括号类型断言 / 括号)"""
+    while node is not None:
+        ntype = node.type
+        if ntype in ("parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"):
+            node = node.named_children[0] if node.named_children else None
+        elif ntype == "type_assertion":
+            node = node.named_children[-1] if node.named_children else None
+        else:
+            break
+    return node
+
+
+def _get_decl_name_val(node: Any) -> Tuple[Any, Any]:
+    """从 variable_declarator 精确提取变量名节点与值表达式节点 (跳过 TS type_annotation)"""
+    name_node = node.child_by_field_name("name") if hasattr(node, "child_by_field_name") else None
+    val_node = node.child_by_field_name("value") if hasattr(node, "child_by_field_name") else None
+    if name_node is None and getattr(node, "named_children", None):
+        name_node = node.named_children[0]
+    if val_node is None and len(getattr(node, "named_children", None) or []) >= 2:
+        val_node = node.named_children[-1]
+    return name_node, _unwrap_ts_expr(val_node)
 
 
 def _node_text(node: Any) -> str:
@@ -54,15 +115,11 @@ def _unquote_string_node(node: Any) -> str:
 
 
 def _eval_string_expr(node: Any, const_map: Dict[str, str], allow_dynamic: bool = False) -> Optional[str]:
-    """求值 JS AST 字符串表达式（字符串字面量、模板字符串、+ 二元拼接及已知常量引用）"""
+    """求值 JS/TS AST 字符串表达式（字符串字面量、模板字符串、+ 二元拼接及已知常量引用）"""
+    node = _unwrap_ts_expr(node)
     if node is None:
         return None
     ntype = node.type
-
-    if ntype == "parenthesized_expression":
-        for ch in node.named_children:
-            return _eval_string_expr(ch, const_map, allow_dynamic=allow_dynamic)
-        return None
 
     if ntype == "string":
         return _unquote_string_node(node)
@@ -121,7 +178,7 @@ def _walk(node: Any):
 
 
 def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
-    """通过 tree-sitter AST 提取并逐级求值 JS 字符串常量与简单常量对象属性 (`const OBJ = { BASE: '/x' }`)"""
+    """通过 tree-sitter AST 提取并逐级求值 JS/TS 字符串常量与简单常量对象属性 (`const OBJ = { BASE: '/x' } as const`)"""
     tree = _parse_tree(js_code)
     if tree is None:
         return None
@@ -130,9 +187,8 @@ def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
     for node in _walk(tree.root_node):
         if node.type != "variable_declarator" or len(node.named_children) < 2:
             continue
-        name_node = node.named_children[0]
-        val_node = node.named_children[1]
-        if name_node.type != "identifier":
+        name_node, val_node = _get_decl_name_val(node)
+        if name_node is None or val_node is None or name_node.type != "identifier":
             continue
         vname = _node_text(name_node).strip()
         if not vname:
@@ -141,7 +197,7 @@ def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
         if val_node.type == "object":
             for prop in val_node.named_children:
                 if prop.type == "pair" and len(prop.named_children) >= 2:
-                    knode, pval = prop.named_children[0], prop.named_children[1]
+                    knode, pval = prop.named_children[0], _unwrap_ts_expr(prop.named_children[1])
                     kname = _unquote_string_node(knode) if knode.type == "string" else _node_text(knode).strip()
                     resolved = _eval_string_expr(pval, consts, allow_dynamic=False)
                     if kname and resolved is not None:
@@ -154,7 +210,7 @@ def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
 
 
 def extract_component_string_bindings_ast(js_code: str) -> Optional[Dict[str, str]]:
-    """提取 Vue 组件脚本中的动态组件名变量绑定 (`data(){ return { componentName: 'foo' } }` / `const x = ref('foo')`)"""
+    """提取 Vue 组件脚本中的动态组件名变量绑定 (`data(){ return { componentName: 'foo' } }` / `const x = ref<string>('foo')`)"""
     tree = _parse_tree(js_code)
     if tree is None:
         return None
@@ -162,33 +218,45 @@ def extract_component_string_bindings_ast(js_code: str) -> Optional[Dict[str, st
     bindings: Dict[str, str] = {}
     for node in _walk(tree.root_node):
         if node.type == "variable_declarator" and len(node.named_children) >= 2:
-            k = _node_text(node.named_children[0]).strip()
-            vnode = node.named_children[1]
+            name_node, vnode = _get_decl_name_val(node)
+            if name_node is None or vnode is None:
+                continue
+            k = _node_text(name_node).strip()
+            if not k:
+                continue
             if vnode.type == "string":
-                bindings[k] = _unquote_string_node(vnode)
+                val = _unquote_string_node(vnode).strip()
+                if val:
+                    bindings[k] = val
             elif vnode.type == "call_expression":
                 callee = _node_text(vnode.named_children[0]).strip() if vnode.named_children else ""
                 if callee in ("ref", "shallowRef"):
                     args = next((c for c in vnode.named_children if c.type == "arguments"), None)
-                    if args and args.named_children and args.named_children[0].type == "string":
-                        bindings[k] = _unquote_string_node(args.named_children[0])
+                    if args and args.named_children:
+                        arg0 = _unwrap_ts_expr(args.named_children[0])
+                        if arg0 is not None and arg0.type == "string":
+                            val = _unquote_string_node(arg0).strip()
+                            if val:
+                                bindings[k] = val
         elif node.type == "pair" and len(node.named_children) >= 2:
-            knode, vnode = node.named_children[0], node.named_children[1]
-            if vnode.type == "string":
+            knode, vnode = node.named_children[0], _unwrap_ts_expr(node.named_children[1])
+            if vnode is not None and vnode.type == "string":
                 k = _unquote_string_node(knode) if knode.type == "string" else _node_text(knode).strip()
-                if k:
-                    bindings[k] = _unquote_string_node(vnode)
+                val = _unquote_string_node(vnode).strip()
+                if k and val:
+                    bindings[k] = val
         elif node.type == "assignment_expression" and len(node.named_children) >= 2:
-            lnode, rnode = node.named_children[0], node.named_children[1]
-            if rnode.type == "string":
+            lnode, rnode = node.named_children[0], _unwrap_ts_expr(node.named_children[1])
+            if rnode is not None and rnode.type == "string":
                 k = _node_text(lnode).split(".")[-1].strip()
-                if k:
-                    bindings[k] = _unquote_string_node(rnode)
+                val = _unquote_string_node(rnode).strip()
+                if k and val:
+                    bindings[k] = val
     return bindings
 
 
 def extract_es_imports_ast(js_code: str) -> Optional[Dict[str, Any]]:
-    """提取 ES Module 静态 named / default / namespace 导入与动态 `import('...')` 路径"""
+    """提取 ES Module 静态 named / default / namespace 导入与动态 `import('...')` 路径（自动忽略 TS `import type`）"""
     tree = _parse_tree(js_code)
     if tree is None:
         return None
@@ -199,6 +267,8 @@ def extract_es_imports_ast(js_code: str) -> Optional[Dict[str, Any]]:
 
     for node in _walk(tree.root_node):
         if node.type == "import_statement":
+            if any(c.type == "type" for c in (getattr(node, "children", None) or [])):
+                continue
             src_node = next((c for c in node.named_children if c.type == "string"), None)
             if src_node is None:
                 continue
@@ -218,6 +288,8 @@ def extract_es_imports_ast(js_code: str) -> Optional[Dict[str, Any]]:
                     specs: List[Tuple[str, str]] = []
                     for sp in ch.named_children:
                         if sp.type == "import_specifier":
+                            if any(gc.type == "type" for gc in (getattr(sp, "children", None) or [])):
+                                continue
                             idents = [gc for gc in sp.named_children if gc.type == "identifier"]
                             if idents:
                                 orig = _node_text(idents[0]).strip()
@@ -252,18 +324,25 @@ def _extract_http_from_fn_subtree(fn_node: Any, const_map: Dict[str, str]) -> Op
             callee_name = _node_text(callee_node.named_children[-1]).strip()
             prop_name = callee_name.lower()
 
-        first_arg = args_node.named_children[0]
-        # 模式 A: request({...}) / client.send({...}) / http.post({...})
+        first_arg = _unwrap_ts_expr(args_node.named_children[0])
+        if first_arg is None:
+            continue
+        callee_low = callee_name.lower()
+        is_http_ident = callee_node.type == "identifier" and (
+            callee_low in _HTTP_CLIENT_NAMES
+            or any(tok in callee_low for tok in _HTTP_CLIENT_HINTS)
+        )
+        # 模式 A: request({...}) / defHttp({...}) / client.send({...}) / http.post({...})
         if first_arg.type == "object" and (
-            callee_node.type == "identifier" and callee_name.lower() in _HTTP_CLIENT_NAMES
-            or callee_node.type == "member_expression" and prop_name in _HTTP_METHOD_PROPS
+            is_http_ident
+            or (callee_node.type == "member_expression" and prop_name in _HTTP_METHOD_PROPS)
         ):
             url_val = None
             method_val = prop_name.upper() if prop_name in _DIRECT_HTTP_METHODS else "POST"
             for pair in first_arg.named_children:
                 if pair.type != "pair" or len(pair.named_children) < 2:
                     continue
-                knode, vnode = pair.named_children[0], pair.named_children[1]
+                knode, vnode = pair.named_children[0], _unwrap_ts_expr(pair.named_children[1])
                 k = (_unquote_string_node(knode) if knode.type == "string" else _node_text(knode)).strip().lower()
                 if k in ("url", "path"):
                     cand = _eval_string_expr(vnode, const_map, allow_dynamic=True)
@@ -306,8 +385,8 @@ def extract_api_function_calls_ast(
         fn_name = ""
         fn_body = None
         if node.type == "variable_declarator" and len(node.named_children) >= 2:
-            nnode, vnode = node.named_children[0], node.named_children[1]
-            if nnode.type == "identifier" and vnode.type in ("arrow_function", "function_expression", "function"):
+            nnode, vnode = _get_decl_name_val(node)
+            if nnode is not None and vnode is not None and nnode.type == "identifier" and vnode.type in ("arrow_function", "function_expression", "function"):
                 fn_name = _node_text(nnode).strip()
                 fn_body = vnode
         elif node.type == "function_declaration" and node.named_children:
@@ -320,8 +399,8 @@ def extract_api_function_calls_ast(
             fn_name = (_unquote_string_node(nnode) if nnode.type == "string" else _node_text(nnode)).strip()
             fn_body = node
         elif node.type == "pair" and len(node.named_children) >= 2:
-            knode, vnode = node.named_children[0], node.named_children[1]
-            if vnode.type in ("arrow_function", "function_expression", "function"):
+            knode, vnode = node.named_children[0], _unwrap_ts_expr(node.named_children[1])
+            if vnode is not None and vnode.type in ("arrow_function", "function_expression", "function"):
                 fn_name = (_unquote_string_node(knode) if knode.type == "string" else _node_text(knode)).strip()
                 fn_body = vnode
 
@@ -333,7 +412,7 @@ def extract_api_function_calls_ast(
 
 
 def extract_object_arrays_ast(js_code: str) -> Optional[List[Tuple[str, List[str]]]]:
-    """通过 AST 精确提取所有 `[{...}, ...]` 对象数组（免疫正文字面量/注释中的伪括号干扰）"""
+    """通过 AST 精确提取所有 `[{...}, ...]` 对象数组（支持 TS 类型注解与 `as const`）"""
     tree = _parse_tree(js_code)
     if tree is None:
         return None
@@ -344,18 +423,18 @@ def extract_object_arrays_ast(js_code: str) -> Optional[List[Tuple[str, List[str
         vname = ""
         arr_node = None
         if node.type == "variable_declarator" and len(node.named_children) >= 2:
-            knode, vnode = node.named_children[0], node.named_children[1]
-            if vnode.type == "array" and knode.type == "identifier":
+            knode, vnode = _get_decl_name_val(node)
+            if knode is not None and vnode is not None and vnode.type == "array" and knode.type == "identifier":
                 vname = _node_text(knode).strip()
                 arr_node = vnode
         elif node.type == "assignment_expression" and len(node.named_children) >= 2:
-            lnode, rnode = node.named_children[0], node.named_children[1]
-            if rnode.type == "array":
+            lnode, rnode = node.named_children[0], _unwrap_ts_expr(node.named_children[1])
+            if rnode is not None and rnode.type == "array":
                 vname = _node_text(lnode).split(".")[-1].strip()
                 arr_node = rnode
         elif node.type == "pair" and len(node.named_children) >= 2:
-            knode, vnode = node.named_children[0], node.named_children[1]
-            if vnode.type == "array":
+            knode, vnode = node.named_children[0], _unwrap_ts_expr(node.named_children[1])
+            if vnode is not None and vnode.type == "array":
                 vname = (_unquote_string_node(knode) if knode.type == "string" else _node_text(knode)).strip()
                 arr_node = vnode
 
