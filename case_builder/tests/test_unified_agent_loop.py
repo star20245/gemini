@@ -240,13 +240,106 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             self.assertEqual(t2_msgs[3]["tool_call_id"], "call_login_1")
             self.assertIn("src/store/user.js", t2_msgs[3]["content"])
 
-            # 3. Turn 3 收到 Turn 2 的草稿 assistant 消息 + Critic 驳回 user 消息，且禁用 tools
+            # 3. Turn 3 收到 Turn 2 的草稿 assistant 消息 + Critic 驳回 user 消息；
+            #    因驳回为 UNOBSERVED_ANCHOR（可工具补查）且探索预算未耗尽，tool_choice 保持 "auto" 允许模型按 Critic 建议查证
             t3_msgs = sent_payloads[2]["messages"]
             self.assertEqual(t3_msgs[4]["role"], "assistant")
             self.assertIn("Ghost.java:9", t3_msgs[4]["content"])
             self.assertEqual(t3_msgs[5]["role"], "user")
             self.assertIn("Ghost.java", t3_msgs[5]["content"])
-            self.assertEqual(sent_payloads[2].get("tool_choice"), "none")
+            self.assertEqual(sent_payloads[2].get("tool_choice"), "auto")
+
+    def test_parallel_safe_tools_execute_concurrently_and_preserve_order(self):
+        """parallel_safe=True 的多工具批处理应并发执行并按原序回填 role=tool 消息"""
+        import threading
+        import time
+
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def _slow_read(a: _EchoArgs) -> str:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return f"RES:{a.text}"
+
+        reg = ToolRegistry([
+            ToolSpec(name="slow_read", description="read", args_model=_EchoArgs, handler=_slow_read, parallel_safe=True),
+        ])
+
+        recorded_msgs: List[List[Dict[str, Any]]] = []
+
+        class _ParallelMockProvider:
+            def __init__(self):
+                self.turn = 0
+
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+                recorded_msgs.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+                self.turn += 1
+                if self.turn == 1:
+                    return TurnResponse(
+                        tool_calls=[
+                            ToolCall(id="c1", name="slow_read", arguments={"text": "first"}),
+                            ToolCall(id="c2", name="slow_read", arguments={"text": "second"}),
+                            ToolCall(id="c3", name="slow_read", arguments={"text": "third"}),
+                        ],
+                        raw_assistant_msg={
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "slow_read", "arguments": '{"text":"first"}'}},
+                                {"id": "c2", "type": "function", "function": {"name": "slow_read", "arguments": '{"text":"second"}'}},
+                                {"id": "c3", "type": "function", "function": {"name": "slow_read", "arguments": '{"text":"third"}'}},
+                            ],
+                        },
+                        protocol="native",
+                    )
+                return TurnResponse(
+                    parsed_dict={"answer": "done"},
+                    raw_assistant_msg={"role": "assistant", "content": '{"answer":"done"}'},
+                    protocol="native",
+                )
+
+        loop = AgentLoop(
+            model_provider=_ParallelMockProvider(),
+            tools=reg,
+            final_schema=_SimpleOutput,
+            gate=lambda _out, _st: GateResult(passed=True),
+            config=LoopConfig(max_tool_turns=2, max_total_turns=3, max_calls_per_turn=4),
+        )
+        res = loop.run("sys", "usr")
+        self.assertEqual(res.output.answer, "done")
+        self.assertGreaterEqual(max_active, 2)
+        tool_msgs = [m for m in recorded_msgs[1] if m.get("role") == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["c1", "c2", "c3"])
+        self.assertEqual([m["content"] for m in tool_msgs], ["RES:first", "RES:second", "RES:third"])
+
+    def test_llm_base_model_protects_feature_asset_from_null_fields(self):
+        """FeatureAsset 与 SubUseCaseSpec 在 LLM 返回显式 null 集合/字符串字段时不崩溃"""
+        from case_builder.model.entities import FeatureAsset
+
+        asset = FeatureAsset.model_validate({
+            "feature_name": "订单",
+            "menu_path": "/order",
+            "api_endpoint": None,
+            "summary": None,
+            "sub_use_cases": None,
+            "business_rules": None,
+            "test_cases": None,
+            "table_schemas": [
+                {"table_name": "t_order", "key_columns": ["id", None, "order_no"], "constraints": None}
+            ],
+        })
+        self.assertEqual(asset.api_endpoint, "")
+        self.assertEqual(asset.sub_use_cases, [])
+        self.assertEqual(asset.business_rules, [])
+        self.assertEqual(asset.table_schemas[0].key_columns, ["id", "order_no"])
+        self.assertEqual(asset.table_schemas[0].constraints, "")
 
     def test_native_stop_batch_and_call_cap_preserve_tool_call_id_pairing(self):
         """原生模式下 stop_batch 短路与单轮上限截断，不得执行后续工具且必须补齐对应 tool_call_id 响应"""

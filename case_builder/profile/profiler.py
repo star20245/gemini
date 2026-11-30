@@ -9,40 +9,23 @@ from pydantic import BaseModel, Field
 from ..audit import AuditDiffReport, AuditReport, AuditRunner, compare_audit_reports
 from ..knowledge.baseline_distiller import BaselineDistiller
 from ..model.provider import IModelProvider
+from ..model.schema_prompt import render_pydantic_prompt_template
+from ..utils import DEFAULT_IGNORE_DIRS, merge_pydantic_models
 from .loader import save_project_profile
 from .schema import ProjectDialectProfile
 
 logger = logging.getLogger(__name__)
 
 
-PROFILE_SYSTEM_PROMPT = """你是资深全栈工程分析专家。你的任务是根据给定目标仓库的【静态抽样片段与初检摘要】，提炼一份严格符合 Schema 的 `.casebuilder.yml` 项目方言配置（JSON 格式）。
+_PROFILE_SCHEMA_TEMPLATE = render_pydantic_prompt_template(
+    ProjectDialectProfile,
+    empty_collections=True,
+)
+
+PROFILE_SYSTEM_PROMPT = f"""你是资深全栈工程分析专家。你的任务是根据给定目标仓库的【静态抽样片段与初检摘要】，提炼一份严格符合 Schema 的 `.casebuilder.yml` 项目方言配置（JSON 格式）。
 
 【输出 JSON Schema】
-{
-  "version": 1,
-  "project": { "client_dir": null, "framework": null, "include_patterns": [], "exclude_patterns": [], "ignore_path_patterns": [] },
-  "routing": { "gateway_prefixes": [], "context_paths": [], "strip_suffixes": [], "api_prefix_var_names": [], "ignore_unmatched_prefixes": [] },
-  "ui_extraction": {
-    "field_config_files": [],
-    "form_config_array_names": [],
-    "dict_call_functions": [],
-    "dict_code_arg_keys": [],
-    "shell_component_tags": [],
-    "component_barrel_globs": []
-  },
-  "backend_slicing": {
-    "xml_vendor_suffixes": [],
-    "noise_methods": [],
-    "max_slice_nodes": null,
-    "max_prompt_slice_chars": null,
-    "max_single_snippet_chars": null
-  },
-  "baseline": {
-    "extra_guard_globs": [],
-    "extra_backend_config_globs": [],
-    "extra_redact_keys": []
-  }
-}
+{_PROFILE_SCHEMA_TEMPLATE}
 
 【严格规范】
 1. 只输出合法 JSON，禁止输出 Markdown 解释。
@@ -80,7 +63,7 @@ class ProjectProfiler:
     ) -> ProjectDialectProfile:
         """纯本地零 LLM 启发式方言探测，自动捕捉非常规字典函数、表单数组名、厂商 XML 后缀与外部底座路由前缀"""
         profile = ProjectDialectProfile()
-        ignore_dirs = {"node_modules", ".git", ".codegraph", "target", "build", "dist", "__pycache__"}
+        ignore_dirs = DEFAULT_IGNORE_DIRS
 
         dict_fn_hits = set()
         arr_name_hits = set()
@@ -261,7 +244,7 @@ class ProjectProfiler:
         # 抽样后端 XML Mapper 文件名清单 (最多 15 份)
         if project_root and os.path.isdir(project_root):
             xml_names: List[str] = []
-            ignore_dirs = {"node_modules", ".git", ".codegraph", "target", "build", "dist", "__pycache__"}
+            ignore_dirs = DEFAULT_IGNORE_DIRS
             for root, dirs, files in os.walk(project_root):
                 dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
                 for fn in sorted(files):
@@ -294,54 +277,7 @@ class ProjectProfiler:
 
     @staticmethod
     def _merge_profiles(base: ProjectDialectProfile, extra: ProjectDialectProfile) -> ProjectDialectProfile:
-        def _uniq(a: List[str], b: List[str]) -> List[str]:
-            seen = set()
-            out = []
-            for x in a + b:
-                if x and x not in seen:
-                    seen.add(x)
-                    out.append(x)
-            return out
-
-        merged = base.model_copy(deep=True)
-        if not merged.project.client_dir and extra.project.client_dir:
-            merged.project.client_dir = extra.project.client_dir
-        if not merged.project.framework and extra.project.framework:
-            merged.project.framework = extra.project.framework
-        merged.project.include_patterns = _uniq(merged.project.include_patterns, extra.project.include_patterns)
-        merged.project.exclude_patterns = _uniq(merged.project.exclude_patterns, extra.project.exclude_patterns)
-        merged.project.ignore_path_patterns = _uniq(merged.project.ignore_path_patterns, extra.project.ignore_path_patterns)
-
-        merged.routing.gateway_prefixes = _uniq(merged.routing.gateway_prefixes, extra.routing.gateway_prefixes)
-        merged.routing.context_paths = _uniq(merged.routing.context_paths, extra.routing.context_paths)
-        merged.routing.strip_suffixes = _uniq(merged.routing.strip_suffixes, extra.routing.strip_suffixes)
-        merged.routing.api_prefix_var_names = _uniq(merged.routing.api_prefix_var_names, extra.routing.api_prefix_var_names)
-        merged.routing.ignore_unmatched_prefixes = _uniq(
-            merged.routing.ignore_unmatched_prefixes, extra.routing.ignore_unmatched_prefixes
-        )
-
-        merged.ui_extraction.field_config_files = _uniq(merged.ui_extraction.field_config_files, extra.ui_extraction.field_config_files)
-        merged.ui_extraction.form_config_array_names = _uniq(merged.ui_extraction.form_config_array_names, extra.ui_extraction.form_config_array_names)
-        merged.ui_extraction.dict_call_functions = _uniq(merged.ui_extraction.dict_call_functions, extra.ui_extraction.dict_call_functions)
-        merged.ui_extraction.dict_code_arg_keys = _uniq(merged.ui_extraction.dict_code_arg_keys, extra.ui_extraction.dict_code_arg_keys)
-        merged.ui_extraction.shell_component_tags = _uniq(merged.ui_extraction.shell_component_tags, extra.ui_extraction.shell_component_tags)
-        merged.ui_extraction.component_barrel_globs = _uniq(merged.ui_extraction.component_barrel_globs, extra.ui_extraction.component_barrel_globs)
-
-        merged.backend_slicing.xml_vendor_suffixes = _uniq(merged.backend_slicing.xml_vendor_suffixes, extra.backend_slicing.xml_vendor_suffixes)
-        merged.backend_slicing.noise_methods = _uniq(merged.backend_slicing.noise_methods, extra.backend_slicing.noise_methods)
-        if merged.backend_slicing.max_slice_nodes is None:
-            merged.backend_slicing.max_slice_nodes = extra.backend_slicing.max_slice_nodes
-        if merged.backend_slicing.max_prompt_slice_chars is None:
-            merged.backend_slicing.max_prompt_slice_chars = extra.backend_slicing.max_prompt_slice_chars
-        if merged.backend_slicing.max_single_snippet_chars is None:
-            merged.backend_slicing.max_single_snippet_chars = extra.backend_slicing.max_single_snippet_chars
-        if merged.backend_slicing.explore_backend is None:
-            merged.backend_slicing.explore_backend = extra.backend_slicing.explore_backend
-
-        merged.baseline.extra_guard_globs = _uniq(merged.baseline.extra_guard_globs, extra.baseline.extra_guard_globs)
-        merged.baseline.extra_backend_config_globs = _uniq(merged.baseline.extra_backend_config_globs, extra.baseline.extra_backend_config_globs)
-        merged.baseline.extra_redact_keys = _uniq(merged.baseline.extra_redact_keys, extra.baseline.extra_redact_keys)
-        return merged
+        return merge_pydantic_models(base, extra)
 
     @classmethod
     def discover_and_verify(

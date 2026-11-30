@@ -29,6 +29,7 @@ class ToolSpec:
     handler: Callable[[Any], Union[str, ToolResult]]
     max_output_chars: int = 8000
     example_args: Optional[Dict[str, Any]] = None
+    parallel_safe: bool = False
 
 
 def _clean_json_schema(schema: Dict[str, Any]) -> Dict[str, Any]:

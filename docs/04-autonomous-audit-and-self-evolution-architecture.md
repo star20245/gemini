@@ -1,6 +1,6 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
-> **文档状态**：✅ 已落地实现（Phase A `audit` + 4 套黄金基准集（含负面精确率上限基准）、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + 三层硬门禁均已合入 `case_builder/` 并通过全量单元测试）  
+> **文档状态**：✅ 已落地实现（Phase A `audit` + `--emit-brief` + 4 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + `AgentLoop`/`ToolRegistry` + 独立确定性验收 `verify-patch` (`PatchPolicy`/`PatchVerifier`) 均已合入 `case_builder/` 并通过全量单元测试）  
 > **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**；并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为三速闭环提供向离线自愈编译的反馈账本）。
 
 ---
@@ -103,6 +103,9 @@ python run_builder.py audit --project /path/to/repo --assets output_cases/all_te
 
 # 3. 与基线报告对比并开启回归门禁（用于 CI 与 Phase C 门禁 3）
 python run_builder.py audit --project /path/to/repo --baseline prev_audit.json --fail-on-regression
+
+# 4. 生成面向外部编码智能体 (Claude Code / Codex / Cursor) 的标准化修复任务单
+python run_builder.py audit --project /path/to/repo --output audit_report.json --emit-brief - --brief-top 3
 ```
 
 ### 3.2 六类仓库级守恒不变量（Corpus-level Invariants）
@@ -337,9 +340,9 @@ sequenceDiagram
     CLI->>WT: git worktree remove 清理临时沙箱
 ```
 
-### 5.3 受限工具箱（Sandboxed Healer Toolkit）
+### 5.3 统一运行时与受限工具箱（`AgentLoop` + `ToolRegistry`）
 
-与旧版“单轮直接吐 JSON”不同，离线 Healer 通过结构化 ReAct 循环（支持单轮多工具批处理 `tool_calls`）调用 7 个受控工具（**不开放任意 bash/shell 执行权限**）：
+与旧版“单轮直接吐 JSON”不同，离线 `OfflineHealer` 已收口至与 `AgenticInvestigator` 相同的 **`AgentLoop` + `ToolRegistry` 统一执行内核**（`case_builder/agent/loop.py`、`tool_registry.py`），默认通过 `--tool-mode auto` 优先使用原生 OpenAI `tools` 协议（遇 400 或不兼容网关自动降级结构化 JSON），支持单轮多工具并发/批处理调用 7 个受控工具（**不开放任意 bash/shell 执行权限**）：
 
 | 工具名 | 权限 | 安全约束与职责 |
 | :--- | :---: | :--- |
@@ -347,13 +350,13 @@ sequenceDiagram
 | `read_engine_file(rel_path, start_line, end_line)` | 只读 | 读取 `code_to_requirements` 自身模块源码 |
 | `search_engine_code(keyword, path_prefix)` | 只读 | 在自身仓库内按关键字定位相关函数 |
 | `add_repro_test(test_method_name, test_method_code)` | 受控写 | 仅向 `case_builder/tests/test_evolved_cases.py` 追加最小复现单测并做 AST 安全检查 |
-| `edit_engine_file(rel_path, old_block, new_block)` | 受控写 | 仅写入隔离 `worktree`；受**白名单 + 裁判锁 + 整文件 AST 差集审计**三重拦截 |
+| `edit_engine_file(rel_path, old_block, new_block)` | 受控写 | 仅写入隔离 `worktree`；受 `PatchPolicy` **白名单 + 裁判锁 + 整文件 AST 差集审计**三重拦截 |
 | `run_unit_tests(test_target)` | 受控执行 | 仅允许执行 `python -m unittest <safe_target>`，带超时与无网络环境变量约束 |
 | `run_audit_in_sandbox(include_golden)` | 受控执行 | 在 `worktree` 代码上以子进程运行目标仓与 Golden Fixtures 的 `audit`，返回指标 diff |
 
-### 5.4 安全与防作弊红线（防 Reward Hacking）
+### 5.4 安全与防作弊红线（`PatchPolicy` 统一策略内核）
 
-任何具备“自改代码”能力的智能体，最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案通过**硬编码路径黑名单 + `git diff` 终审**强隔离“运动员”与“裁判”：
+任何具备“自改代码”能力的智能体，最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案将全部路径权限与 AST 安全规则收口于唯一权威模块 `case_builder/agent/patch_policy.py`（`PatchPolicy`），由 `HealerToolkit`（编辑实时拦截）与 `PatchVerifier`（Gate 0 终审）共同强制执行：
 
 1. **允许修改列表（运动员模块）**：
    - `case_builder/client/*.py`（显式排除 `base.py`、`registry.py`、`__init__.py`）
@@ -363,21 +366,32 @@ sequenceDiagram
    - `case_builder/tests/test_evolved_cases.py`（仅允许追加新测试方法，禁止删除既有测试）
 2. **绝对禁止修改列表（只读裁判与安全围栏）**：
    - `case_builder/agent/critic.py`、`case_builder/agent/anomaly_detector.py`
-   - `case_builder/agent/healer.py`、`case_builder/agent/healer_toolkit.py`、`case_builder/agent/worktree_sandbox.py`
+   - `case_builder/agent/healer.py`、`case_builder/agent/healer_toolkit.py`、`case_builder/agent/patch_policy.py`、`case_builder/agent/patch_verifier.py`、`case_builder/agent/worktree_sandbox.py`、`case_builder/agent/loop.py`、`case_builder/agent/tool_registry.py`
    - `case_builder/audit/**`
-   - `case_builder/tests/golden_fixtures/**`、`test_case_builder.py`、`test_blind_spot_fixes.py`、`test_audit_phase_a.py`、`test_profile_phase_b.py`、`test_healer_phase_c.py`
-3. **AST 静态安全审计**：由 `HealerToolkit.validate_python_safety` 与 `validate_patch_ast_diff(orig, new)` 校验，禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`socket`/`http`/`urllib`/`requests`/`ctypes`/`shutil`/`webbrowser`/`ftplib`/`smtplib`/`importlib` 及 `eval`/`exec`/`compile`/`__import__`/`import_module`/`system`/`popen`/`spawn`/`rmtree`/`unlink`）。
+   - `case_builder/tests/golden_fixtures/**`、`test_case_builder.py`、`test_blind_spot_fixes.py`、`test_audit_phase_a.py`、`test_profile_phase_b.py`、`test_healer_phase_c.py`、`test_patch_verifier.py`
+3. **AST 静态安全审计**：由 `PatchPolicy` 对改写前后的源码执行 AST 差集分析（`HealerToolkit.validate_python_safety` 与 `validate_patch_ast_diff` 委托调用），禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`socket`/`http`/`urllib`/`requests`/`ctypes`/`shutil`/`webbrowser`/`ftplib`/`smtplib`/`importlib` 及 `eval`/`exec`/`compile`/`__import__`/`import_module`/`system`/`popen`/`spawn`/`rmtree`/`unlink`）。
 4. **成本与变更半径熔断**：单个根因集群最多 10 轮工具调用、最多修改 3 个引擎文件、净变更不超过 250 行；超限自动中止并清理 `worktree`，降级输出“人工诊断建议报告”。
 
-### 5.5 三层硬验收门禁（缺一不可）
+### 5.5 四重硬验收门禁与独立验收命令（`PatchVerifier` / `verify-patch`）
 
-补丁只有在以下三道门禁 **100% 同时通过** 后，才允许生成交付包：
+无论补丁来自内置 `OfflineHealer` 还是外部编码智能体（Claude Code / Codex / Cursor），统一由 `case_builder/agent/patch_verifier.py`（`PatchVerifier`）在隔离 `git worktree` 中执行以下门禁，**100% 同时通过**后才允许生成交付包：
 
-1. **门禁 1 — 复现闭环（Red-to-Green）**：针对该集群新增的最小单元测试，必须在**未改引擎前明确 FAIL**，在**改引擎后 PASS**（杜绝写出永真的空壳测试）。
+0. **门禁 0 — 策略合规与裁判只读锁（Gate 0）**：通过 `PatchPolicy` 复核全部变更文件路径白名单、裁判文件不可变、`test_evolved_cases.py` 仅追加、修改文件数/净变更行数上限以及 AST 差集安全无违规。
+1. **门禁 1 — 复现闭环（Red-to-Green）**：针对该集群在 `test_evolved_cases.py` 新增的最小单元测试，必须在**未改引擎前明确 FAIL**，在**改引擎后 PASS**（杜绝写出永真的空壳测试）。
 2. **门禁 2 — 全量单元零回归**：`python -m unittest discover -s case_builder/tests` 100% PASS。
 3. **门禁 3 — 黄金基准零退化（Golden Audit Gate）**：
-   - **目标仓库**：被修复集群的 `affected_entries` 下降 $\ge 30\%$（或核心对应指标如 `matched_unique_routes` / `total_fields` / `entries_with_tables` 严格正向提升）；
+   - **目标仓库**：被修复集群的 `affected_entries` 下降 $\ge 30\%$（或核心对应指标如 `matched_unique_routes` / `total_fields` / `entries_with_tables` 严格正向提升；纯重构提交可通过 `--allow-no-improvement` 声明零退化放行）；
    - **所有 Golden Fixtures**：全部核心指标满足 `after >= before`（零退化），且 `max_call_tree_nodes`、`max_prompt_slice_chars` 不超过预算上限，`controller_survival_rate >= 0.90`。
+
+**外部编码智能体协同闭环**：开发者可将 `audit --emit-brief` 生成的修复任务单交给任意外部编码智能体修改引擎源码，随后运行独立确定性裁判 `verify-patch` 对当前工作区或外部 `.patch` 执行四重门禁验收并可选导出审阅包：
+
+```bash
+python run_builder.py verify-patch \
+  --project /path/to/repo \
+  --audit audit_report.json \
+  --export-bundle \
+  --output heal_reports/
+```
 
 ### 5.6 交付产物格式（Human-in-the-Loop PR Bundle）
 
@@ -402,7 +416,7 @@ heal_reports/20261127_INV03_ZERO_TABLE_XML_MYSQL/
 | :--- | :--- | :--- | :--- |
 | **Phase A：全仓体检与黄金基准**（最高 ROI，优先落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` 新增 `audit` 子命令 | `case_builder audit` 纯离线 10 秒体检 + 6 类不变量 + 根因聚类 Top-K + 4 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对 `entKnowledgeBase` / `demo_new` 输出完整 `audit_report.json`，无 LLM 调用。<br>2. 人工破坏 1 项规则（如撤回 `*_mysql.xml` 匹配），`audit` 自动产出 `INV-03` 告警且 `--fail-on-regression` 返回非零退出码。<br>3. 全量 `unittest` 通过。 |
 | **Phase B：项目方言配置与自动探测**（治本降维） | `case_builder/profile/`（`schema.py`、`loader.py`、`profiler.py`）<br>`VueAdapter` / `PathNormalizer` / `GraphSlicer` / `BaselineDistiller` 接入配置<br>`case_builder/cli.py` 新增 `profile` 子命令 | `.casebuilder.yml` 声明式契约 + `case_builder profile` 自动采样生成与 `audit` 自验闭环 | 1. 无 `.casebuilder.yml` 时 100% 向后兼容现有行为。<br>2. 新增一个含自定义方言（如自定义字典函数 `fetchEnum` + 自定义表单数组 `customCols`）的测试工程，仅靠 `.casebuilder.yml`（零改引擎代码）即可实现完整字段/字典/路由提取。<br>3. `profile` 在模拟 provider 下能端到端生成并通过 `audit` 校验。 |
-| **Phase C：离线沙箱 SWE-Agent 自愈环**（自动修复闭环） | `case_builder/agent/healer.py`、`healer_toolkit.py`、`worktree_sandbox.py`<br>`case_builder/cli.py` 新增 `heal` 子命令 | 隔离 `git worktree` 多轮 ReAct 调试 + 裁判只读硬锁 + 三层硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `anomaly_detector.py` / `audit/` 或注入危险 AST 调用时被硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 端到端构造 1 个解析盲区样本，`heal` 能在隔离 `worktree` 内完成复现、修复、全门禁通过、导出 `fix.patch` + `REPORT.md` 且主工作区保持 100% 洁净。 |
+| **Phase C：离线沙箱 SWE-Agent 自愈环与独立验收裁判**（自动修复与外部智能体协同闭环） | `case_builder/agent/healer.py`、`healer_toolkit.py`、`patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`、`loop.py`、`tool_registry.py`<br>`case_builder/cli.py` 新增 `heal`、`verify-patch` 及 `audit --emit-brief` | 统一 `AgentLoop` 隔离 `git worktree` 调试 + `PatchPolicy` 裁判只读硬锁 + `PatchVerifier` 四重硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `anomaly_detector.py` / `patch_policy.py` / `patch_verifier.py` / `audit/` 或注入危险 AST 调用时被 `PatchPolicy` 硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 端到端构造 1 个解析盲区样本，`heal` 能在隔离 `worktree` 内完成复现、修复、全门禁通过并导出审阅包；外部工作区改动或 `.patch` 可直接由 `verify-patch` 完成相同标准验收。 |
 
 ---
 

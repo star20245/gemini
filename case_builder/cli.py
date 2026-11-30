@@ -9,6 +9,7 @@ from .model.provider import UniversalOpenAICompatibleProvider
 from .audit import AuditRunner, compare_audit_reports, run_golden_suite
 from .profile import ProjectProfiler
 from .agent.healer import OfflineHealer
+from .agent.patch_verifier import PatchVerifier, render_audit_repair_brief
 
 DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 
@@ -158,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_project, root_knowledge],
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / heal")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / heal / verify-patch")
 
     subparsers.add_parser(
         "scan",
@@ -195,6 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
     audit_parser.add_argument("--baseline", default=None, help="可选：历史基线 audit_report.json 路径，执行零退化对比")
     audit_parser.add_argument("--fail-on-regression", action="store_true", default=False, help="若相对基线发生指标退化（或无基线时存在 HIGH 级根因），以退出码 1 失败")
     audit_parser.add_argument("--golden-dir", default=None, help="可选：批量执行指定脱敏黄金基准集目录的离线回归体检")
+    audit_parser.add_argument("--emit-brief", nargs="?", const="-", default=None, help="可选：输出面向外部编码智能体 (Claude Code/Codex/Cursor) 的修复任务单；不带路径则打印到终端，带路径则写入文件")
+    audit_parser.add_argument("--brief-top", type=int, default=3, help="配合 --emit-brief 输出的 Top-K ENGINE_HEAL 集群数 (默认 3)")
 
     profile_parser = subparsers.add_parser(
         "profile",
@@ -214,6 +217,21 @@ def build_parser() -> argparse.ArgumentParser:
     heal_parser.add_argument("--cluster", default=None, help="可选：指定要修复的 cluster_id（逗号分隔）")
     heal_parser.add_argument("--max-heal-steps", type=int, default=10, help="单个根因集群的最大调试步数 (默认 10)")
     heal_parser.add_argument("--golden-dir", default=None, help="可选：自定义黄金基准集目录 (默认 case_builder/tests/golden_fixtures)")
+
+    verify_parser = subparsers.add_parser(
+        "verify-patch",
+        parents=[sub_project_min],
+        help="独立确定性验收裁判：在隔离 worktree 中对工作区改动或 .patch 执行裁判锁 + Red->Green 反演 + 全量单测 + 目标改善与黄金仓零退化校验",
+    )
+    verify_parser.add_argument("--audit", required=True, help="输入的基线 audit_report.json 路径")
+    verify_parser.add_argument("--cluster", default=None, help="可选：指定验收的目标 cluster_id (默认取首个 ENGINE_HEAL 集群)")
+    verify_parser.add_argument("--patch", default=None, help="可选：外部 unified diff .patch 文件路径 (留空则直接验收当前引擎仓库工作区改动)")
+    verify_parser.add_argument("--base-ref", default="HEAD", help="Git 基线引用 (默认 HEAD)")
+    verify_parser.add_argument("--golden-dir", default=None, help="可选：自定义黄金基准集目录 (默认 case_builder/tests/golden_fixtures)")
+    verify_parser.add_argument("--export-bundle", action="store_true", default=False, help="验收通过后导出 fix.patch + audit_diff.json + REPORT.md 审阅包")
+    verify_parser.add_argument("--summary", default="", help="可选：写入 PR 审阅包的根因修复总结")
+    verify_parser.add_argument("--allow-no-improvement", action="store_true", default=False, help="允许纯重构/零退化补丁在无指标提升时通过 Gate 3")
+    verify_parser.add_argument("--json", action="store_true", default=False, help="以结构化 JSON 输出验收报告")
 
     return parser
 
@@ -275,12 +293,31 @@ def main(argv: Optional[Sequence[str]] = None):
             diff = compare_audit_reports(base_report, report)
 
         print(AuditRunner.format_console_summary(report, diff=diff))
+        audit_ref_path = "audit_report.json"
         if args.output:
             out_path = args.output
             if os.path.isdir(out_path) or not out_path.lower().endswith(".json"):
                 out_path = os.path.join(out_path, "audit_report.json")
             AuditRunner.save_report(report, out_path)
+            audit_ref_path = out_path
             print(f"[Audit] 结构化体检报告已保存至: {out_path}")
+
+        emit_brief = getattr(args, "emit_brief", None)
+        if emit_brief is not None:
+            brief_text = render_audit_repair_brief(
+                report=report,
+                audit_json_path=audit_ref_path,
+                top_k=getattr(args, "brief_top", 3),
+            )
+            if emit_brief == "-":
+                print("\n" + brief_text)
+            else:
+                brief_dir = os.path.dirname(os.path.abspath(emit_brief))
+                if brief_dir:
+                    os.makedirs(brief_dir, exist_ok=True)
+                with open(emit_brief, "w", encoding="utf-8") as bf:
+                    bf.write(brief_text)
+                print(f"[Audit] 编码智能体修复任务单已保存至: {emit_brief}")
 
         if args.fail_on_regression:
             if diff is not None and not diff.passed:
@@ -331,6 +368,46 @@ def main(argv: Optional[Sequence[str]] = None):
             print(f"  - {r.cluster_id}: [{flag}] steps={r.steps_used} | {r.message}")
         if session.combined_patch_path:
             print(f"[Heal] 多集群无冲突合并补丁已导出至: {session.combined_patch_path}")
+        return
+
+    if args.command == "verify-patch":
+        audit_report = AuditRunner.load_report(args.audit)
+        engine_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        vres = PatchVerifier.verify_external_changes(
+            engine_repo_root=engine_repo,
+            before_report=audit_report,
+            cluster_id=getattr(args, "cluster", None),
+            patch_file=getattr(args, "patch", None),
+            base_ref=getattr(args, "base_ref", "HEAD"),
+            golden_dir=getattr(args, "golden_dir", None),
+            export_bundle=bool(getattr(args, "export_bundle", False)),
+            output_dir=getattr(args, "output", None),
+            root_cause_summary=getattr(args, "summary", "") or "",
+            allow_no_improvement=bool(getattr(args, "allow_no_improvement", False)),
+        )
+        if getattr(args, "json", False):
+            print(vres.model_dump_json(indent=2))
+        else:
+            print(
+                f"\n[VerifyPatch] 结果: {'PASS' if vres.passed else 'FAIL'} | 来源={vres.source} "
+                f"| 集群={vres.cluster_id or '-'} | 文件={len(vres.modified_files)} | 行数={vres.changed_lines}"
+            )
+            print(
+                f"  - Gate 0 (合规/裁判锁): {'PASS' if vres.gate0_compliance_passed else 'FAIL'} | "
+                f"Gate 1 (Red->Green): {'PASS' if vres.gate1_red_to_green else 'FAIL'} | "
+                f"Gate 2 (全量单测): {'PASS' if vres.gate2_unittest_passed else 'FAIL'} | "
+                f"Gate 3 (目标改善&黄金仓): {'PASS' if vres.gate3_golden_and_target_passed else 'FAIL'}"
+            )
+            if vres.repro_tests:
+                print(f"  - 复现回归单测: {', '.join(vres.repro_tests)}")
+            if vres.target_diff:
+                print(f"  - 目标仓对比: {vres.target_diff.summary}")
+            if vres.bundle_dir:
+                print(f"  - PR 审阅包: {vres.bundle_dir}")
+            for err in vres.errors:
+                print(f"  - [ERROR] {err}")
+        if not vres.passed:
+            sys.exit(1)
         return
 
     is_build_cmd = args.command in ("build", "all")

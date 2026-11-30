@@ -1,4 +1,11 @@
-from .entities import BusinessRuleEntity, TestCaseEntity, FeatureAsset
+from .entities import (
+    BusinessRuleEntity,
+    CodeAnchor,
+    FeatureAsset,
+    Stage2TestCasesOutput,
+    TestCaseEntity,
+)
+from .schema_prompt import render_pydantic_prompt_template
 from .provider import (
     IModelProvider,
     ToolCall,
@@ -9,8 +16,11 @@ from .prompts import USER_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PROMPT, TESTCASE_USER
 
 __all__ = [
     "BusinessRuleEntity",
+    "CodeAnchor",
     "TestCaseEntity",
+    "Stage2TestCasesOutput",
     "FeatureAsset",
+    "render_pydantic_prompt_template",
     "IModelProvider",
     "ToolCall",
     "TurnResponse",

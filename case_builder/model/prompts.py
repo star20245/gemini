@@ -1,3 +1,6 @@
+from .entities import Stage2TestCasesOutput
+from .schema_prompt import render_pydantic_prompt_template
+
 USER_PROMPT_TEMPLATE = """【业务功能入口信息】
 - 功能名称: {feature_title}
 - 菜单路径: {menu_path}
@@ -16,28 +19,24 @@ USER_PROMPT_TEMPLATE = """【业务功能入口信息】
 请严格结合上述真实前后端代码切片与交互上下文，推理完整端到端业务逻辑，只输出合法 JSON。"""
 
 
-TESTCASE_SYSTEM_PROMPT = """你是一个资深测试架构师，负责根据已沉淀的【功能需求规格资产（SRS）】生成高价值、可追溯的端到端测试用例库。
+_TESTCASE_SCHEMA_TEMPLATE = render_pydantic_prompt_template(
+    Stage2TestCasesOutput,
+    field_examples={
+        "test_cases[].case_id": "TC_001",
+        "test_cases[].type": "POSITIVE | NEGATIVE | BOUNDARY | SECURITY",
+        "test_cases[].related_rules": ["BR_001"],
+    },
+)
+
+TESTCASE_SYSTEM_PROMPT = f"""你是一个资深测试架构师，负责根据已沉淀的【功能需求规格资产（SRS）】生成高价值、可追溯的端到端测试用例库。
 
 【严格规范】
-1. 只输出合法 JSON，格式为 `{"test_cases": [ ... ]}`。
+1. 只输出合法 JSON，格式为 `{{"test_cases": [ ... ]}}`。
 2. 每条用例必须覆盖 POSITIVE / NEGATIVE / BOUNDARY / SECURITY 四类，总计 6~10 条高价值用例。
 3. **严禁把前端内部 UI/Loading 状态变量（如 `width == 80`、`loading`、`dialogVisible`）当成用户可手动输入的测试项**。
 4. 每条用例必须在 `related_rules` 中关联对应的业务规则编号（如 `["BR_001", "BR_003"]`）。
 5. JSON 模式：
-{
-  "test_cases": [
-    {
-      "case_id": "TC_001",
-      "type": "POSITIVE | NEGATIVE | BOUNDARY | SECURITY",
-      "title": "用例标题",
-      "pre_condition": "前置条件",
-      "input_and_steps": "操作步骤与输入数据",
-      "expected_ui": "前端界面预期表现",
-      "expected_db": "后端/状态/数据库预期表现",
-      "related_rules": ["BR_001"]
-    }
-  ]
-}
+{_TESTCASE_SCHEMA_TEMPLATE}
 """
 
 TESTCASE_USER_PROMPT_TEMPLATE = """请基于以下已实证的功能需求规格资产，生成 6~10 条覆盖全面的测试用例：

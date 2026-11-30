@@ -14,12 +14,12 @@
    阐述微内核 + SPI 插件化分层架构、**五层数据支撑体系架构**（静态代码与图谱 / 初始化数据 SPI：字典·菜单·角色·流程·运行开关 / 方言基座 / 体检遥测）、客户端抽象接口（`IClientAdapter` 与菜单优先/子组件聚合）、网络路径归一化器（`PathNormalizer`）、CodeGraph 递归 CTE 后端切片与库表提取引擎、统一大模型网关及领域资产实体模型（`SubUseCaseSpec` / `FeatureAsset` / `BusinessRuleEntity` / `TestCaseEntity`）。
 2. **[智能体自愈架构设计方案](docs/02-agentic-self-healing-architecture.md)**  
    阐述从“开环流水线”向“确定性快路径 + 运行期自检内循环”的演进：
-   * **内循环 I（`Agent-as-Investigator`）**：基于 `Allow-Ask` 文本 JSON 协议的按需源码补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换（`reasoning_effort="none"` 快速探查 vs 深度思考推理）+ `CriticValidator` 实证校验门禁。
-   * **引擎自演化升级**：早期线上热修（`--self-heal` / `AdapterMaintainer`）已退役，统一由下文 `docs/04` 的离线全仓体检与隔离沙箱自愈（`audit -> heal`）替代。
+   * **内循环 I（`Agent-as-Investigator`）**：基于统一 ReAct 执行引擎 `AgentLoop` + `ToolRegistry`，支持原生 OpenAI `tools` 优先并在不兼容网关时自动无缝降级为 `Allow-Ask` JSON 协议（`--tool-mode auto | native | json`），按需执行源码与 SQLite FTS5 图谱补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换 + `CriticValidator` 结构化 `CriticFinding` / `EvidenceContext` 实证门禁。
+   * **引擎自演化升级**：早期线上热修（`--self-heal` / `AdapterMaintainer`）已退役，统一由下文 `docs/04` 的离线全仓体检、隔离沙箱自愈与外部智能体协同验收闭环（`audit -> heal / verify-patch`）替代。
 3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
    阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
 4. **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)**  
-   阐述从“线上单步正则热修”向“全仓守恒体检（`audit` + 4 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）+ 隔离 `git worktree` 离线 SWE-Agent 自愈环（`heal` + 裁判只读隔离 + 三层硬门禁）”演进的完整落地架构。
+   阐述从“线上单步正则热修”向“全仓守恒体检（`audit --emit-brief` + 4 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）+ 隔离 `git worktree` 离线 SWE-Agent 自愈环（`heal`）与独立确定性验收裁判（`verify-patch` + `PatchPolicy`/`PatchVerifier` 四重门禁）”演进的完整落地架构。
 5. **[实证项目记忆、自适应调查与三速学习闭环设计方案](docs/05-verified-memory-and-adaptive-agent.md)**  
    阐述运行期实证项目记忆（`.codegraph/project_memory.json` + `.codegraph/human_feedback.md`，SHA256 指纹防腐化）、解耦双预算自适应 `InnerLoop I` 与反馈账本（`ANOMALY_PARTIAL_API_LOSS` + 真实补查热点 `INV-06`）的三速学习闭环。
 
@@ -59,19 +59,21 @@ code_to_requirements/
 │   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案
 │   └── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
 ├── case_builder/
-│   ├── agent/                 # 智能体调查、实证裁判与离线沙箱自愈核心 (探测器 / 工具箱 / 调查员 / Critic / OfflineHealer)
+│   ├── agent/                 # 智能体运行时与自愈内核 (AgentLoop / ToolRegistry / Investigator / CriticValidator / OfflineHealer / PatchPolicy / PatchVerifier)
 │   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
 │   ├── memory/                # 实证项目记忆底座 (project_memory.json / human_feedback.md / SHA256 防腐化)
 │   ├── profile/               # Phase B 项目方言声明式配置 (.casebuilder.yml Schema / 加载器 / Phase 0 自动探测)
-│   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / Registry)
+│   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / js_ast / Registry)
 │   ├── knowledge/             # Phase 0 工程全局基座浓缩器与多源字典 SPI (IDictProvider / BaselineDistiller)
 │   ├── normalizer/            # 网关与路由路径归一化器
 │   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器
-│   ├── model/                 # 统一大模型网关、Prompt 与 Pydantic 领域实体
-│   ├── exporter/              # Markdown / JSON / CSV 交付导出器
+│   ├── model/                 # 统一大模型网关 (tool_mode)、Pydantic 实体、schema_prompt 与 Prompts
+│   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储
 │   ├── tests/                 # 单元测试与自进化回归测试集
-│   ├── orchestrator.py        # 核心调度微内核 (并发 / 断点续跑 / 增量落盘)
-│   └── cli.py                 # CLI 命令行入口
+│   ├── analyzer.py            # 纯静态扫描、切片、增量 Git 过滤与确定性规则直通引擎 (ProjectAnalyzer)
+│   ├── orchestrator.py        # 生命周期与并发调度微内核 (PipelineOrchestrator)
+│   ├── utils.py               # 公共底座模型 (LLMBaseModel)、安全路径解析与原子写盘工具
+│   └── cli.py                 # CLI 命令行入口 (scan / build / all / export / audit / profile / heal / verify-patch)
 ├── run_builder.py             # 顶层快捷启动脚本
 ├── pyproject.toml             # Python 打包配置 (注册 code2req / case-builder 命令)
 └── requirements.txt           # 运行依赖清单
@@ -109,16 +111,19 @@ python run_builder.py build --project /path/to/your_project --entry 项目工程
 # 3. 批量分析全系统 (4 线程并发 + 断点续跑)
 python run_builder.py all --project /path/to/your_project --workers 4 --resume --mode full
 
-# 4. 纯离线全仓体检 (10秒级零LLM成本，支持 --baseline 零退化对比与 --golden-dir 黄金基准回归)
-python run_builder.py audit --project /path/to/your_project --output audit_report.json
+# 4. 纯离线全仓体检 (10秒级零LLM成本，支持 --baseline 零退化对比、--golden-dir 黄金基准回归与 --emit-brief 生成外部智能体修复任务单)
+python run_builder.py audit --project /path/to/your_project --output audit_report.json --emit-brief -
 
 # 5. Phase 0 项目方言探测 (自动生成 .casebuilder.yml 并执行 audit 闭环自验，--offline 纯本地启发式)
 python run_builder.py profile --project /path/to/your_project --offline --write
 
-# 6. 离线沙箱 SWE-Agent 自愈 (在隔离 git worktree 内按 audit 报告修复 Top-K 根因并过三层硬门禁导出 PR 审阅包)
+# 6. 离线沙箱 SWE-Agent 自愈 (在隔离 git worktree 内按 audit 报告修复 Top-K 根因并过四重门禁导出 PR 审阅包)
 python run_builder.py heal --project /path/to/your_project --audit audit_report.json --top 3
 
-# 7. 指定自定义 OpenAI 兼容大模型网关
+# 7. 独立确定性验收裁判 (对外部编码智能体修改的工作区或 .patch 执行裁判锁 + Red->Green + 全量单测 + 黄金基准零退化校验)
+python run_builder.py verify-patch --project /path/to/your_project --audit audit_report.json --export-bundle --output heal_reports
+
+# 8. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \
   --project /path/to/your_project \
   --base-url http://10.1.20.30:8777/v1 \
@@ -129,14 +134,17 @@ python run_builder.py build \
 
 ### 4. CLI 关键参数说明
 
-> CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
+> CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit`/`verify-patch` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
 
 | 参数 | 适用范围 / 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `--project` | 全部子命令：待分析的目标全栈工程根目录（可用 `CODEGRAPH_PROJECT` 覆盖） | `.` |
-| `--framework` / `--client-dir` / `--profile` | 除 `heal` 外：客户端适配器（`vue`/`generic`）、前端子目录与 `.casebuilder.yml` 路径 | `vue` / 自动探测 |
+| `--framework` / `--client-dir` / `--profile` | `scan`/`build`/`all`/`export`/`audit`/`profile`：客户端适配器（`vue`/`generic`）、前端子目录与 `.casebuilder.yml` 路径 | `vue` / 自动探测 |
 | `-v` / `--verbose`、`-q` / `--quiet` | 全部子命令：日志级别控制（`DEBUG` 详细日志 / `WARNING` 静默模式，仅输出告警与最终汇总） | `False` |
 | `--model` / `--base-url` / `--api-key` | `build`/`all`/`profile`/`heal`：OpenAI 兼容大模型网关配置（支持 `CODEGRAPH_LLM_*` / `OPENAI_*`） | `Qoder-dsf4.1` |
+| `--tool-mode` | `build`/`all`/`profile`/`heal`：工具调用协议 `auto`（原生 `tools` 优先遇 400 自动降级 `json`）/ `native` / `json`（支持 `CODEGRAPH_LLM_TOOL_MODE`） | `auto` |
+| `--emit-brief` / `--brief-top` | `audit`：输出面向外部编码智能体的 Markdown 修复任务单（`-` 打印到终端或写文件） | `None` / `3` |
+| `--patch` / `--export-bundle` / `--allow-no-improvement` | `verify-patch`：校验指定 `.patch` 或工作区改动；导出现有审阅包；纯重构零退化放行 | `None` / `False` |
 | `--mode` | `build`/`all`：生成模式 `full`（SRS + 测试用例）或 `srs`（仅需求规格） | `full` |
 | `--include-standalone` | `scan`/`build`/`all`/`audit`/`profile`：包含未被路由引用的独立顶层视图 | `False` |
 | `--include` / `--exclude` / `--only-menu` | 入口关键字过滤（逗号分隔）；`--only-menu` 仅保留菜单树节点（不含 `profile`） | `None` / `False` |

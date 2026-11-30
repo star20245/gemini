@@ -4,11 +4,13 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 from abc import ABC, abstractmethod
 from typing import Any, Callable, List, Optional, Set, Tuple
 
 from ..graph.graph_slicer import GraphSlicer
 from ..profile.loader import load_project_profile
+from ..utils import DEFAULT_IGNORE_DIRS, safe_resolve_within
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +49,7 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
       （如 MCP 桥接）按需启用外部增强，失败时自动无感降级到 SQLite 快路径。
     """
 
-    IGNORE_DIRS = {"node_modules", "dist", "target", ".git", ".codegraph", "__pycache__", ".venv", "venv"}
+    IGNORE_DIRS = DEFAULT_IGNORE_DIRS
     ALLOWED_EXTS = (
         ".vue", ".js", ".ts", ".jsx", ".tsx",
         ".java", ".kt", ".py", ".go",
@@ -71,6 +73,7 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         self.client_root = os.path.abspath(client_root) if client_root else self.project_root
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self.observed_files: Set[str] = set()
+        self._obs_lock = threading.Lock()
 
         if dialect_profile is None:
             if graph_slicer is not None:
@@ -105,41 +108,17 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
     def register_observed_file(self, path: str):
         if path:
             norm = path.replace("\\", "/").lstrip("/")
-            self.observed_files.add(norm)
-            self.observed_files.add(os.path.basename(norm))
+            with self._obs_lock:
+                self.observed_files.add(norm)
+                self.observed_files.add(os.path.basename(norm))
 
     def get_observed_files(self) -> Set[str]:
-        return set(self.observed_files)
+        with self._obs_lock:
+            return set(self.observed_files)
 
     def _safe_resolve(self, file_path: str) -> Optional[str]:
-        clean = file_path.strip().replace("/", os.sep).replace("\\", os.sep)
-        if os.path.isabs(clean):
-            cand = os.path.abspath(clean)
-            if self._is_within_sandbox(cand) and os.path.isfile(cand):
-                return cand
-            return None
-
-        # 优先按 project_root 解析，其次 client_root
-        for base in (self.project_root, self.client_root):
-            cand = os.path.abspath(os.path.join(base, clean))
-            if self._is_within_sandbox(cand) and os.path.isfile(cand):
-                return cand
-        return None
-
-    def _is_within_sandbox(self, abs_path: str) -> bool:
-        try:
-            common_proj = os.path.commonpath([self.project_root, abs_path])
-            if common_proj == self.project_root:
-                return True
-        except ValueError:
-            pass
-        try:
-            common_cli = os.path.commonpath([self.client_root, abs_path])
-            if common_cli == self.client_root:
-                return True
-        except ValueError:
-            pass
-        return False
+        hit = safe_resolve_within((self.project_root, self.client_root), file_path, require_file=True)
+        return hit[2] if hit else None
 
     def _is_ignored(self, rel_path: str) -> bool:
         return self.graph_slicer.is_ignored_path(rel_path, extra_patterns=self._extra_ignore_patterns)

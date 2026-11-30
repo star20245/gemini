@@ -346,23 +346,8 @@ def _extract_http_from_fn_subtree(fn_node: Any, const_map: Dict[str, str]) -> Op
     return None
 
 
-def extract_api_function_calls_ast(
-    js_code: str,
-    target_funcs: List[str],
-    const_map: Optional[Dict[str, str]] = None,
-) -> Optional[Dict[str, Tuple[str, str]]]:
-    """在 AST 函数作用域边界内精确定位目标 API 函数内部的 HTTP 调用，彻底避免跨函数误抓"""
-    tree = _parse_tree(js_code)
-    if tree is None:
-        return None
-
-    targets = set(target_funcs)
-    if not targets:
-        return {}
-
-    consts = dict(const_map) if const_map is not None else (extract_js_string_constants_ast(js_code) or {})
-    found: Dict[str, Tuple[str, str]] = {}
-
+def _iter_named_functions_ast(tree: Any):
+    """遍历 AST 中的具名函数/箭头函数/对象方法，yield (fn_name, fn_node)"""
     for node in _walk(tree.root_node):
         fn_name = ""
         fn_body = None
@@ -386,7 +371,40 @@ def extract_api_function_calls_ast(
                 fn_name = (_unquote_string_node(knode) if knode.type == "string" else _node_text(knode)).strip()
                 fn_body = vnode
 
-        if fn_name and fn_name in targets and fn_name not in found and fn_body is not None:
+        if fn_name and fn_body is not None:
+            yield fn_name, fn_body
+
+
+def get_function_body_text_ast(js_code: str, func_name: str) -> Optional[str]:
+    """按 AST 函数作用域精确提取目标函数源码片段，未找到或不可解析返回 None"""
+    tree = _parse_tree(js_code)
+    if tree is None or not func_name:
+        return None
+    for fn_name, fn_body in _iter_named_functions_ast(tree):
+        if fn_name == func_name:
+            return _node_text(fn_body)
+    return None
+
+
+def extract_api_function_calls_ast(
+    js_code: str,
+    target_funcs: List[str],
+    const_map: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Tuple[str, str]]]:
+    """在 AST 函数作用域边界内精确定位目标 API 函数内部的 HTTP 调用，彻底避免跨函数误抓"""
+    tree = _parse_tree(js_code)
+    if tree is None:
+        return None
+
+    targets = set(target_funcs)
+    if not targets:
+        return {}
+
+    consts = dict(const_map) if const_map is not None else (extract_js_string_constants_ast(js_code) or {})
+    found: Dict[str, Tuple[str, str]] = {}
+
+    for fn_name, fn_body in _iter_named_functions_ast(tree):
+        if fn_name in targets and fn_name not in found:
             res = _extract_http_from_fn_subtree(fn_body, consts)
             if res:
                 found[fn_name] = res

@@ -65,20 +65,20 @@ flowchart TD
 
     subgraph InnerLoop1 ["3. 内循环 I: 运行期按需补全与自检 (Agent-as-Investigator)"]
         direction TB
-        Investigator["推理与调查智能体\n(Allow-Ask 协议)"]:::loop1
-        Tools["只读工具箱\n(codegraph_explore / read_lines / search_code)"]:::loop1
-        Critic["Critic 自检裁判\n(锚点真实性 / 动作覆盖率 / 伪用例审查)"]:::loop1
+        Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(native tools 优先 / Allow-Ask JSON 降级)"]:::loop1
+        Tools["只读工具箱 LocalCodeGraphToolkit\n(codegraph_explore / read_lines / FTS5 search_code)"]:::loop1
+        Critic["Critic 自检裁判\n(CriticFinding + EvidenceContext 规则表)"]:::loop1
 
-        Investigator <-->|"按需取证 (Max 4 步)"| Tools
+        Investigator <-->|"按需取证 (Max 4 轮)"| Tools
         Investigator --> Critic
-        Critic -->|"驳回并指明缺口"| Investigator
+        Critic -->|"驳回并指明 stage_issues"| Investigator
     end
 
-    subgraph InnerLoop2 ["4. 工程期离线自演化 (已由 docs/04 的 audit -> heal 替代)"]
+    subgraph InnerLoop2 ["4. 工程期离线自演化 (由 docs/04 的 audit -> heal / verify-patch 替代)"]
         direction TB
-        RepairAgent["离线修复智能体 OfflineHealer\n(隔离 git worktree + 7 个受控工具)"]:::loop2
-        PatchGen["复现单测 + 引擎补丁 (AST 安全差集审计)"]:::loop2
-        SandboxTest{"三层硬验收门禁\n(Red->Green + 全量单测 + 4 套黄金基准)"}:::loop2
+        RepairAgent["离线修复智能体 OfflineHealer\n(复用 AgentLoop + git worktree 沙箱)"]:::loop2
+        PatchGen["复现单测 + 引擎补丁 (PatchPolicy 审计)"]:::loop2
+        SandboxTest{"PatchVerifier 四重验收门禁\n(策略锁 + Red->Green + 单测 + 黄金基准)"}:::loop2
 
         RepairAgent --> PatchGen --> SandboxTest
         SandboxTest -->|"失败: 自我修正"| RepairAgent
@@ -101,12 +101,16 @@ flowchart TD
 
 该内循环运行在单条功能分析的过程中，定位是 **Agent-as-Investigator（调查员智能体）**——当初始切片信息不足或存在歧义时，不盲猜，而是像高级工程师一样自己查代码求证。
 
-### 3.1 协议无关的 Allow-Ask 迭代机制
+### 3.1 统一双协议迭代引擎（`AgentLoop` + `ToolRegistry`）
 
-考虑到各类模型（如 `Qoder-dsf4.1`、`deepseek-r1` 或私有化部署端点）对原生 OpenAI `tools`（Function Calling）支持度参差不齐，内循环 I 采用**结构化 JSON 状态机（Allow-Ask 协议）**，100% 兼容任何文本输出模型：
+考虑到各类模型对原生 OpenAI `tools`（Function Calling）支持度不同，系统将内循环 I（`AgenticInvestigator`）与离线自愈环（`OfflineHealer`）统一收敛至 `case_builder/agent/loop.py`（`AgentLoop`）与 `case_builder/agent/tool_registry.py`（`ToolRegistry`），通过 `--tool-mode` 支持平滑双协议切换：
+* **`auto`（默认）**：优先下发原生 OpenAI `tools` Schema 并支持单轮并发执行多工具调用；若网关返回 HTTP 400（不支持 `tools`/`tool_choice`），自动切换并锁存为结构化 JSON 模式，无感重试当轮请求。
+* **`json`（含 `Allow-Ask` 兼容）**：向提示词注入工具调用 JSON 信封契约，解析模型输出的 `{"thought": ..., "tool_calls": [...]}`（同时向后兼容早期 `Allow-Ask` 的 `status = "NEED_CONTEXT"` 格式）。
 
-模型每轮仅允许输出以下两种形态之一：
-1. **请求补充上下文（`status = "NEED_CONTEXT"`）**：
+在历史上下文管理上，`AgentLoop` 自动对早期冗余工具输出做窗口滑窗裁剪（`keep_recent_tool_turns`、`max_history_tool_chars`），防止长调用链撑爆上下文；当探索预算（`max_steps - 1`）用尽时下发终轮禁用工具提示词，并由 Pydantic `schema_prompt.py` 生成的 Stage 1 / Stage 2 强契约模型完成结果校验。
+
+示例结构化响应与兼容协议如下：
+1. **请求补充上下文（原生 `tool_calls` 或兼容 `status = "NEED_CONTEXT"`）**：
    ```json
    {
      "status": "NEED_CONTEXT",
@@ -156,7 +160,8 @@ sequenceDiagram
     Orch->>Orch: 导出 MD / JSON / CSV
 ```
 
-**Critic 的 7 条硬性核查与召回门禁（`CriticValidator.verify`，兼顾 Precision 防幻觉与 Recall 防遗漏；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`，不再被末轮覆盖）**：
+**Critic 的结构化规则表与 7 条实证/召回门禁（`CriticValidator`，`CriticFinding` + `EvidenceContext`；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
+> 内部采用 `CriticFinding(code, severity, stage, message, blocks_memory)` 与只读 `EvidenceContext` 规则表分离“Stage 1 SRS / Stage 2 用例”检查与记忆准入判定（`CriticReport.memory_safe`），替代脆弱的中文子串匹配：
 1. **代码锚点真实性核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名，是否在已读取/已检索的 `observed_files`（含 Phase 0 基线源文件）中真实存在。
 2. **伪用例拦截（Precision）**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
 3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）且未通过工具读到后端源码时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
@@ -238,12 +243,29 @@ stateDiagram-v2
 ```mermaid
 classDiagram
     class PipelineOrchestrator {
-        +IClientAdapter client_adapter
-        +GraphSlicer slicer
+        +ProjectAnalyzer analyzer
+        +AssetRepository repository
         +AnomalyDetector detector
         +AgenticInvestigator investigator
         +ProjectMemoryStore memory_store
         +build_feature(entry) FeatureAsset
+        +run_pipeline(...)
+    }
+
+    class ProjectAnalyzer {
+        +scan_entries(...)
+        +extract_and_slice(...)
+        +filter_entries_by_git_changes(...)
+        +merge_deterministic_srs(...)
+    }
+
+    class AgentLoop {
+        +run(messages, registry, gate_fn) LoopResult
+    }
+
+    class ToolRegistry {
+        +register(spec)
+        +execute_call(name, args) ToolResult
     }
 
     class AnomalyDetector {
@@ -254,8 +276,7 @@ classDiagram
         +IModelProvider model_provider
         +int max_steps
         +int max_critic_retries
-        +investigate_and_build(base_user_prompt, entry, toolkit, anomalies, network_calls, backend_slices, mode, prefused_data_dictionary, dict_context_text, unresolved_dict_codes) Tuple
-        -_generate_stage2_test_cases(asset, prefused_data_dictionary, dict_context_text)
+        +investigate_and_build(...) Tuple
     }
 
     class IInvestigationToolkit {
@@ -267,18 +288,29 @@ classDiagram
     }
 
     class CriticValidator {
+        +verify_with_context(asset, ctx) CriticReport
         +verify(asset, observed_files, network_calls, backend_slices, require_test_cases) CriticReport
     }
 
     class OfflineHealer {
         <<offline CLI: heal>>
-        +heal_from_audit(audit_report, top_k) List~HealResult~
+        +heal_from_audit(audit_report, top_k) HealSessionResult
     }
 
+    class PatchVerifier {
+        <<offline CLI: verify-patch>>
+        +verify_external_changes(...) PatchVerificationResult
+    }
+
+    PipelineOrchestrator --> ProjectAnalyzer
     PipelineOrchestrator --> AnomalyDetector
     PipelineOrchestrator --> AgenticInvestigator
+    AgenticInvestigator --> AgentLoop
+    OfflineHealer --> AgentLoop
+    AgentLoop --> ToolRegistry
     AgenticInvestigator --> IInvestigationToolkit
     AgenticInvestigator --> CriticValidator
+    OfflineHealer --> PatchVerifier
     OfflineHealer ..> AnomalyDetector : 离线消费 audit_report.json
 ```
 
@@ -286,21 +318,21 @@ classDiagram
 
 ## 六、 落地实现状态与当前默认策略
 
-上述双闭环自愈架构及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
+上述双闭环自愈架构、统一智能体运行时及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
 
 ### 各阶段落地状态
-1. **Phase 1（内循环 I 原型）— ✅ 已落地**：
-   * 在 `case_builder/agent/` 实现了 `LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code` 沙箱工具）、`AgenticInvestigator`（`Allow-Ask` 迭代循环，默认 `--max-steps 5` 与 `--max-critic-retries 1` 探索/修正双预算解耦，单轮最多 4 并发工具调用）与 `CriticValidator`（锚点核查 + 伪用例拦截 + `grounding_score` 评分）。
-2. **Phase 2（可观测与探测器）— ✅ 已落地**：
-   * 上线 `AnomalyDetector`（8 类确定性异常信号），并沉淀至 `all_test_cases.json` 的 `agent_metadata.anomalies_detected`；同时全仓内部模块已统一采用标准库 `logging`（`stderr` 带 `[模块名]` 线程前缀，支持 `-v`/`-q`），`agent_metadata` 新增 `duration_ms`、`critic_first_pass`、`critic_history`（逐轮完整轨迹），运行结束原子落盘轻量账单 `output_cases/run_summary.json`（耗时、Token/重试/截断/修复增量、Critic 首过率、失败明细与 Top-5 最慢模块）。
-3. **Phase 3（内循环 II 线上单步自进化）— 🗄️ 已退役并由 Phase C 离线 `heal` 替代**：
-   * 早期线上热修 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode`）因单页视野受限、缺乏跨仓防退化门禁且耦合主扫描并发锁，已正式从 `case_builder/` 清理移除；其 AST 安全审计能力已收口至 `HealerToolkit`，引擎级自演化统一走 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 的 `audit -> profile -> heal` 隔离 `git worktree` 闭环。
+1. **Phase 1（统一 `AgentLoop` 与内循环 I）— ✅ 已落地**：
+   * 在 `case_builder/agent/` 实现了 `AgentLoop`（`loop.py`）+ `ToolRegistry`（`tool_registry.py`）统一 ReAct 内核、`LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code`，SQLite FTS5 `nodes_fts` + 路径忽略规则）、`AgenticInvestigator`（探索 `--max-steps 5` 与修正 `--max-critic-retries 1` 双预算解耦）与 `CriticValidator`（结构化 `CriticFinding` + `EvidenceContext` 规则表 + `grounding_score` / `memory_safe`）。
+2. **Phase 2（微内核解耦、Schema 单一事实源与可观测体系）— ✅ 已落地**：
+   * 将 `PipelineOrchestrator` 拆分为 `ProjectAnalyzer`（`analyzer.py`，纯静态分析与切片）、`AssetRepository`（`exporter/repository.py`，增量落盘与离线重导出）与 `PipelineOrchestrator` 调度内核；引入 `schema_prompt.py` 从 Pydantic 自动生成 Prompt 示例，`LLMBaseModel`（`utils.py`）统一 null 容错；全仓日志走标准库 `logging`，产出 `output_cases/run_summary.json`、`critic_history` 与 `critic_first_pass`。
+3. **Phase 3（内循环 II 线上单步自进化）— 🗄️ 已退役并由 Phase C 离线 `heal` / `verify-patch` 替代**：
+   * 早期线上热修 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode`）已正式清理移除；AST 与路径隔离策略统一收口至 `PatchPolicy`（`patch_policy.py`），验收门禁收口至 `PatchVerifier`（`patch_verifier.py`），统一走 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 的 `audit [--emit-brief] -> heal / verify-patch` 隔离 `git worktree` 闭环。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 5. **实证项目记忆与自适应三速学习闭环 — ✅ 已落地**：
    * 跨页实证记忆复用（`.codegraph/project_memory.json` + `.codegraph/human_feedback.md`）、自适应早停/重试解耦及反馈账本细节，详见 **[实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md)**。
 
 ### 当前代码采用的默认运行策略
-1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可，已移除旧版 `--no-agentic` 双分支），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**（旧版 `--self-heal` 线上热修已下线）；确需修复引擎解析/切片逻辑时，统一通过离线 `audit -> heal` 在隔离 `git worktree` 内执行 AST 差集安全审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化三层硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
-3. **模型路由与容错策略**：当前默认使用 `Qoder-dsf4.1` 单模型双模态运行（`reasoning_effort="none"` 快速探查 + 默认深度思考推理），并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。
+1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
+2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；引擎修复统一通过离线 `audit -> heal / verify-patch` 在隔离 `git worktree` 内执行 `PatchPolicy` 策略审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化四重硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
+3. **模型路由与双协议容错策略**：默认采用 `--tool-mode auto`（原生 `tools` 优先，遇网关 HTTP 400 自动降级结构化 JSON 协议），默认连接 `Qoder-dsf4.1` 单模型双模态运行，并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。

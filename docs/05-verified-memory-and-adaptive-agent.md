@@ -37,8 +37,8 @@ flowchart TD
     end
 
     subgraph L3 ["3. 实证准入门禁与防污染写盘 (Verification Gates)"]
-        Critic["CriticValidator 七项裁判门禁\n锚点文件真实性 · 角色防幻觉 · 写接口覆盖"]:::gate
-        WriteGate["实证写入闸门\n磁盘实存 + SHA256[:12] 指纹绑定\nCritic PASS 才写事实 · 源码改动自动淘汰"]:::gate
+        Critic["CriticValidator 结构化门禁\nCriticFinding(blocks_memory) + 锚点/角色/覆盖核验"]:::gate
+        WriteGate["实证写入闸门\n磁盘实存 + SHA256[:12] 指纹绑定\nmemory_safe 才写事实 · 源码改动自动淘汰"]:::gate
     end
 
     subgraph L4 ["4. 三速反馈输出与离线代码编译 (Three-Speed Outputs)"]
@@ -62,7 +62,7 @@ flowchart TD
 
 | 防线原则 | 核心约束 | 工程实现（`case_builder/memory/store.py`） |
 | :--- | :--- | :--- |
-| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 的事实绝不入库；LLM 上报的发现必须经过磁盘存在性、符号/文件锚点与路由核验。 | `record_from_run` 在 `critic_report.passed == False` 时**仅累计 `FeedbackLesson`**（允许从失败中长教训），绝不写入 `ApiMappingFact` / `TableFact` / `ModuleSummaryFact`。 |
+| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 或触发 `blocks_memory` 阻断告警的事实绝不入库；LLM 上报的发现必须经过磁盘存在性、符号/文件锚点与路由核验。 | `record_from_run` 检查 `critic_report.passed` 与 `critic_report.memory_safe`（结构化 `CriticFinding` 判定）；任一不满足时**仅累计 `FeedbackLesson`**，绝不写入 `ApiMappingFact` / `TableFact` / `ModuleSummaryFact`。 |
 | **2. 指纹自动淘汰**<br>(`SHA256 Anti-Rot`) | 目标代码一旦修改或删除，旧记忆必须立刻失效，避免过期规则误导。 | 每条事实绑定目标文件 `sha256[:12]`；加载、快路径检索与 Prompt 召回前自动运行 `prune_stale()`，哈希变化即毫秒级剔除。 |
 | **3. 精准检索 + 硬预算**<br>(`Scoped <= 2500 chars`) | 避免 Context Rot 与注意力稀释，仅注入与当前页面相关的记忆。 | 按当前组件、API 文件、后端调用树与路由域前缀精准过滤，按 `HUMAN_OVERRIDE > CRITIC_AUTO > ApiMapping > ModuleSummary > TableFact` 优先级裁剪至 `<= 2500` 字符，且**不混入 `source_corpus`**。 |
 | **4. 运动员与裁判隔离**<br>(`Referee Isolation`) | 记忆只帮“运动员”提速与避坑，绝不能跳过或放宽“裁判”门禁。 | 每次产出仍须完整通过 `CriticValidator` 七项校验；离线静态 `AuditRunner` 默认 `use_memory=False`，保证体检与黄金基准可重现。 |
@@ -73,7 +73,7 @@ flowchart TD
 
 ### 4.1 记忆存储模型（`case_builder/memory/`）
 持久化于目标仓库 `.codegraph/project_memory.json`（原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.codegraph/human_feedback.md` 严格只读：
-1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `Orchestrator._extract_and_slice_full()` 在静态解析失败时直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
+1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `ProjectAnalyzer.extract_and_slice()` 在静态解析失败时直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
 2. **`TableFact`**：`table_name`、`entity_name`、`mapper_file`、`primary_key`、`key_columns`、`file_hash`。
 3. **`ModuleSummaryFact`**：`file_path`、`summary`（≤ 300 字）、`key_rules`、`file_hash`，加速同域后续页理解大型 Service。
 4. **`FeedbackLesson`**：区分 `CRITIC_AUTO`（Critic 高频驳回/告警归因，仅在 `hit_count >= 2` 或命中作用域时注入）与 `HUMAN_OVERRIDE`（解析 `.codegraph/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入）。

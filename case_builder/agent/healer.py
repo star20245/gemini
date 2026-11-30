@@ -9,8 +9,10 @@ from pydantic import AliasChoices, BaseModel, Field, field_validator, model_vali
 
 from ..audit import AuditDiffReport, AuditReport, RootCauseCluster, compare_audit_reports
 from ..model.provider import IModelProvider
+from ..utils import LLMBaseModel, atomic_write_text
 from .healer_toolkit import HealerToolkit
 from .loop import AgentLoop, GateResult, LoopConfig, LoopState
+from .patch_verifier import PatchVerifier, export_pr_bundle
 from .tool_registry import ToolRegistry, ToolResult, ToolSpec
 from .worktree_sandbox import WorktreeSandbox
 
@@ -214,17 +216,12 @@ def _healer_tool_specs(
     ]
 
 
-_HEALER_TOOL_DOCS = ToolRegistry(_healer_tool_specs(None, None)).render_prompt_docs()
-
-HEALER_SYSTEM_PROMPT = f"""你是资深代码分析引擎维护专家（Offline SWE-Healer）。
+HEALER_SYSTEM_PROMPT = """你是资深代码分析引擎维护专家（Offline SWE-Healer）。
 你的任务是在隔离的 `git worktree` 沙箱中，针对 `audit_report.json` 中定位出的高影响缺陷集群，执行严格的 TDD 调试与修复流程。
 
-【可用工具与精确入参 Schema（参数名必须严格对齐）】
-{_HEALER_TOOL_DOCS}
-
 【批量调用与高效节奏（强烈推荐 4~6 轮内收敛）】
-- 每轮最多可批量执行 4 个工具调用：
-  - **Step 1**：批量读取样本文件（如 `index.vue` + 同目录 `custom.js`）+ `search_engine_code` 一次定位关键源码；
+- 每轮最多可批量执行 4 个工具调用（具体工具与参数 Schema 见工具定义/协议说明）：
+  - **Step 1**：批量读取样本文件（`read_target_sample`）+ `search_engine_code` 一次定位关键源码；
   - **Step 2**：`read_engine_file` 精读命中的引擎代码段；
   - **Step 3**：先独立调用 `add_repro_test` 写入最小复现单测并确认 Red（FAIL）；
   - **Step 4**：按序批量调用 `edit_engine_file` + `run_unit_tests` + `run_audit_benchmark` 完成修复与全套验证；
@@ -235,15 +232,15 @@ HEALER_SYSTEM_PROMPT = f"""你是资深代码分析引擎维护专家（Offline 
 2. 在修改任何引擎源码之前，必须先调用 `add_repro_test` 追加一条最小复现单测并确认修改前 FAIL（门禁 1: Red-to-Green）。
 3. 调用 `edit_engine_file` 实施最小化、通用、无硬编码的精准修复（`old_block` 必须唯一匹配）。
 4. 调用 `run_unit_tests` 与 `run_audit_benchmark` 验证新单测转绿、全量单测零回归、目标仓指标改善且黄金仓零退化。
-5. 全部通过后停止调用工具并输出最终 JSON：`{{"action": "SUBMIT", "root_cause_summary": "根因与修复总结"}}`。若确认无法安全修复，输出 `{{"action": "ABORT", "root_cause_summary": "中止原因"}}`。
+5. 全部通过后停止调用工具并输出最终 JSON：`{"action": "SUBMIT", "root_cause_summary": "根因与修复总结"}`。若确认无法安全修复，输出 `{"action": "ABORT", "root_cause_summary": "中止原因"}`。
 
 【红线约束】
-- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`healer*.py`、`loop.py`、`tool_registry.py`、`audit/`、`golden_fixtures/` 或既有核心测试文件。
+- 绝对禁止试图修改 `critic.py`、`anomaly_detector.py`、`healer*.py`、`patch_*.py`、`loop.py`、`tool_registry.py`、`audit/`、`golden_fixtures/` 或既有核心测试文件。
 - 严禁在补丁或测试中引入 `subprocess`/`eval`/`exec`/`importlib`/网络调用。
 """
 
 
-class ToolCallItem(BaseModel):
+class ToolCallItem(LLMBaseModel):
     """兼容历史脚本化 Provider 与旧协议的单个工具调用结构"""
     tool_name: str = ""
     tool_args: Dict[str, Any] = Field(default_factory=dict)
@@ -264,7 +261,7 @@ class ToolCallItem(BaseModel):
         return out
 
 
-class HealerStepDecision(BaseModel):
+class HealerStepDecision(LLMBaseModel):
     """兼容既有测试与旧协议的步骤决策模型"""
     action: str = Field(description="CALL_TOOL | SUBMIT | ABORT")
     thought: str = Field(default="")
@@ -273,45 +270,17 @@ class HealerStepDecision(BaseModel):
     tool_args: Dict[str, Any] = Field(default_factory=dict)
     root_cause_summary: str = Field(default="")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_nulls(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        for k in ("thought", "tool_name", "root_cause_summary"):
-            if out.get(k) is None:
-                out[k] = ""
-        if out.get("tool_args") is None:
-            out["tool_args"] = {}
-        if out.get("tool_calls") is None:
-            out["tool_calls"] = []
-        return out
 
-
-class HealFinalDecision(BaseModel):
+class HealFinalDecision(LLMBaseModel):
     """统一 AgentLoop 终态决策契约（不再与工具调用字段混杂）"""
     action: str = Field(default="SUBMIT", description="SUBMIT | ABORT")
     thought: str = Field(default="")
     root_cause_summary: str = Field(default="")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_nulls(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = dict(data)
-        for k in ("thought", "root_cause_summary"):
-            if out.get(k) is None:
-                out[k] = ""
-        if out.get("action") is None or str(out.get("action")).strip() == "":
-            out["action"] = "SUBMIT"
-        return out
-
     @field_validator("action")
     @classmethod
     def _validate_action(cls, v: str) -> str:
-        norm = (v or "SUBMIT").strip().upper()
+        norm = (v or "").strip().upper() or "SUBMIT"
         if norm not in ("SUBMIT", "ABORT"):
             raise ValueError(f"无效终态 action `{v}`，仅支持 SUBMIT | ABORT")
         return norm
@@ -438,9 +407,7 @@ class OfflineHealer:
             ))
             if udiff:
                 chunks.append(udiff)
-        with open(out_path, "w", encoding="utf-8", newline="") as f:
-            f.write("\n".join(chunks))
-        return out_path
+        return atomic_write_text(out_path, "\n".join(chunks), newline="")
 
     def _run_three_hard_gates(
         self,
@@ -448,76 +415,26 @@ class OfflineHealer:
         before_report: AuditReport,
         cluster: RootCauseCluster,
     ) -> Dict[str, Any]:
-        """执行三层不可绕过的硬验收门禁"""
-        gate_info: Dict[str, Any] = {
-            "passed": False,
-            "gate1": False,
-            "gate2": False,
-            "gate3": False,
-            "golden_passed": True,
-            "target_diff": None,
-            "golden_details": {},
-            "errors": [],
-        }
-
-        # 0. 终审裁判只读锁 & 变更半径
-        ok_comp, err_comp = toolkit.verify_final_changed_files_compliance()
-        if not ok_comp:
-            gate_info["errors"].append(err_comp)
-            return gate_info
-
-        # 门禁 1: Red-to-Green（若未通过，短路跳过耗时的门禁 2/3，直接反馈模型重写复现单测）
-        if not toolkit.repro_test_name or not toolkit.repro_test_red_verified:
-            gate_info["errors"].append("门禁 1 失败: 缺少修改前确认 FAIL 的最小复现单测 (Red 未验证)")
-            return gate_info
-        rc1, out1 = toolkit._exec_unittest(
-            f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{toolkit.repro_test_name}"
+        """执行三层不可绕过的硬验收门禁（复用统一 PatchVerifier 裁判内核）"""
+        vres, after_rep = PatchVerifier.verify_sandbox(
+            toolkit=toolkit,
+            before_report=before_report,
+            cluster=cluster,
+            repro_tests=[toolkit.repro_test_name] if toolkit.repro_test_name else [],
+            red_already_verified=bool(toolkit.repro_test_red_verified),
         )
-        if rc1 == 0:
-            gate_info["gate1"] = True
-        else:
-            gate_info["errors"].append(f"门禁 1 失败: 新增复现单测 `{toolkit.repro_test_name}` 仍未通过:\n{out1[-800:]}")
-            return gate_info
-
-        # 门禁 2: 全量 unittest 零回归
-        rc2, out2 = toolkit._exec_unittest("")
-        if rc2 == 0:
-            gate_info["gate2"] = True
-        else:
-            gate_info["errors"].append(f"门禁 2 失败: 全量单元测试存在失败/回归:\n{out2[-1000:]}")
-
-        # 门禁 3: 目标仓严格改善 + 黄金基准仓零退化
-        ok_aud, payload = toolkit.run_audit_in_sandbox(include_golden=True)
-        if not ok_aud:
-            gate_info["errors"].append(f"门禁 3 失败: 沙箱 audit 评测执行失败: {payload.get('error')}")
-        else:
-            after_rep = AuditReport.model_validate(payload["target_report"])
+        gate_info: Dict[str, Any] = {
+            "passed": vres.passed,
+            "gate1": vres.gate1_red_to_green,
+            "gate2": vres.gate2_unittest_passed,
+            "gate3": vres.gate3_golden_and_target_passed,
+            "golden_passed": vres.golden_passed,
+            "target_diff": vres.target_diff,
+            "golden_details": vres.golden_details,
+            "errors": list(vres.errors),
+        }
+        if after_rep is not None:
             gate_info["after_report"] = after_rep
-            diff = compare_audit_reports(before_report, after_rep)
-            gate_info["target_diff"] = diff
-            golden_ok = bool(payload.get("golden_passed", True))
-            gate_info["golden_passed"] = golden_ok
-            gate_info["golden_details"] = payload.get("golden_details") or {}
-
-            after_cl = next((c for c in after_rep.clusters if c.cluster_id == cluster.cluster_id), None)
-            before_aff = max(1, cluster.affected_entries)
-            after_aff = after_cl.affected_entries if after_cl else 0
-            cluster_improved = (after_aff <= before_aff * 0.7) or (after_cl is None)
-            has_positive = cluster_improved or len(diff.improvements) > 0
-
-            if not diff.passed:
-                gate_info["errors"].append(f"门禁 3 失败 (目标仓退化): {diff.summary}")
-            elif not has_positive:
-                gate_info["errors"].append(
-                    f"门禁 3 失败: 目标集群 `{cluster.cluster_id}` 影响面未改善 ({before_aff} -> {after_aff}) 且无正向指标提升"
-                )
-            elif not golden_ok:
-                failed_g = [k for k, v in gate_info["golden_details"].items() if not v.get("passed")]
-                gate_info["errors"].append(f"门禁 3 失败 (黄金基准仓退化): {', '.join(failed_g)}")
-            else:
-                gate_info["gate3"] = True
-
-        gate_info["passed"] = gate_info["gate1"] and gate_info["gate2"] and gate_info["gate3"]
         return gate_info
 
     def _export_pr_bundle(
@@ -529,83 +446,15 @@ class OfflineHealer:
         root_cause_summary: str,
         stacked_on: Optional[List[str]] = None,
     ) -> Dict[str, str]:
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        safe_cid = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in cluster.cluster_id)[:48]
-        bdir = os.path.join(self.output_dir, f"{ts}_{safe_cid}")
-        os.makedirs(bdir, exist_ok=True)
-
-        patch_text = sandbox.generate_unified_diff()
-        patch_path = os.path.join(bdir, "fix.patch")
-        with open(patch_path, "w", encoding="utf-8") as f:
-            f.write(patch_text)
-
-        diff_obj: Optional[AuditDiffReport] = gate_info.get("target_diff")
-        diff_json_path = os.path.join(bdir, "audit_diff.json")
-        with open(diff_json_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "cluster_id": cluster.cluster_id,
-                "repro_test_name": toolkit.repro_test_name,
-                "modified_files": sandbox.get_changed_files(),
-                "gate1_red_to_green": gate_info["gate1"],
-                "gate2_unittest_passed": gate_info["gate2"],
-                "gate3_golden_and_target_passed": gate_info["gate3"],
-                "target_diff": diff_obj.model_dump() if diff_obj else None,
-                "golden_details": gate_info.get("golden_details") or {},
-            }, f, ensure_ascii=False, indent=2)
-
-        changed_files = sandbox.get_changed_files()
-        md_lines = [
-            f"# 离线自愈修复审阅报告 (`{cluster.cluster_id}`)",
-            "",
-            f"- **生成时间**: {datetime.datetime.now().isoformat(timespec='seconds')}",
-            f"- **来源探针**: `{cluster.probe_id}` | **严重级别**: `{cluster.severity}` | **影响入口**: {cluster.affected_entries}",
-            f"- **复现回归单测**: `case_builder.tests.test_evolved_cases.TestEvolvedCases.{toolkit.repro_test_name}`",
-            f"- **三层硬门禁状态**: Gate 1 (Red->Green) ✅ | Gate 2 (全量 Unittest) ✅ | Gate 3 (目标改善 & 黄金仓零退化) ✅",
-            "",
-            "## 1. 根因总结",
-            root_cause_summary or cluster.summary,
-            "",
-            "## 2. 修改文件清单",
-        ]
-        for cf in changed_files:
-            md_lines.append(f"- `{cf}`")
-        md_lines.append("")
-        md_lines.append("## 3. 目标仓库 Before / After 指标对比")
-        if diff_obj:
-            md_lines.append(f"> {diff_obj.summary}")
-            md_lines.append("")
-            md_lines.append("| 指标 | Before | After | Delta |")
-            md_lines.append("| :--- | ---: | ---: | ---: |")
-            for k, v in diff_obj.metric_deltas.items():
-                md_lines.append(f"| `{k}` | {v.get('before')} | {v.get('after')} | {v.get('delta')} |")
-        if gate_info.get("golden_details"):
-            md_lines.append("")
-            md_lines.append("## 4. 黄金基准集零退化核验")
-            for gname, gval in gate_info["golden_details"].items():
-                md_lines.append(f"- `{gname}`: {'PASS' if gval.get('passed') else 'FAIL'} ({gval.get('summary', '')})")
-        md_lines.extend([
-            "",
-            "## 5. 人工审阅与合入命令",
-        ])
-        if stacked_on:
-            md_lines.append(
-                f"> ⚠️ **顺序叠加补丁提示**：本补丁（`fix.patch`）是在前置集群 `{', '.join(stacked_on)}` "
-                f"已合入的基础上生成的增量修改，切勿直接对主干 `HEAD` 单独执行 `git apply`。"
-                f"请直接使用本次会话输出的合并补丁 `*_session_combined.patch`，或按前置顺序依次应用各集群补丁。"
-            )
-        md_lines.extend([
-            "```bash",
-            f"git apply --check {patch_path}",
-            f"git apply {patch_path}",
-            "python -m unittest discover -s case_builder/tests -v",
-            "```",
-            "",
-        ])
-        report_path = os.path.join(bdir, "REPORT.md")
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(md_lines))
-
-        return {"bundle_dir": bdir, "patch_path": patch_path, "report_path": report_path}
+        return export_pr_bundle(
+            output_dir=self.output_dir,
+            cluster=cluster,
+            sandbox=sandbox,
+            repro_tests=[toolkit.repro_test_name] if toolkit.repro_test_name else [],
+            gate_info=gate_info,
+            root_cause_summary=root_cause_summary,
+            stacked_on=stacked_on,
+        )
 
     def heal_single_cluster(self, before_report: AuditReport, cluster: RootCauseCluster) -> HealClusterResult:
         res, _changed, _after_rep = self._heal_single_cluster_internal(before_report, cluster)

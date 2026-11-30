@@ -1,9 +1,9 @@
 import json
 import logging
 import os
-import threading
 from typing import Optional, Tuple
 
+from ..utils import atomic_write_text
 from .schema import ProjectDialectProfile
 
 logger = logging.getLogger(__name__)
@@ -71,13 +71,5 @@ def load_project_profile(
 
 
 def save_project_profile(profile: ProjectDialectProfile, output_path: str) -> str:
-    parent = os.path.dirname(os.path.abspath(output_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     payload = profile.model_dump(exclude_none=True)
-    content = _dump_yaml_or_json(payload)
-    tmp_path = f"{output_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, output_path)
-    return output_path
+    return atomic_write_text(output_path, _dump_yaml_or_json(payload))

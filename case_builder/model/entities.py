@@ -1,14 +1,17 @@
+import re
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import Field, model_validator
+
+from ..utils import LLMBaseModel
 
 
-class AccessControlSpec(BaseModel):
+class AccessControlSpec(LLMBaseModel):
     """角色权限与数据范围"""
     roles_or_permissions: List[str] = Field(default_factory=list, description="菜单/按钮/接口权限标识")
     data_scope: str = Field(default="", description="数据权限范围 (如全量/按机构部门隔离)")
 
 
-class FieldDictionaryEntity(BaseModel):
+class FieldDictionaryEntity(LLMBaseModel):
     """前端表单/列表字段字典"""
     label: str = Field(description="字段中文名")
     prop: str = Field(default="", description="字段英文名/prop")
@@ -19,7 +22,7 @@ class FieldDictionaryEntity(BaseModel):
     display_scope: str = Field(default="", description="展示范围 (表单/列表/查询)")
 
 
-class TableSchemaEntity(BaseModel):
+class TableSchemaEntity(LLMBaseModel):
     """后端库表与实体映射"""
     table_name: str = Field(description="数据库表名")
     entity_name: str = Field(default="", description="关联 Java 实体/DTO/Mapper")
@@ -39,7 +42,7 @@ class TableSchemaEntity(BaseModel):
         return default
 
 
-class ApiContractEntity(BaseModel):
+class ApiContractEntity(LLMBaseModel):
     """接口契约明细"""
     endpoint: str = Field(description="HTTP 方法与路径 (如 POST /sys/dept/save.do)")
     purpose: str = Field(default="", description="接口用途说明")
@@ -49,17 +52,103 @@ class ApiContractEntity(BaseModel):
     grounding_type: str = Field(default="源码实证", description="源码实证 | 契约推演")
 
 
-class BusinessRuleEntity(BaseModel):
+_STR_ANCHOR_RE = re.compile(
+    r"([A-Za-z0-9_./\\-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))"
+    r"(?::(\d+)(?:\s*[-~]\s*(\d+))?)?"
+)
+_SYM_PARENS_RE = re.compile(r"\(([A-Za-z_$][\w$.#]*)\)")
+
+
+class CodeAnchor(LLMBaseModel):
+    """结构化源码实证锚点（与字符串 code_anchor 双向兼容）"""
+    file: str = Field(default="", description="源码相对路径或文件名")
+    line_start: Optional[int] = Field(default=None, description="起始行号 (1-based)")
+    line_end: Optional[int] = Field(default=None, description="结束行号 (1-based)")
+    symbol: str = Field(default="", description="方法/类/符号名 (可选)")
+    grounding: str = Field(default="source", description="source | inferred")
+
+    def format_str(self) -> str:
+        if self.grounding == "inferred":
+            base = self.file or self.symbol or ""
+            if not base:
+                return "【契约推演】"
+            return base if "契约推演" in base else f"【契约推演】{base}"
+        if not self.file:
+            return self.symbol
+        loc = self.file
+        if self.line_start is not None:
+            if self.line_end is not None and self.line_end > self.line_start:
+                loc += f":{self.line_start}-{self.line_end}"
+            else:
+                loc += f":{self.line_start}"
+        if self.symbol:
+            loc += f" ({self.symbol})"
+        return loc
+
+    @classmethod
+    def parse_from_str(cls, raw: str) -> Optional["CodeAnchor"]:
+        text = (raw or "").strip()
+        if not text:
+            return None
+        is_inferred = "契约推演" in text
+        m = _STR_ANCHOR_RE.search(text)
+        sym_m = _SYM_PARENS_RE.search(text)
+        sym = sym_m.group(1) if sym_m else ""
+        if m:
+            fpath = m.group(1).replace("\\", "/").lstrip("./")
+            lstart = int(m.group(2)) if m.group(2) else None
+            lend = int(m.group(3)) if m.group(3) else lstart
+            return cls(
+                file=fpath,
+                line_start=lstart,
+                line_end=lend,
+                symbol=sym,
+                grounding="inferred" if is_inferred else "source",
+            )
+        if is_inferred:
+            return cls(file="", symbol=text, grounding="inferred")
+        return None
+
+
+class BusinessRuleEntity(LLMBaseModel):
     """业务规则实体"""
     rule_id: Optional[str] = Field(default="BR_001", description="规则编号")
     rule_type: str = Field(description="规则类型: VALIDATION | PERMISSION | STATE_MACHINE | CALCULATION | EXCEPTION")
     tier: str = Field(description="产生层级: CLIENT_UI | BACKEND_SERVICE")
     related_action: str = Field(default="", description="关联页面操作/场景 (如 新增/编辑、删除、查询)")
-    code_anchor: str = Field(description="代码锚点或文件位置")
+    code_anchor: str = Field(default="", description="代码锚点 (如 src/api/order.js:12-25 或 【契约推演】POST /x)")
+    anchor: Optional[CodeAnchor] = Field(default=None, description="结构化源码锚点 {file, line_start, line_end, symbol}")
     description: str = Field(description="业务规则详细描述")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_anchor(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        raw_ca = out.get("code_anchor")
+        raw_anchor = out.get("anchor")
+        # 兼容模型直接将 code_anchor 输出为结构化对象 {file, line_start, line_end, symbol}
+        if isinstance(raw_ca, dict):
+            parsed = CodeAnchor.model_validate(raw_ca)
+            out["anchor"] = parsed
+            out["code_anchor"] = parsed.format_str()
+        elif isinstance(raw_anchor, dict):
+            parsed = CodeAnchor.model_validate(raw_anchor)
+            out["anchor"] = parsed
+            if not out.get("code_anchor"):
+                out["code_anchor"] = parsed.format_str()
+        elif isinstance(raw_anchor, CodeAnchor):
+            if not out.get("code_anchor"):
+                out["code_anchor"] = raw_anchor.format_str()
+        elif isinstance(raw_ca, str) and raw_anchor is None:
+            parsed = CodeAnchor.parse_from_str(raw_ca)
+            if parsed is not None:
+                out["anchor"] = parsed
+        return out
 
-class TestCaseEntity(BaseModel):
+
+class TestCaseEntity(LLMBaseModel):
     """功能与测试用例实体"""
     case_id: str = Field(description="用例编号 (如 TC_001)")
     type: str = Field(description="用例类型: POSITIVE | NEGATIVE | BOUNDARY | SECURITY")
@@ -71,7 +160,12 @@ class TestCaseEntity(BaseModel):
     related_rules: List[str] = Field(default_factory=list, description="关联业务规则编号 (如 ['BR_001'])")
 
 
-class UseCaseFlowStep(BaseModel):
+class Stage2TestCasesOutput(LLMBaseModel):
+    """Stage 2 测试用例生成输出契约（作为 Prompt Schema 与校验的单一数据源）"""
+    test_cases: List[TestCaseEntity] = Field(default_factory=list, description="6~10 条覆盖 POSITIVE/NEGATIVE/BOUNDARY/SECURITY 的测试用例列表")
+
+
+class UseCaseFlowStep(LLMBaseModel):
     """子用例操作流程步骤"""
     step_no: int = Field(default=1, description="步骤序号")
     actor: str = Field(default="用户", description="参与者")
@@ -79,7 +173,7 @@ class UseCaseFlowStep(BaseModel):
     business_rule: str = Field(default="", description="触发的业务规则")
 
 
-class FormFieldSpec(BaseModel):
+class FormFieldSpec(LLMBaseModel):
     """场景一：表单/详情字段说明"""
     label: str = Field(description="字段名称")
     widget_type: str = Field(default="", description="控件类型")
@@ -87,14 +181,14 @@ class FormFieldSpec(BaseModel):
     business_rule: str = Field(default="", description="填写、校验、显示、默认值规则及字典值")
 
 
-class ListColumnSpec(BaseModel):
+class ListColumnSpec(LLMBaseModel):
     """场景二：列表字段说明"""
     label: str = Field(description="字段名称")
     dict_code: str = Field(default="", description="关联系统字典编码 (可选)")
     display_rule: str = Field(default="", description="显示规则")
 
 
-class FilterConditionSpec(BaseModel):
+class FilterConditionSpec(LLMBaseModel):
     """场景二：筛选条件"""
     label: str = Field(description="字段名称")
     widget_type: str = Field(default="", description="控件类型")
@@ -102,19 +196,19 @@ class FilterConditionSpec(BaseModel):
     description: str = Field(default="", description="筛选说明")
 
 
-class PageElementSpec(BaseModel):
+class PageElementSpec(LLMBaseModel):
     """场景三：其它页面元素说明"""
     element: str = Field(description="元素名称")
     description: str = Field(default="", description="显示或操作规则")
 
 
-class ButtonLogicSpec(BaseModel):
+class ButtonLogicSpec(LLMBaseModel):
     """操作按钮与逻辑"""
     name: str = Field(description="操作按钮名")
     logic: str = Field(default="", description="操作逻辑")
 
 
-class SubUseCaseSpec(BaseModel):
+class SubUseCaseSpec(LLMBaseModel):
     """需求团队标准功能用例规格 (支持表单/列表/其它页面/无页面四类场景)"""
     use_case_name: str = Field(description="功能用例名称")
     description: str = Field(default="", description="用例描述")
@@ -142,7 +236,7 @@ class SubUseCaseSpec(BaseModel):
     non_functional_reqs: str = Field(default="无", description="非功能性需求说明")
 
 
-class FeatureAsset(BaseModel):
+class FeatureAsset(LLMBaseModel):
     """功能点聚合资产 (支持需求规格说明书 SRS + 测试用例库)"""
     feature_name: str = Field(description="功能名称")
     menu_path: str = Field(description="菜单或访问路径")

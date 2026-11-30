@@ -1,5 +1,6 @@
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
@@ -24,6 +25,7 @@ class GateResult:
     feedback: str = ""
     record: Optional[Dict[str, Any]] = None
     payload: Any = None
+    allow_tools: bool = False
 
 
 @dataclass
@@ -203,6 +205,7 @@ class AgentLoop:
         seen_calls = set()
         tool_turn_indices: List[Tuple[int, List[int]]] = []
         gate_rejected = False
+        last_gate_allow_tools = False
         consecutive_parse_errors = 0
 
         for turn_no in range(1, max(1, cfg.max_total_turns) + 1):
@@ -210,8 +213,9 @@ class AgentLoop:
             can_use_tools = (
                 tools_payload is not None
                 and result.tool_turns < cfg.max_tool_turns
-                and (not gate_rejected or cfg.allow_tools_after_reject)
+                and (not gate_rejected or cfg.allow_tools_after_reject or last_gate_allow_tools)
             )
+            last_gate_allow_tools = False
             is_hard_final_turn = (
                 (not can_use_tools and result.gate_retries >= cfg.max_gate_retries)
                 or turn_no >= cfg.max_total_turns
@@ -329,6 +333,42 @@ class AgentLoop:
                 short_circuit_reason = ""
                 executed_any = False
 
+                # 若本批可执行工具均声明为 parallel_safe 且数量 >= 2，则真并发执行后按原序回填消息
+                batch_limit = min(len(turn.tool_calls), cfg.max_calls_per_turn)
+                runnable_indices: List[int] = []
+                dup_flags: Dict[int, bool] = {}
+                for idx in range(1, batch_limit + 1):
+                    tc = turn.tool_calls[idx - 1]
+                    if cfg.dedup_tool_calls:
+                        sig = _call_signature(tc)
+                        if sig in seen_calls:
+                            dup_flags[idx] = True
+                            continue
+                        seen_calls.add(sig)
+                    dup_flags[idx] = False
+                    runnable_indices.append(idx)
+
+                can_parallel_batch = (
+                    len(runnable_indices) >= 2
+                    and all(
+                        (spec := self.tools.get(turn.tool_calls[i - 1].name)) is not None and spec.parallel_safe
+                        for i in runnable_indices
+                    )
+                )
+                parallel_results: Dict[int, Any] = {}
+                if can_parallel_batch:
+                    with ThreadPoolExecutor(max_workers=min(4, len(runnable_indices))) as pool:
+                        futs = {
+                            i: pool.submit(
+                                self.tools.execute,
+                                turn.tool_calls[i - 1].name,
+                                turn.tool_calls[i - 1].arguments,
+                            )
+                            for i in runnable_indices
+                        }
+                        for i, fut in futs.items():
+                            parallel_results[i] = fut.result()
+
                 for idx, tc in enumerate(turn.tool_calls, 1):
                     # 超过单轮最大调用数的尾部项
                     if idx > cfg.max_calls_per_turn:
@@ -353,25 +393,26 @@ class AgentLoop:
                             batch_msg_indices.append(len(messages) - 1)
                         continue
 
-                    if cfg.dedup_tool_calls:
-                        sig = _call_signature(tc)
-                        if sig in seen_calls:
-                            dup_msg = f"[重复调用已跳过] {tc.name}"
-                            if is_native_tool_msg:
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tc.id,
-                                    "name": tc.name,
-                                    "content": dup_msg,
-                                })
-                                batch_msg_indices.append(len(messages) - 1)
-                            else:
-                                obs_parts.append(f"#### Tool {idx}: `{tc.name}`\n{dup_msg}")
-                            continue
-                        seen_calls.add(sig)
+                    if dup_flags.get(idx, False):
+                        dup_msg = f"[重复调用已跳过] {tc.name}"
+                        if is_native_tool_msg:
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": dup_msg,
+                            })
+                            batch_msg_indices.append(len(messages) - 1)
+                        else:
+                            obs_parts.append(f"#### Tool {idx}: `{tc.name}`\n{dup_msg}")
+                        continue
 
                     executed_any = True
-                    tres = self.tools.execute(tc.name, tc.arguments)
+                    tres = (
+                        parallel_results[idx]
+                        if idx in parallel_results
+                        else self.tools.execute(tc.name, tc.arguments)
+                    )
                     logged_args = tres.normalized_args or tc.arguments
                     result.tool_history.append(f"Step{turn_no}:{tc.name}({logged_args})")
 
@@ -389,7 +430,7 @@ class AgentLoop:
                     if tres.stop_batch:
                         short_circuited = True
                         short_circuit_reason = tres.stop_batch_reason or "同批后续工具调用已被安全短路中止。"
-                        if not is_native_tool_msg and idx < min(len(turn.tool_calls), cfg.max_calls_per_turn):
+                        if not is_native_tool_msg and idx < batch_limit:
                             obs_parts.append(f"#### [安全短路] {short_circuit_reason}")
 
                 if not is_native_tool_msg:
@@ -531,6 +572,7 @@ class AgentLoop:
 
             result.gate_retries += 1
             gate_rejected = True
+            last_gate_allow_tools = bool(gate_res.allow_tools)
             logger.warning(
                 "[%s 门禁驳回 修正 %s/%s] %s",
                 cfg.log_prefix,

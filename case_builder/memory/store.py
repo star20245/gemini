@@ -7,9 +7,11 @@ import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..agent.critic import CriticReport
+from ..client import js_ast
 from ..client.base import ClientEntry, NetworkCall, UIRules
 from ..graph.graph_slicer import BackendSlice
 from ..model.entities import FeatureAsset
+from ..utils import DEFAULT_IGNORE_DIRS, atomic_write_text, safe_resolve_within
 from .models import (
     ApiMappingFact,
     FeedbackLesson,
@@ -68,6 +70,7 @@ class ProjectMemoryStore:
         self._data = ProjectMemoryData()
         self._human_lessons: List[FeedbackLesson] = []
         self._basename_index: Optional[Dict[str, Tuple[str, str]]] = None
+        self._stat_hash_cache: Dict[str, Tuple[int, int, str]] = {}
 
         if clear and os.path.isfile(self.memory_path):
             try:
@@ -137,22 +140,7 @@ class ProjectMemoryStore:
 
     def save(self) -> None:
         with self._lock:
-            parent = os.path.dirname(self.memory_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp = f"{self.memory_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(self._data.model_dump_json(indent=2))
-            os.replace(tmp, self.memory_path)
-
-    def _is_within_roots(self, abs_path: str) -> bool:
-        for root in (self.client_root, self.project_root):
-            try:
-                if os.path.commonpath([root, abs_path]) == root:
-                    return True
-            except ValueError:
-                continue
-        return False
+            atomic_write_text(self.memory_path, self._data.model_dump_json(indent=2))
 
     def _resolve_existing_file(self, rel_path: str) -> Optional[Tuple[str, str]]:
         """将相对路径安全解析为 (规范化相对路径, 绝对路径)；防越界并兼容 web/ 前缀"""
@@ -160,11 +148,8 @@ class ProjectMemoryStore:
         if not raw:
             return None
         if os.path.isabs(raw):
-            cand = os.path.abspath(raw)
-            if self._is_within_roots(cand) and os.path.isfile(cand):
-                base = self.client_root if self._under_base(cand, self.client_root) else self.project_root
-                return os.path.relpath(cand, base).replace("\\", "/"), cand
-            return None
+            hit = safe_resolve_within((self.client_root, self.project_root), raw, require_file=True)
+            return (hit[1], hit[2]) if hit else None
 
         clean = raw.lstrip("./")
         if ".." in clean.split("/"):
@@ -177,19 +162,16 @@ class ProjectMemoryStore:
         if clean.startswith("web/"):
             candidates_rel.append(clean[4:])
 
-        for base in (self.client_root, self.project_root):
-            for c_rel in candidates_rel:
-                abs_p = os.path.abspath(os.path.join(base, c_rel.replace("/", os.sep)))
-                if self._is_within_roots(abs_p) and os.path.isfile(abs_p):
-                    norm_rel = os.path.relpath(abs_p, base).replace("\\", "/")
-                    return norm_rel, abs_p
+        for c_rel in candidates_rel:
+            hit = safe_resolve_within((self.client_root, self.project_root), c_rel, require_file=True)
+            if hit:
+                return hit[1], hit[2]
 
-        # 若仅传入了纯文件名（如 kbevaltask_mysql.xml），从索引缓存中按 basename 精确解析
         if "/" not in clean:
             bidx = self._get_basename_index()
-            hit = bidx.get(clean.lower())
-            if hit and os.path.isfile(hit[1]):
-                return hit
+            hit_b = bidx.get(clean.lower())
+            if hit_b and os.path.isfile(hit_b[1]):
+                return hit_b
         return None
 
     def _get_basename_index(self) -> Dict[str, Tuple[str, str]]:
@@ -197,12 +179,11 @@ class ProjectMemoryStore:
             if self._basename_index is not None:
                 return self._basename_index
             idx: Dict[str, Tuple[str, str]] = {}
-            skip = {"node_modules", ".git", ".codegraph", "target", "build", "dist", "__pycache__", ".venv", "venv"}
             for base in (self.client_root, self.project_root):
                 if not os.path.isdir(base):
                     continue
                 for root, dirs, files in os.walk(base):
-                    dirs[:] = [d for d in dirs if d not in skip]
+                    dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS]
                     for fn in files:
                         fl = fn.lower()
                         if fl not in idx:
@@ -211,15 +192,17 @@ class ProjectMemoryStore:
             self._basename_index = idx
             return idx
 
-    @staticmethod
-    def _under_base(abs_path: str, base: str) -> bool:
+    def _file_sha12(self, abs_path: str) -> str:
+        """带 (mtime_ns, size) 内存缓存的 SHA256[:12] 计算，避免同一轮批量运行反复全量读盘"""
         try:
-            return os.path.commonpath([base, abs_path]) == base
-        except ValueError:
-            return False
-
-    @staticmethod
-    def _file_sha12(abs_path: str) -> str:
+            st = os.stat(abs_path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return ""
+        with self._lock:
+            cached = self._stat_hash_cache.get(abs_path)
+            if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+                return cached[2]
         try:
             h = hashlib.sha256()
             with open(abs_path, "rb") as f:
@@ -228,7 +211,10 @@ class ProjectMemoryStore:
                     if not chunk:
                         break
                     h.update(chunk)
-            return h.hexdigest()[:12]
+            digest = h.hexdigest()[:12]
+            with self._lock:
+                self._stat_hash_cache[abs_path] = (sig[0], sig[1], digest)
+            return digest
         except Exception:
             return ""
 
@@ -356,9 +342,7 @@ class ProjectMemoryStore:
         unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
         max_chars: int = 2500,
     ) -> str:
-        """按严格相关性与 2500 字符上限召回实证记忆，避免稀释主切片上下文"""
-        self.prune_stale()
-
+        """按严格相关性与 2500 字符上限召回实证记忆，仅对命中候选惰性校验指纹，避免稀释主切片上下文"""
         route_l = (entry.route_path or "").lower()
         title_l = (entry.entry_title or "").lower()
         domain_tokens = self._route_domain_tokens(entry.route_path, entry.component_path)
@@ -413,7 +397,8 @@ class ProjectMemoryStore:
                     or os.path.basename(af_l) in rel_files
                     or (domain_tokens and any(tok in af_l or tok in am.path.lower() for tok in domain_tokens))
                 ):
-                    api_items.append(am)
+                    if self._is_fact_fresh(am.api_file, am.file_hash):
+                        api_items.append(am)
             api_items = sorted(api_items, key=lambda x: -x.hit_count)[:10]
 
             summary_items: List[ModuleSummaryFact] = []
@@ -425,7 +410,8 @@ class ProjectMemoryStore:
                     or bn_l in rel_files
                     or (domain_tokens and any(tok in fp_l for tok in domain_tokens))
                 ):
-                    summary_items.append(ms)
+                    if self._is_fact_fresh(ms.file_path, ms.file_hash):
+                        summary_items.append(ms)
             summary_items = sorted(summary_items, key=lambda x: (-int(os.path.basename(x.file_path).lower() in rel_files), -x.hit_count))[:4]
 
             table_items: List[TableFact] = []
@@ -435,7 +421,8 @@ class ProjectMemoryStore:
                     (mf_l and (mf_l in rel_files or os.path.basename(mf_l) in rel_files))
                     or (domain_tokens and any(tok in tf.table_name.lower() or tok in tf.entity_name.lower() or tok in mf_l for tok in domain_tokens))
                 ):
-                    table_items.append(tf)
+                    if not tf.mapper_file or self._is_fact_fresh(tf.mapper_file, tf.file_hash):
+                        table_items.append(tf)
             table_items = sorted(table_items, key=lambda x: -x.hit_count)[:8]
 
         sections: List[str] = []
@@ -508,28 +495,73 @@ class ProjectMemoryStore:
 
     @staticmethod
     def _extract_lessons_from_critic(critic_report: CriticReport) -> List[Tuple[str, str]]:
-        """将 Critic 具体的单页 issues/warnings 归一化为可复用的通用避坑教训"""
+        """将 Critic 具体的单页 findings/issues/warnings 归一化为可复用的通用避坑教训（优先走结构化 code）"""
+        code_to_lesson = {
+            "MISSING_WRITE_ENDPOINT": (
+                "CRITIC_MISSING_WRITE_ENDPOINT",
+                "每个核心写接口（create/save/update/delete/publish/offline）必须在对应子用例流程或测试用例步骤中显式体现，不可省略。",
+            ),
+            "MISSING_STATIC_FIELDS": (
+                "CRITIC_RECALL_STATIC_UI",
+                "静态提取出的关键按钮与必填字段必须全部映射至子用例的按钮说明或表单/列表字段表中。",
+            ),
+            "MISSING_STATIC_FIELD_SINGLE": (
+                "CRITIC_RECALL_STATIC_UI",
+                "静态提取出的关键按钮与必填字段必须全部映射至子用例的按钮说明或表单/列表字段表中。",
+            ),
+            "MISSING_STATIC_ACTIONS": (
+                "CRITIC_RECALL_STATIC_UI",
+                "静态提取出的关键按钮与必填字段必须全部映射至子用例的按钮说明或表单/列表字段表中。",
+            ),
+            "UNGROUNDED_ACTOR": (
+                "CRITIC_ACTOR_GROUNDING",
+                "无角色-菜单绑定快照时，参与者统一写「具备当前菜单访问权限的已登录用户」，严禁编造具体业务岗位名。",
+            ),
+            "UNOBSERVED_ANCHOR": (
+                "CRITIC_NO_FABRICATED_ANCHOR",
+                "code_anchor 只能引用本轮已展示或工具读取过的真实文件名，外部接口统一标为契约推演。",
+            ),
+            "ANCHOR_LINE_OUT_OF_RANGE": (
+                "CRITIC_NO_FABRICATED_ANCHOR",
+                "code_anchor 只能引用本轮已展示或工具读取过的真实文件名与有效行号，外部接口统一标为契约推演。",
+            ),
+            "PSEUDO_UI_INPUT": (
+                "CRITIC_NO_PSEUDO_INPUT",
+                "禁止将 width/show/loading/visible 等前端内部状态变量写成测试手动输入步骤。",
+            ),
+        }
+
         out: List[Tuple[str, str]] = []
+        seen_ids: Set[str] = set()
+        structured = getattr(critic_report, "findings", None) or []
+        if structured:
+            for f in structured:
+                mapped = code_to_lesson.get(getattr(f, "code", ""))
+                if mapped and mapped[0] not in seen_ids:
+                    seen_ids.add(mapped[0])
+                    out.append(mapped)
+            if out:
+                return out
+
         all_msgs = list(critic_report.issues or []) + list(critic_report.warnings or [])
-        seen_ids = set()
         for msg in all_msgs:
             if not msg:
                 continue
             if "关键变更/认证接口未在用例描述中显式体现" in msg:
                 lid = "CRITIC_MISSING_WRITE_ENDPOINT"
-                rule = "每个核心写接口（create/save/update/delete/publish/offline）必须在对应子用例流程或测试用例步骤中显式体现，不可省略。"
+                rule = code_to_lesson["MISSING_WRITE_ENDPOINT"][1]
             elif "静态源码已识别以下操作按钮" in msg or "静态源码已实证存在以下关键字段" in msg:
                 lid = "CRITIC_RECALL_STATIC_UI"
-                rule = "静态提取出的关键按钮与必填字段必须全部映射至子用例的按钮说明或表单/列表字段表中。"
+                rule = code_to_lesson["MISSING_STATIC_FIELDS"][1]
             elif "具体岗位称谓" in msg:
                 lid = "CRITIC_ACTOR_GROUNDING"
-                rule = "无角色-菜单绑定快照时，参与者统一写「具备当前菜单访问权限的已登录用户」，严禁编造具体业务岗位名。"
+                rule = code_to_lesson["UNGROUNDED_ACTOR"][1]
             elif "未在本轮切片或工具读取中出现的源码文件" in msg:
                 lid = "CRITIC_NO_FABRICATED_ANCHOR"
-                rule = "code_anchor 只能引用本轮已展示或工具读取过的真实文件名，外部接口统一标为契约推演。"
+                rule = code_to_lesson["UNOBSERVED_ANCHOR"][1]
             elif "前端内部 UI/Loading 状态变量" in msg:
                 lid = "CRITIC_NO_PSEUDO_INPUT"
-                rule = "禁止将 width/show/loading/visible 等前端内部状态变量写成测试手动输入步骤。"
+                rule = code_to_lesson["PSEUDO_UI_INPUT"][1]
             else:
                 continue
             if lid not in seen_ids:
@@ -557,26 +589,30 @@ class ProjectMemoryStore:
         if not func_name or func_name == "*":
             body = api_text.lower()
         else:
-            def_re = re.compile(
-                rf"(?:export\s+(?:default\s+)?)?(?:(?:const|let|var|async\s+function|function)\s+)?"
-                rf"(?<![A-Za-z0-9_$]){re.escape(func_name)}(?![A-Za-z0-9_$])\s*(?:=|\(|:)"
-            )
-            m = def_re.search(api_text)
-            if not m:
-                return False
-            window = api_text[m.start():m.start() + 650]
-            # 截断到下一个顶层导出/函数声明或同级对象属性定义，避免串读相邻函数体
-            next_decl = re.search(
-                r"\n\s*(?:export\s+|(?:async\s+)?function\s+|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=)",
-                window[10:],
-            )
-            if next_decl:
-                window = window[:10 + next_decl.start()]
+            ast_body = js_ast.get_function_body_text_ast(api_text, func_name)
+            if ast_body:
+                body = ast_body.lower()
             else:
-                next_prop = re.search(r",\s*\n\s*[A-Za-z_$][\w$]*\s*(?::|\()", window[10:])
-                if next_prop:
-                    window = window[:10 + next_prop.start() + 1]
-            body = window.lower()
+                def_re = re.compile(
+                    rf"(?:export\s+(?:default\s+)?)?(?:(?:const|let|var|async\s+function|function)\s+)?"
+                    rf"(?<![A-Za-z0-9_$]){re.escape(func_name)}(?![A-Za-z0-9_$])\s*(?:=|\(|:)"
+                )
+                m = def_re.search(api_text)
+                if not m:
+                    return False
+                window = api_text[m.start():m.start() + 650]
+                # 截断到下一个顶层导出/函数声明或同级对象属性定义，避免串读相邻函数体
+                next_decl = re.search(
+                    r"\n\s*(?:export\s+|(?:async\s+)?function\s+|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=)",
+                    window[10:],
+                )
+                if next_decl:
+                    window = window[:10 + next_decl.start()]
+                else:
+                    next_prop = re.search(r",\s*\n\s*[A-Za-z_$][\w$]*\s*(?::|\()", window[10:])
+                    if next_prop:
+                        window = window[:10 + next_prop.start() + 1]
+                body = window.lower()
 
         if raw_path_l and raw_path_l in body:
             return True
@@ -683,8 +719,8 @@ class ProjectMemoryStore:
                     )
                 counts["feedback_lessons"] += 1
 
-            # ── Gate 2: 事实性记忆仅在 Critic PASS 后写入 ──
-            if not critic_report.passed:
+            # ── Gate 2: 事实性记忆仅在 Critic PASS 且无阻断级幻觉告警 (memory_safe=True) 后写入 ──
+            if not critic_report.passed or not getattr(critic_report, "memory_safe", True):
                 if counts["feedback_lessons"] > 0:
                     self.save()
                 return counts

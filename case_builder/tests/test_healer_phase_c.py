@@ -283,12 +283,15 @@ class TestPhaseCOfflineWorktreeHealer(unittest.TestCase):
 
     def test_healer_prompt_schemas_hollow_rollback_ambiguous_edit_audit_scope_and_inv06(self):
         import json
-        from case_builder.agent.healer import HEALER_SYSTEM_PROMPT
+        from case_builder.agent.healer import HEALER_SYSTEM_PROMPT, _healer_tool_specs
+        from case_builder.agent.tool_registry import ToolRegistry
         from case_builder.audit.probes import analyze_post_generation_telemetry
 
-        # 1. HEALER_SYSTEM_PROMPT 必须显式写清 7 个工具的精确参数名
+        # 1. ToolRegistry 单一数据源必须包含 7 个工具的精确参数名，且不再重复硬塞进 HEALER_SYSTEM_PROMPT
+        healer_tool_docs = ToolRegistry(_healer_tool_specs(None, None)).render_prompt_docs()
         for required_tok in ("rel_path", "old_block", "new_block", "test_method_name", "test_method_code", "test_target", "include_golden"):
-            self.assertIn(required_tok, HEALER_SYSTEM_PROMPT)
+            self.assertIn(required_tok, healer_tool_docs)
+        self.assertNotIn("可用工具与精确入参 Schema", HEALER_SYSTEM_PROMPT)
 
         # 2. 空壳复现单测自动回滚（可重用同名重写）+ old_block 命中多处拒绝静默替换 + 门禁 3 透传 exclude_patterns
         self._skip_if_nested_sandbox()

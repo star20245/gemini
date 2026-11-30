@@ -7,6 +7,8 @@ import sys
 import textwrap
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..utils import atomic_write_text, safe_resolve_within
+from .patch_policy import PatchPolicy
 from .worktree_sandbox import WorktreeSandbox
 
 
@@ -14,55 +16,19 @@ class HealerToolkit:
     """
     Phase C 离线 SWE-Agent 受限工具箱：
     - 所有写与执行操作严格隔离在 WorktreeSandbox 内，绝不触碰主工作区；
-    - 硬锁裁判与安全围栏路径（防 Reward Hacking）；
-    - 强制整文件 AST 差集安全审计、修改文件数上限与无 shell 子进程执行。
+    - 复用 PatchPolicy 统一裁判锁、白名单与整文件 AST 差集安全审计。
     """
 
-    FORBIDDEN_IMPORTS = frozenset({
-        "subprocess", "socket", "http", "urllib", "requests", "ctypes", "shutil", "webbrowser", "ftplib", "smtplib", "importlib"
-    })
-    FORBIDDEN_CALLS = frozenset({
-        "eval", "exec", "compile", "__import__", "import_module", "system", "popen", "spawn", "rmtree", "unlink"
-    })
-
-    ALLOWED_ENGINE_PREFIXES = (
-        "case_builder/client/",
-        "case_builder/normalizer/",
-    )
-    ALLOWED_ENGINE_EXACT = frozenset({
-        "case_builder/graph/graph_slicer.py",
-        "case_builder/knowledge/dict_providers.py",
-        "case_builder/tests/test_evolved_cases.py",
-    })
-    DISALLOWED_IN_ALLOWED_PREFIX = frozenset({
-        "case_builder/client/base.py",
-        "case_builder/client/registry.py",
-        "case_builder/client/__init__.py",
-    })
-
-    # 绝对只读的裁判与安全围栏（运动员与裁判隔离红线）
-    FORBIDDEN_REFEREE_PREFIXES = (
-        "case_builder/audit/",
-        "case_builder/tests/golden_fixtures/",
-    )
-    FORBIDDEN_REFEREE_EXACT = frozenset({
-        "case_builder/agent/critic.py",
-        "case_builder/agent/anomaly_detector.py",
-        "case_builder/agent/healer.py",
-        "case_builder/agent/healer_toolkit.py",
-        "case_builder/agent/worktree_sandbox.py",
-        "case_builder/agent/loop.py",
-        "case_builder/agent/tool_registry.py",
-        "case_builder/tests/test_case_builder.py",
-        "case_builder/tests/test_blind_spot_fixes.py",
-        "case_builder/tests/test_audit_phase_a.py",
-        "case_builder/tests/test_profile_phase_b.py",
-        "case_builder/tests/test_healer_phase_c.py",
-    })
-
-    EVOLVED_TEST_REL = "case_builder/tests/test_evolved_cases.py"
-    MAX_ENGINE_FILES = 3
-    MAX_CHANGED_LINES = 250
+    FORBIDDEN_IMPORTS = PatchPolicy.FORBIDDEN_IMPORTS
+    FORBIDDEN_CALLS = PatchPolicy.FORBIDDEN_CALLS
+    ALLOWED_ENGINE_PREFIXES = PatchPolicy.ALLOWED_ENGINE_PREFIXES
+    ALLOWED_ENGINE_EXACT = PatchPolicy.ALLOWED_ENGINE_EXACT
+    DISALLOWED_IN_ALLOWED_PREFIX = PatchPolicy.DISALLOWED_IN_ALLOWED_PREFIX
+    FORBIDDEN_REFEREE_PREFIXES = PatchPolicy.FORBIDDEN_REFEREE_PREFIXES
+    FORBIDDEN_REFEREE_EXACT = PatchPolicy.FORBIDDEN_REFEREE_EXACT
+    EVOLVED_TEST_REL = PatchPolicy.EVOLVED_TEST_REL
+    MAX_ENGINE_FILES = PatchPolicy.MAX_ENGINE_FILES
+    MAX_CHANGED_LINES = PatchPolicy.MAX_CHANGED_LINES
 
     def __init__(
         self,
@@ -86,101 +52,31 @@ class HealerToolkit:
 
     @classmethod
     def _collect_ast_symbols(cls, tree: ast.AST) -> Tuple[Set[str], Set[str]]:
-        imports: Set[str] = set()
-        calls: Set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root_mod = (alias.name or "").split(".")[0]
-                    if root_mod:
-                        imports.add(root_mod)
-            elif isinstance(node, ast.ImportFrom):
-                root_mod = (node.module or "").split(".")[0]
-                if root_mod:
-                    imports.add(root_mod)
-            elif isinstance(node, ast.Call):
-                fn_name = ""
-                if isinstance(node.func, ast.Name):
-                    fn_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    fn_name = node.func.attr
-                if fn_name:
-                    calls.add(fn_name)
-        return imports, calls
+        return PatchPolicy.collect_ast_symbols(tree)
 
     @classmethod
     def validate_python_safety(cls, code: str, label: str, strict_imports: bool = False) -> None:
-        """在写盘/执行前执行 AST 语法与危险调用安全审计"""
-        try:
-            tree = ast.parse(code)
-        except SyntaxError as e:
-            raise ValueError(f"{label} 存在 Python 语法错误: {e}")
-
-        imports, calls = cls._collect_ast_symbols(tree)
-        if strict_imports:
-            bad_imps = sorted(imports & cls.FORBIDDEN_IMPORTS)
-            if bad_imps:
-                raise ValueError(f"{label} 包含安全策略禁止的导入模块: {', '.join(bad_imps)}")
-        bad_calls = sorted(calls & cls.FORBIDDEN_CALLS)
-        if bad_calls:
-            raise ValueError(f"{label} 包含安全策略禁止的危险调用: {', '.join(f'{c}()' for c in bad_calls)}")
+        PatchPolicy.validate_python_safety(code, label, strict_imports=strict_imports)
 
     @classmethod
     def validate_patch_ast_diff(cls, orig_code: str, new_code: str, label: str) -> None:
-        """基于完整源码的 AST 差集审计：支持 elif/else 等局部补丁片段，同时严防新增危险导入或调用"""
-        try:
-            new_tree = ast.parse(new_code)
-        except SyntaxError as e:
-            raise ValueError(f"{label} 合入补丁后存在 Python 语法错误: {e}")
-        try:
-            orig_tree = ast.parse(orig_code)
-            orig_imports, orig_calls = cls._collect_ast_symbols(orig_tree)
-        except SyntaxError:
-            orig_imports, orig_calls = set(), set()
-
-        new_imports, new_calls = cls._collect_ast_symbols(new_tree)
-        added_bad_imps = sorted((new_imports - orig_imports) & cls.FORBIDDEN_IMPORTS)
-        if added_bad_imps:
-            raise ValueError(f"{label} 补丁新增了安全策略禁止的导入模块: {', '.join(added_bad_imps)}")
-        added_bad_calls = sorted((new_calls - orig_calls) & cls.FORBIDDEN_CALLS)
-        if added_bad_calls:
-            raise ValueError(f"{label} 补丁新增了安全策略禁止的危险调用: {', '.join(f'{c}()' for c in added_bad_calls)}")
+        PatchPolicy.validate_patch_ast_diff(orig_code, new_code, label)
 
     @classmethod
     def normalize_rel_path(cls, rel_path: str) -> str:
-        return (rel_path or "").strip().replace("\\", "/").lstrip("./")
+        return PatchPolicy.normalize_rel_path(rel_path)
 
     @classmethod
     def check_write_permission(cls, rel_path: str) -> Tuple[bool, str]:
-        """硬性判定某路径是否允许离线 Healer 修改（先查裁判黑名单，再查运动员白名单）"""
-        norm = cls.normalize_rel_path(rel_path)
-        if not norm or norm.startswith("/") or ".." in norm.split("/"):
-            return False, f"非法或越界路径: {rel_path}"
-
-        if norm in cls.FORBIDDEN_REFEREE_EXACT or any(norm.startswith(p) for p in cls.FORBIDDEN_REFEREE_PREFIXES):
-            return False, f"安全红线拦截（运动员与裁判隔离）：禁止修改只读裁判/门禁文件 `{norm}`"
-
-        if norm in cls.DISALLOWED_IN_ALLOWED_PREFIX:
-            return False, f"接口基座受保护，禁止修改 `{norm}`"
-
-        in_allow = (
-            norm in cls.ALLOWED_ENGINE_EXACT
-            or any(norm.startswith(p) and norm.endswith(".py") for p in cls.ALLOWED_ENGINE_PREFIXES)
-        )
-        if not in_allow:
-            return False, f"路径 `{norm}` 不在自愈修改白名单内"
-        return True, ""
+        return PatchPolicy.check_write_permission(rel_path)
 
     @staticmethod
     def _safe_join(base_dir: str, rel_path: str) -> Optional[str]:
-        norm = (rel_path or "").strip().replace("\\", "/")
+        norm = (rel_path or "").strip()
         if not norm or os.path.isabs(norm):
             return None
-        full = os.path.abspath(os.path.join(base_dir, norm))
-        base_abs = os.path.abspath(base_dir)
-        if full != base_abs and not full.startswith(base_abs + os.sep):
-            return None
-        return full
+        hit = safe_resolve_within((base_dir,), norm, require_file=False)
+        return hit[2] if hit else None
 
     def read_target_sample(self, rel_path: str, start_line: int = 1, end_line: int = 160) -> str:
         """只读查看目标仓库源码样本（同时兼容相对 client_root 或 project_root）"""

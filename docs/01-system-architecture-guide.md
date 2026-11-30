@@ -36,11 +36,11 @@ flowchart TD
         CustomPlugin["自研 / 遗留系统 插件"]:::client -.实现.-> AdapterIF
     end
 
-    subgraph Orchestrator ["2. 核心调度微内核 (Pipeline Orchestrator)"]
+    subgraph Orchestrator ["2. 核心调度与静态分析核 (Orchestrator + ProjectAnalyzer)"]
         direction TB
-        Phase0["Phase 0: 全局基座 (ProjectBaseline) + 字典 SPI (IDictProvider)"]:::core --> Scanner["入口与菜单发现器"]:::core
+        Phase0["Phase 0: 全局基座 (ProjectBaseline) + 字典 SPI (IDictProvider)"]:::core --> Scanner["入口与菜单发现器 (ProjectAnalyzer)"]:::core
         Scanner --> Normalizer["网络路径与网关归一化器"]:::core
-        Normalizer --> Bridge["前后端端点跨层对齐器"]:::core
+        Normalizer --> Bridge["前后端端点跨层对齐与确定性直通"]:::core
     end
 
     subgraph GraphLayer ["3. 代码关系图谱与切片层 (CodeGraph Engine)"]
@@ -108,9 +108,9 @@ flowchart TD
     end
 
     subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
-        E_Fast["确定性快路径\nPathNormalizer 网关对齐\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
-        E_Loop["运行期智能体闭环 (InnerLoop I)\nAllow-Ask 按需取证\nCritic 七项防幻觉与实证门禁"]:::loop
-        E_Heal["离线沙箱自演化 (OfflineHealer)\ngit worktree 顺延叠合补丁\nRed->Green / 全量单测 / 黄金基准门禁"]:::loop
+        E_Fast["确定性快路径\nProjectAnalyzer + PathNormalizer\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
+        E_Loop["运行期智能体闭环 (InnerLoop I)\nAgentLoop + ToolRegistry (native/JSON)\nCritic 结构化实证门禁 (CriticFinding)"]:::loop
+        E_Heal["离线沙箱自演化 (Heal + verify-patch)\ngit worktree 顺延叠合补丁\nPatchVerifier 四重硬门禁"]:::loop
     end
 
     subgraph L5 ["5. 交付资产与产后遥测 (Output Assets & Telemetry)"]
@@ -489,7 +489,12 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
    * **附录 A**：`ApiContractEntity`（后端接口契约与实证类型）与 `TableSchemaEntity`（`GraphSlicer._extract_table_schemas` 从 MyBatis XML / Entity 确定性提取的库表与主外键/审计列）。
    * **附录 B**：`BusinessRuleEntity`（带 `related_action`、`code_anchor`、`VALIDATION/PERMISSION/STATE_MACHINE/CALCULATION/EXCEPTION`）与 `TestCaseEntity`（带 `related_rules` 实现用例到规则的双向追溯）。
    * **附录 C**：`agent_metadata` 智能体实证统计（源码实证 vs 契约推演、迭代轮次、工具补查轨迹）。
-3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `PipelineOrchestrator._merge_deterministic_srs` 中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
+> **微内核职责拆分与多协议网关演进**：
+> * **调度与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、并发编排与断点恢复；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
+> * **工具调用双协议与自动降级**：`UniversalOpenAICompatibleProvider` 支持 `tool_mode="auto" | "native" | "json"`（默认 `auto`，原生 OpenAI `tools` 优先并在网关返回 HTTP 400 时自动降级到结构化 JSON 工具调用信封，兼顾工具调用精确率与私有网关兼容性）。
+> * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
+
+3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `ProjectAnalyzer.merge_deterministic_srs`（`PipelineOrchestrator._merge_deterministic_srs` 委托复用）中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
 
 ```mermaid
 classDiagram

@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import threading
 from typing import Any, List, Optional
 
 from ..client.base import (
@@ -13,6 +12,7 @@ from ..client.base import (
     ProjectBaseline,
 )
 from ..model.provider import IModelProvider
+from ..utils import DEFAULT_IGNORE_DIRS, atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -186,11 +186,7 @@ class BaselineDistiller:
     def _save_cache(cls, project_root: str, baseline: ProjectBaseline) -> None:
         cpath = cls._cache_path(project_root)
         try:
-            os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            tmp_path = f"{cpath}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(baseline.model_dump(), f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, cpath)
+            atomic_write_json(cpath, baseline.model_dump())
         except Exception as e:
             logger.warning("[BaselineDistiller] 写入基线缓存失败 (%s): %s", cpath, e)
 

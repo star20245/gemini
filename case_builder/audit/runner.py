@@ -5,9 +5,9 @@ import os
 import shutil
 import sqlite3
 import tempfile
-import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..utils import atomic_write_json
 from .clustering import build_clusters, compare_audit_reports
 from .models import AuditDiffReport, AuditMetrics, AuditReport, AuditRunOptions
 from .probes import (
@@ -58,228 +58,210 @@ class AuditRunner:
         assets_json_path: Optional[str] = None,
         profile_path: Optional[str] = None,
     ) -> AuditReport:
-        from ..orchestrator import PipelineOrchestrator
+        from ..analyzer import ProjectAnalyzer
 
-        with tempfile.TemporaryDirectory() as tmp_out:
-            orch_kwargs: Dict[str, Any] = dict(
-                project_root=project_root,
-                model_provider=None,
+        analyzer = ProjectAnalyzer(
+            project_root=project_root,
+            client_dir=client_dir,
+            framework=framework,
+            auto_index=False,
+            include_standalone=include_standalone,
+            dict_file=dict_file,
+            context_file=context_file,
+            include_patterns=include_patterns,
+            exclude_patterns=exclude_patterns,
+            only_menu=only_menu,
+            profile_path=profile_path,
+        )
+        entries = analyzer.scan_entries()
+        routes = analyzer.registered_routes
+        dialect_used = analyzer.profile_source_path
+        ignored_prefixes = list(analyzer.dialect_profile.routing.ignore_unmatched_prefixes or [])
+
+        anomalies = collections.Counter()
+        total_fields = 0
+        zero_fields = 0
+        zero_field_with_hint = 0
+        zero_calls = 0
+        matched_be_entries = 0
+        entries_with_tables = 0
+        matched_route_ids = set()
+        all_unique_tables = set()
+        all_dict_codes = set()
+        max_tree_nodes = 0
+        max_prompt_chars = 0
+        core_be_total = 0
+        core_be_survived = 0
+        unmatched_calls_total = 0
+        param_prefix_unmatched = 0
+        unmatched_seg1_entries: Dict[str, set] = collections.defaultdict(set)
+
+        entry_records: List[Dict[str, Any]] = []
+
+        for e in entries:
+            ui, calls, slices, sigs, _unresolved = analyzer.extract_and_slice(e)
+            anomaly_codes = set()
+            anomaly_msgs: Dict[str, str] = {}
+            for s in sigs:
+                anomalies[s.code] += 1
+                anomaly_codes.add(s.code)
+                anomaly_msgs[s.code] = s.message
+
+            fields_cnt = len(ui.fields)
+            total_fields += fields_cnt
+            has_hint = False
+            if fields_cnt == 0:
+                zero_fields += 1
+                has_hint = has_form_hint_in_component(analyzer.client_root, e.component_path)
+                if has_hint:
+                    zero_field_with_hint += 1
+            if not calls:
+                zero_calls += 1
+
+            for f in ui.fields:
+                if f.dict_code:
+                    all_dict_codes.add(f.dict_code)
+            for dc in (getattr(ui, "referenced_dict_codes", None) or []):
+                if dc:
+                    all_dict_codes.add(dc)
+
+            matched_slices = [s for s in slices if s.matched]
+            if matched_slices:
+                matched_be_entries += 1
+
+            entry_tables = set()
+            entry_max_tree = 0
+            controller_files: List[str] = []
+            for s in matched_slices:
+                matched_route_ids.add(s.route_id or s.route_name)
+                tlen = len(s.call_tree)
+                entry_max_tree = max(entry_max_tree, tlen)
+                max_tree_nodes = max(max_tree_nodes, tlen)
+                if s.controller_file and s.controller_file not in controller_files:
+                    controller_files.append(s.controller_file)
+                for t in s.table_schemas:
+                    tname = (
+                        t.table_name
+                        if hasattr(t, "table_name")
+                        else (t.get("table_name", str(t)) if isinstance(t, dict) else str(t))
+                    )
+                    if tname:
+                        entry_tables.add(tname.lower())
+                        all_unique_tables.add(tname.lower())
+
+            if entry_tables:
+                entries_with_tables += 1
+
+            formatted_prompt = analyzer.format_backend_slices(slices)
+            prompt_chars = len(formatted_prompt)
+            max_prompt_chars = max(max_prompt_chars, prompt_chars)
+
+            has_core_be, survived_be = evaluate_controller_survival(matched_slices, formatted_prompt)
+            if has_core_be:
+                core_be_total += 1
+                if survived_be:
+                    core_be_survived += 1
+
+            unmatched_list = []
+            ignored_unmatched_cnt = 0
+            for s in slices:
+                if not s.matched:
+                    upath = s.route_path or ""
+                    if _matches_ignored_prefix(upath, ignored_prefixes):
+                        ignored_unmatched_cnt += 1
+                        continue
+                    unmatched_calls_total += 1
+                    if upath.lstrip("/").startswith("{param}"):
+                        param_prefix_unmatched += 1
+                    else:
+                        segs = [seg for seg in upath.strip().split("/") if seg]
+                        if segs and segs[0] != "{param}":
+                            unmatched_seg1_entries[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
+                    unmatched_list.append({"method": s.route_method, "path": upath})
+
+            entry_records.append({
+                "entry_title": e.entry_title,
+                "route_path": e.route_path,
+                "component_path": e.component_path,
+                "fields_count": fields_cnt,
+                "has_form_hint": has_hint,
+                "calls_count": len(calls),
+                "matched_routes_count": len(matched_slices),
+                "tables_count": len(entry_tables),
+                "max_tree_nodes": entry_max_tree,
+                "prompt_slice_chars": prompt_chars,
+                "has_core_be": has_core_be,
+                "core_be_survived": survived_be,
+                "controller_files": controller_files,
+                "unmatched_calls": unmatched_list,
+                "all_calls_ignored": (
+                    len(calls) > 0
+                    and len(matched_slices) == 0
+                    and len(unmatched_list) == 0
+                    and ignored_unmatched_cnt > 0
+                ),
+                "anomaly_codes": anomaly_codes,
+                "anomaly_messages": anomaly_msgs,
+            })
+
+        survival_rate = round(core_be_survived / core_be_total, 4) if core_be_total > 0 else 1.0
+        ctrl_files_cnt = count_backend_controller_files(analyzer.project_root)
+        xml_stats = scan_xml_mapper_stats(analyzer.project_root)
+        telemetry = analyze_post_generation_telemetry(assets_json_path) if assets_json_path else {}
+
+        top_unmatched_prefixes = dict(
+            sorted(
+                ((pfx, len(pset)) for pfx, pset in unmatched_seg1_entries.items()),
+                key=lambda kv: (-kv[1], kv[0]),
+            )[:20]
+        )
+        metrics = AuditMetrics(
+            total_entries=len(entries),
+            registered_routes=len(routes),
+            backend_controller_files=ctrl_files_cnt,
+            total_fields=total_fields,
+            zero_field_entries=zero_fields,
+            zero_field_with_hint_entries=zero_field_with_hint,
+            zero_call_entries=zero_calls,
+            matched_be_entries=matched_be_entries,
+            matched_unique_routes=len(matched_route_ids),
+            entries_with_tables=entries_with_tables,
+            total_unique_tables=len(all_unique_tables),
+            unique_dict_codes=len(all_dict_codes),
+            max_call_tree_nodes=max_tree_nodes,
+            max_prompt_slice_chars=max_prompt_chars,
+            controller_survival_rate=survival_rate,
+            unmatched_calls_total=unmatched_calls_total,
+            param_prefix_unmatched_calls=param_prefix_unmatched,
+            unmatched_prefix_counts=top_unmatched_prefixes,
+            anomaly_counts=dict(anomalies),
+        )
+
+        clusters = build_clusters(metrics, entry_records, xml_stats=xml_stats, telemetry=telemetry)
+        return AuditReport(
+            project_root=analyzer.project_root,
+            client_root=analyzer.client_root,
+            generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
+            dialect_profile_used=dialect_used,
+            run_options=AuditRunOptions(
                 client_dir=client_dir,
                 framework=framework,
-                output_dir=tmp_out,
-                auto_index=False,
                 include_standalone=include_standalone,
+                include_patterns=list(include_patterns or []),
+                exclude_patterns=list(exclude_patterns or []),
+                only_menu=only_menu,
                 dict_file=dict_file,
                 context_file=context_file,
-                include_patterns=include_patterns,
-                exclude_patterns=exclude_patterns,
-                only_menu=only_menu,
-                use_memory=False,
-            )
-            # 预留 Phase B profile_path 透传兼容
-            import inspect
-            if profile_path and "profile_path" in inspect.signature(PipelineOrchestrator.__init__).parameters:
-                orch_kwargs["profile_path"] = profile_path
-
-            orch = PipelineOrchestrator(**orch_kwargs)
-            entries = orch.scan_entries()
-            routes = orch.registered_routes
-            dialect_used = getattr(orch, "profile_source_path", None)
-            ignored_prefixes = list(
-                getattr(getattr(orch.dialect_profile, "routing", None), "ignore_unmatched_prefixes", None) or []
-            )
-
-            anomalies = collections.Counter()
-            total_fields = 0
-            zero_fields = 0
-            zero_field_with_hint = 0
-            zero_calls = 0
-            matched_be_entries = 0
-            entries_with_tables = 0
-            matched_route_ids = set()
-            all_unique_tables = set()
-            all_dict_codes = set()
-            max_tree_nodes = 0
-            max_prompt_chars = 0
-            core_be_total = 0
-            core_be_survived = 0
-            unmatched_calls_total = 0
-            param_prefix_unmatched = 0
-            unmatched_seg1_entries: Dict[str, set] = collections.defaultdict(set)
-
-            entry_records: List[Dict[str, Any]] = []
-
-            for e in entries:
-                ui, calls, slices, sigs = orch._extract_and_slice(e)
-                anomaly_codes = set()
-                anomaly_msgs: Dict[str, str] = {}
-                for s in sigs:
-                    anomalies[s.code] += 1
-                    anomaly_codes.add(s.code)
-                    anomaly_msgs[s.code] = s.message
-
-                fields_cnt = len(ui.fields)
-                total_fields += fields_cnt
-                has_hint = False
-                if fields_cnt == 0:
-                    zero_fields += 1
-                    has_hint = has_form_hint_in_component(orch.client_root, e.component_path)
-                    if has_hint:
-                        zero_field_with_hint += 1
-                if not calls:
-                    zero_calls += 1
-
-                for f in ui.fields:
-                    if f.dict_code:
-                        all_dict_codes.add(f.dict_code)
-                for dc in (getattr(ui, "referenced_dict_codes", None) or []):
-                    if dc:
-                        all_dict_codes.add(dc)
-
-                matched_slices = [s for s in slices if s.matched]
-                if matched_slices:
-                    matched_be_entries += 1
-
-                entry_tables = set()
-                entry_max_tree = 0
-                controller_files: List[str] = []
-                for s in matched_slices:
-                    matched_route_ids.add(s.route_id or s.route_name)
-                    tlen = len(s.call_tree)
-                    entry_max_tree = max(entry_max_tree, tlen)
-                    max_tree_nodes = max(max_tree_nodes, tlen)
-                    if s.controller_file and s.controller_file not in controller_files:
-                        controller_files.append(s.controller_file)
-                    for t in s.table_schemas:
-                        tname = (
-                            t.table_name
-                            if hasattr(t, "table_name")
-                            else (t.get("table_name", str(t)) if isinstance(t, dict) else str(t))
-                        )
-                        if tname:
-                            entry_tables.add(tname.lower())
-                            all_unique_tables.add(tname.lower())
-
-                if entry_tables:
-                    entries_with_tables += 1
-
-                formatted_prompt = orch._format_backend_slices(slices)
-                prompt_chars = len(formatted_prompt)
-                max_prompt_chars = max(max_prompt_chars, prompt_chars)
-
-                has_core_be, survived_be = evaluate_controller_survival(matched_slices, formatted_prompt)
-                if has_core_be:
-                    core_be_total += 1
-                    if survived_be:
-                        core_be_survived += 1
-
-                unmatched_list = []
-                ignored_unmatched_cnt = 0
-                for s in slices:
-                    if not s.matched:
-                        upath = s.route_path or ""
-                        if _matches_ignored_prefix(upath, ignored_prefixes):
-                            ignored_unmatched_cnt += 1
-                            continue
-                        unmatched_calls_total += 1
-                        if upath.lstrip("/").startswith("{param}"):
-                            param_prefix_unmatched += 1
-                        else:
-                            segs = [seg for seg in upath.strip().split("/") if seg]
-                            if segs and segs[0] != "{param}":
-                                unmatched_seg1_entries[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
-                        unmatched_list.append({"method": s.route_method, "path": upath})
-
-                entry_records.append({
-                    "entry_title": e.entry_title,
-                    "route_path": e.route_path,
-                    "component_path": e.component_path,
-                    "fields_count": fields_cnt,
-                    "has_form_hint": has_hint,
-                    "calls_count": len(calls),
-                    "matched_routes_count": len(matched_slices),
-                    "tables_count": len(entry_tables),
-                    "max_tree_nodes": entry_max_tree,
-                    "prompt_slice_chars": prompt_chars,
-                    "has_core_be": has_core_be,
-                    "core_be_survived": survived_be,
-                    "controller_files": controller_files,
-                    "unmatched_calls": unmatched_list,
-                    "all_calls_ignored": (
-                        len(calls) > 0
-                        and len(matched_slices) == 0
-                        and len(unmatched_list) == 0
-                        and ignored_unmatched_cnt > 0
-                    ),
-                    "anomaly_codes": anomaly_codes,
-                    "anomaly_messages": anomaly_msgs,
-                })
-
-            survival_rate = round(core_be_survived / core_be_total, 4) if core_be_total > 0 else 1.0
-            ctrl_files_cnt = count_backend_controller_files(orch.project_root)
-            xml_stats = scan_xml_mapper_stats(orch.project_root)
-            telemetry = analyze_post_generation_telemetry(assets_json_path) if assets_json_path else {}
-
-            top_unmatched_prefixes = dict(
-                sorted(
-                    ((pfx, len(pset)) for pfx, pset in unmatched_seg1_entries.items()),
-                    key=lambda kv: (-kv[1], kv[0]),
-                )[:20]
-            )
-            metrics = AuditMetrics(
-                total_entries=len(entries),
-                registered_routes=len(routes),
-                backend_controller_files=ctrl_files_cnt,
-                total_fields=total_fields,
-                zero_field_entries=zero_fields,
-                zero_field_with_hint_entries=zero_field_with_hint,
-                zero_call_entries=zero_calls,
-                matched_be_entries=matched_be_entries,
-                matched_unique_routes=len(matched_route_ids),
-                entries_with_tables=entries_with_tables,
-                total_unique_tables=len(all_unique_tables),
-                unique_dict_codes=len(all_dict_codes),
-                max_call_tree_nodes=max_tree_nodes,
-                max_prompt_slice_chars=max_prompt_chars,
-                controller_survival_rate=survival_rate,
-                unmatched_calls_total=unmatched_calls_total,
-                param_prefix_unmatched_calls=param_prefix_unmatched,
-                unmatched_prefix_counts=top_unmatched_prefixes,
-                anomaly_counts=dict(anomalies),
-            )
-
-            clusters = build_clusters(metrics, entry_records, xml_stats=xml_stats, telemetry=telemetry)
-            return AuditReport(
-                project_root=orch.project_root,
-                client_root=orch.client_root,
-                generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
-                dialect_profile_used=dialect_used,
-                run_options=AuditRunOptions(
-                    client_dir=client_dir,
-                    framework=framework,
-                    include_standalone=include_standalone,
-                    include_patterns=list(include_patterns or []),
-                    exclude_patterns=list(exclude_patterns or []),
-                    only_menu=only_menu,
-                    dict_file=dict_file,
-                    context_file=context_file,
-                    profile_path=profile_path or dialect_used,
-                ),
-                metrics=metrics,
-                clusters=clusters,
-                telemetry_hotspots=telemetry.get("hotspots") or [],
-            )
+                profile_path=profile_path or dialect_used,
+            ),
+            metrics=metrics,
+            clusters=clusters,
+            telemetry_hotspots=telemetry.get("hotspots") or [],
+        )
 
     @staticmethod
     def save_report(report: AuditReport, output_path: str) -> str:
-        parent = os.path.dirname(os.path.abspath(output_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{output_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(report.model_dump_json(indent=2))
-        os.replace(tmp_path, output_path)
-        return output_path
+        return atomic_write_json(output_path, report.model_dump())
 
     @staticmethod
     def load_report(path: str) -> AuditReport:

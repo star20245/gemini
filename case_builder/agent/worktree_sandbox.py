@@ -14,9 +14,15 @@ class WorktreeSandbox:
     - 退出时无条件清理临时 worktree 与目录（兼容 Windows 文件句柄释放）。
     """
 
-    def __init__(self, engine_repo_root: str, seed_files: Optional[Dict[str, str]] = None):
+    def __init__(
+        self,
+        engine_repo_root: str,
+        seed_files: Optional[Dict[str, str]] = None,
+        base_ref: str = "HEAD",
+    ):
         self.engine_repo_root = os.path.abspath(engine_repo_root)
         self._seed_files: Dict[str, str] = dict(seed_files or {})
+        self.base_ref: str = (base_ref or "HEAD").strip() or "HEAD"
         self.sandbox_root: Optional[str] = None
         self._tmp_parent: Optional[str] = None
         self._use_git_worktree: bool = False
@@ -34,7 +40,7 @@ class WorktreeSandbox:
             if r1.returncode != 0 or r1.stdout.strip().lower() != "true":
                 return False
             r2 = subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD"],
+                ["git", "rev-parse", "--verify", self.base_ref],
                 cwd=self.engine_repo_root,
                 capture_output=True,
                 text=True,
@@ -50,7 +56,7 @@ class WorktreeSandbox:
 
         if self._is_git_repo_with_head():
             proc = subprocess.run(
-                ["git", "worktree", "add", "--detach", wt_dir, "HEAD"],
+                ["git", "worktree", "add", "--detach", wt_dir, self.base_ref],
                 cwd=self.engine_repo_root,
                 capture_output=True,
                 text=True,
