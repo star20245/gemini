@@ -15,7 +15,7 @@
 2. **[智能体自愈架构设计方案](docs/02-agentic-self-healing-architecture.md)**  
    阐述从“开环流水线”向“确定性快路径 + 运行期自检内循环”的演进：
    * **内循环 I（`Agent-as-Investigator`）**：基于统一 ReAct 执行引擎 `AgentLoop` + `ToolRegistry`，使用原生 OpenAI `tools` 补查和 JSON Schema 终稿，按需执行源码与 SQLite FTS5 图谱补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换 + `CriticValidator` 结构化 `CriticFinding` / `EvidenceContext` 实证门禁。
-   * **引擎自演化升级**：早期线上热修（`--self-heal` / `AdapterMaintainer`）已退役，统一由下文 `docs/04` 的离线全仓体检、隔离沙箱自愈与外部智能体协同验收闭环（`audit -> heal / verify-patch`）替代。
+   * **引擎自演化升级**：早期线上热修（`--self-heal` / `AdapterMaintainer`）及内置 `OfflineHealer`（`heal`）已退役，统一由下文 `docs/04` 的离线全仓体检、任务单派发与隔离沙箱独立验收闭环（`audit --emit-brief -> 外部编码智能体 -> verify-patch`）替代。
 3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
    阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
 4. **[全仓自动体检、项目方言配置与离线沙箱验收架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)**  
@@ -62,7 +62,11 @@ code_to_requirements/
 │   ├── 02-agentic-self-healing-architecture.md                # 智能体运行期自检与自愈演进方案
 │   ├── 03-global-baseline-and-dict-spi.md                     # 工程全局基座与外部先验字典 SPI 设计方案
 │   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案
-│   └── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
+│   ├── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
+│   ├── 06-entknowledgebase-scan-findings.md                   # 全仓瘦身与过度兼容排查清单
+│   ├── 07-verified-sql-dictionary-trial.md                    # SQL 字典映射试点与对账记录
+│   ├── 08-exploration-confirmation-roadmap.md                 # 探索与确认的实现进度路线图
+│   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告（Phase 1–5）
 ├── case_builder/
 │   ├── agent/                 # 智能体运行时与验收内核 (AgentLoop / ToolRegistry / Investigator / CriticValidator / SemanticEvidenceVerifier / PatchPolicy / PatchVerifier)
 │   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
