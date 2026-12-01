@@ -1,0 +1,51 @@
+# 智能体架构全面演进与实测报告（Phase 1–5）
+
+本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成五个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
+
+---
+
+## 一、五个演进阶段总览
+
+### Phase 1：协议正交、KV-Cache 稳定与 Tier-2 语义盲审
+1. **单轮 `tools` XOR `response_format` 严格互斥**（`model/provider.py`、`agent/loop.py`）
+   - 探索轮仅携带 `tools`（禁用 `response_format`），收口/强迫终稿轮仅携带 `response_schema`（禁用 `tools`），彻底消除网关混用报错。
+2. **Append-Only KV-Cache 上下文与工具预算**（`agent/loop.py`）
+   - 移除会破坏前缀缓存的旧工具消息改写压缩，改为每次工具输出软截断（`soft_tool_output_chars=2500`）与总探索轮次预算；放开 Critic 驳回后重新调工具查证（`allow_tools_after_reject=True`）。
+3. **Critic 去篡改 + Tier-2 锚点语义盲审**（`agent/critic.py`、`agent/semantic_verifier.py`、`analyzer.py`）
+   - 移除 Critic 前静默合并覆盖规则的 `deterministic_merger`，改为只读契约检查 + Critic 通过后由 `enrich_deterministic_appendix` 追加确定性附录。
+   - 新增 `SemanticEvidenceVerifier`（`--semantic-critic strict|warn|off`，默认 `strict`，`CRITIC_GATE_VERSION="3"`），基于 `ObservedSourceIndex` 提取的磁盘锚点源码切片，逐条盲审规则是否被源码实证支持。
+
+### Phase 2：统一实证事实库与内容寻址增量恢复
+- 新增 `case_builder/facts/`（`VerifiedFactStore`），将原分散在 `.codegraph/project_memory.json` 与 `.codegraph/baseline_cache.json` 的缓存统一迁移至 `.casebuilder/facts.json` 与 `.casebuilder/human_feedback.md`（不再保留旧 `.codegraph/` 兼容路径）。
+- `run_pipeline(resume=True)` 升级为基于 `profile_hash` 与 `evidence_hashes` 的内容寻址增量跳过：未改动的模块 0 Token 秒级跳过，源码变更精准失效。
+
+### Phase 3：瘦身前端正则与统一 `EvidenceManifest`
+- 删去 `client/vue_adapter.py` 中约 545 行表单/按钮/校验正则提取逻辑，保留路由发现、子组件穿透、源码切片、网络调用、权限标识与字典编码识别。
+- `analyzer.py` 与 `model/prompts.py` 引入紧凑的 `【一、证据地图 (Evidence Manifest)】`，移除重复语料。
+- 精简 `AnomalyDetector`、`audit/` 与 4 个 `golden_fixtures` 基线（移除 `total_fields`、`INV05_ZERO_FIELD_WITH_FORM_HINT` 等 UI 表单正则指标）。
+
+### Phase 4：下线内置 `OfflineHealer`，保留独立审校裁判
+- 移除 `agent/healer.py`、`agent/healer_toolkit.py`、`tests/test_healer_phase_c.py` 与 `cli.py` `heal` 子命令。
+- 保留并解耦 `audit --emit-brief` 与 `verify-patch`（`PatchPolicy` + `PatchVerifier` + `WorktreeSandbox`），由外部编码智能体按任务单改代码、本地独立裁判执行四重门禁验收。
+
+### Phase 5：字典子系统智能体化演进
+- 删除 383 行的窄静态证明器 `knowledge/sql_mapping_evidence.py`，废除 `dict_providers.py` 中的旧 SQL 字典猜列启发式。
+- 重写 `knowledge/sql_mapping.py`：
+  - 1 次结构化 LLM 识别字典表（支持平表与主子表 `parent_table`）；
+  - 框架无关数据级确定性验真：全量 `INSERT` 回放 + `del_flag` 过滤 + 主键基数门禁 + 值/标签倒置门禁 + 跨端源码字面存在性校验 + 跨表冲突校验；
+  - 写入 `.casebuilder/facts.json`（`kind="sql_dict"`），指纹仅绑定 `.sql` 文件 Hash；`build`/`all` 默认开启。
+- `analyzer.py` 新增 `_match_catalog_dicts_in_components` 反向词元匹配，替代各前后端框架的字典引用正则。
+
+---
+
+## 二、测试与真实项目实测基线
+
+- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **142/142 全部通过（OK）**。
+- **黄金基准审计**：`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` → **4/4 PASS**。
+- **EntKnowledgeBase 实测**（`Qoder-dsf4.1`）：
+  - `audit`：89 入口、287 路由、后端命中 44/89 页（42 张去重表），核心代码留存率 100%。
+  - 2 个核心页面端到端（`evalIndex`、`assistantDetail`）：2/2 成功，17 次调用 **重试=0、截断=0、JSON修复=0**，`--resume` 复跑 0 Token 全量跳过。
+  - `discover-dicts`：准确识别无 SQL 字典种子并干净返回 `no_candidates`（0 次模型调用）。
+- **RuoYi-Vue 实测**（`Qoder-dsf4.1`）：
+  - `discover-dicts`：1 次调用精准识别 `sys_dict_data`（10 组、29 项，源码引用 `10/10`），`audit` 去重字典从 `0` 提升至 **`10`**。
+  - 3 个复杂采样（`/job`、`/user`、`/role`）：23 次调用 **重试=0、截断=0、JSON修复=0**；`/job` 与 `/user` Critic 首过，`/role` 因 `BR_008` 部门数据授权切片未覆盖全方法行被 Tier-2 `strict` 语义盲审精确拦截（未放行幻觉用例）。

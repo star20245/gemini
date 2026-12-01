@@ -1,7 +1,6 @@
 {
   "min_metrics": {
     "total_entries": 1,
-    "total_fields": 2,
     "matched_be_entries": 1,
     "matched_unique_routes": 2,
     "entries_with_tables": 1,
@@ -11,7 +10,6 @@
     "anomaly_counts": {}
   },
   "max_metrics": {
-    "total_fields": 6,
     "total_unique_tables": 3,
     "unique_dict_codes": 6
   },

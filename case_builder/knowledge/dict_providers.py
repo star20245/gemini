@@ -29,7 +29,7 @@ class StaticRepoDictProvider(IDictProvider):
 
     IGNORE_DIRS = {
         "node_modules", "dist", "build", "target", ".git",
-        ".codegraph", "__pycache__", ".venv", "venv"
+        ".codegraph", ".casebuilder", "__pycache__", ".venv", "venv"
     }
 
     def load(self, project_root: str) -> DictCatalog:
@@ -60,7 +60,6 @@ class StaticRepoDictProvider(IDictProvider):
             role_menu_pairs: List[Tuple[str, str]] = []
             pending_updates: List[Tuple[str, str, str, str, str]] = []
             menu_table_names: set = set()
-            dict_id_to_code: Dict[str, str] = {}
 
             sql_contents: List[str] = []
             for fpath in sql_files:
@@ -75,7 +74,7 @@ class StaticRepoDictProvider(IDictProvider):
             for content in sql_contents:
                 self._scan_sql_content(
                     content, catalog, table_schemas, role_id_map, role_menu_pairs,
-                    pending_updates, menu_table_names=menu_table_names, dict_id_to_code=dict_id_to_code
+                    pending_updates, menu_table_names=menu_table_names
                 )
 
             # 回放 UPDATE 菜单显隐/停用语句 (仅限已识别为菜单表的表名，避免误伤 sys_user 等业务表)
@@ -255,12 +254,13 @@ class StaticRepoDictProvider(IDictProvider):
         return tuples
 
     @staticmethod
-    def _split_sql_values(tuple_text: str) -> List[str]:
+    def _split_sql_values(tuple_text: str, *, preserve_literals: bool = False) -> List[str]:
         """切分 SQL VALUES 括号内的字面量列表，兼容引号内逗号、函数括号、'' 与 \\' 转义"""
         vals: List[str] = []
         buf: List[str] = []
         in_quote: Optional[str] = None
         paren_depth = 0
+        token_start = 0
         i = 0
         n = len(tuple_text)
         while i < n:
@@ -288,11 +288,16 @@ class StaticRepoDictProvider(IDictProvider):
                     paren_depth -= 1
                     buf.append(ch)
                 elif ch == "," and paren_depth == 0:
-                    vals.append("".join(buf).strip())
+                    token = tuple_text[token_start:i] if preserve_literals else "".join(buf)
+                    vals.append(token.strip())
+                    token_start = i + 1
                     buf = []
                 else:
                     buf.append(ch)
             i += 1
+        if preserve_literals:
+            vals.append(tuple_text[token_start:].strip())
+            return vals
         if buf or tuple_text.endswith(","):
             vals.append("".join(buf).strip())
         return [v.strip("'\"` ") for v in vals]
@@ -306,7 +311,6 @@ class StaticRepoDictProvider(IDictProvider):
         role_menu_pairs: List[Tuple[str, str]],
         pending_updates: List[Tuple[str, str, str, str, str]],
         menu_table_names: Optional[set] = None,
-        dict_id_to_code: Optional[Dict[str, str]] = None,
     ) -> None:
         insert_with_cols = re.compile(
             r"INSERT\s+(?:IGNORE\s+)?INTO\s+[`\"']?(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)[`\"']?\s*"
@@ -356,11 +360,7 @@ class StaticRepoDictProvider(IDictProvider):
             if not tuples:
                 continue
 
-            # 1. 字典语义识别 (兼容单表 dict_code 与 主子表 dict_id 外键关联)
-            if "dict" in table_name or any(c in cols for c in ("dict_code", "dict_type", "dic_code", "dict_eng", "dict_id")):
-                self._ingest_sql_dict_rows(cols, tuples, catalog, dict_id_to_code=dict_id_to_code)
-
-            # 2. 菜单树语义识别 (不绑表名，但记录表名以隔离 UPDATE 回放)
+            # 1. 菜单树语义识别 (不绑表名，但记录表名以隔离 UPDATE 回放)
             before_menus = len(catalog.menus)
             is_menu_tbl = self._ingest_sql_menu_rows(cols, tuples, catalog)
             if (is_menu_tbl or len(catalog.menus) > before_menus) and menu_table_names is not None and table_name:
@@ -405,73 +405,6 @@ class StaticRepoDictProvider(IDictProvider):
                         mn.visible = False
                 kept.append(mn)
             catalog.menus = kept
-
-    def _ingest_sql_dict_rows(
-        self,
-        cols: List[str],
-        tuples: List[str],
-        catalog: DictCatalog,
-        dict_id_to_code: Optional[Dict[str, str]] = None
-    ) -> None:
-        code_idx = self._find_col_index(cols, ("dict_code", "dict_type", "type_code", "dic_code", "dict_eng"))
-        fk_idx = self._find_col_index(cols, ("dict_id", "type_id"))
-        id_idx = self._find_col_index(cols, ("id", "dict_id"))
-        val_idx = self._find_col_index(cols, ("item_value", "dict_value", "code_value", "val", "value", "item_code"))
-        lbl_idx = self._find_col_index(cols, ("item_name", "dict_label", "item_label", "code_name", "label", "name"))
-        dname_idx = self._find_col_index(cols, ("dict_name", "dict_chn", "type_name"))
-        del_idx = self._find_col_index(cols, ("del_flag", "is_deleted", "deleted"))
-        status_idx = self._find_col_index(cols, ("status",))
-
-        def _is_inactive(vals: List[str]) -> bool:
-            if del_idx is not None and del_idx < len(vals) and vals[del_idx].strip().lower() in ("1", "2", "true"):
-                return True
-            if status_idx is not None and status_idx < len(vals) and vals[status_idx].strip().lower() in ("disabled", "inactive", "deleted"):
-                return True
-            return False
-
-        # 若是字典主表 (只有 dict_code 和 dict_name，无 item_value)
-        if code_idx is not None and val_idx is None and dname_idx is not None:
-            for t in tuples:
-                vals = self._split_sql_values(t)
-                if max(code_idx, dname_idx) < len(vals) and not _is_inactive(vals):
-                    dcode = vals[code_idx]
-                    dname = vals[dname_idx]
-                    if dcode and dcode.upper() != "NULL":
-                        if dict_id_to_code is not None and id_idx is not None and id_idx < len(vals):
-                            did = vals[id_idx]
-                            if did and did.upper() != "NULL":
-                                dict_id_to_code[did] = dcode
-                        existing = catalog.get(dcode)
-                        if existing:
-                            if not existing.dict_name:
-                                existing.dict_name = dname
-                        else:
-                            catalog.dictionaries[dcode] = DictDefinition(
-                                dict_code=dcode, dict_name=dname, items=[], source="REPO_STATIC"
-                            )
-            return
-
-        if val_idx is None or lbl_idx is None:
-            return
-        if code_idx is None and (fk_idx is None or not dict_id_to_code):
-            return
-
-        for t in tuples:
-            vals = self._split_sql_values(t)
-            req_idx = max(i for i in (code_idx, fk_idx if code_idx is None else None, val_idx, lbl_idx) if i is not None)
-            if req_idx >= len(vals) or _is_inactive(vals):
-                continue
-            dcode = vals[code_idx] if code_idx is not None else (dict_id_to_code or {}).get(vals[fk_idx], "")
-            ival = vals[val_idx]
-            ilbl = vals[lbl_idx]
-            if not dcode or dcode.upper() == "NULL" or not ival or ival.upper() == "NULL":
-                continue
-            defn = catalog.get(dcode)
-            if not defn:
-                defn = DictDefinition(dict_code=dcode, items=[], source="REPO_STATIC")
-                catalog.dictionaries[dcode] = defn
-            if not any(it.value == ival for it in defn.items):
-                defn.items.append(DictItem(value=ival, label=ilbl or ival))
 
     def _ingest_sql_menu_rows(self, cols: List[str], tuples: List[str], catalog: DictCatalog) -> bool:
         id_idx = self._find_col_index(cols, ("menu_id", "res_id", "resource_id", "nav_id", "id"))

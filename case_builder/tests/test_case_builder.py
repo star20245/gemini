@@ -126,18 +126,12 @@ class TestVueAdapter(unittest.TestCase):
 
     def test_extract_ui_rules_nested_objects_and_permissions(self):
         rules = self.adapter.extract_ui_rules(self.root, "src/views/dept/index.vue")
-        joined_val = "\n".join(rules.validation_rules)
-        joined_state = "\n".join(rules.state_controls)
-        joined_map = "\n".join(rules.data_mappings)
-
-        self.assertIn("fdStatus", joined_val)
-        self.assertIn("sysDept_add", joined_state)
-        self.assertIn("parentName", joined_state)
-        self.assertIn("showIf", joined_state)
-        self.assertIn("确定要删除吗？", joined_state)
-        self.assertIn("正常=1", joined_map)
-        self.assertIn("CONFIG_OPTION", joined_map)
+        self.assertIn("sysDept_add", rules.permissions)
+        self.assertIn("CONFIG_OPTION", rules.referenced_dict_codes)
         self.assertTrue(len(rules.raw_snippets) >= 2)
+        joined_snippets = "\n".join(rules.raw_snippets)
+        self.assertIn("fdStatus", joined_snippets)
+        self.assertTrue(any("组件模板" in part and 'v-permission=' in part for part in rules.raw_snippets))
 
     def test_extract_network_calls_alias_and_function_decl(self):
         calls = self.adapter.extract_network_calls(self.root, "src/views/dept/index.vue")

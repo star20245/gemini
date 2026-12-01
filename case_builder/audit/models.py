@@ -7,9 +7,6 @@ class AuditMetrics(BaseModel):
     total_entries: int = 0
     registered_routes: int = 0
     backend_controller_files: int = 0
-    total_fields: int = 0
-    zero_field_entries: int = 0
-    zero_field_with_hint_entries: int = 0
     zero_call_entries: int = 0
     matched_be_entries: int = 0
     matched_unique_routes: int = 0
@@ -75,6 +72,7 @@ class AuditReport(BaseModel):
     metrics: AuditMetrics
     clusters: List[RootCauseCluster] = Field(default_factory=list)
     telemetry_hotspots: List[Dict[str, Any]] = Field(default_factory=list)
+    generation_telemetry: Dict[str, Any] = Field(default_factory=dict)
 
 
 class MetricRegression(BaseModel):

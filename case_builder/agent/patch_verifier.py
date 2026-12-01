@@ -1,20 +1,21 @@
 import datetime
 import json
 import os
+import re
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
 from ..audit import AuditDiffReport, AuditReport, RootCauseCluster, compare_audit_reports
 from ..utils import atomic_write_json, atomic_write_text
-from .healer_toolkit import HealerToolkit
 from .patch_policy import PatchPolicy
 from .worktree_sandbox import WorktreeSandbox
 
 
 class PatchVerificationResult(BaseModel):
-    """三层硬门禁 + 裁判只读锁的统一验收结果（供 verify-patch 与 OfflineHealer 共用）"""
+    """三层硬门禁 + 裁判只读锁的统一验收结果（供 verify-patch 使用）"""
     passed: bool = False
     cluster_id: str = ""
     source: str = "workspace"  # "sandbox" | "workspace" | "patch"
@@ -191,7 +192,7 @@ def render_audit_repair_brief(
         f"- **目标工程**: `{report.project_root}`",
         f"- **前端目录**: `{report.client_root}`",
         f"- **体检报告**: `{audit_json_path}`",
-        f"- **当前基线**: 入口 `{m.total_entries}` | 后端命中 `{m.matched_be_entries}` | 抽表入口 `{m.entries_with_tables}` (`{m.total_unique_tables}` 张表) | 结构化字段 `{m.total_fields}` | 字典码 `{m.unique_dict_codes}` | Controller 留存 `{m.controller_survival_rate:.0%}`",
+        f"- **当前基线**: 入口 `{m.total_entries}` | 后端命中 `{m.matched_be_entries}` | 抽表入口 `{m.entries_with_tables}` (`{m.total_unique_tables}` 张表) | 字典码 `{m.unique_dict_codes}` | Controller 留存 `{m.controller_survival_rate:.0%}`",
         "",
         "## 2. 待修复 ENGINE_HEAL 根因集群",
     ]
@@ -219,13 +220,13 @@ def render_audit_repair_brief(
                 "",
             ])
 
-    allowed_list = list(HealerToolkit.ALLOWED_ENGINE_PREFIXES) + sorted(HealerToolkit.ALLOWED_ENGINE_EXACT)
+    allowed_list = list(PatchPolicy.ALLOWED_ENGINE_PREFIXES) + sorted(PatchPolicy.ALLOWED_ENGINE_EXACT)
     lines.extend([
         "## 3. 强制 TDD 流程与裁判只读红线",
-        f"1. **先写最小复现单测**：在 `{HealerToolkit.EVOLVED_TEST_REL}` 的 `TestEvolvedCases` 中新增 `test_evolved_*` 方法；`verify-patch` 会自动在干净 `HEAD` 上单独验证该测试先 FAIL（Red），再打完整补丁验证 PASS（Green）。",
-        f"2. **白名单与变更半径**：单次最多修改 `{HealerToolkit.MAX_ENGINE_FILES}` 个引擎文件、累计变更不超过 `{HealerToolkit.MAX_CHANGED_LINES}` 行；允许修改路径仅限：",
+        f"1. **先写最小复现单测**：在 `{PatchPolicy.EVOLVED_TEST_REL}` 的 `TestEvolvedCases` 中新增 `test_evolved_*` 方法；`verify-patch` 会自动在干净 `HEAD` 上单独验证该测试先 FAIL（Red），再打完整补丁验证 PASS（Green）。",
+        f"2. **白名单与变更半径**：单次最多修改 `{PatchPolicy.MAX_ENGINE_FILES}` 个引擎文件、累计变更不超过 `{PatchPolicy.MAX_CHANGED_LINES}` 行；允许修改路径仅限：",
         "   - " + ", ".join(f"`{p}`" for p in allowed_list),
-        "3. **绝对只读裁判红线**：严禁修改 `case_builder/audit/`、`case_builder/tests/golden_fixtures/`、`critic.py`、`anomaly_detector.py`、`healer*.py`、`patch_verifier.py`、`worktree_sandbox.py`、`loop.py`、`tool_registry.py` 及既有核心测试文件。",
+        "3. **绝对只读裁判红线**：严禁修改 `case_builder/audit/`、`case_builder/tests/golden_fixtures/`、`critic.py`、`semantic_verifier.py`、`anomaly_detector.py`、`patch_verifier.py`、`patch_policy.py`、`worktree_sandbox.py`、`loop.py`、`tool_registry.py` 及既有核心测试文件。",
         "4. **安全红线**：补丁与测试中禁止新增 `subprocess`、`eval`、`exec`、`importlib`、网络/危险文件系统调用。",
         "",
     ])
@@ -235,19 +236,123 @@ def render_audit_repair_brief(
 class PatchVerifier:
     """
     独立确定性验收裁判（运动员与裁判解耦）：
-    - 既可作为 `code2req verify-patch` 独立校验任意外部编码智能体 / 人类 PR 的工作区改动或 .patch 文件；
-    - 也被 `OfflineHealer` 内部直接复用，保证“内外共用同一把尺子”。
+    作为 `code2req verify-patch` 独立校验任意外部编码智能体 / 人类 PR 的工作区改动或 .patch 文件。
     """
 
     @staticmethod
+    def _exec_unittest(sandbox_root: str, test_target: str = "") -> Tuple[int, str]:
+        target = (test_target or "").strip()
+        if target and not re.match(r"^[A-Za-z0-9_.]+$", target):
+            return 2, f"[ERROR] 非法 unittest 目标标识: {target}"
+        cmd = (
+            [sys.executable, "-m", "unittest", target, "-v"]
+            if target
+            else [sys.executable, "-m", "unittest", "discover", "-s", "case_builder/tests", "-v"]
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sandbox_root
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CODE2REQ_IN_HEALER_SANDBOX"] = "1"
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=sandbox_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            return proc.returncode, combined
+        except subprocess.TimeoutExpired:
+            return 124, "[ERROR] unittest 执行超时 (>90s)"
+        except Exception as e:
+            return 1, f"[ERROR] unittest 执行异常: {e}"
+
+    @staticmethod
+    def _run_audit_in_sandbox(
+        sandbox_root: str,
+        target_project_root: str,
+        golden_dir: Optional[str],
+        audit_run_options: Any = None,
+        include_golden: bool = True,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        script = (
+            "import json, sys\n"
+            "from case_builder.audit import AuditRunner, run_golden_suite\n"
+            "target = sys.argv[1]\n"
+            "gdir = sys.argv[2]\n"
+            "opts = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}\n"
+            "rep = AuditRunner.run(\n"
+            "    project_root=target,\n"
+            "    client_dir=opts.get('client_dir'),\n"
+            "    framework=opts.get('framework') or 'vue',\n"
+            "    include_standalone=bool(opts.get('include_standalone', False)),\n"
+            "    include_patterns=opts.get('include_patterns') or None,\n"
+            "    exclude_patterns=opts.get('exclude_patterns') or None,\n"
+            "    only_menu=bool(opts.get('only_menu', False)),\n"
+            "    dict_file=opts.get('dict_file'),\n"
+            "    context_file=opts.get('context_file'),\n"
+            "    profile_path=opts.get('profile_path'),\n"
+            ")\n"
+            "out = {'target_report': rep.model_dump(), 'golden_passed': True, 'golden_details': {}}\n"
+            "if gdir:\n"
+            "    gp, gd = run_golden_suite(gdir)\n"
+            "    out['golden_passed'] = gp\n"
+            "    out['golden_details'] = gd\n"
+            "print('__AUDIT_JSON_BEGIN__')\n"
+            "print(json.dumps(out, ensure_ascii=False))\n"
+        )
+        gdir_arg = golden_dir if (include_golden and golden_dir and os.path.isdir(golden_dir)) else ""
+        opts_payload = {}
+        if audit_run_options is not None:
+            opts_payload = (
+                audit_run_options.model_dump()
+                if hasattr(audit_run_options, "model_dump")
+                else dict(audit_run_options)
+            )
+        opts_json = json.dumps(opts_payload, ensure_ascii=False)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sandbox_root
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CODE2REQ_IN_HEALER_SANDBOX"] = "1"
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, target_project_root, gdir_arg, opts_json],
+                cwd=sandbox_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                return False, {"error": f"sandbox audit exit={proc.returncode}: {(proc.stderr or proc.stdout)[-1200:]}"}
+            marker = "__AUDIT_JSON_BEGIN__"
+            stdout = proc.stdout or ""
+            if marker not in stdout:
+                return False, {"error": f"sandbox audit 未输出 JSON 标记: {stdout[-800:]}"}
+            payload = json.loads(stdout.split(marker, 1)[1].strip())
+            return True, payload
+        except Exception as e:
+            return False, {"error": str(e)}
+
+    @classmethod
     def _evaluate_gate3(
-        toolkit: HealerToolkit,
+        cls,
+        sandbox_root: str,
         before_report: AuditReport,
         cluster: Optional[RootCauseCluster],
+        golden_dir: Optional[str] = None,
         allow_no_target_improvement: bool = False,
     ) -> Tuple[bool, Optional[AuditReport], Optional[AuditDiffReport], bool, Dict[str, Any], List[str]]:
         errors: List[str] = []
-        ok_aud, payload = toolkit.run_audit_in_sandbox(include_golden=True)
+        ok_aud, payload = cls._run_audit_in_sandbox(
+            sandbox_root=sandbox_root,
+            target_project_root=before_report.project_root,
+            golden_dir=golden_dir,
+            audit_run_options=before_report.run_options,
+            include_golden=True,
+        )
         if not ok_aud:
             errors.append(f"门禁 3 失败: 沙箱 audit 评测执行失败: {payload.get('error')}")
             return False, None, None, True, {}, errors
@@ -281,81 +386,6 @@ class PatchVerifier:
             return False, after_rep, diff, golden_ok, golden_details, errors
 
         return True, after_rep, diff, golden_ok, golden_details, []
-
-    @classmethod
-    def verify_sandbox(
-        cls,
-        toolkit: HealerToolkit,
-        before_report: AuditReport,
-        cluster: Optional[RootCauseCluster],
-        repro_tests: Optional[List[str]] = None,
-        red_already_verified: bool = True,
-        allow_no_target_improvement: bool = False,
-    ) -> Tuple[PatchVerificationResult, Optional[AuditReport]]:
-        """校验已处于活动 WorktreeSandbox 内的改动（供 OfflineHealer 直接复用）"""
-        tests_to_run = list(repro_tests or ([toolkit.repro_test_name] if toolkit.repro_test_name else []))
-        res = PatchVerificationResult(
-            cluster_id=cluster.cluster_id if cluster is not None else "",
-            source="sandbox",
-            repro_tests=tests_to_run,
-            modified_files=toolkit.sandbox.get_changed_files(),
-            changed_lines=toolkit.sandbox.count_changed_lines(),
-        )
-
-        # Gate 0: 裁判只读锁 & 变更半径
-        ok_comp, err_comp = toolkit.verify_final_changed_files_compliance()
-        if not ok_comp:
-            res.errors.append(err_comp)
-            res.summary = f"FAIL (Gate 0): {err_comp}"
-            return res, None
-        res.gate0_compliance_passed = True
-
-        # Gate 1: Red-to-Green
-        if not tests_to_run or not red_already_verified:
-            msg = "门禁 1 失败: 缺少修改前确认 FAIL 的最小复现单测 (Red 未验证)"
-            res.errors.append(msg)
-            res.summary = f"FAIL (Gate 1): {msg}"
-            return res, None
-        for tname in tests_to_run:
-            rc1, out1 = toolkit._exec_unittest(
-                f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{tname}"
-            )
-            if rc1 != 0:
-                msg = f"门禁 1 失败: 新增复现单测 `{tname}` 仍未通过:\n{out1[-800:]}"
-                res.errors.append(msg)
-                res.summary = f"FAIL (Gate 1): `{tname}` 未转绿"
-                return res, None
-        res.gate1_red_to_green = True
-
-        # Gate 2: 全量 unittest 零回归
-        rc2, out2 = toolkit._exec_unittest("")
-        if rc2 == 0:
-            res.gate2_unittest_passed = True
-        else:
-            res.errors.append(f"门禁 2 失败: 全量单元测试存在失败/回归:\n{out2[-1000:]}")
-
-        # Gate 3: 目标仓严格改善 + 黄金基准仓零退化
-        g3_ok, after_rep, diff, golden_ok, golden_details, g3_errs = cls._evaluate_gate3(
-            toolkit, before_report, cluster, allow_no_target_improvement=allow_no_target_improvement
-        )
-        res.gate3_golden_and_target_passed = g3_ok
-        res.target_diff = diff
-        res.golden_passed = golden_ok
-        res.golden_details = golden_details
-        res.errors.extend(g3_errs)
-
-        res.passed = (
-            res.gate0_compliance_passed
-            and res.gate1_red_to_green
-            and res.gate2_unittest_passed
-            and res.gate3_golden_and_target_passed
-        )
-        res.summary = (
-            "PASS: Gate 0/1/2/3 全部通过"
-            if res.passed
-            else "FAIL: " + "; ".join(res.errors[:2])
-        )
-        return res, after_rep
 
     @staticmethod
     def _collect_workspace_changes(
@@ -535,14 +565,6 @@ class PatchVerifier:
                 res.summary = "FAIL: 沙箱创建失败"
                 return res
 
-            toolkit = HealerToolkit(
-                sandbox=sandbox,
-                target_project_root=before_report.project_root,
-                target_client_root=before_report.client_root,
-                golden_dir=eff_golden,
-                audit_run_options=before_report.run_options,
-            )
-
             # 1a. RED 反演校验：仅写入测试文件，引擎保持干净 base_ref -> 每个新增复现单测必须 FAIL
             sandbox.snapshot_file_if_unseen(evolved_rel)
             test_abs = os.path.join(sandbox.sandbox_root, evolved_rel.replace("/", os.sep))
@@ -551,8 +573,9 @@ class PatchVerifier:
                 f.write(new_map[evolved_rel])
 
             for tname in added_tests:
-                rc_red, out_red = toolkit._exec_unittest(
-                    f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{tname}"
+                rc_red, out_red = cls._exec_unittest(
+                    sandbox.sandbox_root,
+                    f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{tname}",
                 )
                 if rc_red == 0:
                     msg = (
@@ -572,8 +595,9 @@ class PatchVerifier:
                     f.write(new_map[rel])
 
             for tname in added_tests:
-                rc_green, out_green = toolkit._exec_unittest(
-                    f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{tname}"
+                rc_green, out_green = cls._exec_unittest(
+                    sandbox.sandbox_root,
+                    f"case_builder.tests.test_evolved_cases.TestEvolvedCases.{tname}",
                 )
                 if rc_green != 0:
                     msg = f"门禁 1 失败 (Green 未通过): 应用引擎补丁后复现单测 `{tname}` 仍 FAIL:\n{out_green[-800:]}"
@@ -584,7 +608,7 @@ class PatchVerifier:
             res.gate1_red_to_green = True
 
             # 2. Gate 2: 全量 unittest 零回归
-            rc2, out2 = toolkit._exec_unittest("")
+            rc2, out2 = cls._exec_unittest(sandbox.sandbox_root, "")
             if rc2 == 0:
                 res.gate2_unittest_passed = True
             else:
@@ -592,7 +616,11 @@ class PatchVerifier:
 
             # 3. Gate 3: 目标仓严格改善 + 黄金基准仓零退化
             g3_ok, _after_rep, diff, golden_ok, golden_details, g3_errs = cls._evaluate_gate3(
-                toolkit, before_report, cluster, allow_no_target_improvement=allow_no_target_improvement
+                sandbox.sandbox_root,
+                before_report,
+                cluster,
+                golden_dir=eff_golden,
+                allow_no_target_improvement=allow_no_target_improvement,
             )
             res.gate3_golden_and_target_passed = g3_ok
             res.target_diff = diff

@@ -85,7 +85,6 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
 
             # 1. 无 .casebuilder.yml 时：自定义方言均未命中
             before = AuditRunner.run(project_root=tmp)
-            self.assertEqual(before.metrics.total_fields, 0)
             self.assertEqual(before.metrics.unique_dict_codes, 0)
             self.assertEqual(before.metrics.matched_unique_routes, 0)
 
@@ -107,7 +106,6 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
 
             after = AuditRunner.run(project_root=tmp)
             self.assertEqual(after.dialect_profile_used, cfg_path)
-            self.assertEqual(after.metrics.total_fields, 2)
             self.assertEqual(after.metrics.unique_dict_codes, 2)
             self.assertEqual(after.metrics.matched_unique_routes, 1)
             self.assertEqual(after.metrics.total_unique_tables, 1)
@@ -206,10 +204,10 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
             adapter_before = orch.client_adapter
             entries = orch.scan_entries()
             self.assertEqual(len(entries), 1)
-            ui, _calls, _slices, sigs = orch._extract_and_slice(entries[0])
+            ui, _calls, _slices, sigs, _ = orch.analyzer.extract_and_slice(entries[0])
             # 1. 验证自定义薄壳标签 + 自定义桶文件通配成功穿透聚合
             self.assertIn("src/views/panel/detail.vue", ui.aggregated_components)
-            self.assertTrue(any(f.prop == "panelTitle" for f in ui.fields))
+            self.assertIn("panelTitle", "\n".join(ui.raw_snippets))
             # 2. 验证复用同一个 client_adapter 实例并命中 _global_comp_cache（无缓存击穿）
             self.assertIs(orch.client_adapter, adapter_before)
             self.assertIn(orch.client_root, orch.client_adapter._global_comp_cache)
@@ -222,9 +220,9 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
             captured_prompts = []
 
             class _CapProvider:
-                def complete_json(self, sys_p, user_p):
+                def generate_structured_json(self, sys_p, user_p, schema_model):
                     captured_prompts.append(user_p)
-                    return {"summary_for_prompt": "ok"}
+                    return schema_model(summary_for_prompt="ok")
 
             bl = BaselineDistiller.build_or_load(
                 project_root=tmp,

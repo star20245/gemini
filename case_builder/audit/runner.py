@@ -14,7 +14,6 @@ from .probes import (
     analyze_post_generation_telemetry,
     count_backend_controller_files,
     evaluate_controller_survival,
-    has_form_hint_in_component,
     scan_xml_mapper_stats,
 )
 
@@ -79,9 +78,6 @@ class AuditRunner:
         ignored_prefixes = list(analyzer.dialect_profile.routing.ignore_unmatched_prefixes or [])
 
         anomalies = collections.Counter()
-        total_fields = 0
-        zero_fields = 0
-        zero_field_with_hint = 0
         zero_calls = 0
         matched_be_entries = 0
         entries_with_tables = 0
@@ -107,14 +103,6 @@ class AuditRunner:
                 anomaly_codes.add(s.code)
                 anomaly_msgs[s.code] = s.message
 
-            fields_cnt = len(ui.fields)
-            total_fields += fields_cnt
-            has_hint = False
-            if fields_cnt == 0:
-                zero_fields += 1
-                has_hint = has_form_hint_in_component(analyzer.client_root, e.component_path)
-                if has_hint:
-                    zero_field_with_hint += 1
             if not calls:
                 zero_calls += 1
 
@@ -183,8 +171,6 @@ class AuditRunner:
                 "entry_title": e.entry_title,
                 "route_path": e.route_path,
                 "component_path": e.component_path,
-                "fields_count": fields_cnt,
-                "has_form_hint": has_hint,
                 "calls_count": len(calls),
                 "matched_routes_count": len(matched_slices),
                 "tables_count": len(entry_tables),
@@ -219,9 +205,6 @@ class AuditRunner:
             total_entries=len(entries),
             registered_routes=len(routes),
             backend_controller_files=ctrl_files_cnt,
-            total_fields=total_fields,
-            zero_field_entries=zero_fields,
-            zero_field_with_hint_entries=zero_field_with_hint,
             zero_call_entries=zero_calls,
             matched_be_entries=matched_be_entries,
             matched_unique_routes=len(matched_route_ids),
@@ -257,6 +240,7 @@ class AuditRunner:
             metrics=metrics,
             clusters=clusters,
             telemetry_hotspots=telemetry.get("hotspots") or [],
+            generation_telemetry={k: v for k, v in telemetry.items() if k != "hotspots"},
         )
 
     @staticmethod
@@ -278,7 +262,7 @@ class AuditRunner:
             f"方言配置: {report.dialect_profile_used or '(默认配置)'}",
             f"-------------------------------------------------------------------",
             f"入口总数: {m.total_entries} | 注册路由: {m.registered_routes} | 后端 Controller 文件: {m.backend_controller_files}",
-            f"前端字段: {m.total_fields} (零字段: {m.zero_field_entries}, 含线索零字段: {m.zero_field_with_hint_entries}) | 去重字典: {m.unique_dict_codes}",
+            f"去重字典: {m.unique_dict_codes} | 零接口入口: {m.zero_call_entries}",
             f"后端命中: {m.matched_be_entries}/{m.total_entries} 页 ({m.matched_unique_routes} 去重路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 去重表)",
             f"预算健康: 最大调用树 {m.max_call_tree_nodes} 节点 | 最大 Prompt 切片 {m.max_prompt_slice_chars} 字符 | 核心代码留存率 {m.controller_survival_rate:.0%}",
             f"异常分布: {m.anomaly_counts or '无'}",

@@ -1,27 +1,11 @@
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import tree_sitter  # type: ignore
-except Exception:
-    tree_sitter = None  # type: ignore
+import tree_sitter
+import tree_sitter_typescript as tsts
 
-try:
-    import tree_sitter_typescript as tsts  # type: ignore
-except Exception:
-    tsts = None  # type: ignore
-
-_TS_LANGUAGE = None
-_TSX_LANGUAGE = None
-if tree_sitter is not None and tsts is not None:
-    try:
-        _TS_LANGUAGE = tree_sitter.Language(tsts.language_typescript())
-        _TSX_LANGUAGE = tree_sitter.Language(tsts.language_tsx())
-    except Exception:
-        _TS_LANGUAGE = None
-        _TSX_LANGUAGE = None
-
-AST_AVAILABLE = bool(_TS_LANGUAGE)
+_TS_LANGUAGE = tree_sitter.Language(tsts.language_typescript())
+_TSX_LANGUAGE = tree_sitter.Language(tsts.language_tsx())
 
 _THREAD_LOCAL = threading.local()
 
@@ -31,32 +15,17 @@ _HTTP_METHOD_PROPS = frozenset({"send", "request", "post", "get", "put", "delete
 _DIRECT_HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
 
 
-def _get_parser(is_tsx: bool = False) -> Optional[Any]:
-    if not AST_AVAILABLE or tree_sitter is None:
-        return None
-    if is_tsx and _TSX_LANGUAGE is not None:
-        parser = getattr(_THREAD_LOCAL, "tsx_parser", None)
-        if parser is None:
-            parser = tree_sitter.Parser(_TSX_LANGUAGE)
-            _THREAD_LOCAL.tsx_parser = parser
-        return parser
-    if _TS_LANGUAGE is not None:
-        parser = getattr(_THREAD_LOCAL, "ts_parser", None)
-        if parser is None:
-            parser = tree_sitter.Parser(_TS_LANGUAGE)
-            _THREAD_LOCAL.ts_parser = parser
-        return parser
-    return None
+def _get_parser(is_tsx: bool = False) -> tree_sitter.Parser:
+    slot = "tsx_parser" if is_tsx else "ts_parser"
+    parser = getattr(_THREAD_LOCAL, slot, None)
+    if parser is None:
+        parser = tree_sitter.Parser(_TSX_LANGUAGE if is_tsx else _TS_LANGUAGE)
+        setattr(_THREAD_LOCAL, slot, parser)
+    return parser
 
 
-def _parse_tree(js_code: str, is_tsx: bool = False) -> Optional[Any]:
-    parser = _get_parser(is_tsx=is_tsx)
-    if parser is None or not js_code:
-        return None
-    try:
-        return parser.parse(js_code.encode("utf-8", errors="ignore"))
-    except Exception:
-        return None
+def _parse_tree(js_code: str, is_tsx: bool = False) -> tree_sitter.Tree:
+    return _get_parser(is_tsx).parse(js_code.encode("utf-8", errors="replace"))
 
 
 def _unwrap_ts_expr(node: Any) -> Any:
@@ -159,11 +128,9 @@ def _walk(node: Any):
             stack.append(ch)
 
 
-def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
+def extract_js_string_constants_ast(js_code: str) -> Dict[str, str]:
     """通过 tree-sitter AST 提取并逐级求值 JS/TS 字符串常量与简单常量对象属性 (`const OBJ = { BASE: '/x' } as const`)"""
     tree = _parse_tree(js_code)
-    if tree is None:
-        return None
 
     consts: Dict[str, str] = {}
     for node in _walk(tree.root_node):
@@ -191,11 +158,9 @@ def extract_js_string_constants_ast(js_code: str) -> Optional[Dict[str, str]]:
     return consts
 
 
-def extract_component_string_bindings_ast(js_code: str) -> Optional[Dict[str, str]]:
+def extract_component_string_bindings_ast(js_code: str) -> Dict[str, str]:
     """提取 Vue 组件脚本中的动态组件名变量绑定 (`data(){ return { componentName: 'foo' } }` / `const x = ref<string>('foo')`)"""
     tree = _parse_tree(js_code)
-    if tree is None:
-        return None
 
     bindings: Dict[str, str] = {}
     for node in _walk(tree.root_node):
@@ -237,11 +202,9 @@ def extract_component_string_bindings_ast(js_code: str) -> Optional[Dict[str, st
     return bindings
 
 
-def extract_es_imports_ast(js_code: str) -> Optional[Dict[str, Any]]:
+def extract_es_imports_ast(js_code: str) -> Dict[str, Any]:
     """提取 ES Module 静态 named / default / namespace 导入与动态 `import('...')` 路径（自动忽略 TS `import type`）"""
     tree = _parse_tree(js_code)
-    if tree is None:
-        return None
 
     named: List[Tuple[str, List[Tuple[str, str]]]] = []
     default_or_ns: List[Tuple[str, str]] = []
@@ -378,7 +341,7 @@ def _iter_named_functions_ast(tree: Any):
 def get_function_body_text_ast(js_code: str, func_name: str) -> Optional[str]:
     """按 AST 函数作用域精确提取目标函数源码片段，未找到或不可解析返回 None"""
     tree = _parse_tree(js_code)
-    if tree is None or not func_name:
+    if not func_name:
         return None
     for fn_name, fn_body in _iter_named_functions_ast(tree):
         if fn_name == func_name:
@@ -390,11 +353,9 @@ def extract_api_function_calls_ast(
     js_code: str,
     target_funcs: List[str],
     const_map: Optional[Dict[str, str]] = None,
-) -> Optional[Dict[str, Tuple[str, str]]]:
+) -> Dict[str, Tuple[str, str]]:
     """在 AST 函数作用域边界内精确定位目标 API 函数内部的 HTTP 调用，彻底避免跨函数误抓"""
     tree = _parse_tree(js_code)
-    if tree is None:
-        return None
 
     targets = set(target_funcs)
     if not targets:
@@ -411,11 +372,9 @@ def extract_api_function_calls_ast(
     return found
 
 
-def extract_object_arrays_ast(js_code: str) -> Optional[List[Tuple[str, List[str]]]]:
+def extract_object_arrays_ast(js_code: str) -> List[Tuple[str, List[str]]]:
     """通过 AST 精确提取所有 `[{...}, ...]` 对象数组（支持 TS 类型注解与 `as const`）"""
     tree = _parse_tree(js_code)
-    if tree is None:
-        return None
 
     arrays: List[Tuple[str, List[str]]] = []
     seen_ranges = set()

@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import os
 import tempfile
@@ -7,6 +8,8 @@ from unittest.mock import MagicMock, patch
 
 from pydantic import BaseModel, Field
 
+from case_builder.analyzer import ProjectAnalyzer
+from case_builder.tests.model_fixtures import ScriptedProvider
 from case_builder.agent.critic import CriticReport, CriticValidator
 from case_builder.agent.investigator import AgenticInvestigator
 from case_builder.agent.loop import AgentLoop, GateResult, LoopConfig
@@ -17,12 +20,10 @@ from case_builder.graph.graph_slicer import BackendSlice, CallTreeNode, GraphSli
 from case_builder.memory.store import ProjectMemoryStore
 from case_builder.model.entities import BusinessRuleEntity, FeatureAsset, TableSchemaEntity
 from case_builder.model.provider import (
-    IModelProvider,
     ToolCall,
     TurnResponse,
     UniversalOpenAICompatibleProvider,
 )
-from case_builder.orchestrator import PipelineOrchestrator
 
 
 def _make_http_resp(message: Dict[str, Any], finish_reason: str = "stop"):
@@ -44,32 +45,26 @@ class _PartialOkOutput(BaseModel):
     items: List[str] = Field(default_factory=list)
 
 
-class _DummyProvider(IModelProvider):
+class _DummyProvider(ScriptedProvider):
     def __init__(self, responses: List[Any]):
         self.responses = list(responses)
         self.calls = 0
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> str:
-        return "{}"
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> Dict[str, Any]:
         self.calls += 1
         nxt = self.responses.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
         return nxt
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort=None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
 
 
 class TestP0Hardening(unittest.TestCase):
-    def test_json_fallback_keeps_system_prompt_prefix_stable_across_tool_choice_none(self):
-        """JSON 降级模式下，末轮 tool_choice='none' 不得删掉 messages[0] 中的工具协议前缀，保护前缀 KV-Cache"""
-        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", tool_mode="json")
+    def test_native_keeps_system_prompt_prefix_stable_across_tool_choice_none(self):
+        """工具的启停不改变系统消息，正文中的工具信封也不能触发工具。"""
+        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
         reg = ToolRegistry([ToolSpec(name="ping", description="ping", args_model=_DummyArgs, handler=lambda a: "pong")])
         tools_payload = reg.to_openai_tools()
-        prompt_docs = reg.render_prompt_docs()
 
         sent_payloads: List[Dict[str, Any]] = []
         resps = [
@@ -89,16 +84,18 @@ class TestP0Hardening(unittest.TestCase):
             {"role": "user", "content": "STATIC_USER"},
         ]
         with patch.object(provider, "_get_session", return_value=sess):
-            provider.chat_turn(msgs, tools=tools_payload, tool_choice="auto", tool_prompt_docs=prompt_docs)
-            provider.chat_turn(msgs, tools=tools_payload, tool_choice="none", tool_prompt_docs=prompt_docs)
+            textual = provider.chat_turn(msgs, tools=tools_payload, tool_choice="auto")
+            self.assertFalse(textual.tool_calls)
+            self.assertIsNone(textual.parsed_dict)
+            provider.chat_turn(msgs, tools=tools_payload, tool_choice="none")
 
         self.assertEqual(len(sent_payloads), 2)
         self.assertEqual(sent_payloads[0]["messages"][0], sent_payloads[1]["messages"][0])
-        self.assertIn("统一 JSON 工具调用协议", sent_payloads[1]["messages"][0]["content"])
+        self.assertEqual("STATIC_SYSTEM", sent_payloads[1]["messages"][0]["content"])
 
     def test_length_truncated_response_triggers_retry_instead_of_silent_json_repair(self):
         """finish_reason='length' 即使能被 json_repair 补全括号，也不得在非末轮静默放行，必须触发精简重试"""
-        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", tool_mode="json")
+        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
         reg = ToolRegistry([])
 
         # Turn 1 被截断（json_repair 可以强行补全成 {"feature_name": "半截", "items": ["a"]}）
@@ -127,7 +124,7 @@ class TestP0Hardening(unittest.TestCase):
         self.assertEqual(res.output.feature_name, "完整资产")
         self.assertEqual(res.output.items, ["a", "b", "c"])
 
-        # complete_json 遇 finish_reason='length' 也会重试一次而非直接返回修补的残缺 JSON
+        # 结构化输出遇 finish_reason='length' 也会重试一次而非直接返回修补的残缺 JSON
         resps2 = [
             _make_http_resp({"role": "assistant", "content": truncated_raw}, finish_reason="length"),
             _make_http_resp({"role": "assistant", "content": complete_raw}, finish_reason="stop"),
@@ -135,19 +132,19 @@ class TestP0Hardening(unittest.TestCase):
         sess2 = MagicMock()
         sess2.post.side_effect = lambda url, headers=None, json=None, timeout=None: resps2.pop(0)
         with patch.object(provider, "_get_session", return_value=sess2):
-            cj = provider.complete_json("sys", "usr")
-        self.assertEqual(cj["feature_name"], "完整资产")
+            cj = provider.generate_structured_json("sys", "usr", _PartialOkOutput)
+        self.assertEqual(cj.feature_name, "完整资产")
 
     def test_exhausted_loop_with_continuous_tool_calls_raises_runtime_error_not_assertion(self):
         """模型在工具禁用后持续违规请求工具直到最大步数，必须抛清晰 RuntimeError 而非裸 AssertionError"""
         reg = ToolRegistry([ToolSpec(name="ping", description="ping", args_model=_DummyArgs, handler=lambda a: "pong")])
 
         class _AlwaysToolProvider:
-            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
                 return TurnResponse(
                     tool_calls=[ToolCall(id="c1", name="ping", arguments={"q": "x"})],
                     raw_assistant_msg={"role": "assistant", "content": '{"tool_calls": [{"name": "ping", "arguments": {"q": "x"}}]}'},
-                    protocol="json",
+                    protocol="native",
                 )
 
         loop = AgentLoop(
@@ -242,11 +239,6 @@ class TestP0Hardening(unittest.TestCase):
 
     def test_format_backend_slices_only_registers_prompt_included_files(self):
         """超过预算被裁掉或被过滤为 DTO 的后端文件，不得出现在 _format_backend_slices_with_files 的已展示集合中"""
-        orch = PipelineOrchestrator.__new__(PipelineOrchestrator)
-        orch.noise_backend_symbols = frozenset({"success"})
-        orch.MAX_BACKEND_SLICE_CHARS = 400
-        orch.MAX_SINGLE_SNIPPET_CHARS = 300
-
         bs = BackendSlice(
             matched=True,
             route_name="POST /demo/save",
@@ -272,7 +264,9 @@ class TestP0Hardening(unittest.TestCase):
                 ),
             ],
         )
-        text, included = orch._format_backend_slices_with_files([bs])
+        text, included = ProjectAnalyzer.format_backend_slices_with_files(
+            [bs], noise_symbols={"success"}, max_total_chars=400, max_single_chars=300,
+        )
         self.assertIn("DemoController.java", text)
         self.assertIn("backend/DemoController.java", included)
         self.assertNotIn("backend/dto/DemoDTO.java", included)
@@ -315,6 +309,9 @@ class TestP0Hardening(unittest.TestCase):
     def test_stage2_skips_on_stage1_critic_failure_and_exposes_stage2_exception(self):
         """Stage 1 未过 Critic 时跳过 Stage 2；Stage 2 异常不再被静默吞掉而是记录重试与暴露错误"""
         with tempfile.TemporaryDirectory() as tmp:
+            component = Path(tmp, "src/views/demo/index.vue")
+            component.parent.mkdir(parents=True)
+            component.write_text('<template><div>Demo</div></template>', encoding="utf-8")
             tk = LocalCodeGraphToolkit(tmp)
             tk.register_observed_file("src/views/demo/index.vue")
             entry = ClientEntry(entry_id="1", entry_title="Demo", route_path="/demo", component_path="src/views/demo/index.vue")
@@ -346,7 +343,7 @@ class TestP0Hardening(unittest.TestCase):
                 ],
             }
             mock_err = _DummyProvider([good_srs, RuntimeError("gateway timeout"), RuntimeError("gateway timeout 2")])
-            asset_err, crit_err = AgenticInvestigator(mock_err, max_steps=2).investigate_and_build(
+            asset_err, crit_err = AgenticInvestigator(mock_err, max_steps=2, semantic_critic="off").investigate_and_build(
                 "prompt", entry, tk, [], [], [], mode="full"
             )
             self.assertFalse(crit_err.passed)

@@ -4,10 +4,12 @@ import os
 import tempfile
 import unittest
 from typing import Optional, Dict, Any, List
+from pydantic import BaseModel
 from unittest.mock import MagicMock, patch
 
-from case_builder.model.provider import IModelProvider, UniversalOpenAICompatibleProvider
-from case_builder.model.entities import FeatureAsset
+from case_builder.tests.model_fixtures import ScriptedProvider, tool_turn
+from case_builder.model.provider import UniversalOpenAICompatibleProvider
+from case_builder.model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from case_builder.client.base import ClientEntry, UIRules, NetworkCall
 from case_builder.graph.graph_slicer import BackendSlice
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
@@ -18,26 +20,21 @@ from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class MockDualModeProvider(IModelProvider):
-    """模拟支持 reasoning_effort 与 Allow-Ask 迭代的模型提供商"""
+class MockDualModeProvider(ScriptedProvider):
+    """模拟支持 reasoning_effort 与原生工具调用的模型提供商"""
 
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.recorded_efforts: List[Optional[str]] = []
         self.recorded_prompts: List[str] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        return "{}"
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self.recorded_efforts.append(reasoning_effort)
         self.recorded_prompts.append(user_prompt)
         if not self.responses:
             raise RuntimeError("No more mock responses")
         return self.responses.pop(0)
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt, reasoning_effort=reasoning_effort))
 
 
 class TestAgenticInnerLoop1(unittest.TestCase):
@@ -75,32 +72,20 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertIn("ANOMALY_ZERO_API", codes)
         self.assertIn("ANOMALY_TRUNCATED_SLICE", codes)
 
-    def test_anomaly_detector_partial_dict_and_rule_loss_conservation(self):
-        from case_builder.client.base import FieldSpec
+    def test_anomaly_detector_focuses_on_topology_and_truncation_signals(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "src", "views", "cfg"), exist_ok=True)
             with open(os.path.join(tmp, "src", "views", "cfg", "index.vue"), "w", encoding="utf-8") as f:
-                f.write("<template><div/></template><script>export default {}</script>")
-            with open(os.path.join(tmp, "src", "views", "cfg", "custom.js"), "w", encoding="utf-8") as f:
-                f.write("""
-                // dicCode: 'COMMENTED_OUT'
-                export const formCols = [
-                  { label: '类型', prop: 'a', required: true, dicCode: 'DICT_A' },
-                  { label: '后缀', prop: 'b', required: true, dicCode: 'DICT_B' }
-                ]
-                """)
+                f.write("<template><el-input v-model='name' required/></template><script>import { save } from '@/api/cfg'; export default {}</script>")
             entry = ClientEntry(entry_id="1", entry_title="配置", route_path="/cfg", component_path="src/views/cfg/index.vue")
-            partial_ui = UIRules(
-                validation_rules=["[custom.js] 字段 '类型' (a) 为必填项 (required: true)"],
-                fields=[FieldSpec(label="类型", prop="a", required=True, dict_code="DICT_A")]
-            )
-            signals = AnomalyDetector.inspect(tmp, entry, partial_ui, [], [], [])
-            sig_map = {s.code: s for s in signals}
-            self.assertIn("ANOMALY_PARTIAL_DICT_LOSS", sig_map)
-            self.assertIn("DICT_B", sig_map["ANOMALY_PARTIAL_DICT_LOSS"].message)
-            self.assertNotIn("COMMENTED_OUT", sig_map["ANOMALY_PARTIAL_DICT_LOSS"].message)
-            self.assertEqual(sig_map["ANOMALY_PARTIAL_DICT_LOSS"].repair_target, "vue_adapter")
-            self.assertIn("ANOMALY_PARTIAL_RULE_LOSS", sig_map)
+            ui = UIRules(raw_snippets=["### 组件脚本 (src/views/cfg/index.vue)\n... (源码已截断，可按文件补查)"])
+            signals = AnomalyDetector.inspect(tmp, entry, ui, [], [], [])
+            sig_codes = {s.code for s in signals}
+            self.assertIn("ANOMALY_ZERO_API", sig_codes)
+            self.assertIn("ANOMALY_TRUNCATED_SLICE", sig_codes)
+            self.assertNotIn("ANOMALY_ZERO_UI_RULES", sig_codes)
+            self.assertNotIn("ANOMALY_PARTIAL_DICT_LOSS", sig_codes)
+            self.assertNotIn("ANOMALY_PARTIAL_RULE_LOSS", sig_codes)
 
     def test_critic_recall_gate_rejects_missing_critical_fields_and_warns_missing_button(self):
         from case_builder.model.entities import SubUseCaseSpec, FormFieldSpec, BusinessRuleEntity
@@ -165,21 +150,17 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertIn("FakeGhostController.java", report.issues[0])
         self.assertIn("Loading 状态变量", report.issues[1])
 
-    def test_investigator_allow_ask_dual_mode_and_critic_self_correction(self):
+    def test_investigator_native_lookup_and_critic_self_correction(self):
         tk = LocalCodeGraphToolkit(self.root)
         tk.register_observed_file("src/views/Login.vue")
         entry = ClientEntry(entry_id="1", entry_title="Login", route_path="/", component_path="src/views/Login.vue")
         anomalies = [AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="missing api", target_file="src/views/Login.vue", repair_target="vue_adapter")]
 
-        # Step 1 (fast reasoning_effort="none"): NEED_CONTEXT -> search_code('/doLogin.do')
+        # Step 1 (fast reasoning_effort="none"): native search_code('/doLogin.do')
         # Step 2 (deep reasoning_effort=None): READY with hallucinated file -> Critic REJECTS!
         # Step 3 (deep reasoning_effort=None): READY with real observed files -> Critic PASSES!
         mock = MockDualModeProvider([
-            {
-                "status": "NEED_CONTEXT",
-                "reasoning": "需要查找 user/Login 对应接口",
-                "requests": [{"tool": "search_code", "keyword": "/doLogin.do", "scope": "client"}]
-            },
+            tool_turn([('search_code', {'keyword': '/doLogin.do', 'scope': 'client'})]),
             {
                 "status": "READY",
                 "feature_name": "登录",
@@ -239,6 +220,7 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
                     "steps_taken": 2,
                     "tool_calls": ["Step1:search_code(x)"],
                     "critic_passed": True,
+                    "critic_gate_version": CRITIC_GATE_VERSION,
                     "grounding_score": 1.0,
                     "anomalies_detected": [],
                     "critic_issues": [],
@@ -247,14 +229,14 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
             )
             md = MarkdownExporter.render_feature_markdown(asset)
             self.assertIn("智能体实证与溯源报告", md)
-            self.assertIn("源码实证 `1` 条 / 契约推演 `1` 条", md)
-            self.assertIn("实证置信度 `1.0`", md)
+            self.assertIn("共 `2` 条，其中标注契约推演 `1` 条", md)
+            self.assertIn("源码锚点命中率 `1.0`", md)
 
             cat_path = os.path.join(tmp, "README.md")
             MarkdownExporter.export_summary_catalog([asset], cat_path)
             with open(cat_path, "r", encoding="utf-8") as f:
                 cat = f.read()
-            self.assertIn("平均实证分 **`1.0`**", cat)
+            self.assertIn("平均源码锚点命中率 **`1.0`**", cat)
             self.assertIn("Critic 通过 **`1/1`**", cat)
 
     def test_orchestrator_parallel_workers_and_resume_skip(self):
@@ -279,7 +261,7 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
             calls_count = 0
 
             class CountingMock(MockDualModeProvider):
-                def complete_json(self, system_prompt, user_prompt, temperature=0.2, max_tokens=16384, reasoning_effort=None):
+                def reply(self, system_prompt, user_prompt, temperature=0.2, max_tokens=16384, reasoning_effort=None):
                     nonlocal calls_count
                     calls_count += 1
                     return {
@@ -314,32 +296,34 @@ class TestBatchResumeWorkersAndObservability(unittest.TestCase):
             self.assertIn("duration_ms", assets1[0].agent_metadata)
 
     def test_provider_usage_stats_tracks_tokens_retries_truncation_and_json_repair(self):
+        class Result(BaseModel):
+            status: str
+            x: int
+
         provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", max_retries=2)
         import requests
 
-        # 第 1 次 HTTP 400 移除 reasoning_effort 重试；第 2 次返回非法 JSON 触发 complete_json 重试；
-        # 第 3 次返回截断 JSON（finish_reason=length）触发 json_repair 修复
-        bad_400_resp = MagicMock(status_code=400)
-        http_400 = requests.exceptions.HTTPError("400", response=bad_400_resp)
+        # 网关超时后重发原请求。模型输出截断时重新生成，最后一轮只修复缺失的闭括号。
+        timeout = requests.exceptions.ReadTimeout("upstream timeout")
         resp_not_json = MagicMock()
         resp_not_json.raise_for_status = MagicMock()
         resp_not_json.json.return_value = {
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-            "choices": [{"finish_reason": "stop", "message": {"content": "not json"}}],
+            "choices": [{"finish_reason": "length", "message": {"content": '{"status": "RE'}}],
         }
         resp_repaired = MagicMock()
         resp_repaired.raise_for_status = MagicMock()
         resp_repaired.json.return_value = {
             "usage": {"prompt_tokens": 20, "completion_tokens": 15},
-            "choices": [{"finish_reason": "length", "message": {"content": '{"status": "READY", "x": 1'}}],
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"status": "READY", "x": 1'}}],
         }
 
         sess = MagicMock()
-        sess.post.side_effect = [http_400, resp_not_json, resp_repaired]
-        with patch.object(provider, "_get_session", return_value=sess):
-            out = provider.complete_json("sys", "usr", reasoning_effort="none")
+        sess.post.side_effect = [timeout, resp_not_json, resp_repaired]
+        with patch.object(provider, "_get_session", return_value=sess), patch("case_builder.model.provider.time.sleep"):
+            out = provider.generate_structured_json("sys", "usr", Result, reasoning_effort="none")
 
-        self.assertEqual(out["status"], "READY")
+        self.assertEqual(out.status, "READY")
         stats = provider.get_usage_stats()
         self.assertEqual(stats["calls"], 2)
         self.assertEqual(stats["prompt_tokens"], 30)

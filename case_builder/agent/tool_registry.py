@@ -2,7 +2,6 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
-import json_repair
 from pydantic import BaseModel, ValidationError
 
 
@@ -20,35 +19,18 @@ class ToolResult:
 class ToolSpec:
     """
     工具单一数据源定义：
-    同时驱动 OpenAI 原生 tools Schema 生成、文本 JSON 降级 Prompt 文档生成、
-    Pydantic 参数校验（含别名归一）与受控执行。
+    由同一 Pydantic 参数模型驱动原生 tools Schema 生成、参数校验与受控执行。
     """
     name: str
     description: str
     args_model: Type[BaseModel]
     handler: Callable[[Any], Union[str, ToolResult]]
     max_output_chars: int = 8000
-    example_args: Optional[Dict[str, Any]] = None
     parallel_safe: bool = False
 
 
-def _clean_json_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
-    """去除 Pydantic 生成的冗余 title 字段，生成更紧凑、兼容性更高的 OpenAI parameters Schema"""
-    out: Dict[str, Any] = {}
-    for k, v in schema.items():
-        if k == "title":
-            continue
-        if isinstance(v, dict):
-            out[k] = _clean_json_schema(v)
-        elif isinstance(v, list):
-            out[k] = [_clean_json_schema(x) if isinstance(x, dict) else x for x in v]
-        else:
-            out[k] = v
-    return out
-
-
 class ToolRegistry:
-    """统一工具注册表：供 AgenticInvestigator 与 OfflineHealer 共享"""
+    """统一工具注册表：供 AgentLoop / AgenticInvestigator 使用"""
 
     def __init__(self, specs: Optional[List[ToolSpec]] = None):
         self._specs: Dict[str, ToolSpec] = {}
@@ -75,43 +57,15 @@ class ToolRegistry:
         """生成标准 OpenAI Chat Completions `tools` 列表"""
         tools_payload: List[Dict[str, Any]] = []
         for spec in self._specs.values():
-            raw_schema = spec.args_model.model_json_schema()
-            params = _clean_json_schema(raw_schema)
-            params.setdefault("type", "object")
-            params.setdefault("properties", {})
             tools_payload.append({
                 "type": "function",
                 "function": {
                     "name": spec.name,
                     "description": spec.description,
-                    "parameters": params,
+                    "parameters": spec.args_model.model_json_schema(),
                 },
             })
         return tools_payload
-
-    def render_prompt_docs(self) -> str:
-        """基于 Pydantic args_model 自动生成精确的 Prompt 工具说明，确保文档与分发逻辑零漂移"""
-        lines: List[str] = []
-        for idx, spec in enumerate(self._specs.values(), 1):
-            schema = _clean_json_schema(spec.args_model.model_json_schema())
-            props = schema.get("properties") or {}
-            req_set = set(schema.get("required") or [])
-            lines.append(f"{idx}. `{spec.name}`: {spec.description}")
-            if spec.example_args is not None:
-                ex_json = json.dumps(spec.example_args, ensure_ascii=False)
-                lines.append(f"   - 示例入参: `{ex_json}`")
-            elif props:
-                param_desc: List[str] = []
-                for pname, pinfo in props.items():
-                    ptype = pinfo.get("type", "any")
-                    req_tag = "必填" if pname in req_set else f"可选, 默认={pinfo.get('default')!r}"
-                    pdesc = pinfo.get("description") or ""
-                    part = f"`{pname}` ({ptype}, {req_tag})"
-                    if pdesc:
-                        part += f": {pdesc}"
-                    param_desc.append(part)
-                lines.append("   - 参数: " + "；".join(param_desc))
-        return "\n".join(lines)
 
     @staticmethod
     def _coerce_raw_args(raw_args: Union[Dict[str, Any], str, None]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -125,11 +79,8 @@ class ToolRegistry:
                 return {}, None
             try:
                 parsed = json.loads(text)
-            except Exception:
-                try:
-                    parsed = json_repair.loads(text)
-                except Exception as exc:
-                    return None, f"参数 JSON 解析失败: {exc}"
+            except ValueError as exc:
+                return None, f"参数 JSON 解析失败: {exc}"
             if not isinstance(parsed, dict):
                 return None, f"工具参数必须为 JSON 对象，实际得到 {type(parsed).__name__}"
             return parsed, None

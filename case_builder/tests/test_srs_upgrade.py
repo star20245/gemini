@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from typing import Optional, Dict, Any, List
 
+from case_builder.tests.model_fixtures import ScriptedProvider
 from case_builder.client.vue_adapter import VueAdapter
 from case_builder.client.base import ClientEntry
 from case_builder.graph.graph_slicer import GraphSlicer
-from case_builder.model.provider import IModelProvider
 from case_builder.model.entities import FeatureAsset
 from case_builder.agent.investigator import AgenticInvestigator
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
@@ -16,20 +16,15 @@ from case_builder.orchestrator import PipelineOrchestrator
 from case_builder.cli import build_parser
 
 
-class _MockTwoStageProvider(IModelProvider):
+class _MockTwoStageProvider(ScriptedProvider):
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.calls: List[str] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        return "{}"
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self.calls.append(system_prompt[:40])
         return self.responses.pop(0)
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt, reasoning_effort=reasoning_effort))
 
 
 class TestSrsUpgrade(unittest.TestCase):
@@ -105,11 +100,13 @@ class TestSrsUpgrade(unittest.TestCase):
         self.assertTrue(any("standalone" in t for t in titles))
         self.assertFalse(any("deptDialog" in t or "demo_1" in t for t in titles))
 
-        # 子组件字段、按钮、接口均聚合到主菜单入口
+        # 子组件源码切片、权限与接口均聚合到主菜单入口
         rules = adapter.extract_ui_rules(self.root, "src/views/dept/index.vue")
         self.assertIn("src/views/dept/deptDialog.vue", rules.aggregated_components)
-        self.assertEqual({f.prop for f in rules.fields}, {"fdName", "fdType"})
-        self.assertEqual({a.name for a in rules.actions}, {"新增", "删除", "保存"})
+        joined_snippets = "\n".join(rules.raw_snippets)
+        self.assertIn("fdName", joined_snippets)
+        self.assertIn("fdType", joined_snippets)
+        self.assertIn("保存", joined_snippets)
         self.assertIn("dept:add", rules.permissions)
 
         calls = adapter.extract_network_calls(self.root, "src/views/dept/index.vue")
@@ -193,7 +190,7 @@ class TestSrsUpgrade(unittest.TestCase):
 
         # 1. full 模式: Stage 1 (SRS) + Stage 2 (TestCases)
         mock_full = _MockTwoStageProvider([dict(srs_resp), tc_resp])
-        inv = AgenticInvestigator(mock_full, max_steps=2)
+        inv = AgenticInvestigator(mock_full, max_steps=2, semantic_critic="off")
         asset_full, report_full = inv.investigate_and_build("prompt", entry, tk, [], [], [], mode="full")
         self.assertTrue(report_full.passed)
         self.assertEqual(len(mock_full.calls), 2)
@@ -205,11 +202,11 @@ class TestSrsUpgrade(unittest.TestCase):
         self.assertIn("### 3.1.1 新增与编辑部门", md)
         self.assertIn("```mermaid", md)
         self.assertIn("关联规则", md)
-        self.assertIn("附录 B：源码实证规则与验收用例", md)
+        self.assertIn("附录 B：业务规则来源与验收用例", md)
 
         # 2. srs 模式: 仅执行 Stage 1，Critic 允许无测试用例通过
         mock_srs = _MockTwoStageProvider([dict(srs_resp)])
-        asset_srs, report_srs = AgenticInvestigator(mock_srs, max_steps=2).investigate_and_build("prompt", entry, tk, [], [], [], mode="srs")
+        asset_srs, report_srs = AgenticInvestigator(mock_srs, max_steps=2, semantic_critic="off").investigate_and_build("prompt", entry, tk, [], [], [], mode="srs")
         self.assertTrue(report_srs.passed)
         self.assertEqual(len(mock_srs.calls), 1)
         self.assertEqual(len(asset_srs.test_cases), 0)

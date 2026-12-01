@@ -342,7 +342,7 @@ sequenceDiagram
 
 ### 5.3 统一运行时与受限工具箱（`AgentLoop` + `ToolRegistry`）
 
-与旧版“单轮直接吐 JSON”不同，离线 `OfflineHealer` 已收口至与 `AgenticInvestigator` 相同的 **`AgentLoop` + `ToolRegistry` 统一执行内核**（`case_builder/agent/loop.py`、`tool_registry.py`），默认通过 `--tool-mode auto` 优先使用原生 OpenAI `tools` 协议（遇 400 或不兼容网关自动降级结构化 JSON），支持单轮多工具并发/批处理调用 7 个受控工具（**不开放任意 bash/shell 执行权限**）：
+与旧版“单轮直接吐 JSON”不同，离线 `OfflineHealer` 已收口至与 `AgenticInvestigator` 相同的 **`AgentLoop` + `ToolRegistry` 统一执行内核**（`case_builder/agent/loop.py`、`tool_registry.py`），使用原生 OpenAI `tools` 协议，支持单轮多工具并发/批处理调用 7 个受控工具（**不开放任意 bash/shell 执行权限**）：
 
 | 工具名 | 权限 | 安全约束与职责 |
 | :--- | :---: | :--- |

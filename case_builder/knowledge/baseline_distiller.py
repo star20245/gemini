@@ -11,8 +11,9 @@ from ..client.base import (
     IClientAdapter,
     ProjectBaseline,
 )
+from ..facts import VerifiedFact, VerifiedFactStore
 from ..model.provider import IModelProvider
-from ..utils import DEFAULT_IGNORE_DIRS, atomic_write_json
+from ..utils import DEFAULT_IGNORE_DIRS
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +55,11 @@ BASELINE_DISTILL_SYSTEM_PROMPT = """你是一个资深全栈架构与需求分�
 class BaselineDistiller:
     """
     Phase 0 工程全局基座提炼器
-    结合“前后端横切确定性定位 + 一次性工程级 LLM 浓缩 + 指纹缓存 (.codegraph/baseline_cache.json)”，
+    结合“前后端横切确定性定位 + 一次性工程级 LLM 浓缩 + 指纹缓存 (.casebuilder/facts.json)”，
     实现跨未知框架的通用基座提取与零重复消耗。
     """
 
-    CACHE_FILENAME = "baseline_cache.json"
-    PROMPT_VERSION = "v2-fullstack-baseline"
+    PROMPT_VERSION = "v3-observed-source-baseline"
     MAX_TOTAL_CHARS = 26000
     MAX_PER_FILE_CHARS = 4000
     MAX_WIDGET_DOC_CHARS = 1500
@@ -164,18 +164,18 @@ class BaselineDistiller:
         return hasher.hexdigest()
 
     @classmethod
-    def _cache_path(cls, project_root: str) -> str:
-        return os.path.join(project_root, ".codegraph", cls.CACHE_FILENAME)
-
-    @classmethod
-    def _load_cache(cls, project_root: str, expected_fingerprint: str) -> Optional[ProjectBaseline]:
-        cpath = cls._cache_path(project_root)
-        if not os.path.isfile(cpath):
-            return None
+    def _load_cache(
+        cls,
+        project_root: str,
+        expected_fingerprint: str,
+        client_root: Optional[str] = None,
+    ) -> Optional[ProjectBaseline]:
         try:
-            with open(cpath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cached = ProjectBaseline.model_validate(data)
+            store = VerifiedFactStore(project_root, client_root or project_root)
+            fact = store.get_fresh("baseline", "global", verifier_version=cls.PROMPT_VERSION)
+            if fact is None:
+                return None
+            cached = ProjectBaseline.model_validate(fact.payload)
             if cached.fingerprint and cached.fingerprint == expected_fingerprint:
                 return cached
         except Exception:
@@ -183,12 +183,30 @@ class BaselineDistiller:
         return None
 
     @classmethod
-    def _save_cache(cls, project_root: str, baseline: ProjectBaseline) -> None:
-        cpath = cls._cache_path(project_root)
+    def _save_cache(
+        cls,
+        project_root: str,
+        baseline: ProjectBaseline,
+        client_root: Optional[str] = None,
+    ) -> None:
         try:
-            atomic_write_json(cpath, baseline.model_dump())
+            store = VerifiedFactStore(project_root, client_root or project_root)
+            ev_hashes = store.compute_file_hashes(baseline.source_files)
+            if not ev_hashes:
+                return
+            store.put(
+                VerifiedFact(
+                    kind="baseline",
+                    key="global",
+                    payload=baseline.model_dump(),
+                    evidence_hashes=ev_hashes,
+                    verifier_version=cls.PROMPT_VERSION,
+                ),
+                require_evidence=True,
+                persist=True,
+            )
         except Exception as e:
-            logger.warning("[BaselineDistiller] 写入基线缓存失败 (%s): %s", cpath, e)
+            logger.warning("[BaselineDistiller] 写入基线缓存失败: %s", e)
 
     @classmethod
     def _prioritize_widgets(cls, rel_list: List[str]) -> List[str]:
@@ -223,7 +241,7 @@ class BaselineDistiller:
         bundle: BaselineSourceBundle,
         project_root: Optional[str] = None,
         extra_redact_keys: Optional[List[str]] = None,
-    ) -> str:
+    ) -> tuple[str, list[str]]:
         base_proj = project_root or client_root
         sections = [
             ("一、前端路由守卫与全局鉴权", bundle.guard_and_router_files, cls.MAX_PER_FILE_CHARS, False),
@@ -234,6 +252,7 @@ class BaselineDistiller:
             ("六、全局状态管理模块", bundle.store_files, cls.MAX_WIDGET_DOC_CHARS, False),
         ]
         blocks: List[str] = []
+        shown_files: list[str] = []
         total_chars = 0
 
         for title, rel_list, per_file_limit, sanitize in sections:
@@ -259,16 +278,17 @@ class BaselineDistiller:
                     content = content[:per_file_limit] + "\n// ... (已截断)"
                 block = f"#### 文件: `{rel}`\n```\n{content}\n```"
                 sec_parts.append(block)
+                shown_files.append(rel)
                 total_chars += len(block)
             if sec_parts:
                 blocks.append(f"### {title}\n" + "\n\n".join(sec_parts))
 
         if not blocks:
-            return ""
+            return "", []
 
         return (
             "请从以下工程全局基座文件中提炼框架无关的前后端全局前置守卫、公共组件默认契约、全局 HTTP 拦截规则、后端横切契约与精简摘要：\n\n"
-            + "\n\n".join(blocks)
+            + "\n\n".join(blocks), shown_files
         )
 
     @classmethod
@@ -312,7 +332,7 @@ class BaselineDistiller:
         det_baseline.source_files = all_files
 
         # 1. 优先命中指纹缓存 (0 次 LLM 调用)
-        cached = cls._load_cache(project_root, fingerprint)
+        cached = cls._load_cache(project_root, fingerprint, client_root=client_root)
         if cached is not None:
             if det_baseline.state_action_index and not cached.state_action_index:
                 cached.state_action_index = dict(det_baseline.state_action_index)
@@ -323,25 +343,25 @@ class BaselineDistiller:
             return det_baseline
 
         # 3. 仅发起 1 次工程级 LLM 浓缩并落盘缓存
-        user_prompt = cls._build_distill_prompt(
+        user_prompt, shown_files = cls._build_distill_prompt(
             client_root, bundle, project_root=project_root, extra_redact_keys=extra_redact_keys
         )
         if not user_prompt.strip():
             return det_baseline
 
         try:
-            raw = model_provider.complete_json(BASELINE_DISTILL_SYSTEM_PROMPT, user_prompt)
-            distilled = ProjectBaseline.model_validate({
-                "fingerprint": fingerprint,
-                "global_auth_and_guards": raw.get("global_auth_and_guards") or [],
-                "shared_widget_defaults": raw.get("shared_widget_defaults") or [],
-                "global_http_contracts": raw.get("global_http_contracts") or [],
-                "backend_global_contracts": raw.get("backend_global_contracts") or [],
-                "state_action_index": dict(bundle.state_action_index or det_baseline.state_action_index),
-                "source_files": all_files,
-                "summary_for_prompt": str(raw.get("summary_for_prompt") or "").strip(),
-            })
-            cls._save_cache(project_root, distilled)
+            distilled = model_provider.generate_structured_json(
+                BASELINE_DISTILL_SYSTEM_PROMPT, user_prompt, ProjectBaseline
+            )
+            observed = {path.replace("\\", "/").removeprefix("./") for path in shown_files}
+            for claim in [*distilled.global_auth_and_guards, *distilled.shared_widget_defaults]:
+                path = re.sub(r":\d+(?:-\d+)?$", "", claim.source_anchor.strip()).replace("\\", "/").removeprefix("./")
+                if path not in observed:
+                    raise ValueError(f"基线结论引用了未展示的源码位置 {claim.source_anchor!r}")
+            distilled.fingerprint = fingerprint
+            distilled.source_files = shown_files
+            distilled.state_action_index = dict(bundle.state_action_index or det_baseline.state_action_index)
+            cls._save_cache(project_root, distilled, client_root=client_root)
             return distilled
         except Exception as e:
             logger.warning("[BaselineDistiller] Phase 0 基线浓缩失败，已降级为确定性基线: %s", e)

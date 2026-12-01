@@ -30,7 +30,7 @@ class TestPatchVerifierAndDecoupledReferee(unittest.TestCase):
                 "test_blind_spot_fixes.py",
                 "test_audit_phase_a.py",
                 "test_profile_phase_b.py",
-                "test_healer_phase_c.py",
+                "test_phase1_phase2_evolution.py",
                 "test_verified_memory.py",
                 "test_unified_agent_loop.py",
                 "test_toolkit_fts_and_ignore.py",

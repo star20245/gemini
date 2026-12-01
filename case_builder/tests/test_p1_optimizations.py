@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import os
 import tempfile
@@ -7,6 +8,8 @@ import unittest
 from typing import Any, Dict, List
 from unittest.mock import patch
 
+from case_builder.analyzer import ProjectAnalyzer
+from case_builder.tests.model_fixtures import ScriptedProvider
 from case_builder.agent.critic import CriticReport
 from case_builder.agent.investigator import AgenticInvestigator
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
@@ -17,37 +20,32 @@ from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.graph.graph_slicer import BackendSlice
 from case_builder.memory.store import ProjectMemoryStore
 from case_builder.model.entities import (
+    CRITIC_GATE_VERSION,
     ApiContractEntity,
     BusinessRuleEntity,
     FeatureAsset,
     TableSchemaEntity,
     TestCaseEntity,
 )
-from case_builder.model.provider import IModelProvider
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class _P1MockProvider(IModelProvider):
+class _P1MockProvider(ScriptedProvider):
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.prompts: List[str] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> str:
-        return "{}"
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort=None) -> Dict[str, Any]:
         self.prompts.append(user_prompt)
         if len(self.responses) > 1:
             return dict(self.responses.pop(0))
         return dict(self.responses[0])
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort=None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
 
 
 class TestP1Optimizations(unittest.TestCase):
     def test_locked_skeleton_in_prompt_and_pre_critic_merge(self):
-        """验证确定性主键骨架提示，且 _merge_deterministic_srs 在 Critic 与 Stage 2 之前执行"""
+        """验证确定性主键骨架提示，且 merge_deterministic_srs 在 Critic 与 Stage 2 之前执行"""
         calls = [
             NetworkCall(method="POST", path="/sys/order/save", callee_name="saveOrder", source="memory"),
         ]
@@ -67,7 +65,7 @@ class TestP1Optimizations(unittest.TestCase):
                 ],
             )
         ]
-        skeleton = PipelineOrchestrator._format_locked_skeleton(calls, slices)
+        skeleton = ProjectAnalyzer.format_locked_skeleton(calls, slices)
         self.assertIn("POST /sys/order/save", skeleton)
         self.assertIn("来源=实证记忆", skeleton)
         self.assertIn("`t_order`", skeleton)
@@ -77,6 +75,9 @@ class TestP1Optimizations(unittest.TestCase):
         # LLM 返回的 form_fields 未带 dict_code，但合并器从 ui_rules 回填了未解析字典 UNRESOLVED_TYPE，
         # 因此 Critic 检查 #5 能在 Stage 1 就立即捕获未解析字典枚举幻觉告警，且 Stage 2 直接看到合并后的 api_contracts!
         with tempfile.TemporaryDirectory() as tmp:
+            component = Path(tmp, "src/views/order/index.vue")
+            component.parent.mkdir(parents=True)
+            component.write_text('<input name="orderType" required>', encoding="utf-8")
             tk = LocalCodeGraphToolkit(tmp)
             tk.register_observed_file("src/views/order/index.vue")
             entry = ClientEntry(entry_id="1", entry_title="订单", route_path="/order", component_path="src/views/order/index.vue")
@@ -115,7 +116,7 @@ class TestP1Optimizations(unittest.TestCase):
                 ]
             }
             mock = _P1MockProvider([stage1_resp, stage2_resp])
-            inv = AgenticInvestigator(mock, max_steps=2)
+            inv = AgenticInvestigator(mock, max_steps=2, semantic_critic="off")
             asset, critic = inv.investigate_and_build(
                 base_user_prompt="base",
                 entry=entry,
@@ -125,16 +126,19 @@ class TestP1Optimizations(unittest.TestCase):
                 backend_slices=slices,
                 mode="full",
                 unresolved_dict_codes=["UNRESOLVED_TYPE"],
-                deterministic_merger=lambda a: PipelineOrchestrator._merge_deterministic_srs(a, ui_rules, calls, slices),
+                prefused_data_dictionary=ProjectAnalyzer.build_prefused_fields(ui_rules),
             )
             self.assertTrue(critic.passed)
-            # Critic 在 Stage 1/2 时已拿到合并回填的 dict_code -> 命中未解析字典枚举幻觉告警
+            ProjectAnalyzer.enrich_deterministic_appendix(asset, ui_rules)
+            # Critic 通过 prefused_data_dictionary 命中未解析字典枚举幻觉告警，且不篡改模型原始草稿
             self.assertTrue(any("UNRESOLVED_TYPE" in w for w in critic.warnings))
-            # Stage 2 Prompt 中已经包含合并补全后的接口契约与字段字典
+            self.assertTrue(any("MISSING_API_CONTRACT" == f.code for f in critic.findings))
+            self.assertTrue(any("MISSING_TABLE_SCHEMA" == f.code for f in critic.findings))
+            # Stage 2 Prompt 中已经包含字段字典与规则源码切片
             self.assertEqual(len(mock.prompts), 2)
             self.assertIn("POST /sys/order/save", mock.prompts[1])
             self.assertIn("orderType", mock.prompts[1])
-            self.assertEqual([t.table_name for t in asset.table_schemas], ["t_order"])
+            self.assertTrue(any(f.dict_code == "UNRESOLVED_TYPE" for f in asset.data_dictionary))
 
     def test_api_mapping_fact_verifies_path_in_function_body_and_blocks_basename_collision(self):
         """ApiMappingFact 入库必须验证路径字面量出现在目标函数体内，且 lookup 按规范路径隔离同名文件"""
@@ -230,7 +234,7 @@ class TestP1Optimizations(unittest.TestCase):
                     api_endpoint="POST /x",
                     business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="a.vue:1", description="r")],
                     test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
-                    agent_metadata={"critic_passed": True, "steps_taken": 1},
+                    agent_metadata={"critic_passed": True, "critic_gate_version": CRITIC_GATE_VERSION, "steps_taken": 1},
                 )
 
             with patch.object(orch, "scan_entries", return_value=entries), \
@@ -266,7 +270,7 @@ class TestP1Optimizations(unittest.TestCase):
                     api_endpoint="POST /x",
                     business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="a.vue:1", description="r")],
                     test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
-                    agent_metadata={"critic_passed": True, "steps_taken": 1},
+                    agent_metadata={"critic_passed": True, "critic_gate_version": CRITIC_GATE_VERSION, "steps_taken": 1},
                 )
 
             with patch.object(orch, "scan_entries", return_value=entries), \

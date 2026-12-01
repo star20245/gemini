@@ -2,23 +2,16 @@ import collections
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from ..graph.graph_slicer import BackendSlice
+from ..exporter.repository import rejection_draft_path
 
 _SKIP_DIRS = frozenset({
     "node_modules", ".git", ".codegraph", "target", "build", "dist",
     "__pycache__", ".venv", "venv", ".idea", ".vscode", "output_cases",
 })
-
-_FORM_HINT_RE = re.compile(
-    r"<(?:el|a|x|n|t)-(?:input|select|form|form-item|text-area|date-picker|radio|checkbox|switch)\b|"
-    r"\bv-model\s*=|"
-    r"\b(?:formlist|formCols|formItems|formConfig|formRules)\b|"
-    r"\brequired\s*:\s*true\b",
-    re.IGNORECASE,
-)
-_TABLE_TAG_STRIP_RE = re.compile(r"<(?:el|a|x|n|t|vxe)-table\b[^>]*>", re.IGNORECASE)
 
 _XML_VENDOR_RE = re.compile(r"_([a-z0-9]{2,12})\.xml$", re.IGNORECASE)
 _KNOWN_VENDORS = frozenset({
@@ -65,29 +58,6 @@ def scan_xml_mapper_stats(project_root: str) -> Dict[str, Any]:
     }
 
 
-def has_form_hint_in_component(client_root: str, component_path: str, extra_files: Tuple[str, ...] = ("custom.js", "custom.ts", "config.js", "rules.js")) -> bool:
-    """检查页面组件及同级配置文件是否包含显式表单/校验线索"""
-    comp_full = os.path.join(client_root, component_path)
-    if not os.path.isfile(comp_full):
-        return False
-    paths = [comp_full]
-    comp_dir = os.path.dirname(comp_full)
-    for extra in extra_files:
-        ep = os.path.join(comp_dir, extra)
-        if os.path.isfile(ep):
-            paths.append(ep)
-    for p in paths:
-        try:
-            with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                src = f.read(65536)
-            src_cleaned = _TABLE_TAG_STRIP_RE.sub("", src)
-            if _FORM_HINT_RE.search(src_cleaned):
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def evaluate_controller_survival(slices: List[BackendSlice], formatted_prompt_text: str) -> Tuple[bool, bool]:
     """
     判定当前入口是否存在 depth<=1 的后端非 XML 源码切片，以及在最终 Prompt 裁剪后是否至少保留了 1 段。
@@ -111,6 +81,38 @@ def evaluate_controller_survival(slices: List[BackendSlice], formatted_prompt_te
     return True, survived
 
 
+def _telemetry_assets(path: Path) -> Tuple[List[dict], int]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = []
+    if isinstance(data, dict):
+        data = data.get("features") or data.get("assets") or []
+    items = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    if path.name != "all_test_cases.json":
+        return items, 0
+
+    # Only the latest verdict per entry contributes to the rate. A pending
+    # rejection supersedes a stale cumulative record after an interrupted run.
+    drafts = {}
+    for candidate in (path.parent / "drafts").glob("*.json"):
+        try:
+            item = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        key = item.get("menu_path") or item.get("feature_name")
+        meta = item.get("agent_metadata")
+        if (isinstance(key, str) and key and isinstance(meta, dict) and meta.get("critic_passed") is False
+                and candidate == rejection_draft_path(path.parent, key)):
+            drafts[key] = item
+    if drafts:
+        items = [item for item in items if (item.get("menu_path") or item.get("feature_name")) not in drafts]
+        items.extend(drafts.values())
+    return items, len(drafts)
+
+
 def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
     """
     INV-06 产后运行遥测分析：
@@ -119,6 +121,8 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
     """
     result: Dict[str, Any] = {
         "total_assets": 0,
+        "pending_drafts": 0,
+        "critic_evaluated_count": 0,
         "critic_failed_count": 0,
         "critic_rejection_rate": 0.0,
         "avg_tool_calls": 0.0,
@@ -126,17 +130,10 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
         "hotspots": [],
         "rejection_reasons": [],
     }
-    if not assets_json_path or not os.path.isfile(assets_json_path):
+    if not assets_json_path:
         return result
-
-    try:
-        with open(assets_json_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception:
-        return result
-
-    assets = raw if isinstance(raw, list) else (raw.get("features") or raw.get("assets") or [])
-    if not isinstance(assets, list) or not assets:
+    assets, result["pending_drafts"] = _telemetry_assets(Path(assets_json_path))
+    if not assets:
         return result
 
     result["total_assets"] = len(assets)
@@ -148,9 +145,9 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
     critic_failed = 0
 
     for item in assets:
-        if not isinstance(item, dict):
-            continue
         meta = item.get("agent_metadata") or {}
+        if isinstance(meta.get("critic_passed"), bool):
+            result["critic_evaluated_count"] += 1
         if meta.get("critic_passed") is False:
             critic_failed += 1
         if meta.get("steps_taken") is not None:
@@ -191,7 +188,8 @@ def analyze_post_generation_telemetry(assets_json_path: str) -> Dict[str, Any]:
                 reason_counter[rej[:80]] += 1
 
     result["critic_failed_count"] = critic_failed
-    result["critic_rejection_rate"] = round(critic_failed / len(assets), 4)
+    if result["critic_evaluated_count"]:
+        result["critic_rejection_rate"] = round(critic_failed / result["critic_evaluated_count"], 4)
     result["avg_tool_calls"] = round(tool_calls_sum / len(assets), 2)
     result["avg_steps_taken"] = round(steps_sum / steps_cnt, 2) if steps_cnt else 0.0
     result["hotspots"] = [

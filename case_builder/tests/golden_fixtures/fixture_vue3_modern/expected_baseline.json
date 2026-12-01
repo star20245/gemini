@@ -1,7 +1,6 @@
 {
   "min_metrics": {
     "total_entries": 2,
-    "total_fields": 2,
     "matched_be_entries": 2,
     "matched_unique_routes": 1,
     "entries_with_tables": 2,
@@ -11,8 +10,7 @@
     "anomaly_counts": {}
   },
   "max_metrics": {
-    "total_fields": 6,
-    "total_unique_tables": 3,
+    "total_unique_tables": 1,
     "unique_dict_codes": 2
   },
   "max_call_tree_nodes": 20,

@@ -65,44 +65,5 @@ class TestEvolvedCases(unittest.TestCase):
                 self.assertEqual(call.method, 'POST')
                 self.assertEqual(call.callee_name, 'createOrder')
 
-    def test_evolved_partial_rule_loss_nonstandard_arrays(self):
-        from case_builder.client.vue_adapter import VueAdapter
-        from case_builder.client.base import UIRules
-
-        adapter = VueAdapter()
-        rules = UIRules()
-        custom_js = '''
-    export const formlist = [
-      { label: '菜单名称', prop: 'menuName', type: 'text', required: true },
-      { label: '菜单编号', prop: 'menuCode', type: 'text', required: true },
-      { label: '菜单URL', prop: 'url', type: 'text', required: true },
-      { label: '菜单状态', prop: 'status', type: 'radio', required: true },
-      { label: '是否显示', prop: 'displayFlag', type: 'radio', required: true },
-      { label: '来源', prop: 'org', type: 'select', required: true },
-      { label: '样式名', prop: 'icon', type: 'text' },
-    ]
-
-    export const slicebtn = [
-      { label: '按钮名称', prop: 'bName', type: 'text', required: true },
-      { label: '按钮编号', prop: 'bCode', type: 'text', required: true },
-      { label: '函数名', prop: 'fName', type: 'text', required: true },
-      { label: '样式名', prop: 'bClass', type: 'text', required: true },
-      { label: '类型', prop: 'type', type: 'radio', required: true },
-    ]
-
-    export const session = [
-      { label: '明细KEY', prop: 'codeKey', type: 'text', required: true },
-      { label: '明细值', prop: 'codeValue', type: 'text', required: true },
-      { label: '明细名称', prop: 'codeDesc', type: 'text', required: true },
-    ]
-    '''
-        adapter._extract_rules_from_text(custom_js, 'custom.js', rules)
-        req_props = {f.prop for f in rules.fields if f.required and f.prop}
-        self.assertEqual(
-            len(req_props), 14,
-            f'expected 14 unique required props after fix, got {len(req_props)}: {sorted(req_props)}'
-        )
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,8 @@ USER_PROMPT_TEMPLATE = """【业务功能入口信息】
 - 关联前端组件: {component_path}
 - 关联网络调用: {network_calls_summary}
 
-【一、前端界面显性规则 (Client UI Rules)】
-{client_rules_text}
+【一、证据地图 (Evidence Manifest)】
+{evidence_manifest_text}
 
 【二、前端脚本与字段配置源码切片 (Client Context)】
 {client_snippets_text}

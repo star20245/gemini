@@ -6,7 +6,7 @@ from typing import Dict, List, Set, Tuple
 class PatchPolicy:
     """
     运动员与裁判隔离的统一静态策略与 AST 差集审计内核：
-    同时供 HealerToolkit（编辑时实时拦截）与 PatchVerifier（Gate 0 终审）复用。
+    供 PatchVerifier（Gate 0 终审与补丁合规校验）使用。
     """
 
     FORBIDDEN_IMPORTS = frozenset({
@@ -39,9 +39,8 @@ class PatchPolicy:
     )
     FORBIDDEN_REFEREE_EXACT = frozenset({
         "case_builder/agent/critic.py",
+        "case_builder/agent/semantic_verifier.py",
         "case_builder/agent/anomaly_detector.py",
-        "case_builder/agent/healer.py",
-        "case_builder/agent/healer_toolkit.py",
         "case_builder/agent/patch_policy.py",
         "case_builder/agent/patch_verifier.py",
         "case_builder/agent/worktree_sandbox.py",
@@ -51,7 +50,6 @@ class PatchPolicy:
         "case_builder/tests/test_blind_spot_fixes.py",
         "case_builder/tests/test_audit_phase_a.py",
         "case_builder/tests/test_profile_phase_b.py",
-        "case_builder/tests/test_healer_phase_c.py",
         "case_builder/tests/test_patch_verifier.py",
     })
 

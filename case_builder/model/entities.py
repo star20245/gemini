@@ -52,11 +52,8 @@ class ApiContractEntity(LLMBaseModel):
     grounding_type: str = Field(default="源码实证", description="源码实证 | 契约推演")
 
 
-_STR_ANCHOR_RE = re.compile(
-    r"([A-Za-z0-9_./\\-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))"
-    r"(?::(\d+)(?:\s*[-~]\s*(\d+))?)?"
-)
-_SYM_PARENS_RE = re.compile(r"\(([A-Za-z_$][\w$.#]*)\)")
+CODE_FILE_PATTERN = r"([\w./\\-]+\.(?:java|kt|py|go|cs|vue|jsx?|tsx?|xml|sql|ya?ml|json|md))(?![\w.])"
+_STR_ANCHOR_RE = re.compile(CODE_FILE_PATTERN + r"(?::(-?\d+)(?:\s*[-~]\s*(-?\d+))?)?(?:\s*\(([\w$][\w$.#]*)\))?")
 
 
 class CodeAnchor(LLMBaseModel):
@@ -86,26 +83,27 @@ class CodeAnchor(LLMBaseModel):
         return loc
 
     @classmethod
-    def parse_from_str(cls, raw: str) -> Optional["CodeAnchor"]:
-        text = (raw or "").strip()
-        if not text:
-            return None
-        is_inferred = "契约推演" in text
-        m = _STR_ANCHOR_RE.search(text)
-        sym_m = _SYM_PARENS_RE.search(text)
-        sym = sym_m.group(1) if sym_m else ""
-        if m:
-            fpath = m.group(1).replace("\\", "/").lstrip("./")
+    def references(cls, text: str) -> List["CodeAnchor"]:
+        anchors = []
+        for m in _STR_ANCHOR_RE.finditer(text):
             lstart = int(m.group(2)) if m.group(2) else None
             lend = int(m.group(3)) if m.group(3) else lstart
-            return cls(
-                file=fpath,
+            anchors.append(cls(
+                file=m.group(1).replace("\\", "/"),
                 line_start=lstart,
                 line_end=lend,
-                symbol=sym,
-                grounding="inferred" if is_inferred else "source",
-            )
-        if is_inferred:
+                symbol=m.group(4) or "",
+                grounding="inferred" if "契约推演" in text else "source",
+            ))
+        return anchors
+
+    @classmethod
+    def parse_from_str(cls, raw: str) -> Optional["CodeAnchor"]:
+        text = (raw or "").strip()
+        refs = cls.references(text)
+        if refs:
+            return refs[0]
+        if "契约推演" in text:
             return cls(file="", symbol=text, grounding="inferred")
         return None
 
@@ -234,6 +232,10 @@ class SubUseCaseSpec(LLMBaseModel):
     # 3. 功能及数据权限 & 4. 非功能性需求
     permissions: str = Field(default="无", description="功能及数据权限说明")
     non_functional_reqs: str = Field(default="无", description="非功能性需求说明")
+
+
+# Persisted with the program's verdict. Bump when stricter rules require old pages to be rechecked.
+CRITIC_GATE_VERSION = "3"
 
 
 class FeatureAsset(LLMBaseModel):

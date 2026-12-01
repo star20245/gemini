@@ -1,12 +1,15 @@
 import os
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ..client.base import NetworkCall
 from ..graph.graph_slicer import BackendSlice
-from ..model.entities import FeatureAsset
+from ..model.entities import CODE_FILE_PATTERN, CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
+from ..utils import DEFAULT_IGNORE_DIRS
 
 
 class CriticFinding(BaseModel):
@@ -20,6 +23,7 @@ class CriticFinding(BaseModel):
 
 class CriticReport(BaseModel):
     """Critic 裁判门禁审查报告"""
+    gate_version: str = CRITIC_GATE_VERSION
     passed: bool = True
     memory_safe: bool = Field(default=True, description="是否允许写入实证项目记忆（无 ISSUE 且无阻断级幻觉告警）")
     issues: List[str] = Field(default_factory=list)
@@ -73,9 +77,7 @@ class EvidenceContext:
 
 CriticRule = Callable[[FeatureAsset, EvidenceContext], List[CriticFinding]]
 
-FILE_REF_REGEX = re.compile(
-    r"([A-Za-z0-9_./\\-]+\.(?:java|kt|py|go|cs|vue|js|ts|jsx|tsx|xml|sql|yml|yaml|json|md))"
-)
+FILE_REF_REGEX = re.compile(CODE_FILE_PATTERN)
 PSEUDO_INPUT_REGEX = re.compile(
     r"(?:将|把|设置|输入)\s*(?:变量|字段|属性)?\s*"
     r"(?:width|height|show|loading|isLoading|spinning|visible|dialogVisible|modalVisible|drawerVisible|collapsed|activeTab|isEdit|showModal|showDialog|openModal)"
@@ -96,53 +98,122 @@ CRITICAL_ENDPOINT_STEMS = frozenset({
 })
 
 
-def _resolve_anchor_file_on_disk(ref_path: str, ctx: EvidenceContext) -> Optional[str]:
-    """当上下文提供了 project_root/client_root 时，安全解析锚点对应的磁盘真实文件以核验行号区间"""
-    bases = [b for b in (ctx.project_root, ctx.client_root) if b and os.path.isdir(b)]
-    if not bases or not ref_path:
+class ObservedSourceIndex:
+    """Index observed paths by physical identity, including aliases relative to either root."""
+
+    def __init__(self, ctx: EvidenceContext):
+        self.on_disk = bool(ctx.project_root or ctx.client_root)
+        self.roots = {Path(r).resolve() for r in (ctx.project_root, ctx.client_root) if r and Path(r).is_dir()}
+        self.observed: Set[Path] = set()
+        self.by_name: Dict[Path, Set[Path]] = defaultdict(set)
+        self._lines_cache: Dict[Path, List[str]] = {}
+        paths = {Path(p.replace("\\", "/")) for p in ctx.observed_files if p}
+        qualified = {p for p in paths if p.parent != Path(".")}
+        # The toolkit registers the basename along with every qualified path.
+        # That alias is not evidence that another file with the same name was read.
+        aliases = {Path(p.name) for p in qualified}
+        self.basename_only = paths - qualified - aliases
+        for path in qualified:
+            candidates = self._files(path) if self.on_disk else {path}
+            if len(candidates) == 1:
+                self._register(candidates.pop())
+        if not self.on_disk:
+            for path in self.basename_only:
+                self._register(path)
+
+    def _register(self, path: Path) -> None:
+        self.observed.add(path)
+        self.by_name[Path(path.name)].add(path)
+
+    def _files(self, path: Path) -> Set[Path]:
+        if ".." in path.parts:
+            return set()
+        found = set()
+        for root in self.roots:
+            try:
+                actual = (root / path).resolve()
+                if actual.is_relative_to(root) and actual.is_file():
+                    found.add(actual)
+            except (OSError, RuntimeError):
+                continue
+        return found
+
+    def _resolve_legacy_names(self) -> None:
+        # Older observations may contain only a filename. Scan once only when
+        # such evidence is cited; never choose the first basename match.
+        found = defaultdict(set)
+        for root in self.roots:
+            for folder, dirs, files in os.walk(root):
+                dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS and not d.startswith(".")]
+                for name in files:
+                    key = Path(name)
+                    if key in self.basename_only:
+                        found[key].update(self._files(Path(folder, name)))
+        for paths in found.values():
+            if len(paths) == 1:
+                self._register(paths.pop())
+        self.basename_only.clear()
+
+    def match(self, ref: str) -> Optional[Path]:
+        path = Path(ref.replace("\\", "/"))
+        if ".." in path.parts:
+            return None
+        name = Path(path.name)
+        if self.on_disk and name in self.basename_only:
+            self._resolve_legacy_names()
+        if path.parent == Path("."):
+            candidates = self.by_name.get(name, set())
+        elif self.on_disk:
+            candidates = self._files(path)
+        else:
+            candidates = {path}
+        if len(candidates) == 1:
+            candidate = next(iter(candidates))
+            if candidate in self.observed:
+                return candidate
         return None
-    norm = ref_path.replace("\\", "/").lstrip("./")
-    if not norm or os.path.isabs(norm) or ".." in norm.split("/"):
-        return None
 
-    # 1. 直接相对路径拼接
-    for base in bases:
-        base_abs = os.path.abspath(base)
-        cand = os.path.abspath(os.path.join(base_abs, norm.replace("/", os.sep)))
-        if cand.startswith(base_abs + os.sep) and os.path.isfile(cand):
-            return cand
+    def read_lines(self, source: Path) -> Optional[List[str]]:
+        if source not in self._lines_cache:
+            try:
+                self._lines_cache[source] = source.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None
+        return self._lines_cache[source]
 
-    # 2. 从 observed_files 的完整路径中定位匹配项
-    norm_l = norm.lower()
-    for obs in ctx.observed_files:
-        obs_norm = (obs or "").replace("\\", "/").lstrip("./")
-        obs_l = obs_norm.lower()
-        if obs_l == norm_l or obs_l.endswith("/" + norm_l) or os.path.basename(obs_l) == norm_l:
-            for base in bases:
-                base_abs = os.path.abspath(base)
-                cand = os.path.abspath(os.path.join(base_abs, obs_norm.replace("/", os.sep)))
-                if cand.startswith(base_abs + os.sep) and os.path.isfile(cand):
-                    return cand
-    return None
+    def extract_excerpt(self, anchor: Optional[CodeAnchor], radius: int = 5, max_lines: int = 40) -> Optional[str]:
+        """Extract numbered source lines around an observed CodeAnchor."""
+        if not self.on_disk or anchor is None or not anchor.file or anchor.grounding == "inferred":
+            return None
+        source = self.match(anchor.file)
+        if source is None:
+            return None
+        lines = self.read_lines(source)
+        if not lines:
+            return None
 
+        total = len(lines)
+        start: Optional[int] = anchor.line_start
+        end: Optional[int] = anchor.line_end
 
-def _match_observed_path(
-    norm_ref: str,
-    observed_lower: Set[str],
-    observed_full_paths: Set[str],
-    observed_basenames: Set[str],
-) -> bool:
-    if "/" in norm_ref and observed_full_paths:
-        return any(
-            obs == norm_ref or obs.endswith("/" + norm_ref) or norm_ref.endswith("/" + obs)
-            for obs in observed_full_paths
-        )
-    base_ref = os.path.basename(norm_ref)
-    return (
-        norm_ref in observed_lower
-        or base_ref in observed_basenames
-        or any(obs.endswith("/" + norm_ref) for obs in observed_lower)
-    )
+        if start is not None:
+            e_base = end if (end is not None and end >= start) else start
+            if start < 1 or start > total:
+                return None
+            s_idx = max(1, start - max(0, radius))
+            e_idx = min(total, e_base + max(0, radius), s_idx + max(1, max_lines) - 1)
+        elif anchor.symbol and anchor.symbol.strip():
+            sym = anchor.symbol.strip()
+            token = re.compile(r"(?<![\w$])" + re.escape(sym) + r"(?![\w$])")
+            hit_line = next((idx for idx, line in enumerate(lines, 1) if token.search(line)), None)
+            if hit_line is None:
+                return None
+            s_idx = max(1, hit_line - max(0, radius))
+            e_idx = min(total, hit_line + max(0, radius), s_idx + max(1, max_lines) - 1)
+        else:
+            return None
+
+        return "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s_idx, e_idx + 1))
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -174,82 +245,60 @@ def check_non_empty_core(asset: FeatureAsset, ctx: EvidenceContext) -> List[Crit
 def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tuple[List[CriticFinding], int, int]:
     """规则 1: 代码锚点真实性核查（路径存在 + 可选结构化行号越界与符号核验）"""
     findings: List[CriticFinding] = []
-    observed_lower = {p.replace("\\", "/").lstrip("./").lower() for p in ctx.observed_files if p}
-    observed_full_paths = {p for p in observed_lower if "/" in p}
-    observed_basenames = {os.path.basename(p) for p in observed_lower}
-
+    sources = ObservedSourceIndex(ctx)
     total_anchors = 0
     grounded_anchors = 0
-    file_lines_cache: Dict[str, List[str]] = {}
+    file_lines_cache: Dict[Path, List[str]] = {}
+
+    def reject(code: str, message: str) -> None:
+        findings.append(CriticFinding(code=code, severity="ISSUE", stage="STAGE1_SRS",
+                                      message=message, blocks_memory=True))
 
     for i, rule in enumerate(asset.business_rules, 1):
         rid = rule.rule_id or f"BR_{i:03d}"
-        anchor_str = rule.code_anchor or ""
-        refs = FILE_REF_REGEX.findall(anchor_str)
-        struct_anchor = getattr(rule, "anchor", None)
-        if not refs and struct_anchor and struct_anchor.file and struct_anchor.grounding != "inferred":
-            refs = [struct_anchor.file]
-
-        for fname in refs:
-            norm_ref = fname.replace("\\", "/").lstrip("./").lower()
-            if not norm_ref:
-                continue
+        structured = rule.anchor
+        # Structured locations can contain spaces and an invalid end before
+        # the start, neither of which should be lost by formatting as text.
+        if structured and structured.file and rule.code_anchor == structured.format_str():
+            refs = [structured]
+        else:
+            refs = CodeAnchor.references(rule.code_anchor or "")
+            if structured and structured.file and structured not in refs:
+                refs.append(structured)
+        if not refs and not (structured and structured.grounding == "inferred"):
             total_anchors += 1
-            if not _match_observed_path(norm_ref, observed_lower, observed_full_paths, observed_basenames):
-                findings.append(CriticFinding(
-                    code="UNOBSERVED_ANCHOR",
-                    severity="ISSUE",
-                    stage="STAGE1_SRS",
-                    message=(
-                        f"规则 {rid} 的 code_anchor 引用了未在本轮切片或工具读取中出现的源码文件 '{fname}'。"
-                        f"请使用 search_code/codegraph_explore 查证该文件，或移除虚构文件锚点。"
-                    ),
-                    blocks_memory=True,
-                ))
+            reject("MISSING_SOURCE_ANCHOR", f"规则 {rid} 缺少可核验的源码位置，请补查并引用实际文件。")
+        for ref in refs:
+            total_anchors += 1
+            source = sources.match(ref.file)
+            if source is None:
+                reject("UNOBSERVED_ANCHOR", f"规则 {rid} 的源码文件 '{ref.file}' 未能唯一对应本轮观察到的文件。")
                 continue
 
-            # 若具备结构化行号且上下文带有源码根目录，进一步核验行号区间与符号存在性
-            line_ok = True
-            if (
-                struct_anchor is not None
-                and struct_anchor.grounding != "inferred"
-                and struct_anchor.line_start is not None
-                and (ctx.project_root or ctx.client_root)
-            ):
-                abs_f = _resolve_anchor_file_on_disk(fname, ctx)
-                if abs_f:
-                    if abs_f not in file_lines_cache:
-                        try:
-                            with open(abs_f, "r", encoding="utf-8", errors="ignore") as fp:
-                                file_lines_cache[abs_f] = fp.readlines()
-                        except Exception:
-                            file_lines_cache[abs_f] = []
-                    lines = file_lines_cache[abs_f]
-                    total_lines = len(lines)
-                    if total_lines > 0 and (struct_anchor.line_start < 1 or struct_anchor.line_start > total_lines):
-                        line_ok = False
-                        findings.append(CriticFinding(
-                            code="ANCHOR_LINE_OUT_OF_RANGE",
-                            severity="ISSUE",
-                            stage="STAGE1_SRS",
-                            message=(
-                                f"规则 {rid} 的 code_anchor 行号越界: '{fname}:{struct_anchor.line_start}' "
-                                f"(文件实际仅 {total_lines} 行)，请核对真实行号。"
-                            ),
-                            blocks_memory=True,
-                        ))
-                    elif total_lines > 0 and struct_anchor.symbol:
-                        sym = struct_anchor.symbol.strip()
-                        if len(sym) >= 2 and not any(sym in ln for ln in lines):
-                            findings.append(CriticFinding(
-                                code="ANCHOR_SYMBOL_NOT_FOUND",
-                                severity="WARNING",
-                                stage="STAGE1_SRS",
-                                message=f"规则 {rid} 声称的符号 '{sym}' 未在文件 '{fname}' 中出现，请核查锚点准确性。",
-                                blocks_memory=False,
-                            ))
-            if line_ok:
-                grounded_anchors += 1
+            if sources.on_disk and (ref.line_start is not None or ref.line_end is not None or ref.symbol):
+                try:
+                    if source not in file_lines_cache:
+                        file_lines_cache[source] = source.read_text(encoding="utf-8", errors="replace").splitlines()
+                    lines = file_lines_cache[source]
+                except OSError:
+                    reject("UNOBSERVED_ANCHOR", f"规则 {rid} 的源码文件 '{ref.file}' 当前不可读取。")
+                    continue
+                start = ref.line_start
+                end = ref.line_end if ref.line_end is not None else start
+                if start is not None or end is not None:
+                    if start is None or not 1 <= start <= end <= len(lines):
+                        reject("ANCHOR_LINE_OUT_OF_RANGE",
+                               f"规则 {rid} 的源码行区间 '{ref.file}:{start}-{end}' 无效，文件共有 {len(lines)} 行。")
+                        continue
+                    lines = lines[start - 1:end]
+                symbol = ref.symbol.strip()
+                if symbol:
+                    token = re.compile(r"(?<![\w$])" + re.escape(symbol) + r"(?![\w$])")
+                    if not any(token.search(line) for line in lines):
+                        reject("ANCHOR_SYMBOL_NOT_FOUND",
+                               f"规则 {rid} 的符号 '{symbol}' 未出现在 '{ref.file}' 的引用范围内。")
+                        continue
+            grounded_anchors += 1
 
     return findings, total_anchors, grounded_anchors
 
@@ -492,6 +541,52 @@ def check_actor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> List[Cri
     )]
 
 
+def check_deterministic_contract_coverage(asset: FeatureAsset, ctx: EvidenceContext) -> List[CriticFinding]:
+    """规则 8: 确定性接口与物理表覆盖检查（只读核查，不篡改模型草稿）"""
+    if not ctx.network_calls and not ctx.backend_slices:
+        return []
+    findings: List[CriticFinding] = []
+
+    if ctx.network_calls and (asset.api_contracts or asset.sub_use_cases):
+        existing_eps = {c.endpoint.strip().lower() for c in asset.api_contracts if c.endpoint}
+        missing_eps: List[str] = []
+        for c in ctx.network_calls:
+            ep = f"{c.method} {c.path}".strip()
+            if ep.lower() not in existing_eps and ep not in missing_eps:
+                missing_eps.append(ep)
+        if missing_eps:
+            findings.append(CriticFinding(
+                code="MISSING_API_CONTRACT",
+                severity="WARNING",
+                stage="STAGE1_SRS",
+                message=f"以下已实证网络接口未在 api_contracts 中列出: {', '.join(missing_eps[:6])}",
+                blocks_memory=False,
+            ))
+
+    if ctx.backend_slices and (asset.table_schemas or asset.sub_use_cases):
+        existing_tables = {
+            re.split(r"[（(\s]", (t.table_name or "").strip(), maxsplit=1)[0].strip().lower()
+            for t in asset.table_schemas
+            if t.table_name
+        }
+        missing_tables: List[str] = []
+        for bs in ctx.backend_slices:
+            for raw_ts in (bs.table_schemas or []):
+                tname = (getattr(raw_ts, "table_name", None) or (raw_ts.get("table_name") if isinstance(raw_ts, dict) else "") or "").strip()
+                if tname and tname.lower() not in existing_tables and tname not in missing_tables:
+                    missing_tables.append(tname)
+        if missing_tables:
+            findings.append(CriticFinding(
+                code="MISSING_TABLE_SCHEMA",
+                severity="WARNING",
+                stage="STAGE1_SRS",
+                message=f"以下后端切片关联物理表未在 table_schemas 中列出: {', '.join(missing_tables[:6])}",
+                blocks_memory=False,
+            ))
+
+    return findings
+
+
 class CriticValidator:
     """
     Critic 自检裁判（可插拔规则引擎）：
@@ -513,6 +608,7 @@ class CriticValidator:
         check_unresolved_dict_hallucination,
         check_static_recall_gate,
         check_actor_grounding,
+        check_deterministic_contract_coverage,
     )
 
     @classmethod
@@ -539,7 +635,7 @@ class CriticValidator:
         issues = [f.message for f in findings if f.severity == "ISSUE"]
         warnings = [f.message for f in findings if f.severity == "WARNING"]
 
-        score = 1.0
+        score = 0.0
         if total_file_anchors > 0:
             score = round(grounded_anchors / total_file_anchors, 2)
         if issues:

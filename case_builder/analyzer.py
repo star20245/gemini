@@ -1,8 +1,11 @@
+import hashlib
 import inspect
+import json
 import logging
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .agent.anomaly_detector import AnomalyDetector, AnomalySignal
@@ -10,12 +13,12 @@ from .client.base import ClientEntry, IClientAdapter, NetworkCall, UIRules
 from .client.registry import ClientAdapterRegistry
 from .graph.graph_slicer import BackendSlice, GraphSlicer
 from .knowledge import (
-    CompositeDictProvider,
     DictCatalog,
     IDictProvider,
     SnapshotDictProvider,
     StaticRepoDictProvider,
 )
+from .knowledge.sql_mapping import DiscoveryResult, discover_dictionary_mappings
 from .model.entities import (
     AccessControlSpec,
     ApiContractEntity,
@@ -59,11 +62,17 @@ class ProjectAnalyzer:
         changed_since: Optional[str] = None,
         noise_backend_symbols: Optional[List[str]] = None,
         profile_path: Optional[str] = None,
+        sql_dictionary_result: Optional[DiscoveryResult] = None,
     ):
         raw_abs_root = os.path.abspath(project_root)
-        self.project_root = self.resolve_project_root(raw_abs_root)
+        self.project_root = raw_abs_root if sql_dictionary_result is not None else self.resolve_project_root(raw_abs_root)
         self.dialect_profile, self.profile_source_path = load_project_profile(
             self.project_root, explicit_path=profile_path, raw_root=raw_abs_root
+        )
+        self.profile_hash = (
+            ""
+            if (self.dialect_profile is None or self.dialect_profile.is_empty())
+            else hashlib.sha256(self.dialect_profile.model_dump_json().encode("utf-8")).hexdigest()[:12]
         )
         self.framework = framework or self.dialect_profile.project.framework or "vue"
         self.include_standalone = include_standalone
@@ -103,16 +112,39 @@ class ProjectAnalyzer:
         self.slicer = GraphSlicer(self.project_root, auto_index=auto_index, dialect_profile=self.dialect_profile)
         self.registered_routes = self.slicer.get_all_routes()
 
-        provider_chain = dict_provider or CompositeDictProvider([
-            StaticRepoDictProvider(),
-            SnapshotDictProvider(dict_file=dict_file, context_file=context_file),
-        ])
-        self.dict_catalog: DictCatalog = provider_chain.load(self.project_root)
+        self.sql_dictionary_revision = ""
+        self.sql_dictionary_report = None
+        if dict_provider is not None:
+            self.dict_catalog = dict_provider.load(self.project_root)
+        else:
+            if sql_dictionary_result is None:
+                sql_dictionary_result = discover_dictionary_mappings(self.project_root)
+            self.dict_catalog = DictCatalog()
+            static = StaticRepoDictProvider()
+            self.dict_catalog.merge_from(static.load(self.project_root))
+            if sql_dictionary_result is not None and (
+                sql_dictionary_result.accepted or sql_dictionary_result.status in ("verified", "partial", "unconfirmed")
+            ):
+                self.dict_catalog.merge_from(sql_dictionary_result.catalog)
+                self.sql_dictionary_report = sql_dictionary_result.model_dump(exclude={"catalog"})
+                # Bind resume to both the evidence and the accepted column roles.
+                state = sql_dictionary_result.model_dump(include={"fingerprint", "accepted"})
+                self.sql_dictionary_revision = hashlib.sha256(
+                    json.dumps(state, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                logger.info("SQL 字典映射 %s，已确认 %d 张表，拒绝 %d 张表",
+                            sql_dictionary_result.status, len(sql_dictionary_result.accepted),
+                            len(sql_dictionary_result.rejected))
+            snapshots = SnapshotDictProvider(dict_file=dict_file, context_file=context_file)
+            self.dict_catalog.merge_from(snapshots.load(self.project_root))
 
     @staticmethod
     def resolve_project_root(raw_root: str) -> str:
         """若传入外层工作区目录，按工程优先级向下探测实际工程根目录 (.codegraph.db > pom/go.mod/pyproject > package.json)"""
-        if os.path.exists(os.path.join(raw_root, ".codegraph", "codegraph.db")) or os.path.exists(os.path.join(raw_root, "pom.xml")):
+        root_markers = (".codegraph/codegraph.db", "pom.xml", "build.gradle", "go.mod", "pyproject.toml", "package.json", ".casebuilder/facts.json")
+        if any(os.path.isfile(os.path.join(raw_root, marker)) for marker in root_markers):
+            return raw_root
+        if os.path.isdir(raw_root) and any(f.lower().endswith(".sql") for f in os.listdir(raw_root) if os.path.isfile(os.path.join(raw_root, f))):
             return raw_root
         if os.path.isdir(raw_root):
             candidates = []
@@ -334,6 +366,15 @@ class ProjectAnalyzer:
         """确定性提取单入口 UI 规则、网络调用、后端切片与异常信号（可选融合实证项目记忆）"""
         adapter = self.client_adapter
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
+        if self.dict_catalog.dictionaries:
+            matched_codes = self._match_catalog_dicts_in_components(
+                [entry.component_path, *ui_rules.aggregated_components]
+            )
+            existing_upper = {c.upper() for c in ui_rules.referenced_dict_codes}
+            for code in matched_codes:
+                if code.upper() not in existing_upper:
+                    existing_upper.add(code.upper())
+                    ui_rules.referenced_dict_codes.append(code)
         network_calls, unresolved_api_imports = adapter.extract_network_calls_with_unresolved(
             self.client_root, entry.component_path
         )
@@ -475,6 +516,92 @@ class ProjectAnalyzer:
         )
         return text
 
+    def build_evidence_manifest(
+        self,
+        entry: ClientEntry,
+        ui_rules: UIRules,
+        network_calls: List[NetworkCall],
+        backend_slices: List[BackendSlice],
+        unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
+    ) -> str:
+        """构建紧凑的证据地图（文件清单、行数、关键符号与权限标识），替代冗长的正则规则摘要。"""
+        def _line_cnt(base_dir: str, rel_path: str) -> Optional[int]:
+            if not rel_path:
+                return None
+            full = os.path.join(base_dir, rel_path.replace("/", os.sep))
+            if not os.path.isfile(full):
+                return None
+            try:
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    return sum(1 for _ in f)
+            except OSError:
+                return None
+
+        lines: List[str] = []
+        fe_files: List[str] = []
+        for rel in [entry.component_path, *list(ui_rules.aggregated_components or [])]:
+            if rel and rel not in fe_files:
+                fe_files.append(rel)
+        if fe_files:
+            lines.append("- 前端组件:")
+            for idx, rel in enumerate(fe_files):
+                tag = "入口" if idx == 0 else "子组件"
+                lc = _line_cnt(self.client_root, rel)
+                lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                lines.append(f"  * [{tag}] `{rel}` ({lc_str})")
+            comp_dir = os.path.dirname(entry.component_path or "")
+            for cfg in ("custom.js", "custom.ts", "config.js", "rules.js"):
+                cfg_rel = os.path.join(comp_dir, cfg).replace("\\", "/") if comp_dir else cfg
+                lc = _line_cnt(self.client_root, cfg_rel)
+                if lc is not None:
+                    lines.append(f"  * [同级配置] `{cfg_rel}` ({lc} 行)")
+
+        api_funcs: Dict[str, List[str]] = {}
+        for nc in network_calls:
+            if nc.api_file:
+                api_funcs.setdefault(nc.api_file, [])
+                if nc.callee_name and nc.callee_name not in api_funcs[nc.api_file]:
+                    api_funcs[nc.api_file].append(nc.callee_name)
+        for af, fns in (unresolved_api_imports or {}).items():
+            api_funcs.setdefault(af, [])
+            for fn in (fns or []):
+                if fn and fn not in api_funcs[af]:
+                    api_funcs[af].append(fn)
+        if api_funcs:
+            lines.append("- 前端 API 模块:")
+            for af, fns in api_funcs.items():
+                lc = _line_cnt(self.client_root, af)
+                lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                fn_str = f" | 函数: {', '.join(fns[:8])}" if fns else ""
+                lines.append(f"  * `{af}` ({lc_str}{fn_str})")
+
+        be_files: Dict[str, List[str]] = {}
+        for bs in backend_slices:
+            if not bs.matched:
+                continue
+            for item in bs.call_tree:
+                fp = (item.file_path or "").strip()
+                if not fp:
+                    continue
+                be_files.setdefault(fp, [])
+                if item.name and item.name not in be_files[fp]:
+                    be_files[fp].append(item.name)
+        if be_files:
+            lines.append("- 后端切片文件:")
+            for fp, syms in be_files.items():
+                lc = _line_cnt(self.project_root, fp)
+                lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                sym_str = f" | 符号: {', '.join(syms[:6])}" if syms else ""
+                lines.append(f"  * `{fp}` ({lc_str}{sym_str})")
+
+        if ui_rules.permissions:
+            lines.append(f"- 权限标识: {', '.join(f'`{p}`' for p in ui_rules.permissions[:15])}")
+
+        if not lines:
+            return "暂无关联文件索引"
+        lines.append("> 以上文件均可按需使用 `read_code_lines` / `codegraph_explore` 精读；下方仅内联核心源码切片。")
+        return "\n".join(lines)
+
     @staticmethod
     def format_client_rules(rules: UIRules) -> str:
         parts = []
@@ -539,6 +666,40 @@ class ProjectAnalyzer:
             lines.extend(tbl_lines[:12])
 
         return "\n".join(lines)
+
+    def _match_catalog_dicts_in_components(self, component_paths: List[str]) -> List[str]:
+        """反向词元匹配：用已验真/已加载 DictCatalog 的 dict_code 集合反向扫描入口及子组件源码。"""
+        chunks: List[str] = []
+        seen_paths: Set[str] = set()
+        for rel in component_paths:
+            if not rel or rel in seen_paths:
+                continue
+            seen_paths.add(rel)
+            full_p = os.path.join(self.client_root, rel)
+            if os.path.isfile(full_p):
+                try:
+                    with open(full_p, "r", encoding="utf-8", errors="ignore") as f:
+                        chunks.append(f.read())
+                except OSError:
+                    pass
+                custom_p = os.path.join(os.path.dirname(full_p), "custom.js")
+                if os.path.isfile(custom_p) and custom_p not in seen_paths:
+                    seen_paths.add(custom_p)
+                    try:
+                        with open(custom_p, "r", encoding="utf-8", errors="ignore") as f:
+                            chunks.append(f.read())
+                    except OSError:
+                        pass
+        if not chunks:
+            return []
+        joined = "\n".join(chunks)
+        matched: List[str] = []
+        for code in self.dict_catalog.dictionaries:
+            if not code or len(code) < 2 or code.isdigit():
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_$]){re.escape(code)}(?![A-Za-z0-9_$])", joined):
+                matched.append(code)
+        return matched
 
     @staticmethod
     def collect_dict_codes(ui_rules: UIRules) -> List[str]:
@@ -616,15 +777,13 @@ class ProjectAnalyzer:
         return fields
 
     @classmethod
-    def merge_deterministic_srs(
+    def enrich_deterministic_appendix(
         cls,
         asset: FeatureAsset,
         ui_rules: UIRules,
-        network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice],
         dict_catalog: Optional[DictCatalog] = None,
     ) -> None:
-        """将静态/图谱确定性提取的结构化要素直通补全到 FeatureAsset"""
+        """Critic 通过后仅装配确定性附录字段（字段字典/权限标签/表单 dict_code），不改写语义正文与接口/库表"""
         if ui_rules.permissions:
             if asset.access_control is None:
                 asset.access_control = AccessControlSpec(roles_or_permissions=list(ui_rules.permissions))
@@ -672,62 +831,3 @@ class ProjectAnalyzer:
                             matched_code = label_to_dict_code.get(ff.label.strip().lower(), "")
                             if matched_code:
                                 ff.dict_code = matched_code
-
-        def _base_table_name(raw_t: str) -> str:
-            return re.split(r'[（(\s]', (raw_t or "").strip(), maxsplit=1)[0].strip().lower()
-
-        det_tables: List[TableSchemaEntity] = []
-        det_names_lower: Set[str] = set()
-        for bs in backend_slices:
-            for raw_ts in bs.table_schemas:
-                ts_ent = raw_ts if isinstance(raw_ts, TableSchemaEntity) else TableSchemaEntity.model_validate(raw_ts)
-                tname = (ts_ent.table_name or "").strip()
-                if tname and tname.lower() not in det_names_lower:
-                    det_names_lower.add(tname.lower())
-                    det_tables.append(ts_ent)
-
-        existing_by_base: Dict[str, TableSchemaEntity] = {}
-        for t in asset.table_schemas:
-            b = _base_table_name(t.table_name)
-            if b:
-                existing_by_base[b] = t
-
-        for ts in det_tables:
-            tname = ts.table_name.strip()
-            tl = tname.lower()
-            matched_existing = existing_by_base.get(tl)
-            if matched_existing is None:
-                for llm_base, llm_obj in list(existing_by_base.items()):
-                    if llm_base and llm_base not in det_names_lower and tl.endswith("_" + llm_base):
-                        matched_existing = llm_obj
-                        llm_obj.table_name = tname
-                        existing_by_base[tl] = llm_obj
-                        break
-            if matched_existing is not None:
-                if not matched_existing.primary_key and ts.primary_key:
-                    matched_existing.primary_key = ts.primary_key
-                if not matched_existing.entity_name and ts.entity_name:
-                    matched_existing.entity_name = ts.entity_name
-                if not matched_existing.source_anchor and ts.source_anchor:
-                    matched_existing.source_anchor = ts.source_anchor
-                for col in (ts.key_columns or []):
-                    if col not in matched_existing.key_columns:
-                        matched_existing.key_columns.append(col)
-            else:
-                new_ent = ts.model_copy(deep=True)
-                asset.table_schemas.append(new_ent)
-                existing_by_base[tl] = new_ent
-
-        if network_calls:
-            existing_eps = {c.endpoint.strip().lower() for c in asset.api_contracts}
-            matched_map = {f"{s.route_method} {s.route_path}": s.matched for s in backend_slices}
-            for c in network_calls:
-                ep = f"{c.method} {c.path}"
-                if ep.lower() not in existing_eps:
-                    existing_eps.add(ep.lower())
-                    is_matched = matched_map.get(ep, any(s.matched and c.path in s.route_path for s in backend_slices))
-                    asset.api_contracts.append(ApiContractEntity(
-                        endpoint=ep,
-                        purpose=c.callee_name or "接口调用",
-                        grounding_type="源码实证" if is_matched else "契约推演",
-                    ))

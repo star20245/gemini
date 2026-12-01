@@ -112,45 +112,9 @@ class VueAdapter(IClientAdapter):
         return "".join(out)
 
     @staticmethod
-    def _iter_html_open_tags(text: str, tag_names: Tuple[str, ...]):
-        """引号感知的 HTML 起始标签扫描器，正确处理属性值内含 '>' (如 v-if='list.length > 0' 或 :formatter='(r) => r')"""
-        pat = re.compile(r'<(' + "|".join(re.escape(t) for t in tag_names) + r')(?=\s|/|>)', re.IGNORECASE)
-        n = len(text)
-        for m in pat.finditer(text):
-            tag = m.group(1).lower()
-            i = m.end()
-            in_q: Optional[str] = None
-            while i < n:
-                ch = text[i]
-                if in_q:
-                    if ch == in_q:
-                        in_q = None
-                else:
-                    if ch in ('"', "'"):
-                        in_q = ch
-                    elif ch == ">":
-                        attrs = text[m.end():i]
-                        self_closing = attrs.rstrip().endswith("/")
-                        if self_closing:
-                            attrs = attrs.rstrip()[:-1]
-                        yield tag, attrs, m.start(), i + 1, self_closing
-                        break
-                i += 1
-
-    @staticmethod
     def _extract_js_string_constants(clean_code: str, extra_prefix_vars: Optional[List[str]] = None) -> Dict[str, str]:
-        """提取文件内顶层/局部字符串常量映射（优先使用 tree-sitter TS/JS AST，失败或声明式前缀变量时平滑回退正则）"""
-        consts: Dict[str, str] = {}
-        ast_consts = js_ast.extract_js_string_constants_ast(clean_code)
-        if ast_consts is not None:
-            consts.update(ast_consts)
-        for cm in re.finditer(
-            r'\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\r\n]+?)?\s*=\s*[\'"`]([^\'"`\r\n]+)[\'"`]',
-            clean_code
-        ):
-            name, val = cm.group(1), cm.group(2).strip()
-            if name and val and "${" not in val and name not in consts:
-                consts[name] = val
+        """使用 AST 提取字符串常量，并读取方言显式配置的前缀属性。"""
+        consts = js_ast.extract_js_string_constants_ast(clean_code)
         for raw_var in (extra_prefix_vars or []):
             vname = (raw_var or "").strip()
             if not vname or not re.match(r'^[A-Za-z_$][\w$.]*$', vname):
@@ -165,10 +129,12 @@ class VueAdapter(IClientAdapter):
         return consts
 
     @staticmethod
-    def _extract_script_block(content: str) -> str:
+    def _extract_script_block(content: str, *, component: bool = False) -> str:
         """从 .vue 文件提取全部 <script> / <script setup> 内容；纯 JS/TS 内容原样返回"""
         blocks = re.findall(r'<script[^>]*>([\s\S]*?)</script>', content or "", re.IGNORECASE)
-        return "\n\n".join(b for b in blocks if b is not None) if blocks else (content or "")
+        if blocks or component:
+            return "\n\n".join(blocks)
+        return content or ""
 
     @staticmethod
     def _extract_template_block(content: str) -> str:
@@ -380,19 +346,9 @@ class VueAdapter(IClientAdapter):
             script_src = self._extract_script_block(content)
             import_specs: List[str] = []
             ast_imp = js_ast.extract_es_imports_ast(script_src)
-            has_ast_imp = bool(
-                ast_imp and (ast_imp.get("named") or ast_imp.get("default_or_ns") or ast_imp.get("dynamic"))
-            )
-            if has_ast_imp:
-                for _alias, mod in ast_imp.get("default_or_ns", []):
-                    import_specs.append(mod)
-                for mod, _specs in ast_imp.get("named", []):
-                    import_specs.append(mod)
-                for mod in ast_imp.get("dynamic", []):
-                    import_specs.append(mod)
-            else:
-                for m in re.finditer(r'(?:from\s+|import\s*\(\s*)[\'"`]([^\'"`]+)[\'"`]', content):
-                    import_specs.append(m.group(1).strip())
+            import_specs.extend(mod for _alias, mod in ast_imp["default_or_ns"])
+            import_specs.extend(mod for mod, _specs in ast_imp["named"])
+            import_specs.extend(ast_imp["dynamic"])
 
             # 1. 匹配静态 import X from '...' 与异步 () => import('...')
             for spec in import_specs:
@@ -680,8 +636,6 @@ class VueAdapter(IClientAdapter):
         all_vue_rels = [component_path] + child_rels
 
         seen_files: Set[str] = set()
-        seen_field_keys: Set[Tuple[str, str]] = set()
-        seen_action_keys: Set[Tuple[str, str]] = set()
 
         entry_is_thin_shell = False
         try:
@@ -691,6 +645,7 @@ class VueAdapter(IClientAdapter):
         except Exception:
             entry_is_thin_shell = False
         promoted_children = set(child_rels[:2]) if entry_is_thin_shell else set()
+        remaining_template_chars = 4000
 
         for vrel in all_vue_rels:
             vfull = os.path.join(client_root, vrel)
@@ -719,20 +674,26 @@ class VueAdapter(IClientAdapter):
                 try:
                     with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                         c = f.read()
-                    self._extract_rules_from_text(
-                        c, os.path.basename(fpath), rules, seen_field_keys, seen_action_keys
-                    )
+                    self._extract_dict_and_permission_refs(c, rules)
                 except Exception as e:
                     logger.warning("[VueAdapter] 读取规则文件 %s 失败: %s", fpath, e)
 
             # 收集高价值源码切片 (主组件及薄壳穿透后的主业务子组件保留 8000 字符，其余子组件保留 4000 字符)
             limit = 8000 if (vrel == component_path or vrel in promoted_children) else 4000
-            script_m = re.search(r'<script[^>]*>([\s\S]*?)</script>', comp_content)
-            if script_m:
-                script_body = script_m.group(1).strip()
-                if len(script_body) > limit:
-                    script_body = script_body[:limit] + "\n// ... (script 已截断)"
-                rules.raw_snippets.append(f"### 组件脚本 ({vrel})\n```javascript\n{script_body}\n```")
+            template = self._extract_template_block(comp_content).strip()
+            script = self._extract_script_block(comp_content, component=True).strip()
+            # Bound template evidence across the entry and its children. Preserve the existing script budget.
+            template_budget = min(len(template), remaining_template_chars)
+            remaining_template_chars -= template_budget
+            for title, lang, body, budget in (
+                ("组件模板", "html", template, template_budget),
+                ("组件脚本", "javascript", script, limit),
+            ):
+                if body:
+                    excerpt = body[:budget]
+                    if len(body) > budget:
+                        excerpt += "\n... (源码已截断，可按文件补查)"
+                    rules.raw_snippets.append(f"### {title} ({vrel})\n```{lang}\n{excerpt}\n```")
 
             for extra_name in ["custom.js", "custom.ts"]:
                 extra_path = os.path.join(vdir, extra_name)
@@ -749,558 +710,89 @@ class VueAdapter(IClientAdapter):
 
         return rules
 
-    @staticmethod
-    def _classify_section(var_name: str) -> str:
-        vl = var_name.lower()
-        if "search" in vl or "filter" in vl:
-            return "查询区"
-        if "form" in vl:
-            return "表单"
-        if "table" in vl or "cols" in vl or "column" in vl:
-            return "列表"
-        return var_name
-
-    def _extract_rules_from_text(
-        self,
-        text: str,
-        source_name: str,
-        rules: UIRules,
-        seen_field_keys: Optional[Set[Tuple[str, str]]] = None,
-        seen_action_keys: Optional[Set[Tuple[str, str]]] = None,
-    ):
-        if seen_field_keys is None:
-            seen_field_keys = set()
-        if seen_action_keys is None:
-            seen_action_keys = set()
-
-        # 1. 解析导出的或组件内的列/表单数组配置 (优先通过 tree-sitter AST 提取，失败平滑回退括号匹配)
+    def _extract_dict_and_permission_refs(self, text: str, rules: UIRules) -> None:
+        """轻量提取权限标识与字典编码引用（表单字段/校验规则/按钮语义统一交由 LLM 直接阅读源码切片）。"""
         ui_d = self._get_ui_dialect()
-        extra_arr_names = [
-            re.escape(n.strip())
-            for n in (getattr(ui_d, "form_config_array_names", None) or [])
-            if n and re.match(r'^[A-Za-z_$][\w$]*$', n.strip())
-        ]
-        js_part = self._extract_script_block(text) if ("<template" in text or "<script" in text) else text
-        ast_arrays = js_ast.extract_object_arrays_ast(js_part)
-        extracted_arrays: List[Tuple[str, List[str]]] = []
-        if ast_arrays:
-            extracted_arrays.extend(ast_arrays)
-        else:
-            arr_name_group = r'[A-Za-z_$][\w$]*'
-            if extra_arr_names:
-                arr_name_group = rf'(?:{arr_name_group}|{"|".join(extra_arr_names)})'
-            arr_pattern = re.compile(
-                rf'(?:export\s+(?:const|let|var)\s+|(?:const|let|var)\s+|this\.|^\s*)({arr_name_group})(?:\s*:\s*[^=:\r\n]+?)?\s*[:=]\s*\[',
-                re.MULTILINE
-            )
-            for m in arr_pattern.finditer(text):
-                bracket_idx = m.end() - 1
-                end_idx = self._find_matching_delimiter(text, bracket_idx, "[", "]")
-                if end_idx == -1:
-                    continue
-                objs = self._extract_top_level_objects_in_array(text[bracket_idx:end_idx + 1])
-                if objs:
-                    extracted_arrays.append((m.group(1), objs))
+        clean_text = self._strip_js_comments(text)
+        js_part = self._extract_script_block(clean_text) if ("<template" in clean_text or "<script" in clean_text) else clean_text
+        local_consts = self._extract_js_string_constants(js_part, extra_prefix_vars=self._get_api_prefix_vars())
 
-        for var_name, col_objs in extracted_arrays:
-            section_name = self._classify_section(var_name)
-            # 内容门禁：仅当数组元素具备字段配置特征 (label + prop/type，或 required 约束)
-            # 时才认定为字段配置数组，避免把普通数据数组误当作字段定义。
-            field_like_cnt = sum(
-                1 for obj in col_objs
-                if re.search(r'\brequired\s*:', obj)
-                or (
-                    re.search(r'\blabel\s*:\s*[\'"`]', obj)
-                    and re.search(r'\b(?:prop|type)\s*:\s*[\'"`]', obj)
-                )
-            )
-            if field_like_cnt == 0:
-                continue
-
-            labels = []
-            for obj in col_objs:
-                lbl_m = re.search(r'\blabel\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                prop_m = re.search(r'\bprop\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                type_m = re.search(r'\btype\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                lbl = lbl_m.group(1) if lbl_m else ""
-                prop = prop_m.group(1) if prop_m else ""
-                ftype = type_m.group(1) if type_m else ""
-                if lbl:
-                    labels.append(f"{lbl}({prop})" if prop else lbl)
-
-                field_desc = f"'{lbl}' ({prop})" if lbl and prop else (lbl or prop)
-                if not field_desc:
-                    continue
-
-                # 必填校验
-                is_required = bool(re.search(r'\brequired\s*:\s*true\b', obj))
-                if is_required:
-                    rules.validation_rules.append(f"[{source_name}] 字段 {field_desc} 为必填项 (required: true)")
-
-                # 长度/数值范围约束
-                maxlen_m = re.search(r'\bmaxlength\s*:\s*(\d+)', obj)
-                min_m = re.search(r'\bmin\s*:\s*(-?\d+)', obj)
-                max_m = re.search(r'\bmax\s*:\s*(-?\d+)', obj)
-                placeholder_m = re.search(r'\b(?:placeholder|place)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                constraints = []
-                if maxlen_m:
-                    constraints.append(f"最大长度={maxlen_m.group(1)}")
-                if min_m or max_m:
-                    constraints.append(f"范围=[{min_m.group(1) if min_m else '-∞'}, {max_m.group(1) if max_m else '+∞'}]")
-                if placeholder_m and any(k in placeholder_m.group(1) for k in ("仅支持", "最大", "格式", "不能", "必须")):
-                    constraints.append(f"提示={placeholder_m.group(1)}")
-                if constraints:
-                    rules.validation_rules.append(f"[{source_name}] 字段 {field_desc} 约束: {', '.join(constraints)}")
-
-                # 自定义校验函数绑定
-                val_m = re.search(r'\bvalidate\s*:\s*([A-Za-z_]\w*)', obj)
-                if val_m:
-                    rules.validation_rules.append(f"[{source_name}] 字段 {field_desc} 绑定自定义校验器 `{val_m.group(1)}`")
-                    constraints.append(f"校验器={val_m.group(1)}")
-
-                # JS 内静态 disabled / showIf 条件显隐
-                disabled_str = ""
-                if re.search(r'\bdisabled\s*:\s*true\b', obj):
-                    disabled_str = "disabled: true"
-                    rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 为只读禁用状态 (disabled: true)")
-                showif_m = re.search(r'\bshowIf\s*:\s*([^\n,}]+)', obj)
-                showif_str = ""
-                if showif_m:
-                    showif_str = showif_m.group(1).strip()
-                    rules.state_controls.append(f"[{source_name}] 字段 {field_desc} 动态显隐条件: showIf={showif_str}")
-
-                # 字典与选项枚举 (兼容 dicCode / dictCode / dictType / dict_code / dict_type 及方言自定义键)
-                obj_dict_keys = ["dicCode", "dictCode", "dictType", "dict_code", "dict_type"]
-                for ek in (getattr(ui_d, "dict_code_arg_keys", None) or []):
-                    if ek and re.match(r'^[A-Za-z_$][\w$]*$', ek.strip()) and ek.strip() not in obj_dict_keys:
-                        obj_dict_keys.append(ek.strip())
-                obj_dk_alt = "|".join(re.escape(k) for k in obj_dict_keys)
-                dic_m = re.search(rf'\b(?:{obj_dk_alt})\s*:\s*[\'"`]([^\'"`]+)[\'"`]', obj)
-                dict_code = dic_m.group(1) if dic_m else ""
-                if dict_code:
-                    rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 关联系统字典 `{dict_code}`")
-
-                opt_pairs = []
-                opt_m = re.search(r'\b(radio|select)\s*:\s*\[', obj)
-                if opt_m:
-                    opt_start = opt_m.end() - 1
-                    opt_end = self._find_matching_delimiter(obj, opt_start, "[", "]")
-                    if opt_end != -1:
-                        opt_items = self._extract_top_level_objects_in_array(obj[opt_start:opt_end + 1])
-                        for oi in opt_items:
-                            ol = re.search(r'\blabel\s*:\s*[\'"`]([^\'"`]+)[\'"`]', oi)
-                            ov = re.search(r'\bvalue\s*:\s*[\'"`]([^\'"`]+)[\'"`]', oi)
-                            if ol and ov:
-                                opt_pairs.append(f"{ol.group(1)}={ov.group(1)}")
-                        if opt_pairs:
-                            rules.data_mappings.append(f"[{source_name}] 字段 {field_desc} 枚举选项: [{', '.join(opt_pairs)}]")
-
-                # 结构化记录 FieldSpec
-                fkey = (prop or lbl, section_name)
-                if fkey not in seen_field_keys:
-                    seen_field_keys.add(fkey)
-                    rules.fields.append(FieldSpec(
-                        label=lbl or prop,
-                        prop=prop,
-                        widget_type=ftype,
-                        source_section=section_name,
-                        required=is_required,
-                        constraints=", ".join(constraints),
-                        options=opt_pairs,
-                        dict_code=dict_code,
-                        show_if=showif_str,
-                        disabled=disabled_str,
-                    ))
-
-            if labels:
-                rules.data_mappings.append(f"[{source_name}] `{var_name}` 定义包含字段: {', '.join(labels[:15])}")
-
-        html_dict_keys = ["dictName", "dictCode", "dicCode", "dictType", "dict-name", "dict-code", "dict-type"]
-        for ek in (getattr(ui_d, "dict_code_arg_keys", None) or []):
-            if ek and re.match(r'^[A-Za-z_$-][\w$-]*$', ek.strip()) and ek.strip() not in html_dict_keys:
-                html_dict_keys.append(ek.strip())
-        html_dk_alt = "|".join(re.escape(k) for k in html_dict_keys)
-        html_dict_re = re.compile(rf'(?<!:)\b(?:{html_dk_alt})\s*=\s*[\'"]([A-Za-z0-9_$.:-]{{2,}})[\'"]')
-        attr_dict_codes: List[str] = []
-
-        # 1.5 多 UI 组件库模板表单项 (<el/a/x/n/t-form-item>)、列表列 (*-table-column) 与无包装 v-model 控件
-        for tag, attrs, _s, end_open, self_closing in self._iter_html_open_tags(
-            text, ("el-form-item", "a-form-item", "x-form-item", "n-form-item", "t-form-item")
+        # 1. 权限标识 (v-permission / v-hasPermi / $hasPerm / hasPermission)
+        for m in re.finditer(
+            r"""(?:v-permission|v-hasPermi)\s*=\s*(?:"'([^']+)'"|'([^']+)'|"([^"]+)")|(?:\$hasPerm|hasPermission)\s*\(\s*['"`]([^'"`]+)['"`]\s*\)""",
+            clean_text,
         ):
-            close_tag = f"</{tag}>"
-            body = ""
-            if not self_closing:
-                close_pos = text.lower().find(close_tag, end_open, min(len(text), end_open + 2500))
-                if close_pos != -1:
-                    body = text[end_open:close_pos]
-            lbl_m = re.search(r'(?<!:)\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            prop_m = re.search(r'(?<!:)\b(?:prop|name)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            lbl = lbl_m.group(1).strip().rstrip("：:") if lbl_m else ""
-            prop = prop_m.group(1).strip() if prop_m else ""
-            if not lbl and not prop:
-                continue
-            is_req = bool(re.search(r'(?:^|\s):?required(?:\s*=\s*[\'"]true[\'"]|\s|$)', attrs))
-            widget = "input"
-            if re.search(r'<(?:el|a|x|n|t)-select\b', body, re.IGNORECASE):
-                widget = "select"
-            elif re.search(r'<(?:el|a|x|n|t)-date-picker\b', body, re.IGNORECASE):
-                widget = "date"
-            elif re.search(r'<(?:el|a|x|n|t)-radio(?:-group)?\b', body, re.IGNORECASE):
-                widget = "radio"
-            elif re.search(r'<(?:el|a|x|n|t)-switch\b', body, re.IGNORECASE):
-                widget = "switch"
-            elif re.search(r'<(?:el|a|x|n|t)-upload\b', body, re.IGNORECASE):
-                widget = "upload"
-            elif re.search(r'<(?:el|a|x|n|t)-text-area\b|type\s*=\s*[\'"]textarea[\'"]', body, re.IGNORECASE):
-                widget = "textarea"
-            ml_m = re.search(r'\bmaxlength\s*=\s*[\'"]?(\d+)', body)
-            c_str = f"最大长度={ml_m.group(1)}" if ml_m else ""
-            d_m = html_dict_re.search(attrs + " " + body)
-            d_code = d_m.group(1).strip() if d_m else ""
-            if d_code and (d_code.startswith(("/", "http://", "https://")) or " " in d_code):
-                d_code = ""
-            if d_code:
-                attr_dict_codes.append(d_code)
-                rules.data_mappings.append(f"[{source_name}] 字段 '{lbl or prop}' ({prop}) 关联系统字典 `{d_code}`")
-            fkey = (prop or lbl, "表单")
-            if fkey not in seen_field_keys:
-                seen_field_keys.add(fkey)
-                rules.fields.append(FieldSpec(
-                    label=lbl or prop,
-                    prop=prop,
-                    widget_type=widget,
-                    source_section="表单",
-                    required=is_req,
-                    constraints=c_str,
-                    dict_code=d_code,
-                ))
-            if is_req:
-                rules.validation_rules.append(f"[{source_name}] 字段 '{lbl or prop}' ({prop}) 为必填项 (required)")
-
-        for _tag, attrs, _s, _e, _sc in self._iter_html_open_tags(
-            text, ("el-table-column", "a-table-column", "x-table-column", "vxe-column", "vxe-table-column")
-        ):
-            lbl_m = re.search(r'(?<!:)\blabel\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            prop_m = re.search(r'(?<!:)\bprop\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            lbl = lbl_m.group(1).strip() if lbl_m else ""
-            prop = prop_m.group(1).strip() if prop_m else ""
-            if not lbl or lbl in ("操作", "序号"):
-                continue
-            d_m = html_dict_re.search(attrs)
-            d_code = d_m.group(1).strip() if d_m else ""
-            if d_code and (d_code.startswith(("/", "http://", "https://")) or " " in d_code):
-                d_code = ""
-            if d_code:
-                attr_dict_codes.append(d_code)
-                rules.data_mappings.append(f"[{source_name}] 列 '{lbl}' ({prop}) 关联系统字典 `{d_code}`")
-            fkey = (prop or lbl, "列表")
-            if fkey not in seen_field_keys:
-                seen_field_keys.add(fkey)
-                rules.fields.append(FieldSpec(
-                    label=lbl,
-                    prop=prop,
-                    widget_type="column",
-                    source_section="列表",
-                    dict_code=d_code,
-                ))
-
-        # 1.55 自定义布局页面中未包裹 form-item 的显式表单控件 (v-model="form.xxx" / "query.xxx")
-        standalone_widgets = (
-            "el-input", "el-select", "el-date-picker", "el-switch", "el-radio-group",
-            "el-checkbox", "el-input-number", "a-input", "a-select", "a-date-picker", "a-switch",
-            "x-input", "x-select", "x-text-area", "x-date-picker", "x-switch", "x-radio-group", "x-checkbox",
-        )
-        form_obj_prefixes = ("form.", "model.", "formdata.", "ruleform.", "dataform.", "editform.", "draft.")
-        query_obj_prefixes = ("query.", "queryparams.", "searchform.", "filterform.", "filters.", "search.")
-        for tag, attrs, _s, _e, _sc in self._iter_html_open_tags(text, standalone_widgets):
-            vm_m = re.search(r'\bv-model(?:\.\w+)?\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            if not vm_m:
-                continue
-            vexpr = vm_m.group(1).strip()
-            vl = vexpr.lower()
-            ph_m = re.search(r'(?<!:)\bplaceholder\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-            ph = ph_m.group(1).strip() if ph_m else ""
-            if vl.startswith(form_obj_prefixes):
-                section = "表单"
-            elif vl.startswith(query_obj_prefixes):
-                section = "查询区"
-            elif ph and any(k in ph for k in ("请输入", "请选择", "请填写")):
-                section = "表单"
-            else:
-                continue
-            prop = vexpr.split(".")[-1].strip()
-            if not prop or prop.lower() in ("visible", "dialogvisible", "loading", "show", "open", "active"):
-                continue
-            lbl = re.sub(r'^(?:请输入|请选择|请填写|搜索|按)\s*', '', ph).split("（")[0].split("(")[0].strip("，,。 ") if ph else ""
-            if not lbl or len(lbl) > 24:
-                lbl = prop
-            wtype = tag.split("-", 1)[1] if "-" in tag else tag
-            if re.search(r'type\s*=\s*[\'"]textarea[\'"]', attrs, re.IGNORECASE):
-                wtype = "textarea"
-            ml_m = re.search(r'\bmaxlength\s*=\s*[\'"]?(\d+)', attrs)
-            c_str = f"最大长度={ml_m.group(1)}" if ml_m else ""
-            fkey = (prop, section)
-            if fkey not in seen_field_keys:
-                seen_field_keys.add(fkey)
-                rules.fields.append(FieldSpec(
-                    label=lbl,
-                    prop=prop,
-                    widget_type=wtype,
-                    source_section=section,
-                    constraints=c_str,
-                ))
-
-        # 1.6 ElementUI / AntD 对象式表单校验规则 (兼容 Options API / computed rules() / Vue 3 reactive/ref，仅扫顶层键防 trigger 误判)
-        clean_for_rules = self._strip_js_comments(text)
-        field_by_prop = {f.prop: f for f in rules.fields if f.prop and f.source_section == "表单"}
-        rules_open_pat = re.compile(
-            r'(?:\b(?:formRules|rules)\s*[:=]\s*(?:(?:reactive|ref)\s*\(\s*)?\{|\b(?:formRules|rules)\s*\(\s*\)\s*\{\s*return\s*\{)'
-        )
-        for rm in rules_open_pat.finditer(clean_for_rules):
-            open_b = rm.end() - 1
-            close_b = self._find_matching_delimiter(clean_for_rules, open_b, "{", "}")
-            if close_b == -1:
-                continue
-            rules_body = clean_for_rules[open_b + 1:close_b]
-            # 逐顶层属性扫描，跳过嵌套 [...] 与 {...}
-            pos = 0
-            rlen = len(rules_body)
-            key_re = re.compile(r'[\'"]?([A-Za-z_]\w*)[\'"]?\s*:\s*\[')
-            while pos < rlen:
-                km = key_re.search(rules_body, pos)
-                if not km:
-                    break
-                # 确保 key 前面不在深层括号内
-                prop_name = km.group(1)
-                arr_s = km.end() - 1
-                arr_e = self._find_matching_delimiter(rules_body, arr_s, "[", "]")
-                if arr_e == -1:
-                    break
-                pos = arr_e + 1
-                if prop_name in ("trigger", "type", "enum"):
-                    continue
-                arr_slice = rules_body[arr_s:arr_e + 1]
-                is_req = bool(re.search(r'\brequired\s*:\s*true\b', arr_slice))
-                msgs = re.findall(r'\bmessage\s*:\s*[\'"`]([^\'"`]+)[\'"`]', arr_slice)
-                min_m = re.search(r'\bmin\s*:\s*(\d+)', arr_slice)
-                max_m = re.search(r'\bmax\s*:\s*(\d+)', arr_slice)
-                val_m = re.search(r'\bvalidator\s*:\s*([A-Za-z_]\w*)', arr_slice)
-                cparts = []
-                if min_m or max_m:
-                    cparts.append(f"长度=[{min_m.group(1) if min_m else '0'}, {max_m.group(1) if max_m else '+∞'}]")
-                if val_m:
-                    cparts.append(f"校验器={val_m.group(1)}")
-                if msgs:
-                    cparts.append(f"提示={msgs[0]}")
-                if is_req:
-                    rules.validation_rules.append(
-                        f"[{source_name}] 字段 '{prop_name}' 表单规则为必填项" + (f" ({msgs[0]})" if msgs else "")
-                    )
-                elif cparts:
-                    rules.validation_rules.append(f"[{source_name}] 字段 '{prop_name}' 规则约束: {', '.join(cparts)}")
-
-                if prop_name in field_by_prop:
-                    ff = field_by_prop[prop_name]
-                    if is_req:
-                        ff.required = True
-                    if cparts:
-                        extra_c = ", ".join(cparts)
-                        ff.constraints = f"{ff.constraints}; {extra_c}" if ff.constraints else extra_c
-                elif is_req or cparts:
-                    fkey = (prop_name, "表单")
-                    if fkey not in seen_field_keys:
-                        seen_field_keys.add(fkey)
-                        new_f = FieldSpec(
-                            label=prop_name,
-                            prop=prop_name,
-                            widget_type="",
-                            source_section="表单",
-                            required=is_req,
-                            constraints=", ".join(cparts),
-                        )
-                        rules.fields.append(new_f)
-                        field_by_prop[prop_name] = new_f
-
-        # 1.65 低代码规则列表数组格式 (如 custom.js 中 XForm_QeT_RulesList = [{ name: "issueTitle", rules: "required", msg: "..." }])
-        for _r_var_name, r_objs in extracted_arrays:
-            rule_items = [
-                obj for obj in r_objs
-                if re.search(r'\bname\s*:\s*[\'"`][A-Za-z_]\w*[\'"`]', obj)
-                and re.search(r'\brules\s*:\s*[\'"`][^\'"`]+[\'"`]', obj)
-            ]
-            if not rule_items:
-                continue
-            for r_obj in rule_items:
-                nm_m = re.search(r'\bname\s*:\s*[\'"`]([A-Za-z_]\w*)[\'"`]', r_obj)
-                rl_m = re.search(r'\brules\s*:\s*[\'"`]([^\'"`]+)[\'"`]', r_obj)
-                if not nm_m or not rl_m:
-                    continue
-                prop_name = nm_m.group(1).strip()
-                rule_str = rl_m.group(1).strip()
-                msg_m = re.search(r'\b(?:msg|message)\s*:\s*[\'"`]([^\'"`]+)[\'"`]', r_obj)
-                msg_str = msg_m.group(1).strip() if msg_m else ""
-                is_req = "required" in rule_str.lower()
-                if is_req:
-                    rules.validation_rules.append(
-                        f"[{source_name}] 字段 '{prop_name}' 低代码规则为必填项" + (f" ({msg_str})" if msg_str else "")
-                    )
-                elif msg_str:
-                    rules.validation_rules.append(f"[{source_name}] 字段 '{prop_name}' 规则 ({rule_str}): {msg_str}")
-
-                if prop_name in field_by_prop:
-                    ff = field_by_prop[prop_name]
-                    if is_req:
-                        ff.required = True
-                    if msg_str and msg_str not in (ff.constraints or ""):
-                        ff.constraints = f"{ff.constraints}; 提示={msg_str}" if ff.constraints else f"提示={msg_str}"
-                elif is_req or msg_str:
-                    fkey = (prop_name, "表单")
-                    if fkey not in seen_field_keys:
-                        seen_field_keys.add(fkey)
-                        new_f = FieldSpec(
-                            label=prop_name,
-                            prop=prop_name,
-                            widget_type="",
-                            source_section="表单",
-                            required=is_req,
-                            constraints=f"提示={msg_str}" if msg_str else "",
-                        )
-                        rules.fields.append(new_f)
-                        field_by_prop[prop_name] = new_f
-
-        # 2. 提取模板中的按钮与交互动作 (使用引号感知标签扫描，兼容 v-if="len > 0" 与 <x-button text="提交">)
-        for tag, attrs, _s, end_open, self_closing in self._iter_html_open_tags(
-            text, ("el-button", "a-button", "x-button", "n-button", "t-button", "van-button", "button")
-        ):
-            if self_closing:
-                title_m = re.search(r'(?<!:)\b(?:text|title)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-                label = title_m.group(1).strip() if title_m else ""
-            else:
-                close_pos = text.lower().find(f"</{tag}>", end_open, min(len(text), end_open + 160))
-                if close_pos == -1:
-                    continue
-                inner = text[end_open:close_pos]
-                label = re.sub(r'<[^>]+>', '', inner).strip()
-                label = re.sub(r'\s+', ' ', label)
-                if not label:
-                    title_m = re.search(r'(?<!:)\b(?:text|title)\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
-                    label = title_m.group(1).strip() if title_m else ""
-            if not label or len(label) > 24 or "{{" in label:
-                continue
-            click_m = re.search(r'@click(?:\.\w+)?\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
-            handler = click_m.group(1).strip() if click_m else ""
-            perm_m = re.search(r'v-permission\s*=\s*"\'([^\']+)\'"|v-permission\s*=\s*\'([^\']+)\'', attrs)
-            perm = (perm_m.group(1) or perm_m.group(2)) if perm_m else ""
-            dis_m = re.search(r':disabled\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
-            vif_m = re.search(r'v-if\s*=\s*[\'"`]([^\'"`]+)[\'"`]', attrs)
-            guards = []
-            if dis_m:
-                guards.append(f"disabled={dis_m.group(1)}")
-            if vif_m:
-                guards.append(f"v-if={vif_m.group(1)}")
-            akey = (label, handler)
-            if akey not in seen_action_keys:
-                seen_action_keys.add(akey)
-                rules.actions.append(UIActionSpec(
-                    name=label,
-                    handler=handler,
-                    permission=perm,
-                    trigger_condition="; ".join(guards),
-                ))
-
-        # 3. 自定义校验函数回调 callBack('...')
-        for m in re.finditer(r'callBack\s*\(\s*[\'"`]([^\'"`]+)[\'"`]\s*\)', text):
-            rules.validation_rules.append(f"[{source_name}] 自定义校验提示: '{m.group(1)}'")
-
-        # 4. 交互提示与二次确认 ($message / $confirm)
-        for m in re.finditer(r'this\.\$message\.(?:error|warning|success)\s*\(\s*[\'"`]([^\'"`]+)[\'"`]\s*\)', text):
-            rules.validation_rules.append(f"[{source_name}] 页面提示文案: '{m.group(1)}'")
-
-        for m in re.finditer(r'this\.\$confirm\s*\(\s*[\'"`]([^\'"`]+)[\'"`]', text):
-            rules.state_controls.append(f"[{source_name}] 危险/删除操作二次确认弹窗: '{m.group(1)}'")
-
-        # 5. 模板权限指令 v-permission & 动态禁用 :disabled & 文件上传限制
-        for m in re.finditer(r'v-permission\s*=\s*"\'([^\']+)\'"|v-permission\s*=\s*\'([^\']+)\'', text):
-            perm_code = m.group(1) or m.group(2)
-            rules.state_controls.append(f"[{source_name}] 前端按钮权限标识: `{perm_code}`")
-            if perm_code not in rules.permissions:
+            perm_code = next((g for g in m.groups() if g), "").strip()
+            if perm_code and perm_code not in rules.permissions:
                 rules.permissions.append(perm_code)
 
-        for m in re.finditer(r':disabled\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
-            rules.state_controls.append(f"[{source_name}] 控件动态禁用条件: `:disabled=\"{m.group(1)}\"`")
+        # 2. 字典编码引用 (HTML 属性 + 函数调用 + 对象/列表配置)
+        dict_code_pat = r"[A-Za-z0-9_$.:-]{2,}"
+        dict_candidates: List[str] = []
 
-        for m in re.finditer(r'\baccept\s*=\s*[\'"`]([^\'"`]+)[\'"`]', text):
-            rules.validation_rules.append(f"[{source_name}] 上传文件格式限制: `accept=\"{m.group(1)}\"`")
-
-        # 6. 动态字典函数调用与对象参数识别 (支持含 $/./: 的编码、codeList 数组、文件内常量变量及 .casebuilder.yml 方言扩展)
-        clean_text = self._strip_js_comments(text)
-        local_consts = self._extract_js_string_constants(clean_text, extra_prefix_vars=self._get_api_prefix_vars())
-        dict_code_pat = r'[A-Za-z0-9_$.:-]{2,}'
-        dict_candidates: List[str] = list(attr_dict_codes)
-
-        base_dict_fns = ["loadDict", "queryDictByCode", "queryDict", "getDict", "getDicts", "fetchDict"]
-        extra_dict_fns = [
-            fn.strip() for fn in (getattr(ui_d, "dict_call_functions", None) or [])
-            if fn and re.match(r'^[A-Za-z_$][\w$.]*$', fn.strip())
-        ]
-        all_dict_fns = list(dict.fromkeys(base_dict_fns + extra_dict_fns))
-        fn_alt = "|".join(re.escape(fn) for fn in all_dict_fns)
-
-        base_dict_keys = ["dicCode", "dictCode", "dictType", "dict_code", "dict_type"]
-        base_list_keys = ["codeList", "dictCodes", "dictCodeList", "dicCodes"]
-        extra_dict_keys = [
-            k.strip() for k in (getattr(ui_d, "dict_code_arg_keys", None) or [])
-            if k and re.match(r'^[A-Za-z_$][\w$]*$', k.strip())
-        ]
-        key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_dict_keys + extra_dict_keys))
-        list_key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_list_keys + extra_dict_keys))
-
-        def _push_dict(val: str):
+        def _push_dict(val: str) -> None:
             v = (val or "").strip()
             if not v or v.startswith(("/", "http://", "https://")) or " " in v:
                 return
             dict_candidates.append(v)
 
-        # 6a) loadDict('CODE') / $enum.load('Module$Enum') / queryDictByCode('CODE') / 自定义方言函数('CODE')
+        for tm in re.finditer(
+            rf"""(?<!:)\b(?:dicCode|dictCode|dictType|dictName|dict-type|dict-code|dict-name)\s*=\s*['"]({dict_code_pat})['"]""",
+            clean_text,
+        ):
+            _push_dict(tm.group(1))
+
+        base_dict_fns = ["loadDict", "queryDictByCode", "queryDict", "getDict", "getDicts", "fetchDict"]
+        extra_dict_fns = [
+            fn.strip() for fn in (getattr(ui_d, "dict_call_functions", None) or [])
+            if fn and re.match(r"^[A-Za-z_$][\w$.]*$", fn.strip())
+        ]
+        fn_alt = "|".join(re.escape(fn) for fn in dict.fromkeys(base_dict_fns + extra_dict_fns))
+
+        base_dict_keys = ["dicCode", "dictCode", "dictType", "dictName", "dict_code", "dict_type", "dict_name"]
+        base_list_keys = ["codeList", "dictCodes", "dictCodeList", "dicCodes", "dicts"]
+        extra_dict_keys = [
+            k.strip() for k in (getattr(ui_d, "dict_code_arg_keys", None) or [])
+            if k and re.match(r"^[A-Za-z_$][\w$]*$", k.strip())
+        ]
+        key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_dict_keys + extra_dict_keys))
+        list_key_alt = "|".join(re.escape(k) for k in dict.fromkeys(base_list_keys + extra_dict_keys))
+
         for dm in re.finditer(
-            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*[\'"`]({dict_code_pat})[\'"`]',
-            clean_text
+            rf"""(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*['"`]({dict_code_pat})['"`]""",
+            clean_text,
         ):
             _push_dict(dm.group(1))
-        # 6a2) loadDict(CONST_VAR) 解析同文件常量
         for dm in re.finditer(
-            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)',
-            clean_text
+            rf"""(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)""",
+            clean_text,
         ):
             resolved_c = local_consts.get(dm.group(1))
             if resolved_c:
                 _push_dict(resolved_c)
-        # 6b) loadDict(['CODE1', 'CODE2'])
         for dm in re.finditer(
-            rf'(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*\[([^\]]+)\]',
-            clean_text
+            rf"""(?:(?<![A-Za-z0-9_])(?:{fn_alt})|\$enum\.load)\s*\(\s*\[([^\]]+)\]""",
+            clean_text,
         ):
-            for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):
+            for sm in re.finditer(rf"""['"`]({dict_code_pat})['"`]""", dm.group(1)):
                 _push_dict(sm.group(1))
-        # 6c) { dictCode: 'CODE' } / { dicCode: 'CODE' } / { dictType: 'CODE' }
         for dm in re.finditer(
-            rf'\b(?:{key_alt})\s*:\s*[\'"`]({dict_code_pat})[\'"`]',
-            clean_text
+            rf"""\b(?:{key_alt})\s*:\s*['"`]({dict_code_pat})['"`]""",
+            clean_text,
         ):
             _push_dict(dm.group(1))
-        # 6d) { codeList: ['Module$Enum1', ...] } / { dictCodes: [...] }
-        for dm in re.finditer(
-            rf'\b(?:{list_key_alt})\s*:\s*\[([^\]]+)\]',
-            clean_text
-        ):
-            for sm in re.finditer(rf'[\'"`]({dict_code_pat})[\'"`]', dm.group(1)):
+        for dm in re.finditer(rf"""\b(?:{list_key_alt})\s*:\s*\[([^\]]+)\]""", clean_text):
+            for sm in re.finditer(rf"""['"`]({dict_code_pat})['"`]""", dm.group(1)):
                 _push_dict(sm.group(1))
+        for dm in re.finditer(r"""\bdict\.type\.([A-Za-z_][A-Za-z0-9_$-]*)""", clean_text):
+            _push_dict(dm.group(1))
 
         existing_upper = {c.upper() for c in rules.referenced_dict_codes}
         for dc in dict_candidates:
             if dc and dc.upper() not in existing_upper:
                 existing_upper.add(dc.upper())
                 rules.referenced_dict_codes.append(dc)
+
 
     # ------------------------------------------------------------------
     # 3. 网络请求提取 (支持别名、标准函数、Vuex store.dispatch、子组件聚合)
@@ -1496,57 +988,12 @@ class VueAdapter(IClientAdapter):
         clean_src = self._strip_js_comments(source_text)
         script_src = self._extract_script_block(clean_src)
         ast_imp = js_ast.extract_es_imports_ast(script_src)
-        has_ast_imp = bool(
-            ast_imp and (ast_imp.get("named") or ast_imp.get("default_or_ns"))
-        )
-
-        if has_ast_imp:
-            for api_module, specs in ast_imp.get("named", []):
-                if not self._is_probable_api_module(api_module):
-                    continue
-                orig_funcs = [orig for orig, _local in specs if orig]
-                if not orig_funcs:
-                    continue
-                api_full = self._resolve_module_path(client_root, current_dir, api_module)
-                if api_full:
-                    api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                    parsed = self._parse_api_file_functions(api_full, api_rel, orig_funcs)
-                    calls.extend(parsed)
-                    self._record_unresolved_api_funcs(api_full, api_rel, orig_funcs, parsed, unresolved_out)
-
-            for alias, api_module in ast_imp.get("default_or_ns", []):
-                if not self._is_probable_api_module(api_module) or api_module.endswith(".vue"):
-                    continue
-                api_full = self._resolve_module_path(client_root, current_dir, api_module)
-                if not api_full:
-                    continue
-                used_methods = list(dict.fromkeys(
-                    re.findall(rf'\b{re.escape(alias)}\.([A-Za-z_$][\w$]*)\s*\(', clean_src)
-                ))
-                if used_methods:
-                    api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
-                    parsed = self._parse_api_file_functions(api_full, api_rel, used_methods)
-                    calls.extend(parsed)
-                    self._record_unresolved_api_funcs(api_full, api_rel, used_methods, parsed, unresolved_out)
-            return
-
-        # 1. 命名导入回退正则: import { add as addApi, update } from '@/api/dept'
-        api_import_regex = re.compile(r'import\s+\{([^}]+)\}\s+from\s+[\'"`]([^\'"`]+)[\'"`]')
-        for imp in api_import_regex.finditer(clean_src):
-            funcs_str = imp.group(1)
-            api_module = imp.group(2)
+        for api_module, specs in ast_imp.get("named", []):
             if not self._is_probable_api_module(api_module):
                 continue
-
-            orig_funcs: List[str] = []
-            for raw_item in funcs_str.split(","):
-                item = raw_item.strip()
-                if not item:
-                    continue
-                orig_name = item.split(" as ", 1)[0].strip() if " as " in item else item
-                if orig_name:
-                    orig_funcs.append(orig_name)
-
+            orig_funcs = [orig for orig, _local in specs if orig]
+            if not orig_funcs:
+                continue
             api_full = self._resolve_module_path(client_root, current_dir, api_module)
             if api_full:
                 api_rel = os.path.relpath(api_full, client_root).replace("\\", "/")
@@ -1554,17 +1001,12 @@ class VueAdapter(IClientAdapter):
                 calls.extend(parsed)
                 self._record_unresolved_api_funcs(api_full, api_rel, orig_funcs, parsed, unresolved_out)
 
-        # 2. 默认导入或命名空间导入: import userApi from '@/api/user' | import * as userApi from '@/api/user'
-        ns_import_regex = re.compile(r'import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+[\'"`]([^\'"`]+)[\'"`]')
-        for imp in ns_import_regex.finditer(clean_src):
-            alias = imp.group(1)
-            api_module = imp.group(2)
+        for alias, api_module in ast_imp.get("default_or_ns", []):
             if not self._is_probable_api_module(api_module) or api_module.endswith(".vue"):
                 continue
             api_full = self._resolve_module_path(client_root, current_dir, api_module)
             if not api_full:
                 continue
-            # 查找当前组件中实际调用的 alias.methodName(...)
             used_methods = list(dict.fromkeys(
                 re.findall(rf'\b{re.escape(alias)}\.([A-Za-z_$][\w$]*)\s*\(', clean_src)
             ))

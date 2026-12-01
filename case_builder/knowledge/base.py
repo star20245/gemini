@@ -22,6 +22,7 @@ class DictDefinition(BaseModel):
             "CODE_LITERAL": "源码字面量",
             "REPO_STATIC": "仓库枚举",
             "DICT_SNAPSHOT": "字典快照",
+            "VERIFIED_SQL": "SQL 字典映射已核验",
         }
         return mapping.get(self.source, self.source or "外部字典")
 

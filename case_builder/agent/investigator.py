@@ -10,14 +10,14 @@ from ..model.entities import (
     FeatureAsset,
     FieldDictionaryEntity,
     Stage2TestCasesOutput,
-    TestCaseEntity,
 )
 from ..model.prompts import TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from .anomaly_detector import AnomalySignal
-from .critic import CriticReport, CriticValidator, EvidenceContext
+from .critic import CriticReport, CriticValidator, EvidenceContext, ObservedSourceIndex
 from .loop import AgentLoop, GateResult, LoopConfig, LoopState
+from .semantic_verifier import SemanticEvidenceVerifier, SemanticVerificationResult
 from .tool_registry import ToolRegistry, ToolSpec
 from .toolkit import IInvestigationToolkit
 
@@ -74,7 +74,7 @@ def _investigator_tool_specs(
     max_output_chars: int = 8000,
     state_lock: Optional[threading.Lock] = None,
 ) -> List[ToolSpec]:
-    """构建调查员工具注册表（同时作为 Prompt 工具文档与运行期分发的单一数据源）"""
+    """构建调查员工具注册表（用于原生工具声明与运行期分发）"""
     lock = state_lock or threading.Lock()
 
     def _record_and_wrap(tool_name: str, raw_file_hint: str, fn) -> str:
@@ -108,7 +108,6 @@ def _investigator_tool_specs(
             args_model=CodeGraphExploreArgs,
             handler=lambda a: _record_and_wrap("codegraph_explore", "", lambda: toolkit.codegraph_explore(a.query)),
             max_output_chars=max_output_chars,
-            example_args={"query": "符号名或路径关键字"},
             parallel_safe=True,
         ),
         ToolSpec(
@@ -121,7 +120,6 @@ def _investigator_tool_specs(
                 lambda: toolkit.read_code_lines(file_path=a.file_path, start=a.start, end=a.end),
             ),
             max_output_chars=max_output_chars,
-            example_args={"file_path": "相对路径", "start": 1, "end": 120},
             parallel_safe=True,
         ),
         ToolSpec(
@@ -134,7 +132,6 @@ def _investigator_tool_specs(
                 lambda: toolkit.search_code(keyword=a.keyword, scope=a.scope),
             ),
             max_output_chars=max_output_chars,
-            example_args={"keyword": "关键字", "scope": "all"},
             parallel_safe=True,
         ),
     ]
@@ -198,17 +195,25 @@ AGENTIC_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品�
 class AgenticInvestigator:
     """
     内循环 I 引擎（基于统一 AgentLoop + ToolRegistry）：
-    - 自动适配原生 OpenAI tools 与文本 JSON 降级协议，全程使用标准 messages 历史命中前缀缓存；
+    - 使用原生 OpenAI tools，全程使用标准 messages 历史命中前缀缓存；
     - 解耦“探索步数 (explore_budget)”与“Critic 修正步数 (critic_retry_budget)”，支持首轮早停与精准局部修正；
     - 顺带收集经源码实证的新发现 (memory_discoveries) 回流至 ProjectMemoryStore。
     """
 
     MAX_TOOL_OUTPUT_CHARS = 8000
 
-    def __init__(self, model_provider: IModelProvider, max_steps: int = 5, max_critic_retries: int = 1):
+    def __init__(
+        self,
+        model_provider: IModelProvider,
+        max_steps: int = 5,
+        max_critic_retries: int = 1,
+        semantic_critic: str = "strict",
+    ):
         self.model_provider = model_provider
         self.max_steps = max(1, int(max_steps))
         self.max_critic_retries = max(0, int(max_critic_retries))
+        norm_sem = (semantic_critic or "strict").strip().lower()
+        self.semantic_critic = norm_sem if norm_sem in ("strict", "warn", "off") else "strict"
 
     def investigate_and_build(
         self,
@@ -225,7 +230,6 @@ class AgenticInvestigator:
         expected_action_names: Optional[List[str]] = None,
         known_roles: Optional[List[str]] = None,
         source_corpus: Optional[str] = None,
-        deterministic_merger: Optional[Callable[[FeatureAsset], None]] = None,
         evidence_context: Optional[EvidenceContext] = None,
     ) -> Tuple[FeatureAsset, CriticReport]:
         # 仅收录真实源码切片与工具查证返回，排除系统提示/反面示例/Critic反馈，防止污染角色反向核查
@@ -297,18 +301,41 @@ class AgenticInvestigator:
                 source_corpus=corpus_joined,
             )
 
+        last_semantic_res: Optional[SemanticVerificationResult] = None
+
         def _stage1_gate(stage1_obj: InvestigatorStage1Output, state: LoopState) -> GateResult:
-            # 将确定性静态骨架合并前置到 Critic 之前，确保裁判校验的就是最终资产形态（且 Stage 2 可直接消费合并后的字段/契约/库表）
-            if deterministic_merger is not None:
-                deterministic_merger(stage1_obj)
+            nonlocal last_semantic_res
             stage1_require_cases = (mode == "full" and len(stage1_obj.test_cases) > 0)
-            rep = CriticValidator.verify_with_context(stage1_obj, _make_live_ctx(stage1_require_cases))
+            live_ctx = _make_live_ctx(stage1_require_cases)
+            rep = CriticValidator.verify_with_context(stage1_obj, live_ctx)
+
+            sem_res: Optional[SemanticVerificationResult] = None
+            if rep.passed and self.semantic_critic != "off":
+                sem_res = SemanticEvidenceVerifier.verify(
+                    stage1_obj,
+                    live_ctx,
+                    self.model_provider,
+                    mode=self.semantic_critic,
+                )
+                last_semantic_res = sem_res
+                if sem_res.findings:
+                    new_issues = [f.message for f in sem_res.findings if f.severity == "ISSUE"]
+                    new_warnings = [f.message for f in sem_res.findings if f.severity == "WARNING"]
+                    rep.findings.extend(sem_res.findings)
+                    rep.issues.extend(new_issues)
+                    rep.warnings.extend(new_warnings)
+                    rep.passed = len(rep.issues) == 0
+                    rep.memory_safe = rep.passed and not any(f.blocks_memory for f in rep.findings)
+                    if new_issues:
+                        rep.grounding_score = round(max(0.0, rep.grounding_score - 0.15 * len(new_issues)), 2)
+
             record = {
                 "turn": state.turn,
                 "stage": "STAGE1_SRS",
                 "passed": rep.passed,
                 "memory_safe": rep.memory_safe,
                 "grounding_score": rep.grounding_score,
+                "semantic_verified_ratio": sem_res.verified_ratio if sem_res else None,
                 "issues": list(rep.issues),
                 "warnings": list(rep.warnings),
             }
@@ -319,14 +346,8 @@ class AgenticInvestigator:
                     "### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]\n"
                     + "\n".join(f"- {iss}" for iss in rep.issues)
                 )
-                # 当驳回原因为未查证源码文件或行号越界且尚有探索预算时，允许再调工具取证
-                allow_tools_on_reject = (
-                    state.tool_turns < explore_budget
-                    and any(
-                        f.severity == "ISSUE" and f.code in ("UNOBSERVED_ANCHOR", "ANCHOR_LINE_OUT_OF_RANGE")
-                        for f in rep.findings
-                    )
-                )
+                # 只要探索预算未耗尽，驳回后统一允许继续调用只读工具补查源码
+                allow_tools_on_reject = state.tool_turns < explore_budget
             return GateResult(
                 passed=rep.passed,
                 feedback=feedback,
@@ -341,7 +362,7 @@ class AgenticInvestigator:
             max_total_turns=max(1, explore_budget + critic_retry_budget + 3),
             max_calls_per_turn=4,
             dedup_tool_calls=True,
-            allow_tools_after_reject=False,
+            allow_tools_after_reject=True,
             allow_abort=False,
             max_parse_errors=1,
             raise_on_final_parse_error=True,
@@ -393,6 +414,7 @@ class AgenticInvestigator:
                     last_asset,
                     prefused_data_dictionary=prefused_data_dictionary,
                     dict_context_text=dict_context_text,
+                    evidence_context=_make_live_ctx(True),
                 )
 
                 def _stage2_gate(s2_out: Stage2TestCasesOutput, state: LoopState) -> GateResult:
@@ -472,10 +494,14 @@ class AgenticInvestigator:
             "observed_files": sorted(toolkit.get_observed_files()),
             "anomalies_detected": [a.model_dump() for a in anomalies],
             "critic_passed": last_critic.passed,
+            "critic_gate_version": last_critic.gate_version,
             "critic_memory_safe": last_critic.memory_safe,
             "critic_first_pass": bool(critic_history and critic_history[0]["passed"]),
             "critic_history": critic_history,
             "grounding_score": last_critic.grounding_score,
+            "semantic_critic_mode": self.semantic_critic,
+            "semantic_verified_ratio": last_semantic_res.verified_ratio if last_semantic_res else None,
+            "semantic_verdicts": [v.model_dump() for v in last_semantic_res.verdicts] if last_semantic_res else [],
             "critic_issues": last_critic.issues,
             "critic_warnings": last_critic.warnings,
         }
@@ -526,6 +552,7 @@ class AgenticInvestigator:
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
         dict_context_text: str = "",
         critic_feedback: str = "",
+        evidence_context: Optional[EvidenceContext] = None,
     ) -> str:
         """构造 Stage 2 可追溯测试用例生成的用户输入上下文"""
         merged_fields: List[FieldDictionaryEntity] = list(asset.data_dictionary)
@@ -563,29 +590,25 @@ class AgenticInvestigator:
             api_contracts_text="\n".join(contract_lines) or asset.api_endpoint,
             business_rules_text="\n".join(rule_lines) or "无",
         )
+        if evidence_context is not None and asset.business_rules:
+            sources = ObservedSourceIndex(evidence_context)
+            if sources.on_disk:
+                excerpt_blocks: List[str] = []
+                used_chars = 0
+                for idx, r in enumerate(asset.business_rules, 1):
+                    if r.anchor is None or r.anchor.grounding == "inferred":
+                        continue
+                    excerpt = sources.extract_excerpt(r.anchor, radius=3, max_lines=16)
+                    if not excerpt:
+                        continue
+                    rid = (r.rule_id or f"BR_{idx:03d}").strip()
+                    block = f"### [{rid}] {r.code_anchor or r.anchor.format_str()}\n```\n{excerpt}\n```"
+                    if used_chars + len(block) > 3500 and excerpt_blocks:
+                        break
+                    excerpt_blocks.append(block)
+                    used_chars += len(block)
+                if excerpt_blocks:
+                    tc_prompt += "\n\n【规则关联原始源码片段 (用于精准设计边界与异常用例)】\n" + "\n".join(excerpt_blocks)
         if critic_feedback:
             tc_prompt += f"\n\n【上次用例生成被 Critic 驳回，请逐项修正】\n{critic_feedback}"
         return tc_prompt
-
-    def _generate_stage2_test_cases(
-        self,
-        asset: FeatureAsset,
-        prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
-        dict_context_text: str = "",
-        critic_feedback: str = ""
-    ) -> Optional[str]:
-        """兼容直调接口：基于已实证 SRS 生成可追溯测试用例；失败返回错误说明"""
-        tc_prompt = self._build_stage2_user_prompt(
-            asset,
-            prefused_data_dictionary=prefused_data_dictionary,
-            dict_context_text=dict_context_text,
-            critic_feedback=critic_feedback,
-        )
-        try:
-            tc_resp = self.model_provider.complete_json(TESTCASE_SYSTEM_PROMPT, tc_prompt)
-            raw_cases = tc_resp.get("test_cases") or []
-            asset.test_cases = [TestCaseEntity.model_validate(item) for item in raw_cases]
-            return None
-        except Exception as e:
-            logger.warning("[Stage 2 测试用例生成警告] %s", e)
-            return str(e)

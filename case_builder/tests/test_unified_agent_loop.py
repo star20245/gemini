@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 import requests
 from pydantic import AliasChoices, BaseModel, Field
 
-from case_builder.agent.healer import OfflineHealer
 from case_builder.agent.investigator import AgenticInvestigator
 from case_builder.agent.loop import AgentLoop, GateResult, LoopConfig
 from case_builder.agent.tool_registry import ToolRegistry, ToolResult, ToolSpec
@@ -43,7 +42,7 @@ class _SimpleOutput(BaseModel):
 
 
 class TestToolRegistryAndProvider(unittest.TestCase):
-    def test_tool_registry_schema_docs_aliases_validation_and_truncation(self):
+    def test_tool_registry_schema_aliases_validation_and_truncation(self):
         reg = ToolRegistry([
             ToolSpec(
                 name="echo",
@@ -51,37 +50,31 @@ class TestToolRegistryAndProvider(unittest.TestCase):
                 args_model=_EchoArgs,
                 handler=lambda a: a.text * a.count,
                 max_output_chars=12,
-                example_args={"text": "hi", "count": 2},
             ),
         ])
 
-        # 1. OpenAI tools Schema 合法且无冗余 title
+        # 1. 声明中的参数类型、必填项和别名与运行时模型相同
         oa_tools = reg.to_openai_tools()
         self.assertEqual(len(oa_tools), 1)
         fn = oa_tools[0]["function"]
         self.assertEqual(fn["name"], "echo")
-        self.assertNotIn("title", fn["parameters"])
+        self.assertEqual(fn["parameters"], _EchoArgs.model_json_schema())
         self.assertIn("text", fn["parameters"]["properties"])
         self.assertEqual(fn["parameters"]["required"], ["text"])
 
-        # 2. Prompt 文档自动生成且包含参数名
-        docs = reg.render_prompt_docs()
-        self.assertIn("`echo`", docs)
-        self.assertIn("text", docs)
-
-        # 3. 支持 JSON 字符串入参 + AliasChoices 别名归一 + 输出截断
+        # 2. 支持 JSON 字符串入参 + AliasChoices 别名归一 + 输出截断
         res_alias = reg.execute("echo", '{"msg": "abcd", "count": 5}')
         self.assertFalse(res_alias.is_error)
         self.assertEqual(res_alias.normalized_args, {"text": "abcd", "count": 5})
         self.assertTrue(res_alias.output.startswith("abcdabcdabcd"))
         self.assertIn("已截断", res_alias.output)
 
-        # 4. 参数类型错误返回清晰可读的 ERROR 而不抛异常
+        # 3. 参数类型错误返回清晰可读的 ERROR 而不抛异常
         res_bad = reg.execute("echo", {"text": "ok", "count": "not_an_int"})
         self.assertTrue(res_bad.is_error)
         self.assertIn("参数校验失败", res_bad.output)
 
-        # 5. 未知工具返回可用列表
+        # 4. 未知工具返回可用列表
         res_unknown = reg.execute("ghost_tool", {})
         self.assertTrue(res_unknown.is_error)
         self.assertIn("未知工具名", res_unknown.output)
@@ -94,59 +87,27 @@ class TestToolRegistryAndProvider(unittest.TestCase):
         self.assertFalse(used_repair)
         self.assertEqual(parsed["flow_mermaid"], "flowchart LR\n  A[标签1, ] --> B[结束]")
 
-    def test_provider_auto_mode_falls_back_from_400_to_json_and_sticks(self):
-        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", max_retries=2, tool_mode="auto")
-        reg = ToolRegistry([
-            ToolSpec(name="echo", description="回显", args_model=_EchoArgs, handler=lambda a: a.text),
-        ])
-        tools_payload = reg.to_openai_tools()
+    def test_native_tools_rejection_is_reported_once(self):
+        provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
+        reg = ToolRegistry([ToolSpec(name="echo", description="echo", args_model=_EchoArgs, handler=lambda a: a.text)])
+        for status in (400, 422):
+            with self.subTest(status=status):
+                sess = MagicMock()
+                sess.post.side_effect = requests.exceptions.HTTPError("tools unsupported", response=MagicMock(status_code=status))
+                loop = AgentLoop(model_provider=provider, tools=reg, final_schema=_SimpleOutput,
+                                 gate=lambda out, state: GateResult(passed=True),
+                                 config=LoopConfig(max_total_turns=4, raise_on_final_parse_error=True))
+                with patch.object(provider, "_get_session", return_value=sess), self.assertRaisesRegex(RuntimeError, str(status)):
+                    loop.run("sys", "usr")
+                self.assertEqual(sess.post.call_count, 1)
 
-        bad_400 = requests.exceptions.HTTPError("400 tools unsupported", response=MagicMock(status_code=400))
-        json_tool_resp = _make_http_resp({
-            "role": "assistant",
-            "content": json.dumps({
-                "thought": "need echo",
-                "tool_calls": [{"name": "echo", "arguments": {"text": "hello"}}],
-            }),
-        })
-        json_final_resp = _make_http_resp({
-            "role": "assistant",
-            "content": json.dumps({"answer": "done"}),
-        })
-
-        sent_payloads: List[Dict[str, Any]] = []
-        sess = MagicMock()
-        responses = [bad_400, json_tool_resp, json_final_resp]
-
-        def _fake_post(url, headers=None, json=None, timeout=None):
-            sent_payloads.append(dict(json))
-            nxt = responses.pop(0)
-            if isinstance(nxt, Exception):
-                raise nxt
-            return nxt
-
-        sess.post.side_effect = _fake_post
-
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "usr"},
-        ]
-        with patch.object(provider, "_get_session", return_value=sess):
-            turn1 = provider.chat_turn(msgs, tools=tools_payload, tool_choice="auto", tool_prompt_docs=reg.render_prompt_docs())
-            turn2 = provider.chat_turn(msgs, tools=tools_payload, tool_choice="auto", tool_prompt_docs=reg.render_prompt_docs())
-
-        # 第 1 次尝试 native 携带 tools 遇 400 -> 降级 json 重试 -> 第 2 轮直接走 json 不再携带 tools
-        self.assertIn("tools", sent_payloads[0])
-        self.assertNotIn("tools", sent_payloads[1])
-        self.assertIn("统一 JSON 工具调用协议", sent_payloads[1]["messages"][0]["content"])
-        self.assertNotIn("tools", sent_payloads[2])
-
-        self.assertEqual(turn1.protocol, "json")
-        self.assertEqual(len(turn1.tool_calls), 1)
-        self.assertEqual(turn1.tool_calls[0].name, "echo")
-        self.assertEqual(turn2.protocol, "json")
-        self.assertEqual(turn2.tool_calls, [])
-        self.assertEqual(turn2.parsed_dict, {"answer": "done"})
+    def test_incomplete_or_duplicate_native_calls_are_rejected_as_a_batch(self):
+        provider = UniversalOpenAICompatibleProvider("http://local/v1", "k", "m")
+        fn = {"name": "read", "arguments": "{}"}
+        valid = {"id": "one", "type": "function", "function": fn}
+        for calls, truncated in (([valid], True), ([valid, valid], False), ([{"function": fn}], False)):
+            with self.subTest(calls=calls, truncated=truncated), self.assertRaises(ValueError):
+                provider._message_to_native_turn({"content": "", "tool_calls": calls}, truncated)
 
 
 class TestUnifiedAgentLoop(unittest.TestCase):
@@ -161,7 +122,7 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             tk.register_observed_file("src/views/Login.vue")
             entry = ClientEntry(entry_id="1", entry_title="Login", route_path="/", component_path="src/views/Login.vue")
 
-            provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", tool_mode="native")
+            provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
             sent_payloads: List[Dict[str, Any]] = []
             mock_resps = [
                 # Turn 1: 原生 tool_calls
@@ -217,7 +178,7 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             sess = MagicMock()
             sess.post.side_effect = _fake_post
 
-            inv = AgenticInvestigator(provider, max_steps=4, max_critic_retries=1)
+            inv = AgenticInvestigator(provider, max_steps=4, max_critic_retries=1, semantic_critic="off")
             with patch.object(provider, "_get_session", return_value=sess):
                 asset, critic = inv.investigate_and_build("BASE_STATIC_SLICE", entry, tk, [], [], [])
 
@@ -278,7 +239,7 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             def __init__(self):
                 self.turn = 0
 
-            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
                 recorded_msgs.append(json.loads(json.dumps(messages, ensure_ascii=False)))
                 self.turn += 1
                 if self.turn == 1:
@@ -364,7 +325,7 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             def __init__(self):
                 self.turn = 0
 
-            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
                 recorded_msgs.append(json.loads(json.dumps(messages, ensure_ascii=False)))
                 self.turn += 1
                 if self.turn == 1:
@@ -417,18 +378,18 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             def __init__(self):
                 self.n = 0
 
-            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
                 self.n += 1
                 if self.n in (1, 2):
                     return TurnResponse(
                         tool_calls=[ToolCall(id=f"c{self.n}", name="echo", arguments={"text": f"t{self.n}"})],
                         raw_assistant_msg={"role": "assistant", "content": f"call {self.n}"},
-                        protocol="json",
+                        protocol="native",
                     )
                 return TurnResponse(
                     parsed_dict={"answer": "final"},
                     raw_assistant_msg={"role": "assistant", "content": '{"answer": "final"}'},
-                    protocol="json",
+                    protocol="native",
                 )
 
         loop = AgentLoop(
@@ -444,17 +405,20 @@ class TestUnifiedAgentLoop(unittest.TestCase):
         self.assertEqual(res.gate_retries, 0)
         self.assertEqual(res.steps_taken, 3)
 
-    def test_history_compaction_folds_old_tool_turns_without_touching_prefix(self):
-        """当历史工具输出总长超阈值时，折叠早于最近 keep_recent 轮的输出，保持 messages[0..1] 与最新轮完整"""
+    def test_append_only_tool_budget_preserves_kv_prefix_without_mutating_history(self):
+        """超过历史工具字符预算时，仅对新增工具输出做紧凑截断，绝不回溯修改旧消息以保护 KV-Cache"""
         reg = ToolRegistry([
             ToolSpec(name="echo", description="echo", args_model=_EchoArgs, handler=lambda a: a.text * 500),
         ])
+
+        recorded_msgs: List[List[Dict[str, Any]]] = []
 
         class _ManyToolsProvider:
             def __init__(self):
                 self.n = 0
 
-            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, tool_prompt_docs=None):
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
+                recorded_msgs.append(json.loads(json.dumps(messages, ensure_ascii=False)))
                 self.n += 1
                 if self.n <= 3:
                     return TurnResponse(
@@ -480,8 +444,8 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             config=LoopConfig(
                 max_tool_turns=4,
                 max_total_turns=5,
-                keep_recent_tool_turns=1,
                 max_history_tool_chars=600,
+                soft_tool_output_chars=120,
             ),
         )
         res = loop.run("STATIC_SYS", "STATIC_USR")
@@ -490,68 +454,19 @@ class TestUnifiedAgentLoop(unittest.TestCase):
         self.assertEqual(res.messages[1]["content"], "STATIC_USR")
         tool_msgs = [m for m in res.messages if m.get("role") == "tool"]
         self.assertEqual(len(tool_msgs), 3)
-        self.assertIn("已折叠", tool_msgs[0]["content"])
-        self.assertIn("已折叠", tool_msgs[1]["content"])
-        self.assertNotIn("已折叠", tool_msgs[2]["content"])
+        # 第 1、2 轮的旧消息字节完全保留，未被原地覆写
+        self.assertEqual(len(tool_msgs[0]["content"]), 500)
+        self.assertEqual(len(tool_msgs[1]["content"]), 500)
+        self.assertEqual(recorded_msgs[1][3], recorded_msgs[3][3])
+        # 第 3 轮超出预算后，仅新输出被紧凑截断
+        self.assertIn("已达历史工具字符预算", tool_msgs[2]["content"])
 
-    def test_healer_works_with_unified_auto_protocol_and_cli_tool_mode(self):
-        # 1. CLI --tool-mode 参数解析
+    def test_cli_retires_tool_mode_and_heal_subcommand(self):
         parser = build_parser()
-        for cmd in (["build", "--entry", "x", "--tool-mode", "native"], ["heal", "--audit", "a.json", "--tool-mode", "json"]):
-            parsed = parser.parse_args(cmd)
-            self.assertIn(parsed.tool_mode, ("native", "json"))
-
-        if os.environ.get("CODE2REQ_IN_HEALER_SANDBOX") == "1":
-            return
-
-        # 2. OfflineHealer 在统一 auto 协议下（400 降级 json -> 统一 tool_calls -> ABORT）端到端闭环
-        real_engine = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_report = AuditReport(
-                project_root=tmp,
-                client_root=tmp,
-                generated_at="2026-01-01",
-                metrics=AuditMetrics(total_entries=1, anomaly_counts={"ANOMALY_ZERO_API": 1}),
-                clusters=[RootCauseCluster(
-                    cluster_id="INV05_ANOMALY_ZERO_API",
-                    probe_id="INV-05",
-                    severity="HIGH",
-                    impact_score=3,
-                    affected_entries=1,
-                    recommended_layer="ENGINE_HEAL",
-                    suggested_targets=["vue_adapter"],
-                    summary="auto protocol test",
-                    samples=[],
-                )],
-            )
-            provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m", tool_mode="auto")
-            bad_400 = requests.exceptions.HTTPError("400", response=MagicMock(status_code=400))
-            step1_json = _make_http_resp({
-                "role": "assistant",
-                "content": json.dumps({
-                    "thought": "search first",
-                    "tool_calls": [{"name": "search_engine_code", "arguments": {"keyword": "def extract_network_calls", "path_prefix": "case_builder/client"}}],
-                }),
-            })
-            step2_abort = _make_http_resp({
-                "role": "assistant",
-                "content": json.dumps({"action": "ABORT", "root_cause_summary": "no fix needed in unit test"}),
-            })
-            sess = MagicMock()
-            sess.post.side_effect = [bad_400, step1_json, step2_abort]
-
-            healer = OfflineHealer(
-                engine_repo_root=real_engine,
-                model_provider=provider,
-                max_steps_per_cluster=4,
-                output_dir=os.path.join(tmp, "out"),
-            )
-            with patch.object(provider, "_get_session", return_value=sess):
-                hres = healer.heal_single_cluster(fake_report, fake_report.clusters[0])
-
-            self.assertFalse(hres.success)
-            self.assertEqual(hres.steps_used, 2)
-            self.assertIn("no fix needed in unit test", hres.message)
+        parsed = parser.parse_args(["build", "--entry", "x"])
+        self.assertFalse(hasattr(parsed, "tool_mode"))
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["heal", "--audit", "a.json"])
 
 
 if __name__ == "__main__":

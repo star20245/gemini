@@ -237,41 +237,11 @@ def build_clusters(
             samples=starved,
         )
 
-    # ── INV-05: 前端表单/字典/薄壳覆盖度 ──
-    if metrics.total_entries > 0:
-        zero_hint_rate = metrics.zero_field_with_hint_entries / metrics.total_entries
-        if metrics.zero_field_with_hint_entries >= 2 and zero_hint_rate > 0.25:
-            zf_samples = [
-                SampleEvidence(
-                    entry_title=r["entry_title"],
-                    route_path=r["route_path"],
-                    component_path=r["component_path"],
-                    detail="源码含表单/校验线索但提取出 0 个结构化字段",
-                )
-                for r in entry_records
-                if r.get("fields_count", 0) == 0 and r.get("has_form_hint")
-            ]
-            _add(
-                cluster_id="INV05_ZERO_FIELD_WITH_FORM_HINT",
-                probe_id="INV-05",
-                severity="MEDIUM",
-                affected=metrics.zero_field_with_hint_entries,
-                recommended_layer="DIALECT_CONFIG",
-                suggested_targets=[".casebuilder.yml", "vue_adapter"],
-                summary=(
-                    f"共 {metrics.zero_field_with_hint_entries}/{metrics.total_entries} ({zero_hint_rate:.0%}) "
-                    "个页面包含表单/校验线索但结构化字段提取为 0，可能使用了未登记的自定义表单配置风格。"
-                ),
-                samples=zf_samples,
-            )
-
+    # ── INV-05: 接口/薄壳/路由覆盖度 ──
     anomaly_layer_map = {
         "ANOMALY_ZERO_API": ("HIGH", "ENGINE_HEAL", ["vue_adapter"]),
         "ANOMALY_PARTIAL_API_LOSS": ("HIGH", "ENGINE_HEAL", ["vue_adapter", "js_ast"]),
-        "ANOMALY_ZERO_UI_RULES": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
         "ANOMALY_SHELL_COMPONENT": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
-        "ANOMALY_PARTIAL_DICT_LOSS": ("MEDIUM", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
-        "ANOMALY_PARTIAL_RULE_LOSS": ("MEDIUM", "ENGINE_HEAL", ["vue_adapter"]),
         "ANOMALY_ORPHAN_BACKEND": ("MEDIUM", "DIALECT_CONFIG", [".casebuilder.yml", "path_normalizer"]),
     }
     for code, (default_sev, rec_layer, targets) in anomaly_layer_map.items():
@@ -320,7 +290,7 @@ def build_clusters(
         )
 
     rej_rate = float(telemetry.get("critic_rejection_rate") or 0.0)
-    if telemetry.get("total_assets", 0) >= 3 and rej_rate > 0.30:
+    if telemetry.get("critic_evaluated_count", telemetry.get("total_assets", 0)) >= 3 and rej_rate > 0.30:
         _add(
             cluster_id="INV06_HIGH_CRITIC_REJECTION",
             probe_id="INV-06",
@@ -354,7 +324,6 @@ def compare_audit_reports(
 
     # 1. 越高越好的核心召回指标（绝不允许退化）
     higher_better = [
-        ("total_fields", "前端结构化字段总数"),
         ("matched_be_entries", "命中后端路由入口数"),
         ("matched_unique_routes", "命中去重后端路由数"),
         ("entries_with_tables", "成功抽表入口数"),
@@ -416,7 +385,7 @@ def compare_audit_reports(
         ))
 
     # 3. 关键高危异常不允许新增
-    for code in ("ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_ZERO_UI_RULES", "ANOMALY_SHELL_COMPONENT"):
+    for code in ("ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_SHELL_COMPONENT"):
         bv = b.anomaly_counts.get(code, 0)
         cv = c.anomaly_counts.get(code, 0)
         if cv > bv:

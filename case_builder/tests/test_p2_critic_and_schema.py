@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from case_builder.agent.critic import (
     CriticValidator,
@@ -24,6 +25,18 @@ from case_builder.profile.schema import BackendSlicingSection, ProjectDialectPro
 
 
 class TestP2CriticAndSchema(unittest.TestCase):
+    def test_unanchored_rule_is_rejected_and_cannot_seed_project_memory(self):
+        asset = FeatureAsset(
+            feature_name="审核", menu_path="/review", api_endpoint="",
+            business_rules=[BusinessRuleEntity(rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                                               description="金额超过 5000 需要审批")],
+        )
+        report = CriticValidator.verify_with_context(asset, EvidenceContext(require_test_cases=False))
+        self.assertFalse(report.passed)
+        self.assertFalse(report.memory_safe)
+        self.assertEqual(report.grounding_score, 0)
+        self.assertIn("MISSING_SOURCE_ANCHOR", [finding.code for finding in report.findings])
+
     def test_structured_code_anchor_bidirectional_compat_and_line_range_validation(self):
         """BusinessRuleEntity 支持结构化 {file, line_start, line_end, symbol} 与字符串双向兼容，且 Critic 核验磁盘真实行号区间"""
         # 1. 模型直接输出结构化字典作为 code_anchor
@@ -85,7 +98,7 @@ class TestP2CriticAndSchema(unittest.TestCase):
             self.assertFalse(rep_bad.memory_safe)
             self.assertIn("ANCHOR_LINE_OUT_OF_RANGE", {f.code for f in rep_bad.findings})
 
-            # 有效行号但符号不存在 -> WARNING (ANCHOR_SYMBOL_NOT_FOUND)
+            # 有效行号但符号不存在，阻止交付和事实记忆。
             r_bad_sym = BusinessRuleEntity.model_validate({
                 "rule_id": "BR_003",
                 "rule_type": "VALIDATION",
@@ -95,8 +108,55 @@ class TestP2CriticAndSchema(unittest.TestCase):
             })
             sym_asset = FeatureAsset(feature_name="订单", menu_path="/order", api_endpoint="POST /order/save", business_rules=[r_bad_sym])
             rep_sym = CriticValidator.verify_with_context(sym_asset, ctx)
-            self.assertTrue(rep_sym.passed)
+            self.assertFalse(rep_sym.passed)
+            self.assertFalse(rep_sym.memory_safe)
             self.assertIn("ANCHOR_SYMBOL_NOT_FOUND", {f.code for f in rep_sym.findings})
+
+    def test_anchors_resolve_unique_observed_file_range_and_symbol(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            client = project / "web"
+            source = client / "src/order/checkout.tsx"
+            source.parent.mkdir(parents=True)
+            source.write_text("export function getTotal() {\n  return 1;\n}\n", encoding="utf-8")
+            ctx = EvidenceContext(project_root=tmp, client_root=str(client), require_test_cases=False,
+                                  observed_files={"src/order/checkout.tsx", "checkout.tsx", "web/src/order/checkout.tsx"})
+
+            def verify(anchor):
+                rule = BusinessRuleEntity(rule_type="CALCULATION", tier="CLIENT_UI", description="return total",
+                                          code_anchor=anchor)
+                asset = FeatureAsset(feature_name="Order", menu_path="/order", api_endpoint="", business_rules=[rule])
+                return CriticValidator.verify_with_context(asset, ctx)
+
+            for good in ["web/src/order/checkout.tsx:1 (getTotal)", "src/order/checkout.tsx:1-3", "checkout.tsx:3"]:
+                with self.subTest(good=good):
+                    self.assertTrue(verify(good).passed)
+            for bad, code in [
+                ("absent/web/src/order/checkout.tsx:9999", "UNOBSERVED_ANCHOR"),
+                ("src/order/checkout.tsx:1-9000", "ANCHOR_LINE_OUT_OF_RANGE"),
+                ("src/order/checkout.tsx:3-2", "ANCHOR_LINE_OUT_OF_RANGE"),
+                ("src/order/checkout.tsx:1 (Total)", "ANCHOR_SYMBOL_NOT_FOUND"),
+                ("src/order/checkout.tsx:2 (getTotal)", "ANCHOR_SYMBOL_NOT_FOUND"),
+                ("src/order/checkout.tsx (madeUp)", "ANCHOR_SYMBOL_NOT_FOUND"),
+                ("checkout.tsx:1; web/src/order/checkout.tsx:999", "ANCHOR_LINE_OUT_OF_RANGE"),
+            ]:
+                with self.subTest(bad=bad):
+                    report = verify(bad)
+                    self.assertFalse(report.passed)
+                    self.assertFalse(report.memory_safe)
+                    self.assertIn(code, {f.code for f in report.findings})
+
+            ctx.observed_files = {"checkout.tsx"}
+            self.assertTrue(verify("checkout.tsx:1").passed)
+            other = client / "src/refund/checkout.tsx"
+            other.parent.mkdir()
+            other.write_text("refund();", encoding="utf-8")
+            self.assertFalse(verify("checkout.tsx:1").passed)
+            ctx.observed_files = {"src/order/checkout.tsx", "src/refund/checkout.tsx", "checkout.tsx"}
+            self.assertFalse(verify("checkout.tsx:1").passed)
+            self.assertTrue(verify("src/refund/checkout.tsx:1").passed)
+            source.unlink()
+            self.assertFalse(verify("src/order/checkout.tsx").passed)
 
     def test_pluggable_critic_rules_and_structured_findings_stage_filtering(self):
         """Critic 支持按需插拔单条规则，并通过结构化 finding.stage 精确过滤 Stage 2 问题（不再靠中文子串）"""

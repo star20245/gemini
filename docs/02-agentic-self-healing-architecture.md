@@ -25,7 +25,7 @@ flowchart LR
 
     subgraph NewWay ["智能体双闭环自愈架构 (Dual Closed-Loop)"]
         direction LR
-        N1["确定性快路径初筛"]:::closed --> N2["缺口探测 / Allow-Ask"]:::closed
+        N1["确定性快路径初筛"]:::closed --> N2["缺口探测 / 原生工具"]:::closed
         N2 -->|"缺上下文"| N3["CodeGraph + 源码按需补查"]:::closed
         N3 --> N2
         N2 -->|"通过 Critic 门禁"| N4["高保真资产交付"]:::closed
@@ -65,7 +65,7 @@ flowchart TD
 
     subgraph InnerLoop1 ["3. 内循环 I: 运行期按需补全与自检 (Agent-as-Investigator)"]
         direction TB
-        Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(native tools 优先 / Allow-Ask JSON 降级)"]:::loop1
+        Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(原生 tools)"]:::loop1
         Tools["只读工具箱 LocalCodeGraphToolkit\n(codegraph_explore / read_lines / FTS5 search_code)"]:::loop1
         Critic["Critic 自检裁判\n(CriticFinding + EvidenceContext 规则表)"]:::loop1
 
@@ -101,27 +101,13 @@ flowchart TD
 
 该内循环运行在单条功能分析的过程中，定位是 **Agent-as-Investigator（调查员智能体）**——当初始切片信息不足或存在歧义时，不盲猜，而是像高级工程师一样自己查代码求证。
 
-### 3.1 统一双协议迭代引擎（`AgentLoop` + `ToolRegistry`）
+### 3.1 原生工具回合与结构化输出
 
-考虑到各类模型对原生 OpenAI `tools`（Function Calling）支持度不同，系统将内循环 I（`AgenticInvestigator`）与离线自愈环（`OfflineHealer`）统一收敛至 `case_builder/agent/loop.py`（`AgentLoop`）与 `case_builder/agent/tool_registry.py`（`ToolRegistry`），通过 `--tool-mode` 支持平滑双协议切换：
-* **`auto`（默认）**：优先下发原生 OpenAI `tools` Schema 并支持单轮并发执行多工具调用；若网关返回 HTTP 400（不支持 `tools`/`tool_choice`），自动切换并锁存为结构化 JSON 模式，无感重试当轮请求。
-* **`json`（含 `Allow-Ask` 兼容）**：向提示词注入工具调用 JSON 信封契约，解析模型输出的 `{"thought": ..., "tool_calls": [...]}`（同时向后兼容早期 `Allow-Ask` 的 `status = "NEED_CONTEXT"` 格式）。
+`AgenticInvestigator` 与 `OfflineHealer` 共用 `AgentLoop` 和 `ToolRegistry`。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求。
 
-在历史上下文管理上，`AgentLoop` 自动对早期冗余工具输出做窗口滑窗裁剪（`keep_recent_tool_turns`、`max_history_tool_chars`），防止长调用链撑爆上下文；当探索预算（`max_steps - 1`）用尽时下发终轮禁用工具提示词，并由 Pydantic `schema_prompt.py` 生成的 Stage 1 / Stage 2 强契约模型完成结果校验。
+收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁。门禁可以给出修正反馈，携带上一版草稿继续同一对话。`keep_recent_tool_turns` 和 `max_history_tool_chars` 限制早期工具结果占用的上下文。
 
-示例结构化响应与兼容协议如下：
-1. **请求补充上下文（原生 `tool_calls` 或兼容 `status = "NEED_CONTEXT"`）**：
-   ```json
-   {
-     "status": "NEED_CONTEXT",
-     "reasoning": "loginForm.vue 第 58 行调用了 store.dispatch('user/Login')，当前切片未包含该 action 对应的真实接口 URL，且 width == 80 的赋值逻辑未看全。",
-     "requests": [
-       { "tool": "codegraph_explore", "query": "user Login doLogin" },
-       { "tool": "read_code_lines", "file": "src/views/systemPage/Login/loginForm.vue", "start": 45, "end": 85 }
-     ]
-   }
-   ```
-2. **提交最终分析资产（`status = "READY"`）**：Stage 1 返回标准化的 `FeatureAsset` SRS 规格资产（含 `sub_use_cases`、`access_control`、`table_schemas`、`api_contracts` 和 `business_rules`）；若运行在 `--mode full` 下，随后在 Stage 2 基于 Stage 1 资产生成带 `related_rules` 追溯的 `test_cases`。
+Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode full` 下，若规则通过 Critic 且尚无测试用例，Stage 2 再基于规则生成带 `related_rules` 的用例。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 
@@ -145,7 +131,7 @@ sequenceDiagram
     participant Critic as Critic 裁判
 
     Orch->>Inv: 投喂快路径初始切片 (Vue规则 + 已知后端切片)
-    Inv->>Orch: status=NEED_CONTEXT (请求补查 store/user 与 PzglXmlx.xml 尾部)
+    Inv->>Orch: 原生 tool_calls (请求补查 store/user 与 PzglXmlx.xml 尾部)
     Orch->>CG: 执行 codegraph_explore & read_code_lines
     CG-->>Orch: 返回 /doLogin.do 链路与 checkCodeExists SQL
     Orch->>Inv: 追加补充证据 (Loop 2/4)
@@ -236,7 +222,7 @@ stateDiagram-v2
 | **Explorer / Critic 轻量路由** | 多轮短输入输出、判断是否缺上下文、生成工具查询参数、核对锚点 | 响应快的通用对话/Tool-Use 模型（如 Qwen3 / DeepSeek-V3 等，或同款低温度快捷端点） |
 | **Reasoner 深度推理路由** | 基于完整切片进行跨层业务规则归纳、状态机推导、安全/边界用例设计 | 强推理模型（如当前默认接入的 **`Qoder-dsf4.1`**，或 `deepseek-r1` 等） |
 
-> 注：当仅配置单个模型端点（如 `Qoder-dsf4.1`）时，系统通过第 3.1 节的 **Allow-Ask 文本 JSON 协议**配合 `reasoning_effort="none"`（快速探查）与默认深度思考切换即可无缝运行单模型内循环；且 `UniversalOpenAICompatibleProvider` 在遇到网关 `502`/`504` 或 `ReadTimeout` 时会自动降级 `reasoning_effort="low"` 重试兜底。
+> 注：当仅配置单个模型端点（如 `Qoder-dsf4.1`）时，系统通过第 3.1 节的 **原生工具调用**配合 `reasoning_effort="none"`（快速探查）与默认深度思考切换即可无缝运行单模型内循环；且 `UniversalOpenAICompatibleProvider` 在遇到网关 `502`/`504` 或 `ReadTimeout` 时会按原请求重试。
 
 ### 5.2 与现有 `case_builder` 的类结构演进
 
@@ -335,4 +321,4 @@ classDiagram
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
 2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；引擎修复统一通过离线 `audit -> heal / verify-patch` 在隔离 `git worktree` 内执行 `PatchPolicy` 策略审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化四重硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
-3. **模型路由与双协议容错策略**：默认采用 `--tool-mode auto`（原生 `tools` 优先，遇网关 HTTP 400 自动降级结构化 JSON 协议），默认连接 `Qoder-dsf4.1` 单模型双模态运行，并在 `UniversalOpenAICompatibleProvider` 内置了遇 `ReadTimeout` 或网关 `502/504` 自动降级 `reasoning_effort="low"` 重试兜底机制。
+3. **模型网关**。默认使用 `Qoder-dsf4.1` 与原生工具协议。网关超时或返回 HTTP 502/504 时，提供商按重试预算重发原请求。

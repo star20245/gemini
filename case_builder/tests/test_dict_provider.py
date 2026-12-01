@@ -2,9 +2,15 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
-from case_builder.cli import build_parser
+from case_builder.analyzer import ProjectAnalyzer
+from case_builder.cli import build_parser, main
+from case_builder.client.base import ClientEntry
 from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.knowledge import (
     CompositeDictProvider,
@@ -15,31 +21,103 @@ from case_builder.knowledge import (
     StaticRepoDictProvider,
 )
 from case_builder.model.entities import FeatureAsset
-from case_builder.model.provider import IModelProvider
+from case_builder.tests.model_fixtures import ScriptedProvider
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class _RecordingTwoStageProvider(IModelProvider):
+class _RecordingTwoStageProvider(ScriptedProvider):
     """记录每次 Stage 1 / Stage 2 Prompt 并返回预设 JSON 的模拟模型提供者"""
 
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.prompts: List[str] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        return json.dumps(self.complete_json(system_prompt, user_prompt))
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self.prompts.append(user_prompt)
         if not self.responses:
             raise RuntimeError("No more mock responses")
         return self.responses.pop(0)
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
-
-
 class TestDictProviderPhase1(unittest.TestCase):
+    def test_discovery_cli_and_pipeline_replay_same_project_and_reject_changed_binding(self):
+        from case_builder.analyzer import ProjectAnalyzer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = root / "frontend"
+            client.mkdir()
+            (client / "package.json").write_text("{}", encoding="utf-8")
+            vue = client / "Filter.vue"
+            ui = ('<template><el-option v-for="o in choices.ORDER" :value="o.value" :label="o.label"/></template>'
+                  "<script>export default {dicts:['ORDER']}</script>")
+            vue.write_text(ui, encoding="utf-8")
+            (root / "Options.xml").write_text(
+                '<mapper><select id="selectLabel">SELECT caption FROM opts '
+                'WHERE namespace=#{group} AND n=#{value}</select></mapper>',
+                encoding="utf-8",
+            )
+            (root / "seed.sql").write_text(
+                "INSERT INTO opts(namespace,n,caption) VALUES('ORDER',0,'Pending'),('ORDER',1,'Done');",
+                encoding="utf-8",
+            )
+            model = _RecordingTwoStageProvider([{"metadata_mapping": {
+                "opts": {"dict_code": "namespace", "item_value": "n", "item_label": "caption"}
+            }}])
+            result = StringIO()
+            with patch("case_builder.cli._build_provider", return_value=model), redirect_stdout(result):
+                main(["discover-dicts", "--project", tmp])
+            self.assertEqual(json.loads(result.getvalue())["status"], "verified")
+            orchestrator = PipelineOrchestrator(tmp, model, auto_index=False, use_memory=False, mode="srs", semantic_critic="off")
+            self.assertEqual(orchestrator.project_root, tmp)
+            self.assertEqual(orchestrator.dict_catalog.get("ORDER").source, "VERIFIED_SQL")
+            self.assertEqual(orchestrator.dict_catalog.get("ORDER").items[0].label, "Pending")
+            self.assertEqual(len(model.prompts), 1)
+            page = ClientEntry(entry_id="filter", entry_title="Filter", route_path="/filter", component_path="Filter.vue")
+            model.responses.append({
+                "status": "READY", "feature_name": "Filter", "menu_path": "/filter", "api_endpoint": "",
+                "business_rules": [{"rule_type": "VALIDATION", "tier": "CLIENT_UI",
+                                    "code_anchor": "Filter.vue:1", "description": "Filter by order status"}],
+            })
+            asset = orchestrator.build_feature(page)
+            self.assertEqual(asset.agent_metadata["dict_sources"]["ORDER"], "VERIFIED_SQL")
+            self.assertIn("Pending", model.prompts[-1])
+
+            # Editing Vue does not invalidate SQL dict cache; editing SQL does.
+            vue.write_text(ui.replace(':value="o.value"', ':value="o.label"'), encoding="utf-8")
+            self.assertIsNotNone(ProjectAnalyzer(tmp).dict_catalog.get("ORDER"))
+
+            (root / "seed.sql").write_text(
+                "INSERT INTO opts(namespace,n,caption) VALUES('ORDER',0,'Pending'),('ORDER',2,'Closed');",
+                encoding="utf-8",
+            )
+            offline = ProjectAnalyzer(tmp)
+            self.assertIsNone(offline.dict_catalog.get("ORDER"))
+            self.assertNotEqual(offline.sql_dictionary_revision, orchestrator.analyzer.sql_dictionary_revision)
+            with redirect_stdout(StringIO()), self.assertRaises(SystemExit) as failure:
+                main(["discover-dicts", "--project", tmp, "--offline"])
+            self.assertEqual(failure.exception.code, 1)
+
+    def test_verified_mode_keeps_guessed_sql_out_and_preserves_external_snapshot_and_menus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "seed.sql"), "w", encoding="utf-8") as f:
+                f.write("INSERT INTO sys_dict_data (dict_type, dict_value, dict_label) "
+                        "VALUES ('STATUS', '1', 'SQL guess'), ('UNSUPPORTED', '1', 'Unverified');\n"
+                        "INSERT INTO sys_menu (menu_id, parent_id, menu_name, path) "
+                        "VALUES ('2','0','Status','/status');")
+            snapshot = os.path.join(tmp, "snapshot.json")
+            with open(snapshot, "w", encoding="utf-8") as f:
+                json.dump({"STATUS": [{"value": "1", "label": "Reviewed"}]}, f)
+            model = _RecordingTwoStageProvider([])
+            orchestrator = PipelineOrchestrator(
+                tmp, model, verify_sql_dicts=False, auto_index=False, use_memory=False, dict_file=snapshot
+            )
+            catalog = orchestrator.dict_catalog
+            self.assertIsNone(catalog.get("UNSUPPORTED"))
+            self.assertEqual(catalog.get("STATUS").source, "DICT_SNAPSHOT")
+            self.assertEqual(catalog.get("STATUS").items[0].label, "Reviewed")
+            self.assertEqual([menu.menu_name for menu in catalog.menus], ["Status"])
+            self.assertEqual(model.prompts, [])
+
     def test_static_repo_dict_provider_scans_sql_enum_and_js(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "docs", "sql"), exist_ok=True)
@@ -73,12 +151,32 @@ class TestDictProviderPhase1(unittest.TestCase):
                 ];
                 """)
 
+            from case_builder.knowledge.sql_mapping import discover_dictionary_mappings
+
             catalog = StaticRepoDictProvider().load(tmp)
-            vt = catalog.get("VERSION_TYPE")
+            # SQL 字典不再由 StaticRepoDictProvider 猜列，统一由 discover_dictionary_mappings 发现与验真
+            self.assertIsNone(catalog.get("VERSION_TYPE"))
+            sql_model = _RecordingTwoStageProvider([
+                {
+                    "metadata_mapping": {
+                        "bw_dict_item": {
+                            "dict_code": "dict_code",
+                            "item_value": "item_value",
+                            "item_label": "item_name",
+                            "dict_name": "dict_name",
+                            "parent_table": "bw_dict",
+                            "parent_key": "dict_code",
+                            "parent_code": "dict_code",
+                        }
+                    }
+                }
+            ])
+            sql_res = discover_dictionary_mappings(tmp, sql_model)
+            vt = sql_res.catalog.get("VERSION_TYPE")
             self.assertIsNotNone(vt)
             self.assertEqual(vt.dict_name, "版本类型")
             self.assertEqual([i.label for i in vt.items], ["送审版", "审定版"])
-            self.assertEqual(vt.source, "REPO_STATIC")
+            self.assertEqual(vt.source, "VERIFIED_SQL")
 
             os_def = catalog.get("ORDER_STATUS")
             self.assertIsNotNone(os_def)
@@ -203,9 +301,9 @@ class TestDictProviderPhase1(unittest.TestCase):
                         "use_case_name": "新增与编辑资料项",
                         "scene_type": "FORM",
                         "form_fields": [
-                            {"label": "版本类型", "widget_type": "下拉框", "business_rule": "必填"},
-                            {"label": "允许后缀", "widget_type": "多选下拉框", "business_rule": "可多选"},
-                            {"label": "表头设置", "widget_type": "下拉框", "business_rule": "选填"}
+                            {"label": "版本类型", "widget_type": "下拉框", "dict_code": "VERSION_TYPE", "business_rule": "必填"},
+                            {"label": "允许后缀", "widget_type": "多选下拉框", "dict_code": "FILE_SUFFIX", "business_rule": "可多选"},
+                            {"label": "表头设置", "widget_type": "下拉框", "dict_code": "HEADER_SETTING", "business_rule": "选填"}
                         ]
                     }
                 ],
@@ -236,7 +334,8 @@ class TestDictProviderPhase1(unittest.TestCase):
                 output_dir=out_dir,
                 auto_index=False,
                 mode="full",
-                dict_file=snap_path
+                dict_file=snap_path,
+                semantic_critic="off",
             )
             orch.run_pipeline(workers=1)
 
@@ -244,8 +343,8 @@ class TestDictProviderPhase1(unittest.TestCase):
             self.assertEqual(len(provider.prompts), 2)
             self.assertIn("送审版(1)", provider.prompts[0])
             self.assertIn("HEADER_SETTING", provider.prompts[0])
+            self.assertIn("versionDict", provider.prompts[0])
             self.assertIn("送审版(1)", provider.prompts[1])
-            self.assertIn("versionDict", provider.prompts[1])
 
             # 2. 单页统一模板应自动附加小字典展开、大字典跳转链接与待补录标签
             feat_md_path = os.path.join(out_dir, "features", "资料收集配置.md")
@@ -337,7 +436,24 @@ class TestDictProviderPhase1(unittest.TestCase):
                 f.write("INSERT INTO bw_dict (id, dict_code, dict_name) VALUES ('1', 'STAGE_TYPE', '阶段类型');")
             with open(os.path.join(tmp, "sql", "02_items.sql"), "w", encoding="utf-8") as f:
                 f.write("INSERT INTO bw_dict_item (id, dict_code, item_value, item_name) VALUES ('2', 'STAGE_TYPE', 'ky', '可研');")
-            cat = StaticRepoDictProvider().load(tmp)
+            from case_builder.knowledge.sql_mapping import discover_dictionary_mappings
+
+            sql_model = _RecordingTwoStageProvider([
+                {
+                    "metadata_mapping": {
+                        "bw_dict_item": {
+                            "dict_code": "dict_code",
+                            "item_value": "item_value",
+                            "item_label": "item_name",
+                            "dict_name": "dict_name",
+                            "parent_table": "bw_dict",
+                            "parent_key": "dict_code",
+                            "parent_code": "dict_code",
+                        }
+                    }
+                }
+            ])
+            cat = discover_dictionary_mappings(tmp, sql_model).catalog
             st = cat.get("STAGE_TYPE")
             self.assertIsNotNone(st)
             self.assertEqual(st.dict_name, "阶段类型")
@@ -535,7 +651,7 @@ class TestDictProviderPhase1(unittest.TestCase):
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/shell/index.vue")
             self.assertIn("src/views/business/auditLog/index.vue", ui.aggregated_components)
-            self.assertTrue(any(a.name == "导出" for a in ui.actions))
+            self.assertIn("导出", "\n".join(ui.raw_snippets))
             calls = va.extract_network_calls(tmp, "src/views/shell/index.vue")
             self.assertTrue(any(c.path == "/common/wf/{param}" for c in calls))
 
@@ -636,7 +752,7 @@ class TestDictProviderPhase1(unittest.TestCase):
             self.assertIn("src/views/businessPage/kgGraph/kgGraph.vue", ui.aggregated_components)
             self.assertNotIn("src/components/design_system/kgGraph/kgGraph.vue", ui.aggregated_components)
             self.assertNotIn("src/mixins/template.vue", ui.aggregated_components)
-            self.assertTrue(any(a.name == "业务图谱按钮" for a in ui.actions))
+            self.assertIn("业务图谱按钮", "\n".join(ui.raw_snippets))
 
             # 2. 角色反向无硬编码核查
             rule = BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="规则")
@@ -767,13 +883,51 @@ class TestDictProviderPhase1(unittest.TestCase):
             # 2. 动态字典调用识别 (loadDict / $enum.load / queryDictByCode)
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/kb/list/index.vue")
-            codes = PipelineOrchestrator._collect_dict_codes(ui)
+            codes = ProjectAnalyzer.collect_dict_codes(ui)
             self.assertEqual(set(codes), {"KB_TYPE", "SLICE_STRATEGY", "FILE_STATUS", "AUDIT_RESULT"})
 
             # 3. 壳组件未穿透触发 ANOMALY_SHELL_COMPONENT
             shell_entry = ClientEntry(entry_id="s1", entry_title="空壳页", route_path="/sys/shell", component_path="src/views/sys/shell/index.vue")
             sigs = AnomalyDetector.inspect(tmp, shell_entry, UIRules(), [], [], [])
             self.assertIn("ANOMALY_SHELL_COMPONENT", {s.code for s in sigs})
+
+
+    def test_reverse_token_matching_catches_ruoyi_and_react_dict_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text("{}", encoding="utf-8")
+            (root / "src" / "views" / "job").mkdir(parents=True)
+            (root / "src" / "views" / "job" / "index.vue").write_text(
+                '<template><el-option v-for="d in dict.type.sys_job_group" :value="d.value" /></template>'
+                "<script>export default { dicts: ['sys_job_status'] }</script>",
+                encoding="utf-8",
+            )
+            (root / "src" / "views" / "order").mkdir(parents=True)
+            (root / "src" / "views" / "order" / "Page.tsx").write_text(
+                "const opts = useDict('ORDER_STATUS');", encoding="utf-8"
+            )
+            snap = root / "dicts.json"
+            snap.write_text(
+                json.dumps(
+                    {
+                        "sys_job_group": [{"value": "DEFAULT", "label": "默认"}],
+                        "sys_job_status": [{"value": "0", "label": "正常"}],
+                        "ORDER_STATUS": [{"value": "1", "label": "已提交"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            analyzer = ProjectAnalyzer(str(root), auto_index=False, dict_file=str(snap))
+            ui_job, _, _, _, _ = analyzer.extract_and_slice(
+                ClientEntry(entry_id="job", entry_title="Job", route_path="/job", component_path="src/views/job/index.vue")
+            )
+            self.assertIn("sys_job_group", ui_job.referenced_dict_codes)
+            self.assertIn("sys_job_status", ui_job.referenced_dict_codes)
+
+            ui_order, _, _, _, _ = analyzer.extract_and_slice(
+                ClientEntry(entry_id="order", entry_title="Order", route_path="/order", component_path="src/views/order/Page.tsx")
+            )
+            self.assertIn("ORDER_STATUS", ui_order.referenced_dict_codes)
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ class FeedbackLesson(LLMBaseModel):
 
 
 class ProjectMemoryData(LLMBaseModel):
-    """项目级实证记忆存储结构 (.codegraph/project_memory.json)"""
+    """项目级实证记忆快照视图（底层持久化于 .casebuilder/facts.json）"""
     schema_version: str = Field(default="1.0")
     api_mappings: List[ApiMappingFact] = Field(default_factory=list)
     table_facts: List[TableFact] = Field(default_factory=list)

@@ -1,8 +1,10 @@
+import hashlib
 import json
 import logging
 import os
 import re
 import threading
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..client.base import ClientEntry, IClientAdapter, ProjectBaseline
@@ -13,6 +15,18 @@ from .json_exporter import JsonExporter
 from .markdown_exporter import MarkdownExporter
 
 logger = logging.getLogger(__name__)
+
+
+def rejection_draft_path(output_dir, key: str) -> Path:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return Path(output_dir, "drafts", f"{digest}.json")
+
+
+class DeliveryRejected(Exception):
+    def __init__(self, asset: FeatureAsset, draft_file: str, reason: str):
+        super().__init__(reason)
+        self.asset = asset
+        self.draft_file = draft_file
 
 
 class AssetRepository:
@@ -102,8 +116,40 @@ class AssetRepository:
                 return cand_n
             idx += 1
 
+    def _withdraw_feature(self, rel_file: Optional[str], key: str) -> None:
+        # Only remove a generated pair inside features/ belonging to this entry.
+        if not rel_file:
+            return
+        md = Path(self.output_dir, rel_file)
+        if md.parent.resolve() != Path(self.feature_dir).resolve() or md.suffix != ".md":
+            return
+        data = md.with_suffix(".json")
+        if data.is_file():
+            obj = json.loads(data.read_text(encoding="utf-8"))
+            if (obj.get("menu_path") or obj.get("feature_name")) != key:
+                return
+        md.unlink(missing_ok=True)
+        data.unlink(missing_ok=True)
+
+    def _save_rejection(self, key: str, asset: FeatureAsset) -> DeliveryRejected:
+        meta = asset.agent_metadata
+        reasons = meta.get("critic_issues") or []
+        reason = "、".join(str(s) for s in reasons) if isinstance(reasons, list) else str(reasons)
+        reason = reason or "缺少通过 Critic 审核的记录"
+        meta["critic_passed"] = False
+        if not reasons:
+            meta["critic_issues"] = [reason]
+        meta["delivery_rejection"] = reason
+        meta.pop("feature_file", None)
+        path = rejection_draft_path(self.output_dir, key)
+        JsonExporter.export_feature(asset, str(path))
+        return DeliveryRejected(asset, path.relative_to(self.output_dir).as_posix(), reason)
+
     def load_cumulative_assets(self) -> Dict[str, FeatureAsset]:
         cumulative_dict: Dict[str, FeatureAsset] = {}
+        page_files: Dict[str, List[str]] = {}
+        latest_mtime: Dict[str, float] = {}
+        failed_files = []
         all_mtime = os.path.getmtime(self.all_json_path) if os.path.exists(self.all_json_path) else -1.0
         if os.path.exists(self.all_json_path):
             try:
@@ -113,6 +159,7 @@ class AssetRepository:
                     asset_obj = FeatureAsset.model_validate(item)
                     key = asset_obj.menu_path or asset_obj.feature_name
                     cumulative_dict[key] = asset_obj
+                    latest_mtime[key] = all_mtime
             except Exception as e:
                 logger.warning("[AssetRepository] 读取历史用例总表失败: %s", e)
 
@@ -127,12 +174,32 @@ class AssetRepository:
                         raw = json.load(f)
                     asset_obj = FeatureAsset.model_validate(raw)
                     key = asset_obj.menu_path or asset_obj.feature_name
-                    if not (asset_obj.agent_metadata or {}).get("feature_file"):
-                        asset_obj.agent_metadata["feature_file"] = f"features/{fname[:-5]}.md"
-                    if key not in cumulative_dict or fmtime > all_mtime:
+                    rel_md = f"features/{fname[:-5]}.md"
+                    page_files.setdefault(key, []).append(rel_md)
+                    if asset_obj.agent_metadata.get("critic_passed") is False:
+                        failed_files.append((rel_md, key))
+                    asset_obj.agent_metadata["feature_file"] = rel_md
+                    if fmtime >= latest_mtime.get(key, -1.0):
                         cumulative_dict[key] = asset_obj
+                        latest_mtime[key] = fmtime
+                    elif not cumulative_dict[key].agent_metadata.get("feature_file"):
+                        cumulative_dict[key].agent_metadata["feature_file"] = rel_md
                 except Exception:
                     continue
+        # A saved draft also acts as a tombstone if the previous run stopped
+        # after rejecting a page but before rewriting its cumulative JSON.
+        for key, asset in list(cumulative_dict.items()):
+            blocked = rejection_draft_path(self.output_dir, key).is_file()
+            if blocked or asset.agent_metadata.get("critic_passed") is False:
+                rel = asset.agent_metadata.get("feature_file")
+                if not blocked:
+                    self._save_rejection(key, asset)
+                for rel_md in page_files.get(key, []):
+                    self._withdraw_feature(rel_md, key)
+                self._withdraw_feature(rel, key)
+                del cumulative_dict[key]
+        for rel_md, key in failed_files:
+            self._withdraw_feature(rel_md, key)
         return cumulative_dict
 
     def persist_incremental(
@@ -150,6 +217,12 @@ class AssetRepository:
                 if other_k != key and (other_a.agent_metadata or {}).get("feature_file")
             }
             prev_self_file = (cumulative_dict.get(key).agent_metadata or {}).get("feature_file") if key in cumulative_dict else None
+            if asset.agent_metadata.get("critic_passed") is not True:
+                rejected = self._save_rejection(key, asset)
+                cumulative_dict.pop(key, None)
+                if prev_self_file not in used_files:
+                    self._withdraw_feature(prev_self_file, key)
+                raise rejected
             if prev_self_file and prev_self_file not in used_files:
                 cand_rel = prev_self_file
             else:
@@ -160,10 +233,10 @@ class AssetRepository:
             md_path = os.path.join(self.output_dir, cand_rel.replace("/", os.sep))
             json_path = md_path[:-3] + ".json" if md_path.endswith(".md") else md_path + ".json"
             asset.agent_metadata["feature_file"] = cand_rel
-            cumulative_dict[key] = asset
-
             MarkdownExporter.export_feature(asset, md_path, dict_catalog=self.dict_catalog)
             JsonExporter.export_feature(asset, json_path)
+            rejection_draft_path(self.output_dir, key).unlink(missing_ok=True)
+            cumulative_dict[key] = asset
 
     def export_summary_bundle(
         self,
@@ -171,8 +244,12 @@ class AssetRepository:
         project_baseline: Optional[ProjectBaseline] = None,
     ) -> None:
         """批量任务收尾一次性导出全部汇总产物，并仅刷新 section_no 发生变化的单页文件"""
-        if not cumulative_dict:
-            return
+        for key, asset in list(cumulative_dict.items()):
+            if asset.agent_metadata.get("critic_passed") is False:
+                rel_md = asset.agent_metadata.get("feature_file")
+                self._save_rejection(key, asset)
+                self._withdraw_feature(rel_md, key)
+                del cumulative_dict[key]
         all_assets_final = list(cumulative_dict.values())
         prev_sections = {id(a): a.section_no for a in all_assets_final}
         self.dict_catalog.assign_section_numbers(all_assets_final)
@@ -192,7 +269,8 @@ class AssetRepository:
         )
         JsonExporter.export_all(all_assets_final, self.all_json_path)
         CsvExporter.export_test_cases(all_assets_final, self.csv_path)
-        MarkdownExporter.export_data_dictionary(all_assets_final, self.dict_catalog, self.data_dict_path)
+        if not MarkdownExporter.export_data_dictionary(all_assets_final, self.dict_catalog, self.data_dict_path):
+            Path(self.data_dict_path).unlink(missing_ok=True)
 
     def reexport_all(
         self,
@@ -204,6 +282,8 @@ class AssetRepository:
         """纯离线重新导出：不调用大模型，基于最新菜单树/字典/模板刷新全部文档与统一导航"""
         cumulative_dict = self.load_cumulative_assets()
         if not cumulative_dict:
+            if Path(self.all_json_path).exists() or Path(self.output_dir, "drafts").is_dir():
+                self.export_summary_bundle(cumulative_dict)
             logger.warning("[Export] 未在 %s 找到已生成的资产，请先执行 build 或 all。", self.all_json_path)
             return []
 
@@ -263,7 +343,8 @@ class AssetRepository:
         )
         JsonExporter.export_all(all_assets, self.all_json_path)
         CsvExporter.export_test_cases(all_assets, self.csv_path)
-        MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, self.data_dict_path)
+        if not MarkdownExporter.export_data_dictionary(all_assets, self.dict_catalog, self.data_dict_path):
+            Path(self.data_dict_path).unlink(missing_ok=True)
 
         logger.info("[Export] 纯离线重导出完成：共刷新 %s 份单页文档与统一导航 -> %s", len(all_assets), self.catalog_path)
         return all_assets

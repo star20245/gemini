@@ -417,66 +417,14 @@ ORDER BY ct.depth ASC;
 用户拥有多种模型（商业 API、开源内网、自定义网关）。大模型适配层的核心不在于写死某种模型，而在于**定义统一的调用契约与输出强类型模式（Schema Enforcement）**。
 
 ### 5.1 统一模型提供商接口（IModelProvider）
-```python
-class IModelProvider(ABC):
-    """大模型提供商统一接口"""
 
-    @abstractmethod
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
-                 max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        """接收标准 Prompt，返回模型推理文本"""
-        pass
-
-    @abstractmethod
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
-                      max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
-        """返回结构化 JSON 字典（带围栏剥离与容错修复）"""
-        pass
-
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str) -> FeatureAsset: ...
-    def generate_structured_json(self, system_prompt: str, user_prompt: str, schema: Type[BaseModel]) -> BaseModel: ...
-    def get_usage_stats(self) -> Dict[str, int]:
-        """返回线程安全累计用量：calls / prompt_tokens / completion_tokens / total_tokens / retries / length_truncations / json_repairs"""
-        ...
-```
+`chat_turn(messages, tools, tool_choice, ...)` 返回 `TurnResponse`，携带正文、原生工具调用和截断状态。`generate_structured_json(system_prompt, user_prompt, schema_model, ...)` 共用该消息接口，用传入的 Pydantic 类型校验结果。截断或结构不符时允许一次修正。`get_usage_stats()` 提供调用次数、Token、重试、截断与 JSON 修复统计。
 
 > **极简可观测与日志边界**：全部内部模块统一使用标准库 `logging.getLogger(__name__)` 输出至 `stderr`（由 `cli.py` 配置 `"case_builder"` 命名空间，并发时自动带 `[模块名]` 线程标识，支持 `-v`/`-q`）；`stdout` 仅用于用户表格与结束横幅。运行结束原子落盘 `<output>/run_summary.json`（总耗时、Token/重试/截断/修复增量、Critic 首过率/终过率/平均轮次、失败明细与 Top-5 最慢模块）。
 
-### 5.2 统一配置支持（OpenAI 兼容协议作为通用底座）
-由于当前几乎所有大模型框架（Ollama, vLLM, DeepSeek, 阿里云百炼, OneAPI, OpenAI）均全面兼容 `/v1/chat/completions` 协议，因此我们提供一套通用的通用适配实现：
+### 5.2 网关配置
 
-```python
-import requests
-
-class UniversalOpenAICompatibleProvider(IModelProvider):
-    """通用兼容协议提供商：适用于 95% 以上的商业与私有化模型"""
-    
-    def __init__(self, base_url: str, api_key: str, model_name: str, timeout: int = 360):
-        self.endpoint = f"{base_url.rstrip('/')}/chat/completions"
-        self.api_key = api_key
-        self.model_name = model_name
-        self.timeout = timeout
-
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2,
-                 max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}"
-        }
-        payload = {
-            "model": self.model_name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens
-        }
-        if reasoning_effort:
-            payload["reasoning_effort"] = reasoning_effort
-        # 遇 ReadTimeout 或 502/504 网关超时时，自动降级 reasoning_effort='low' 重试一次
-        ...
-```
+`UniversalOpenAICompatibleProvider` 连接 `{base_url}/chat/completions`。可用环境变量 `CODEGRAPH_LLM_BASE_URL`、`CODEGRAPH_LLM_MODEL` 和 `CODEGRAPH_LLM_API_KEY`，也可在 CLI 指定对应参数。智能体通过原生 `tools` 请求工具并按调用 ID 回传结果。
 
 ---
 
@@ -491,10 +439,10 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
    * **附录 C**：`agent_metadata` 智能体实证统计（源码实证 vs 契约推演、迭代轮次、工具补查轨迹）。
 > **微内核职责拆分与多协议网关演进**：
 > * **调度与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、并发编排与断点恢复；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
-> * **工具调用双协议与自动降级**：`UniversalOpenAICompatibleProvider` 支持 `tool_mode="auto" | "native" | "json"`（默认 `auto`，原生 OpenAI `tools` 优先并在网关返回 HTTP 400 时自动降级到结构化 JSON 工具调用信封，兼顾工具调用精确率与私有网关兼容性）。
+> * **工具协议**。模型通过原生 `tools` 声明工具调用，终稿 JSON 经过分阶段 Schema 校验。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
-3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `ProjectAnalyzer.merge_deterministic_srs`（`PipelineOrchestrator._merge_deterministic_srs` 委托复用）中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
+3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `ProjectAnalyzer.merge_deterministic_srs`中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
 
 ```mermaid
 classDiagram

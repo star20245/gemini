@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import os
 import tempfile
@@ -5,6 +6,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+from case_builder.tests.model_fixtures import ScriptedProvider, tool_turn
 from case_builder.agent.anomaly_detector import AnomalyDetector
 from case_builder.agent.critic import CriticReport
 from case_builder.agent.investigator import AgenticInvestigator
@@ -21,29 +23,23 @@ from case_builder.model.entities import (
     TableSchemaEntity,
     TestCaseEntity,
 )
-from case_builder.model.provider import IModelProvider
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class _SeqMockProvider(IModelProvider):
+class _SeqMockProvider(ScriptedProvider):
     def __init__(self, responses):
         self.responses = list(responses)
         self.prompts = []
         self.idx = 0
 
-    def complete(self, system_prompt: str, user_prompt: str, reasoning_effort=None) -> str:
-        return json.dumps(self.complete_json(system_prompt, user_prompt, reasoning_effort=reasoning_effort), ensure_ascii=False)
-
-    def complete_json(self, system_prompt: str, user_prompt: str, reasoning_effort=None):
+    def reply(self, system_prompt: str, user_prompt: str, reasoning_effort=None):
         self.prompts.append(user_prompt)
         if self.idx >= len(self.responses):
-            return dict(self.responses[-1])
+            return self.responses[-1]
         res = self.responses[self.idx]
         self.idx += 1
-        return dict(res)
+        return res
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
 
 
 class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
@@ -132,7 +128,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 feature_name="评测列表",
                 menu_path="/eval/index",
                 api_endpoint="POST /evaluation/task/list",
-                table_schemas=[TableSchemaEntity(table_name="kb_eval_task", source_anchor="kbevaltask_mysql.xml")],
+                table_schemas=[TableSchemaEntity(table_name="kb_eval_task", source_anchor="backend/src/main/resources/mapper/kbevaltask_mysql.xml")],
                 business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="x")],
                 test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
             )
@@ -141,7 +137,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             fail_critic = CriticReport(passed=False, issues=["静态源码已实证存在以下关键字段，但生成的子用例规格中完全遗漏: 名称"])
             stats_fail = store.record_from_run(
                 entry=entry, asset=asset, critic_report=fail_critic,
-                observed_files={"src/api/evaluationApis.js", "kbevaltask_mysql.xml"},
+                observed_files={"src/api/evaluationApis.js", "backend/src/main/resources/mapper/kbevaltask_mysql.xml"},
                 tool_queried_files={"src/api/evaluationApis.js"},
                 unresolved_api_imports={}, backend_slices=[], registered_routes=[],
                 raw_discoveries={
@@ -157,7 +153,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             pass_critic = CriticReport(passed=True)
             stats_ok = store.record_from_run(
                 entry=entry, asset=asset, critic_report=pass_critic,
-                observed_files={"src/api/evaluationApis.js", "kbevaltask_mysql.xml", "src/views/eval/index.vue"},
+                observed_files={"src/api/evaluationApis.js", "backend/src/main/resources/mapper/kbevaltask_mysql.xml", "src/views/eval/index.vue"},
                 tool_queried_files={"src/api/evaluationApis.js"},
                 unresolved_api_imports={}, backend_slices=[], registered_routes=[],
                 raw_discoveries={
@@ -192,11 +188,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             self._build_mini_repo(tmp)
             # Cold Run: 评测列表页发现 post() 映射并产出真实 api_contracts
             cold_mock = _SeqMockProvider([
-                {
-                    "status": "NEED_CONTEXT",
-                    "reasoning": "读取 evaluationApis.js",
-                    "requests": [{"tool": "read_code_lines", "file_path": "src/api/evaluationApis.js", "start": 1, "end": 40}],
-                },
+                tool_turn([('read_code_lines', {'file_path': 'src/api/evaluationApis.js', 'start': 1, 'end': 40})]),
                 {
                     "status": "READY",
                     "feature_name": "评测列表",
@@ -222,6 +214,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 auto_index=False,
                 use_memory=True,
                 clear_memory=True,
+                semantic_critic="off",
             )
             orch_cold.run_pipeline(target_entry_id="/eval/index", workers=1)
 
@@ -238,7 +231,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 use_memory=True,
             )
             entry_idx = ClientEntry(entry_id="1", entry_title="评测列表", route_path="/eval/index", component_path="src/views/eval/index.vue")
-            _ui, calls, slices, anomalies, unresolved = orch_warm._extract_and_slice_full(entry_idx)
+            _ui, calls, slices, anomalies, unresolved = orch_warm.analyzer.extract_and_slice(entry_idx, memory_store=orch_warm.memory_store)
             self.assertTrue(any(c.path == "/evaluation/task/list" for c in calls))
             self.assertTrue(any(s.matched and "EvalController.java" in s.controller_file for s in slices))
             self.assertEqual(unresolved, {})
@@ -248,7 +241,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self._build_mini_repo(tmp)
             client_root = os.path.join(tmp, "web")
-            fb_path = os.path.join(tmp, ".codegraph", "human_feedback.md")
+            fb_path = os.path.join(tmp, ".casebuilder", "human_feedback.md")
             os.makedirs(os.path.dirname(fb_path), exist_ok=True)
             with open(fb_path, "w", encoding="utf-8") as f:
                 f.write(
@@ -299,6 +292,8 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
 
     def test_adaptive_investigator_decoupled_budgets_and_single_shot(self):
         with tempfile.TemporaryDirectory() as tmp:
+            component = Path(tmp, "index.vue")
+            component.write_text('<template><div>Demo</div></template>', encoding="utf-8")
             tk = LocalCodeGraphToolkit(tmp)
             tk.register_observed_file("index.vue")
             entry = ClientEntry(entry_id="1", entry_title="Demo", route_path="/demo", component_path="index.vue")
@@ -326,7 +321,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             bad_ready = dict(good_ready)
             bad_ready["business_rules"] = [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Ghost.java:1", "description": "假"}]
             mock_decoupled = _SeqMockProvider([
-                {"status": "NEED_CONTEXT", "reasoning": "explore", "requests": [{"tool": "search_code", "keyword": "Demo", "scope": "all"}]},
+                tool_turn([('search_code', {'keyword': 'Demo', 'scope': 'all'})]),
                 bad_ready,
                 good_ready,
             ])

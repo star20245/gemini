@@ -1,0 +1,426 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest.mock import MagicMock, patch
+
+from case_builder.agent.critic import CriticValidator, EvidenceContext, ObservedSourceIndex
+from case_builder.agent.investigator import AgenticInvestigator
+from case_builder.agent.semantic_verifier import SemanticEvidenceVerifier
+from case_builder.analyzer import ProjectAnalyzer
+from case_builder.client.base import ClientEntry, FieldSpec, NetworkCall, UIRules
+from case_builder.facts import VerifiedFact, VerifiedFactStore
+from case_builder.knowledge.baseline_distiller import BaselineDistiller
+from case_builder.memory import ProjectMemoryStore
+from case_builder.model.entities import (
+    CRITIC_GATE_VERSION,
+    BusinessRuleEntity,
+    CodeAnchor,
+    FeatureAsset,
+    TableSchemaEntity,
+)
+from case_builder.model.provider import UniversalOpenAICompatibleProvider
+from case_builder.orchestrator import PipelineOrchestrator
+from case_builder.tests.model_fixtures import ScriptedProvider, tool_turn
+
+
+def _http_msg_resp(message: Dict[str, Any], finish_reason: str = "stop"):
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        "choices": [{"finish_reason": finish_reason, "message": message}],
+    }
+    return resp
+
+
+class TestPhase1Phase2Evolution(unittest.TestCase):
+    def test_protocol_mutex_never_sends_tools_and_response_format_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = Path(tmp, "src/views/Login.vue")
+            comp.parent.mkdir(parents=True)
+            comp.write_text("<template><div>Login</div></template>\n", encoding="utf-8")
+            api = Path(tmp, "src/api/auth.js")
+            api.parent.mkdir(parents=True)
+            api.write_text("export const login = () => '/doLogin.do'\n", encoding="utf-8")
+
+            from case_builder.agent.toolkit import LocalCodeGraphToolkit
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("src/views/Login.vue")
+            entry = ClientEntry(entry_id="1", entry_title="登录", route_path="/login", component_path="src/views/Login.vue")
+
+            provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
+            sent_payloads: List[Dict[str, Any]] = []
+            resps = [
+                # Turn 1 (can_use_tools=True): tool call
+                _http_msg_resp({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": {"name": "read_code_lines", "arguments": '{"file_path": "src/api/auth.js", "start": 1, "end": 5}'},
+                    }],
+                }),
+                # Turn 2 (can_use_tools=False, max_steps=2 -> explore_budget=1): final JSON
+                _http_msg_resp({
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "feature_name": "登录",
+                        "menu_path": "/login",
+                        "api_endpoint": "POST /doLogin.do",
+                        "business_rules": [{
+                            "rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI",
+                            "code_anchor": "src/api/auth.js:1", "description": "登录请求 /doLogin.do",
+                        }],
+                    }, ensure_ascii=False),
+                }),
+                # Turn 3: Tier-2 SemanticEvidenceVerifier call
+                _http_msg_resp({
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "/doLogin.do"}]
+                    }, ensure_ascii=False),
+                }),
+            ]
+
+            def _fake_post(_url, headers=None, json=None, timeout=None):
+                sent_payloads.append(json_copy(json))
+                return resps.pop(0)
+
+            def json_copy(obj):
+                return json.loads(json_dumps(obj))
+
+            import json as _j
+            json_dumps = lambda o: _j.dumps(o, ensure_ascii=False)
+
+            sess = MagicMock()
+            sess.post.side_effect = _fake_post
+            inv = AgenticInvestigator(provider, max_steps=2, max_critic_retries=1, semantic_critic="strict")
+            with patch.object(provider, "_get_session", return_value=sess):
+                asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+
+            self.assertTrue(rep.passed)
+            self.assertEqual(asset.agent_metadata.get("semantic_verified_ratio"), 1.0)
+            # Explore turn (payload 0): tools present, NO response_format
+            self.assertIn("tools", sent_payloads[0])
+            self.assertNotIn("response_format", sent_payloads[0])
+            # Finalize turn (payload 1): NO tools, response_format present
+            self.assertNotIn("tools", sent_payloads[1])
+            self.assertIn("response_format", sent_payloads[1])
+            # Every payload obeys tools XOR response_format
+            for p in sent_payloads:
+                self.assertFalse("tools" in p and "response_format" in p)
+
+    def test_critic_reject_allows_tool_investigation_on_semantic_or_recall_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            java_file = Path(tmp, "SaveMcp.java")
+            lines = [f"// line {i}" for i in range(1, 41)]
+            lines.append("if (mcpName.length() > 200) { throw new IllegalArgumentException(); }")
+            lines.append("// end")
+            java_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            from case_builder.agent.toolkit import LocalCodeGraphToolkit
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("SaveMcp.java")
+            entry = ClientEntry(entry_id="1", entry_title="保存MCP", route_path="/mcp/save", component_path="SaveMcp.java")
+
+            seen_tool_choices: List[Any] = []
+
+            class _RejectThenReadProvider(ScriptedProvider):
+                def __init__(self):
+                    self.step = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    if response_schema and response_schema.__name__ == "SemanticAuditOutput":
+                        payload = json.loads(messages[1]["content"])
+                        desc = payload["rules"][0]["description"]
+                        if "201" in desc:
+                            out = {"verdicts": [{"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "> 200 表示上限 200", "evidence_quote": "mcpName.length() > 200"}]}
+                        else:
+                            out = {"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "mcpName.length() > 200"}]}
+                        return super().chat_turn(messages, tools=tools, tool_choice=tool_choice, response_schema=response_schema) if False else self._json_turn(out)
+                    seen_tool_choices.append((bool(tools), tool_choice))
+                    self.step += 1
+                    if self.step == 1:
+                        return self._json_turn({
+                            "feature_name": "保存MCP", "menu_path": "/mcp/save", "api_endpoint": "POST /mcp/save",
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 201"}],
+                        })
+                    if self.step == 2:
+                        return tool_turn([("read_code_lines", {"file_path": "SaveMcp.java", "start": 38, "end": 43})])
+                    return self._json_turn({
+                        "feature_name": "保存MCP", "menu_path": "/mcp/save", "api_endpoint": "POST /mcp/save",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 200"}],
+                    })
+
+                @staticmethod
+                def _json_turn(obj):
+                    from case_builder.model.provider import TurnResponse
+                    c = json.dumps(obj, ensure_ascii=False)
+                    return TurnResponse(content=c, parsed_dict=obj, raw_assistant_msg={"role": "assistant", "content": c})
+
+            inv = AgenticInvestigator(_RejectThenReadProvider(), max_steps=5, max_critic_retries=1, semantic_critic="strict")
+            asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep.passed)
+            self.assertEqual(asset.agent_metadata["explore_steps"], 1)
+            self.assertEqual(asset.agent_metadata["critic_retries"], 1)
+            # After semantic rejection on turn 1, turn 2 still had tools enabled!
+            self.assertEqual(seen_tool_choices[1], (True, "auto"))
+
+    def test_savemcp_tier2_semantic_verifier_strict_warn_off_and_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            java_file = Path(tmp, "SaveMcp.java")
+            lines = [f"// line {i}" for i in range(1, 42)]
+            lines.append("if (mcpName.length() > 200) { throw new IllegalArgumentException(); }")
+            lines.append("// end")
+            java_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            ctx = EvidenceContext(observed_files={"SaveMcp.java"}, require_test_cases=False, project_root=tmp)
+            idx = ObservedSourceIndex(ctx)
+            excerpt = idx.extract_excerpt(CodeAnchor(file="SaveMcp.java", line_start=42), radius=2)
+            self.assertIsNotNone(excerpt)
+            self.assertIn("42: if (mcpName.length() > 200)", excerpt)
+
+            asset_200 = FeatureAsset(
+                feature_name="MCP", menu_path="/mcp", api_endpoint="",
+                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="SaveMcp.java:42", description="名称长度上限为 200")],
+            )
+            asset_201 = FeatureAsset(
+                feature_name="MCP", menu_path="/mcp", api_endpoint="",
+                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="SaveMcp.java:42", description="名称长度上限为 201")],
+            )
+
+            class _MockVerifierProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    desc = json.loads(user_prompt)["rules"][0]["description"]
+                    if "201" in desc:
+                        return {"verdicts": [{"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "上限应为200", "evidence_quote": "mcpName.length() > 200"}]}
+                    return {"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "mcpName.length() > 200"}]}
+
+            prov = _MockVerifierProvider()
+            res_ok = SemanticEvidenceVerifier.verify(asset_200, ctx, prov, mode="strict")
+            self.assertEqual(res_ok.verified_ratio, 1.0)
+            self.assertEqual(res_ok.findings, [])
+
+            res_bad = SemanticEvidenceVerifier.verify(asset_201, ctx, prov, mode="strict")
+            self.assertEqual(res_bad.verified_ratio, 0.0)
+            self.assertEqual(res_bad.findings[0].code, "SEMANTIC_CONTRADICTION")
+            self.assertEqual(res_bad.findings[0].severity, "ISSUE")
+            self.assertTrue(res_bad.findings[0].blocks_memory)
+
+            res_warn = SemanticEvidenceVerifier.verify(asset_201, ctx, prov, mode="warn")
+            self.assertEqual(res_warn.findings[0].severity, "WARNING")
+            self.assertTrue(res_warn.findings[0].blocks_memory)
+
+            res_off = SemanticEvidenceVerifier.verify(asset_201, ctx, prov, mode="off")
+            self.assertEqual(res_off.checked_count, 0)
+
+            class _FailingProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    raise RuntimeError("gateway timeout")
+
+            res_err = SemanticEvidenceVerifier.verify(asset_200, ctx, _FailingProvider(), mode="strict")
+            self.assertEqual(res_err.findings[0].code, "SEMANTIC_CHECK_SKIPPED")
+            self.assertTrue(res_err.findings[0].blocks_memory)
+
+    def test_stage2_prompt_includes_anchored_source_excerpts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            java_file = Path(tmp, "Validator.java")
+            java_file.write_text("public void check(int age) {\n  if (age < 18) throw new RuntimeException();\n}\n", encoding="utf-8")
+            from case_builder.agent.toolkit import LocalCodeGraphToolkit
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("Validator.java")
+            entry = ClientEntry(entry_id="1", entry_title="校验", route_path="/check", component_path="Validator.java")
+
+            seen_prompts: List[str] = []
+
+            class _TwoStageProvider(ScriptedProvider):
+                def __init__(self):
+                    self.turn = 0
+
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    seen_prompts.append(user_prompt)
+                    self.turn += 1
+                    if self.turn == 1:
+                        return {
+                            "feature_name": "校验", "menu_path": "/check", "api_endpoint": "POST /check",
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Validator.java:2", "description": "年龄不得小于 18"}],
+                        }
+                    return {
+                        "test_cases": [{
+                            "case_id": "TC_1", "type": "BOUNDARY", "title": "17岁校验", "pre_condition": "无",
+                            "input_and_steps": "输入17", "expected_ui": "提示错误", "expected_db": "无", "related_rules": ["BR_1"],
+                        }]
+                    }
+
+            inv = AgenticInvestigator(_TwoStageProvider(), max_steps=1, semantic_critic="off")
+            asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="full")
+            self.assertTrue(rep.passed)
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("规则关联原始源码片段", seen_prompts[1])
+            self.assertIn("if (age < 18)", seen_prompts[1])
+
+    def test_unified_facts_store_and_content_addressed_incremental_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            web_dir = Path(tmp, "web/src/views")
+            web_dir.mkdir(parents=True)
+            router_dir = Path(tmp, "web/src/router")
+            router_dir.mkdir(parents=True)
+            java_dir = Path(tmp, "backend")
+            java_dir.mkdir(parents=True)
+            Path(tmp, "web/package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            Path(tmp, "pom.xml").write_text("<project/>", encoding="utf-8")
+
+            comp_a = web_dir / "PageA.vue"
+            comp_b = web_dir / "PageB.vue"
+            comp_a.write_text("<template><div>PageA</div></template>\n", encoding="utf-8")
+            comp_b.write_text("<template><div>PageB</div></template>\n", encoding="utf-8")
+            svc_a = java_dir / "ServiceA.java"
+            svc_b = java_dir / "ServiceB.java"
+            svc_a.write_text("class ServiceA { int limit = 10; }\n", encoding="utf-8")
+            svc_b.write_text("class ServiceB { int limit = 20; }\n", encoding="utf-8")
+            (router_dir / "index.js").write_text(
+                "export default [\n"
+                "  { path: '/a', component: () => import('@/views/PageA.vue'), meta: { title: '页面A' } },\n"
+                "  { path: '/b', component: () => import('@/views/PageB.vue'), meta: { title: '页面B' } }\n"
+                "]\n",
+                encoding="utf-8",
+            )
+
+            # 1. VerifiedFactStore basics
+            store = VerifiedFactStore(tmp, str(Path(tmp, "web")))
+            self.assertTrue(store.facts_path.endswith(os.path.join(".casebuilder", "facts.json")))
+            h_a = store.compute_file_hashes(["backend/ServiceA.java"])
+            self.assertTrue(store.put(VerifiedFact(kind="module_summary", key="svc_a", payload={"s": "ok"}, evidence_hashes=h_a)))
+            self.assertIsNotNone(store.get_fresh("module_summary", "svc_a"))
+            self.assertIsNone(store.get_fresh("module_summary", "svc_a", verifier_version="999"))
+
+            # 2. Content-addressed resume via PipelineOrchestrator
+            class _ResumeMockProvider(ScriptedProvider):
+                def __init__(self):
+                    self.calls = 0
+
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    self.calls += 1
+                    if "页面A" in user_prompt:
+                        return {
+                            "feature_name": "页面A", "menu_path": "/a", "api_endpoint": "无",
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/views/PageA.vue:1", "description": "A"}],
+                        }
+                    return {
+                        "feature_name": "页面B", "menu_path": "/b", "api_endpoint": "无",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/views/PageB.vue:1", "description": "B"}],
+                    }
+
+            prov = _ResumeMockProvider()
+            orch = PipelineOrchestrator(
+                project_root=tmp, model_provider=prov, auto_index=False,
+                mode="srs", max_steps=1, use_memory=True, semantic_critic="off",
+            )
+            orch.run_pipeline(resume=False, workers=1)
+            self.assertEqual(prov.calls, 2)
+            self.assertFalse(os.path.exists(os.path.join(tmp, ".codegraph", "project_memory.json")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, ".codegraph", "baseline_cache.json")))
+
+            # Re-run with resume=True (no file changes) -> 0 LLM calls
+            orch.run_pipeline(resume=True, workers=1)
+            self.assertEqual(prov.calls, 2)
+
+            # Modify PageA.vue by 1 byte -> only PageA is rebuilt!
+            comp_a.write_text("<template><div>PageA v2</div></template>\n", encoding="utf-8")
+            orch.run_pipeline(resume=True, workers=1)
+            self.assertEqual(prov.calls, 3)
+
+            # Modify .casebuilder.yml -> profile_hash changes -> both pages rebuilt
+            Path(tmp, ".casebuilder.yml").write_text("routing:\n  gateway_prefixes:\n    - /gw\n", encoding="utf-8")
+            orch2 = PipelineOrchestrator(
+                project_root=tmp, model_provider=prov, auto_index=False,
+                mode="srs", max_steps=1, use_memory=True, semantic_critic="off",
+            )
+            orch2.run_pipeline(resume=True, workers=1)
+            self.assertEqual(prov.calls, 5)
+
+    def test_default_llm_config_evidence_manifest_slim_vue_and_healer_retirement(self):
+        from case_builder.cli import _default_llm_config, build_parser
+        from case_builder.client.vue_adapter import VueAdapter
+
+        # 1. Default LLM config (with env vars cleared) + env var override
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CODEGRAPH_LLM_BASE_URL", "OPENAI_BASE_URL", "CODEGRAPH_LLM_MODEL", "OPENAI_MODEL", "CODEGRAPH_LLM_API_KEY", "OPENAI_API_KEY")
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            url, model, key = _default_llm_config()
+            self.assertEqual(url, "http://10.1.20.30:8777/v1")
+            self.assertEqual(model, "Qoder-dsf4.1")
+            self.assertEqual(key, "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd")
+        with patch.dict(os.environ, {"CODEGRAPH_LLM_MODEL": "custom-model"}, clear=False):
+            _u, m2, _k = _default_llm_config()
+            self.assertEqual(m2, "custom-model")
+
+        # 2. Retired healer modules & CLI heal subcommand
+        agent_dir = Path(__file__).resolve().parents[1] / "agent"
+        self.assertFalse((agent_dir / "healer.py").exists())
+        self.assertFalse((agent_dir / "healer_toolkit.py").exists())
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["heal", "--audit", "a.json"])
+
+        # 3. Slim VueAdapter + EvidenceManifest in prompt (without duplicate client_rules_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+            Path(tmp, "src/router").mkdir(parents=True)
+            Path(tmp, "src/views/item").mkdir(parents=True)
+            Path(tmp, "src/api").mkdir(parents=True)
+            Path(tmp, "src/api/item.js").write_text("export const saveItem = (d) => request({ url: '/item/save', method: 'post', data: d })\n", encoding="utf-8")
+            Path(tmp, "src/views/item/dialog.vue").write_text(
+                "<template><el-button v-permission=\"'item:save'\">保存</el-button></template>\n<script>export default { name: 'ItemDialog' }</script>\n",
+                encoding="utf-8",
+            )
+            Path(tmp, "src/views/item/index.vue").write_text(
+                "<template><ItemDialog /></template>\n"
+                "<script>\n"
+                "import ItemDialog from './dialog.vue'\n"
+                "import { saveItem } from '@/api/item'\n"
+                "export default { components: { ItemDialog }, created() { this.loadDict('ITEM_TYPE') }, methods: { saveItem } }\n"
+                "</script>\n",
+                encoding="utf-8",
+            )
+            Path(tmp, "src/router/index.js").write_text(
+                "export default [{ path: '/item', component: () => import('@/views/item/index.vue'), meta: { title: '条目管理' } }]\n",
+                encoding="utf-8",
+            )
+
+            va = VueAdapter()
+            ui = va.extract_ui_rules(tmp, "src/views/item/index.vue")
+            self.assertEqual(ui.fields, [])
+            self.assertIn("src/views/item/dialog.vue", ui.aggregated_components)
+            self.assertIn("item:save", ui.permissions)
+            self.assertIn("ITEM_TYPE", ui.referenced_dict_codes)
+
+            seen_prompts: List[str] = []
+
+            class _CapProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    seen_prompts.append(user_prompt)
+                    return {
+                        "feature_name": "条目管理", "menu_path": "/item", "api_endpoint": "POST /item/save",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/views/item/index.vue:1", "description": "保存条目"}],
+                    }
+
+            orch = PipelineOrchestrator(
+                project_root=tmp, model_provider=_CapProvider(), auto_index=False,
+                mode="srs", max_steps=1, use_memory=False, semantic_critic="off",
+            )
+            orch.run_pipeline(workers=1)
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertIn("证据地图 (Evidence Manifest)", seen_prompts[0])
+            self.assertIn("src/views/item/dialog.vue", seen_prompts[0])
+            self.assertIn("src/api/item.js", seen_prompts[0])
+            self.assertNotIn("前端界面显性规则", seen_prompts[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,7 +8,6 @@ from .orchestrator import PipelineOrchestrator
 from .model.provider import UniversalOpenAICompatibleProvider
 from .audit import AuditRunner, compare_audit_reports, run_golden_suite
 from .profile import ProjectProfiler
-from .agent.healer import OfflineHealer
 from .agent.patch_verifier import PatchVerifier, render_audit_repair_brief
 
 DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
@@ -17,7 +16,7 @@ DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 def _default_llm_config():
     base_url = (
         os.environ.get("CODEGRAPH_LLM_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+        or os.environ.get("OPENAI_BASE_URL", "http://10.1.20.30:8777/v1")
     )
     model = (
         os.environ.get("CODEGRAPH_LLM_MODEL")
@@ -25,7 +24,7 @@ def _default_llm_config():
     )
     api_key = (
         os.environ.get("CODEGRAPH_LLM_API_KEY")
-        or os.environ.get("OPENAI_API_KEY", "")
+        or os.environ.get("OPENAI_API_KEY", "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd")
     )
     return base_url, model, api_key
 
@@ -105,34 +104,29 @@ def _make_filter_parser(
 
 def _make_llm_parser() -> argparse.ArgumentParser:
     d_url, d_model, d_key = _default_llm_config()
-    d_tool_mode = os.environ.get("CODEGRAPH_LLM_TOOL_MODE", "auto").strip().lower() or "auto"
-    if d_tool_mode not in ("auto", "native", "json"):
-        d_tool_mode = "auto"
-
     p = argparse.ArgumentParser(add_help=False)
     g = p.add_argument_group("大模型网关选项")
     g.add_argument("--base-url", default=d_url, help="大模型网关基础 URL (默认读 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL)")
     g.add_argument("--model", default=d_model, help="大模型模型名称 (默认读 CODEGRAPH_LLM_MODEL / OPENAI_MODEL)")
     g.add_argument("--api-key", default=d_key, help="大模型 API Key (默认读 CODEGRAPH_LLM_API_KEY / OPENAI_API_KEY)")
-    g.add_argument(
-        "--tool-mode",
-        choices=["auto", "native", "json"],
-        default=d_tool_mode,
-        help="智能体工具调用协议模式: auto (默认，原生 tools 优先遇 400 自动降级 json) | native | json",
-    )
     return p
 
 
 def _make_pipeline_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     g = p.add_argument_group("运行与记忆选项")
+    g.add_argument("--verified-sql-dicts", action="store_true", dest="verified_sql_dicts", default=True,
+                   help="首次构建时探索并核验 SQL 字典映射，仅使用通过验证的 SQL 字典 (默认开启)")
+    g.add_argument("--no-sql-dicts", action="store_false", dest="verified_sql_dicts",
+                   help="禁用自动 SQL 字典发现")
     g.add_argument("--mode", choices=["full", "srs"], default="full", help="生成模式: full (需求规格+测试用例，默认) | srs (仅沉淀需求规格资产)")
     g.add_argument("--no-auto-index", action="store_true", default=False, help="禁用未索引时自动执行 codegraph init")
     g.add_argument("--max-steps", type=int, default=5, help="内循环 I 最大总步数（默认 5，即最多 4 轮探索；设为 1 即单轮快速直出）")
     g.add_argument("--max-critic-retries", type=int, default=1, help="Critic 裁判独立修正配额（默认 1，与探索轮次解耦）")
-    g.add_argument("--no-memory", action="store_true", default=False, help="禁用项目实证记忆（.codegraph/project_memory.json）")
+    g.add_argument("--semantic-critic", choices=["strict", "warn", "off"], default="strict", help="Tier-2 证据-断言语义盲审模式: strict | warn | off (默认 strict)")
+    g.add_argument("--no-memory", action="store_true", default=False, help="禁用项目实证记忆（.casebuilder/facts.json）")
     g.add_argument("--clear-memory", action="store_true", default=False, help="清空已有自动记忆后重新构建（保留 human_feedback.md）")
-    g.add_argument("--memory-file", default=None, help="自定义项目记忆 JSON 文件路径 (默认 .codegraph/project_memory.json)")
+    g.add_argument("--memory-file", default=None, help="自定义项目记忆 JSON 文件路径 (默认 .casebuilder/facts.json)")
     g.add_argument("--resume", action="store_true", default=False, help="断点续跑：跳过已成功生成的模块")
     g.add_argument("--workers", type=int, default=3, help="批量扫描并发线程数 (默认 3)")
     return p
@@ -159,7 +153,15 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_project, root_knowledge],
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / heal / verify-patch")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / discover-dicts / verify-patch")
+
+    dicts_parser = subparsers.add_parser(
+        "discover-dicts", parents=[_make_project_parser(False, False, False), llm_opts],
+        help="单独探索并验证项目 SQL 字典的编码、值、标签映射，输出 JSON 验收报告",
+    )
+    discovery_mode = dicts_parser.add_mutually_exclusive_group()
+    discovery_mode.add_argument("--offline", action="store_true", help="仅复核本项目已有映射缓存，零模型调用")
+    discovery_mode.add_argument("--refresh", action="store_true", help="忽略已有缓存，重新提案并验真")
 
     subparsers.add_parser(
         "scan",
@@ -207,17 +209,6 @@ def build_parser() -> argparse.ArgumentParser:
     profile_parser.add_argument("--write", action="store_true", default=False, help="自验通过后将 .casebuilder.yml 写入目标工程根目录（或 --output 指定路径）")
     profile_parser.add_argument("--offline", action="store_true", default=False, help="纯本地启发式探测模式（不调用大模型）")
 
-    heal_parser = subparsers.add_parser(
-        "heal",
-        parents=[sub_project_min, llm_opts],
-        help="Phase C 离线沙箱自愈：基于 audit_report.json 在隔离 git worktree 内多轮调试并过三层硬门禁导出 PR 审阅包",
-    )
-    heal_parser.add_argument("--audit", required=True, help="输入的 audit_report.json 路径")
-    heal_parser.add_argument("--top", type=int, default=3, help="最多尝试修复的 Top-K 高影响 ENGINE_HEAL 根因集群 (默认 3)")
-    heal_parser.add_argument("--cluster", default=None, help="可选：指定要修复的 cluster_id（逗号分隔）")
-    heal_parser.add_argument("--max-heal-steps", type=int, default=10, help="单个根因集群的最大调试步数 (默认 10)")
-    heal_parser.add_argument("--golden-dir", default=None, help="可选：自定义黄金基准集目录 (默认 case_builder/tests/golden_fixtures)")
-
     verify_parser = subparsers.add_parser(
         "verify-patch",
         parents=[sub_project_min],
@@ -242,7 +233,6 @@ def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvid
         base_url=getattr(args, "base_url", d_url),
         api_key=getattr(args, "api_key", d_key),
         model_name=getattr(args, "model", d_model),
-        tool_mode=getattr(args, "tool_mode", os.environ.get("CODEGRAPH_LLM_TOOL_MODE", "auto")),
     )
 
 
@@ -263,6 +253,18 @@ def main(argv: Optional[Sequence[str]] = None):
         if not val:
             return None
         return [s.strip() for s in val.split(",") if s.strip()]
+
+    if args.command == "discover-dicts":
+        from .analyzer import ProjectAnalyzer
+        from .knowledge.sql_mapping import discover_dictionary_mappings
+
+        resolved_proj = ProjectAnalyzer.resolve_project_root(os.path.abspath(args.project))
+        provider = None if args.offline else _build_provider(args)
+        result = discover_dictionary_mappings(resolved_proj, provider, refresh=args.refresh)
+        print(result.model_dump_json(indent=2, exclude={"catalog"}))
+        if result.status not in ("verified", "partial"):
+            sys.exit(1)
+        return
 
     if args.command == "audit":
         if getattr(args, "golden_dir", None):
@@ -347,29 +349,6 @@ def main(argv: Optional[Sequence[str]] = None):
         print(AuditRunner.format_console_summary(res.after_report, diff=res.diff))
         return
 
-    if args.command == "heal":
-        audit_report = AuditRunner.load_report(args.audit)
-        engine_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        healer = OfflineHealer(
-            engine_repo_root=engine_repo,
-            model_provider=_build_provider(args),
-            golden_dir=getattr(args, "golden_dir", None),
-            max_steps_per_cluster=getattr(args, "max_heal_steps", 10),
-            output_dir=args.output,
-        )
-        session = healer.heal_from_audit(
-            audit_report=audit_report,
-            top_k=getattr(args, "top", 3),
-            cluster_ids=_split_csv_arg(getattr(args, "cluster", None)),
-        )
-        print(f"\n[Heal] 离线自愈完成: 尝试 {session.clusters_attempted} 个集群，通过三层硬门禁 {session.clusters_healed} 个。")
-        for r in session.results:
-            flag = "PASS" if r.success else "SKIP/FAIL"
-            print(f"  - {r.cluster_id}: [{flag}] steps={r.steps_used} | {r.message}")
-        if session.combined_patch_path:
-            print(f"[Heal] 多集群无冲突合并补丁已导出至: {session.combined_patch_path}")
-        return
-
     if args.command == "verify-patch":
         audit_report = AuditRunner.load_report(args.audit)
         engine_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -411,7 +390,7 @@ def main(argv: Optional[Sequence[str]] = None):
         return
 
     is_build_cmd = args.command in ("build", "all")
-    provider = _build_provider(args)
+    provider = _build_provider(args) if is_build_cmd else None
 
     # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init，也不读写项目记忆
     should_auto_index = is_build_cmd and (not getattr(args, "no_auto_index", False))
@@ -437,6 +416,8 @@ def main(argv: Optional[Sequence[str]] = None):
         use_memory=(is_build_cmd and not getattr(args, "no_memory", False)),
         clear_memory=(is_build_cmd and getattr(args, "clear_memory", False)),
         memory_path=getattr(args, "memory_file", None),
+        verify_sql_dicts=args.verified_sql_dicts if is_build_cmd else False,
+        semantic_critic=getattr(args, "semantic_critic", "strict"),
     )
 
     if args.command == "scan":
@@ -465,6 +446,9 @@ def main(argv: Optional[Sequence[str]] = None):
 
     elif args.command == "export":
         orchestrator.reexport_assets()
+
+    if is_build_cmd and orchestrator.last_failed_entries:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

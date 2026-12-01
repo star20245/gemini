@@ -1,34 +1,27 @@
-import json
 import os
 import tempfile
 import unittest
 from typing import Any, Dict, List, Optional
 
+from case_builder.tests.model_fixtures import ScriptedProvider
 from case_builder.client.vue_adapter import VueAdapter
 from case_builder.knowledge import BaselineDistiller
-from case_builder.model.entities import FeatureAsset
-from case_builder.model.provider import IModelProvider
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class _CountingMockProvider(IModelProvider):
+class _CountingMockProvider(ScriptedProvider):
     """记录调用次数与 Prompt 内容的模拟模型提供商"""
 
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.calls: List[Dict[str, str]] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        return json.dumps(self.complete_json(system_prompt, user_prompt))
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self.calls.append({"system": system_prompt, "user": user_prompt})
         if not self.responses:
             raise RuntimeError("No more mock responses")
         return self.responses.pop(0)
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
 
 
 def _create_sample_vue_project(root: str):
@@ -85,6 +78,18 @@ def _create_sample_vue_project(root: str):
 
 
 class TestProjectBaselinePhase2(unittest.TestCase):
+    def test_baseline_rejects_a_guard_citing_an_unseen_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _create_sample_vue_project(tmp)
+            provider = _CountingMockProvider([{
+                "global_auth_and_guards": [{"name": "额外审批", "trigger_scope": "全部路由",
+                                            "behavior": "必须先审批", "source_anchor": "never-shown.js"}],
+            }])
+            result = BaselineDistiller.build_or_load(tmp, tmp, VueAdapter(), provider, use_llm=True)
+            self.assertEqual(len(provider.calls), 1)
+            self.assertNotIn("额外审批", [guard.name for guard in result.global_auth_and_guards])
+            self.assertFalse(os.path.isfile(os.path.join(tmp, ".casebuilder", "facts.json")))
+
     def test_vue_adapter_baseline_discovery_and_distiller_fingerprint_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             _create_sample_vue_project(tmp)
@@ -119,12 +124,12 @@ class TestProjectBaselinePhase2(unittest.TestCase):
                 "summary_for_prompt": "受保护路由需校验登录态与首次改密状态；公共列表默认每页 15 行；接口返回 401 自动登出。"
             }
 
-            # 1. 首次构建：发起 1 次 LLM 浓缩并落盘 .codegraph/baseline_cache.json
+            # 1. 首次构建：发起 1 次 LLM 浓缩并落盘 .casebuilder/facts.json
             mock1 = _CountingMockProvider([distill_resp])
             b1 = BaselineDistiller.build_or_load(tmp, tmp, adapter, mock1, use_llm=True)
             self.assertEqual(len(mock1.calls), 1)
             self.assertEqual(len(b1.global_auth_and_guards), 1)
-            self.assertTrue(os.path.isfile(os.path.join(tmp, ".codegraph", "baseline_cache.json")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, ".casebuilder", "facts.json")))
 
             # 2. 二次运行（文件未变更）：命中指纹缓存，0 次 LLM 调用
             mock2 = _CountingMockProvider([])
@@ -151,7 +156,8 @@ class TestProjectBaselinePhase2(unittest.TestCase):
                 project_root=tmp,
                 model_provider=scan_provider,
                 auto_index=False,
-                mode="srs"
+                mode="srs",
+                semantic_critic="off",
             )
             entries = orch_scan.scan_entries()
             self.assertEqual(len(entries), 1)
@@ -211,7 +217,8 @@ class TestProjectBaselinePhase2(unittest.TestCase):
                 model_provider=run_provider,
                 output_dir=out_dir,
                 auto_index=False,
-                mode="srs"
+                mode="srs",
+                semantic_critic="off",
             )
             assets = orch.run_pipeline(workers=1)
 

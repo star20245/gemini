@@ -1,7 +1,6 @@
 import datetime
 import logging
 import os
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,13 +10,13 @@ from .agent.critic import EvidenceContext
 from .agent.investigator import AgenticInvestigator
 from .agent.toolkit import LocalCodeGraphToolkit
 from .analyzer import ProjectAnalyzer
-from .client.base import ClientEntry, NetworkCall, ProjectBaseline, UIRules
+from .client.base import ClientEntry, ProjectBaseline
 from .exporter.markdown_exporter import MarkdownExporter
-from .exporter.repository import AssetRepository
-from .graph.graph_slicer import BackendSlice
-from .knowledge import BaselineDistiller, DictCatalog, IDictProvider
+from .exporter.repository import AssetRepository, DeliveryRejected
+from .facts import VerifiedFactStore
+from .knowledge import BaselineDistiller, IDictProvider
 from .memory import ProjectMemoryStore
-from .model.entities import FeatureAsset, FieldDictionaryEntity
+from .model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from .model.prompts import USER_PROMPT_TEMPLATE
 from .model.provider import IModelProvider
 from .utils import atomic_write_json
@@ -33,14 +32,10 @@ class PipelineOrchestrator:
     负责并发先锋波调度、断点续跑与运行账单统计。
     """
 
-    NOISE_BACKEND_SYMBOLS = ProjectAnalyzer.NOISE_BACKEND_SYMBOLS
-    MAX_BACKEND_SLICE_CHARS = ProjectAnalyzer.DEFAULT_MAX_BACKEND_SLICE_CHARS
-    MAX_SINGLE_SNIPPET_CHARS = ProjectAnalyzer.DEFAULT_MAX_SINGLE_SNIPPET_CHARS
-
     def __init__(
         self,
         project_root: str,
-        model_provider: IModelProvider,
+        model_provider: Optional[IModelProvider],
         client_dir: Optional[str] = None,
         framework: Optional[str] = None,
         output_dir: Optional[str] = None,
@@ -61,7 +56,24 @@ class PipelineOrchestrator:
         use_memory: bool = True,
         clear_memory: bool = False,
         memory_path: Optional[str] = None,
+        verify_sql_dicts: bool = True,
+        semantic_critic: str = "strict",
     ):
+        from .knowledge.sql_mapping import discover_dictionary_mappings
+
+        resolved_root = ProjectAnalyzer.resolve_project_root(os.path.abspath(project_root))
+        if clear_memory and use_memory:
+            target_facts = os.path.abspath(memory_path or os.path.join(resolved_root, VerifiedFactStore.DEFAULT_REL_PATH))
+            if os.path.isfile(target_facts):
+                try:
+                    os.remove(target_facts)
+                except OSError:
+                    pass
+
+        sql_result = None
+        if dict_provider is None and verify_sql_dicts is not False:
+            sql_result = discover_dictionary_mappings(resolved_root, model_provider)
+            project_root = resolved_root
         self.analyzer = ProjectAnalyzer(
             project_root=project_root,
             client_dir=client_dir,
@@ -77,6 +89,7 @@ class PipelineOrchestrator:
             changed_since=changed_since,
             noise_backend_symbols=noise_backend_symbols,
             profile_path=profile_path,
+            sql_dictionary_result=sql_result,
         )
         self.project_root = self.analyzer.project_root
         self.client_root = self.analyzer.client_root
@@ -90,9 +103,6 @@ class PipelineOrchestrator:
         self.exclude_patterns = self.analyzer.exclude_patterns
         self.only_menu = self.analyzer.only_menu
         self.changed_since = self.analyzer.changed_since
-        self.noise_backend_symbols = self.analyzer.noise_backend_symbols
-        self.MAX_BACKEND_SLICE_CHARS = self.analyzer.max_backend_slice_chars
-        self.MAX_SINGLE_SNIPPET_CHARS = self.analyzer.max_single_snippet_chars
 
         self.client_adapter = self.analyzer.client_adapter
         self.normalizer = self.analyzer.normalizer
@@ -109,93 +119,41 @@ class PipelineOrchestrator:
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
 
-        self.investigator = AgenticInvestigator(
-            model_provider=model_provider,
-            max_steps=self.max_steps,
-            max_critic_retries=self.max_critic_retries,
+        self.investigator = (
+            AgenticInvestigator(
+                model_provider,
+                self.max_steps,
+                self.max_critic_retries,
+                semantic_critic=semantic_critic,
+            )
+            if model_provider is not None else None
+        )
+        self.fact_store = VerifiedFactStore(
+            self.project_root,
+            self.client_root,
+            facts_path=memory_path,
+            clear=False,
+            load_existing=use_memory,
         )
         self.memory_store = (
             ProjectMemoryStore(
                 self.project_root,
                 self.client_root,
                 memory_path=memory_path,
-                clear=clear_memory,
+                clear=False,
+                fact_store=self.fact_store,
             )
             if use_memory else None
         )
         self.repository = AssetRepository(self.output_dir, self.dict_catalog)
-
-    # ── 向后兼容代理方法（供已有单测与外部调用方复用） ──
-    @staticmethod
-    def _resolve_project_root(raw_root: str) -> str:
-        return ProjectAnalyzer.resolve_project_root(raw_root)
+        self.last_failed_entries: List[Dict[str, str]] = []
 
     def scan_entries(self) -> List[ClientEntry]:
         return self.analyzer.scan_entries()
 
-    def _get_git_changed_files(self, git_ref: str) -> Set[str]:
-        return self.analyzer.get_git_changed_files(git_ref, run_fn=subprocess.run)
-
-    def _filter_entries_by_git_changes(self, entries: List[ClientEntry], git_ref: str) -> List[ClientEntry]:
-        return self.analyzer.filter_entries_by_git_changes(entries, git_ref)
-
-    def _extract_and_slice_full(self, entry: ClientEntry):
-        return self.analyzer.extract_and_slice(entry, memory_store=self.memory_store)
-
-    def _extract_and_slice(self, entry: ClientEntry):
-        return self._extract_and_slice_full(entry)[:4]
-
-    def _match_and_slice_call(self, raw_path: str, http_method: str, fallback_external: bool = True) -> Optional[BackendSlice]:
-        return self.analyzer.match_and_slice_call(raw_path, http_method, fallback_external=fallback_external)
-
-    @staticmethod
-    def _format_locked_skeleton(network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
-        return ProjectAnalyzer.format_locked_skeleton(network_calls, backend_slices)
-
-    def _format_client_rules(self, rules: UIRules) -> str:
-        return ProjectAnalyzer.format_client_rules(rules)
-
-    def _format_backend_slices_with_files(self, slices: List[BackendSlice]) -> Tuple[str, Set[str]]:
-        return ProjectAnalyzer.format_backend_slices_with_files(
-            slices,
-            noise_symbols=getattr(self, "noise_backend_symbols", ProjectAnalyzer.NOISE_BACKEND_SYMBOLS),
-            max_total_chars=getattr(self, "MAX_BACKEND_SLICE_CHARS", ProjectAnalyzer.DEFAULT_MAX_BACKEND_SLICE_CHARS),
-            max_single_chars=getattr(self, "MAX_SINGLE_SNIPPET_CHARS", ProjectAnalyzer.DEFAULT_MAX_SINGLE_SNIPPET_CHARS),
-        )
-
-    def _format_backend_slices(self, slices: List[BackendSlice]) -> str:
-        text, _included = self._format_backend_slices_with_files(slices)
-        return text
-
-    @staticmethod
-    def _collect_dict_codes(ui_rules: UIRules) -> List[str]:
-        return ProjectAnalyzer.collect_dict_codes(ui_rules)
-
-    @staticmethod
-    def _build_prefused_fields(ui_rules: UIRules, dict_catalog: Optional[DictCatalog] = None) -> List[FieldDictionaryEntity]:
-        return ProjectAnalyzer.build_prefused_fields(ui_rules, dict_catalog)
-
-    @staticmethod
-    def _merge_deterministic_srs(
-        asset: FeatureAsset,
-        ui_rules: UIRules,
-        network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice],
-        dict_catalog: Optional[DictCatalog] = None,
-    ):
-        ProjectAnalyzer.merge_deterministic_srs(asset, ui_rules, network_calls, backend_slices, dict_catalog=dict_catalog)
-
-    @staticmethod
-    def _safe_filename(entry_title: str) -> str:
-        return AssetRepository.safe_filename(entry_title)
-
-    @staticmethod
-    def _sanitize_template_url_noise(text: str) -> str:
-        return AssetRepository.sanitize_template_url_noise(text)
-
-    @classmethod
-    def _allocate_unique_feature_file(cls, title: str, route_path: str, entry_id: str, used_files: set) -> str:
-        return AssetRepository.allocate_unique_feature_file(title, route_path, entry_id, used_files)
+    def _model_usage(self) -> Dict[str, int]:
+        usage = getattr(self.model_provider, "get_usage_stats", None)
+        return dict(usage()) if callable(usage) else {}
 
     def reexport_assets(self) -> List[FeatureAsset]:
         return self.repository.reexport_all(
@@ -223,11 +181,23 @@ class PipelineOrchestrator:
 
     def build_feature(self, entry: ClientEntry) -> FeatureAsset:
         """端到端构建单个业务功能点的业务规则矩阵与测试用例"""
-        ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self._extract_and_slice_full(entry)
+        if self.investigator is None:
+            raise ValueError("构建业务规则与测试用例需要配置模型")
+        ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self.analyzer.extract_and_slice(entry, memory_store=self.memory_store)
 
-        client_rules_text = self._format_client_rules(ui_rules)
+        evidence_manifest_text = self.analyzer.build_evidence_manifest(
+            entry,
+            ui_rules,
+            network_calls,
+            backend_slices,
+            unresolved_api_imports=unresolved_api_imports,
+        )
         client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_slice_text, included_backend_files = self._format_backend_slices_with_files(backend_slices)
+        backend_slice_text, included_backend_files = self.analyzer.format_backend_slices_with_files(
+            backend_slices, noise_symbols=self.analyzer.noise_backend_symbols,
+            max_total_chars=self.analyzer.max_backend_slice_chars,
+            max_single_chars=self.analyzer.max_single_snippet_chars,
+        )
         net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
 
         menu_code = str((entry.meta or {}).get("menu_code", "") or "")
@@ -243,9 +213,9 @@ class PipelineOrchestrator:
         workflows_context_text = self.dict_catalog.format_workflows_for_prompt(
             entry.route_path, menu_code=menu_code, menu_name=entry.entry_title
         )
-        referenced_dict_codes = self._collect_dict_codes(ui_rules)
+        referenced_dict_codes = self.analyzer.collect_dict_codes(ui_rules)
         dict_context_text = self.dict_catalog.format_for_prompt(referenced_dict_codes) if referenced_dict_codes else ""
-        prefused_fields = self._build_prefused_fields(ui_rules, self.dict_catalog)
+        prefused_fields = self.analyzer.build_prefused_fields(ui_rules, self.dict_catalog)
         baseline = self._ensure_project_baseline()
         baseline_text = baseline.format_for_prompt(client_snippets_text) if not baseline.is_empty() else ""
 
@@ -254,11 +224,11 @@ class PipelineOrchestrator:
             menu_path=entry.route_path,
             component_path=entry.component_path,
             network_calls_summary=net_summary,
-            client_rules_text=client_rules_text,
+            evidence_manifest_text=evidence_manifest_text,
             client_snippets_text=client_snippets_text,
             backend_slice_text=backend_slice_text,
         )
-        locked_skeleton_text = self._format_locked_skeleton(network_calls, backend_slices)
+        locked_skeleton_text = self.analyzer.format_locked_skeleton(network_calls, backend_slices)
         if locked_skeleton_text:
             user_prompt += f"\n\n【已锁定的确定性主键骨架 (禁止改名或加括号注释，仅补齐语义字段)】\n{locked_skeleton_text}"
         if menu_breadcrumb:
@@ -317,7 +287,7 @@ class PipelineOrchestrator:
             a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
         ))
 
-        raw_source_corpus = "\n\n".join(filter(None, [client_rules_text, client_snippets_text, backend_slice_text]))
+        raw_source_corpus = "\n\n".join(filter(None, [client_snippets_text, backend_slice_text]))
         evidence_ctx = EvidenceContext(
             observed_files=toolkit.get_observed_files(),
             network_calls=network_calls,
@@ -340,15 +310,6 @@ class PipelineOrchestrator:
             client_root=self.client_root,
         )
 
-        def _pre_critic_merge(draft: FeatureAsset) -> None:
-            self._merge_deterministic_srs(
-                draft,
-                ui_rules,
-                network_calls,
-                backend_slices,
-                dict_catalog=self.dict_catalog,
-            )
-
         asset, critic_report = self.investigator.investigate_and_build(
             base_user_prompt=user_prompt,
             entry=entry,
@@ -359,9 +320,10 @@ class PipelineOrchestrator:
             mode=self.mode,
             prefused_data_dictionary=prefused_fields,
             dict_context_text=dict_context_text,
-            deterministic_merger=_pre_critic_merge,
             evidence_context=evidence_ctx,
         )
+        if critic_report.passed:
+            self.analyzer.enrich_deterministic_appendix(asset, ui_rules, dict_catalog=self.dict_catalog)
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
         logger.info(
@@ -383,8 +345,14 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint or asset.api_endpoint == "请求方式与路径":
             asset.api_endpoint = net_summary
 
-        _pre_critic_merge(asset)
+        if self.analyzer.sql_dictionary_revision:
+            asset.agent_metadata["sql_dictionary_revision"] = self.analyzer.sql_dictionary_revision
+        asset.agent_metadata["critic_passed"] = critic_report.passed
+        asset.agent_metadata["critic_gate_version"] = critic_report.gate_version
+        asset.agent_metadata["critic_issues"] = list(critic_report.issues)
         asset.agent_metadata["baseline_used"] = not baseline.is_empty()
+        asset.agent_metadata["evidence_hashes"] = self.fact_store.compute_file_hashes(toolkit.get_observed_files())
+        asset.agent_metadata["profile_hash"] = self.analyzer.profile_hash
         if menu_code:
             asset.agent_metadata["menu_code"] = menu_code
         if referenced_dict_codes:
@@ -465,8 +433,8 @@ class PipelineOrchestrator:
     ) -> List[FeatureAsset]:
         """执行端到端处理流水线并导出交付资产 (支持断点续跑与先锋波并发)"""
         run_t0 = time.monotonic()
-        usage_fn = getattr(self.model_provider, "get_usage_stats", None)
-        usage_before: Dict[str, int] = dict(usage_fn()) if callable(usage_fn) else {}
+        self.last_failed_entries = []
+        usage_before = self._model_usage()
 
         entries = self.scan_entries()
         if not entries:
@@ -496,14 +464,22 @@ class PipelineOrchestrator:
                 existing = cumulative_dict.get(e.route_path) or cumulative_dict.get(e.entry_title)
                 if existing:
                     meta = existing.agent_metadata or {}
-                    critic_ok = meta.get("critic_passed") is not False
+                    critic_ok = meta.get("critic_passed") is True and meta.get("critic_gate_version") == CRITIC_GATE_VERSION
                     rel_f = meta.get("feature_file")
                     file_ok = True if not rel_f else os.path.isfile(os.path.join(self.output_dir, rel_f.replace("/", os.sep)))
                     content_ok = (
                         (self.mode == "srs" and (len(existing.business_rules) > 0 or len(existing.data_dictionary) > 0))
                         or len(existing.test_cases) > 0
                     )
-                    if critic_ok and file_ok and content_ok:
+                    mapping_ok = meta.get("sql_dictionary_revision", "") == self.analyzer.sql_dictionary_revision
+                    profile_ok = meta.get("profile_hash", "") == self.analyzer.profile_hash
+                    ev_hashes = meta.get("evidence_hashes")
+                    comp_exists = bool(e.component_path) and os.path.isfile(os.path.join(self.client_root, e.component_path))
+                    if isinstance(ev_hashes, dict) and ev_hashes:
+                        evidence_ok = self.fact_store.is_fresh(ev_hashes)
+                    else:
+                        evidence_ok = not comp_exists
+                    if critic_ok and file_ok and content_ok and mapping_ok and profile_ok and evidence_ok:
                         skipped_cnt += 1
                         continue
             pending_entries.append(e)
@@ -535,10 +511,10 @@ class PipelineOrchestrator:
             mode_desc,
         )
 
-        if not pending_entries:
-            all_assets = list(cumulative_dict.values())
-            self.repository.export_summary_bundle(cumulative_dict, project_baseline=self.project_baseline)
-            cached_baseline = self.project_baseline or BaselineDistiller.build_or_load(
+        if pending_entries:
+            baseline = self._ensure_project_baseline()
+        else:
+            baseline = self.project_baseline or BaselineDistiller.build_or_load(
                 project_root=self.project_root,
                 client_root=self.client_root,
                 adapter=self.client_adapter,
@@ -546,17 +522,24 @@ class PipelineOrchestrator:
                 use_llm=False,
                 dialect_profile=self.dialect_profile,
             )
-            if (cached_baseline and not cached_baseline.is_empty()) or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
-                MarkdownExporter.export_global_baseline(cached_baseline, self.dict_catalog, self.repository.global_baseline_path)
             logger.info("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
-            return all_assets
-
-        baseline = self._ensure_project_baseline()
         if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, self.repository.global_baseline_path)
+        if not pending_entries:
+            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
+            return list(cumulative_dict.values())
 
         generated_assets: List[FeatureAsset] = []
-        failed_entries: List[Dict[str, str]] = []
+        rejected_assets: List[FeatureAsset] = []
+        failed_entries = self.last_failed_entries
+
+        def record_failure(entry: ClientEntry, exc: Exception) -> None:
+            record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
+            if isinstance(exc, DeliveryRejected):
+                rejected_assets.append(exc.asset)
+                record["draft_file"] = exc.draft_file
+            failed_entries.append(record)
+            logger.error("✗ [%s] 处理失败: %s", entry.entry_title, exc)
 
         def process_one(idx: int, entry: ClientEntry):
             cur_thread = threading.current_thread()
@@ -585,8 +568,7 @@ class PipelineOrchestrator:
                     try:
                         generated_assets.append(process_one(idx, entry))
                     except Exception as e:
-                        logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
-                        failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
+                        record_failure(entry, e)
             else:
                 waves = self._split_pioneer_waves(pending_entries)
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -602,23 +584,22 @@ class PipelineOrchestrator:
                             try:
                                 generated_assets.append(fut.result())
                             except Exception as e:
-                                logger.error("✗ [%s] 处理失败: %s", entry.entry_title, e)
-                                failed_entries.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(e)})
+                                record_failure(entry, e)
         finally:
-            if generated_assets:
-                self.repository.export_summary_bundle(cumulative_dict, project_baseline=self.project_baseline)
+            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
 
         elapsed_s = round(time.monotonic() - run_t0, 2)
-        usage_after: Dict[str, int] = dict(usage_fn()) if callable(usage_fn) else {}
+        usage_after = self._model_usage()
         usage_keys = ("calls", "prompt_tokens", "completion_tokens", "total_tokens", "retries", "length_truncations", "json_repairs")
         usage_delta = {k: max(0, int(usage_after.get(k, 0)) - int(usage_before.get(k, 0))) for k in usage_keys}
 
         gen_cnt = len(generated_assets)
-        first_pass_cnt = sum(1 for a in generated_assets if (a.agent_metadata or {}).get("critic_first_pass"))
-        final_pass_cnt = sum(1 for a in generated_assets if (a.agent_metadata or {}).get("critic_passed"))
+        evaluated = generated_assets + rejected_assets
+        first_pass_cnt = sum(1 for a in evaluated if (a.agent_metadata or {}).get("critic_first_pass"))
+        final_pass_cnt = gen_cnt
         avg_steps = round(
-            sum(int((a.agent_metadata or {}).get("steps_taken") or 1) for a in generated_assets) / gen_cnt, 2
-        ) if gen_cnt else 0.0
+            sum(int((a.agent_metadata or {}).get("steps_taken") or 1) for a in evaluated) / len(evaluated), 2
+        ) if evaluated else 0.0
         top_slow = [
             {
                 "entry": a.feature_name,
@@ -627,7 +608,7 @@ class PipelineOrchestrator:
                 "steps": int((a.agent_metadata or {}).get("steps_taken") or 1),
             }
             for a in sorted(
-                generated_assets,
+                evaluated,
                 key=lambda x: int((x.agent_metadata or {}).get("duration_ms") or 0),
                 reverse=True,
             )[:5]
@@ -648,6 +629,8 @@ class PipelineOrchestrator:
             },
             "usage": usage_delta,
             "quality": {
+                "critic_evaluated": len(evaluated),
+                "critic_rejected": len(rejected_assets),
                 "critic_first_pass": first_pass_cnt,
                 "critic_final_pass": final_pass_cnt,
                 "avg_steps": avg_steps,
@@ -655,6 +638,8 @@ class PipelineOrchestrator:
             "failed_entries": failed_entries,
             "top_slow_entries": top_slow,
         }
+        if self.analyzer.sql_dictionary_report is not None:
+            summary_payload["sql_dictionary_discovery"] = self.analyzer.sql_dictionary_report
         try:
             atomic_write_json(summary_path, summary_payload)
         except Exception as exc:
@@ -668,8 +653,8 @@ class PipelineOrchestrator:
                 f"Tokens={usage_delta['total_tokens']} (in={usage_delta['prompt_tokens']}, out={usage_delta['completion_tokens']}) | "
                 f"重试={usage_delta['retries']} | 截断={usage_delta['length_truncations']} | JSON修复={usage_delta['json_repairs']}"
             )
-        if gen_cnt > 0:
-            print(f"  - 质量概览: Critic 首过 {first_pass_cnt}/{gen_cnt} | 终过 {final_pass_cnt}/{gen_cnt} | 平均轮次 {avg_steps}")
+        if evaluated:
+            print(f"  - 质量概览: Critic 首过 {first_pass_cnt}/{len(evaluated)} | 终过 {final_pass_cnt}/{len(evaluated)} | 平均轮次 {avg_steps}")
         print(f"  - 总览文档: {self.repository.catalog_path}")
         if os.path.isfile(self.repository.global_baseline_path):
             print(f"  - 全局基线: {self.repository.global_baseline_path}")

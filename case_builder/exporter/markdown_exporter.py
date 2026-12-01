@@ -1,6 +1,6 @@
 import os
 from typing import Dict, List, Optional
-from ..model.entities import FeatureAsset
+from ..model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from ..client.base import ProjectBaseline
 from ..knowledge.base import DictCatalog
 
@@ -46,9 +46,13 @@ class MarkdownExporter:
             md.append(f"- **所属菜单层级**: `{asset.menu_breadcrumb}`")
         md.append(f"- **菜单路径**: `{asset.menu_path}`")
         meta = asset.agent_metadata or {}
-        if meta and meta.get("grounding_score") is not None:
-            status_txt = "✅ 已实证" if meta.get("critic_passed") else "⚠️ 含推演"
-            md.append(f"- **可信度状态**: {status_txt}（实证置信度 `{meta.get('grounding_score')}`）")
+        if meta.get("critic_passed") is None:
+            md.append("- **审核状态**：历史资产尚无 Critic 判定，续跑时重新审核。")
+        elif meta.get("critic_passed") is True and meta.get("critic_gate_version") != CRITIC_GATE_VERSION:
+            md.append("- **审核状态**：旧版 PASS，续跑时按当前 Critic 门禁重新审核。")
+        elif meta.get("grounding_score") is not None:
+            status_txt = "通过" if meta.get("critic_passed") else "驳回"
+            md.append(f"- **程序审核** {status_txt}（源码锚点命中率 `{meta.get('grounding_score')}`）")
         md.append("")
 
         for idx, uc in enumerate(asset.sub_use_cases, 1):
@@ -214,7 +218,7 @@ class MarkdownExporter:
         # 附录 B：核心业务规则与测试用例
         if asset.business_rules or asset.test_cases:
             md.append("---\n")
-            md.append("## 附录 B：源码实证规则与验收用例\n")
+            md.append("## 附录 B：业务规则来源与验收用例\n")
             if asset.business_rules:
                 md.append("### B.1 核心业务规则溯源\n")
                 md.append("| 规则编号 | 关联操作 | 规则分类 | 生效层级 | 规则描述 | 源码依据 |")
@@ -247,8 +251,7 @@ class MarkdownExporter:
                 1 for r in asset.business_rules
                 if "契约推演" in (r.code_anchor or "") or "契约推演" in (r.description or "")
             )
-            grounded_cnt = len(asset.business_rules) - contract_cnt
-            md.append(f"- **规则来源统计**: 源码实证 `{grounded_cnt}` 条 / 契约推演 `{contract_cnt}` 条")
+            md.append(f"- **规则来源统计** 共 `{len(asset.business_rules)}` 条，其中标注契约推演 `{contract_cnt}` 条")
             md.append(f"- **生成模式与轮次**: 模式 `{meta.get('mode', 'full')}` | 迭代轮次 `{meta.get('steps_taken', 1)}`")
             tool_calls = meta.get("tool_calls") or []
             md.append(f"- **运行期工具补查次数**: `{len(tool_calls)}` 次")
@@ -506,10 +509,12 @@ class MarkdownExporter:
             passed = meta.get("critic_passed")
             score = meta.get("grounding_score")
             if passed is True:
+                if meta.get("critic_gate_version") != CRITIC_GATE_VERSION:
+                    return "旧版 PASS，待复核"
                 return f"✅ PASS (`{score}`)" if score is not None else "✅ PASS"
             if passed is False:
-                return f"⚠️ WARN (`{score}`)" if score is not None else "⚠️ WARN"
-            return "✅ 已生成"
+                return f"驳回 (`{score}`)" if score is not None else "驳回"
+            return "历史资产未验"
 
         md = []
         md.append("# 全系统端到端需求规格与测试资产总览\n")
@@ -587,10 +592,10 @@ class MarkdownExporter:
 
         has_breadcrumbs = any(a.menu_breadcrumb for a in assets)
         if has_breadcrumbs:
-            md.append("| 序号 | 功能入口名称 | 所属菜单层级 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 实证分 | Critic / 轮次 |")
+            md.append("| 序号 | 功能入口名称 | 所属菜单层级 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 源码锚点命中率 | Critic / 轮次 |")
             md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         else:
-            md.append("| 序号 | 功能入口名称 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 实证分 | Critic / 轮次 |")
+            md.append("| 序号 | 功能入口名称 | 菜单/页面路径 | 绑定接口端点 | 字段数 | 规则数 | 用例数 | 源码锚点命中率 | Critic / 轮次 |")
             md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
         total_fields = 0
@@ -598,6 +603,7 @@ class MarkdownExporter:
         total_cases = 0
         scores = []
         pass_cnt = 0
+        judged_count = 0
 
         for i, a in enumerate(assets, 1):
             # 优先统计结构化 data_dictionary，若静态字段为空则兼容统计子用例中已实证的去重表单/列表字段数
@@ -628,19 +634,25 @@ class MarkdownExporter:
             score = meta.get("grounding_score")
             passed = meta.get("critic_passed")
             steps = meta.get("steps_taken")
-            if score is not None:
-                scores.append(float(score))
+            current_gate = meta.get("critic_gate_version") == CRITIC_GATE_VERSION
+            if passed is not None and current_gate:
+                judged_count += 1
+            if passed is not None and score is not None:
+                if current_gate:
+                    scores.append(float(score))
                 score_str = f"`{score}`"
             else:
                 score_str = "-"
 
-            if passed is True:
+            if passed is True and not current_gate:
+                critic_str = "旧版 PASS，待复核"
+            elif passed is True:
                 pass_cnt += 1
                 critic_str = f"✅ PASS ({steps or 1}轮)"
             elif passed is False:
-                critic_str = f"⚠️ WARN ({steps or 1}轮)"
+                critic_str = f"驳回 ({steps or 1}轮)"
             else:
-                critic_str = "-"
+                critic_str = "历史资产未验"
 
             fname = MarkdownExporter._escape_cell(a.feature_name)
             flk = _get_link(a)
@@ -656,7 +668,7 @@ class MarkdownExporter:
         avg_score = f"{round(sum(scores) / len(scores), 2)}" if scores else "N/A"
         md.append(
             f"\n**汇总统计**: 总计沉淀字段 **{total_fields}** 个、业务规则 **{total_rules}** 条、测试用例 **{total_cases}** 条 | "
-            f"平均实证分 **`{avg_score}`** | Critic 通过 **`{pass_cnt}/{len(scores) if scores else len(assets)}`**。\n"
+            f"平均源码锚点命中率 **`{avg_score}`** | Critic 通过 **`{pass_cnt}/{judged_count}`**。\n"
         )
 
         if project_baseline and not project_baseline.is_empty():

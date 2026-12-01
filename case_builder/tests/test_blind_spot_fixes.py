@@ -1,3 +1,4 @@
+from pathlib import Path
 import contextlib
 import io
 import json
@@ -7,14 +8,18 @@ import subprocess
 import tempfile
 import unittest
 from typing import Any, Dict, List, Optional
+from pydantic import BaseModel
 from unittest.mock import MagicMock, patch
 
 import requests
 
+from case_builder.exporter.repository import AssetRepository
+from case_builder.analyzer import ProjectAnalyzer
+from case_builder.tests.model_fixtures import ScriptedProvider, tool_turn
 from case_builder.agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from case_builder.agent.critic import CriticValidator
 from case_builder.agent.investigator import AgenticInvestigator
-from case_builder.agent.healer_toolkit import HealerToolkit
+from case_builder.agent.patch_policy import PatchPolicy
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.cli import build_parser
 from case_builder.client.base import ClientEntry, FieldSpec, NetworkCall, ProjectBaseline, UIRules
@@ -31,27 +36,22 @@ from case_builder.model.entities import (
     SubUseCaseSpec,
     TestCaseEntity,
 )
-from case_builder.model.provider import IModelProvider, UniversalOpenAICompatibleProvider
+from case_builder.model.provider import UniversalOpenAICompatibleProvider
 from case_builder.normalizer.path_normalizer import PathNormalizer
 from case_builder.orchestrator import PipelineOrchestrator
 
 
-class _SeqMockProvider(IModelProvider):
+class _SeqMockProvider(ScriptedProvider):
     def __init__(self, responses: List[Dict[str, Any]]):
         self.responses = list(responses)
         self.prompts: List[str] = []
 
-    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> str:
-        return json.dumps(self.complete_json(system_prompt, user_prompt))
-
-    def complete_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+    def reply(self, system_prompt: str, user_prompt: str, temperature: float = 0.2, max_tokens: int = 16384, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self.prompts.append(user_prompt)
         if not self.responses:
             raise RuntimeError("No more mock responses")
         return self.responses.pop(0)
 
-    def generate_feature_asset(self, system_prompt: str, user_prompt: str, reasoning_effort: Optional[str] = None) -> FeatureAsset:
-        return FeatureAsset.model_validate(self.complete_json(system_prompt, user_prompt))
 
 
 class TestBatch1CriticalFixes(unittest.TestCase):
@@ -72,13 +72,11 @@ class TestBatch1CriticalFixes(unittest.TestCase):
         self.assertEqual(len(parsed["business_rules"]), 1)
         self.assertIn("flowchart LR", parsed["sub_use_cases"][0]["flow_mermaid"])
 
-        # 2. HTTP 400 (不支持 reasoning_effort) 自动剥离字段重试 + HTTP 429 退避重试
-        provider = UniversalOpenAICompatibleProvider("http://mock/v1", "k", "m", max_retries=3)
-        resp_400 = MagicMock()
-        resp_400.status_code = 400
-        err_400 = requests.exceptions.HTTPError("400", response=resp_400)
-        resp_400.raise_for_status.side_effect = err_400
+        # HTTP 429 限流后使用相同的请求体重试。
+        class Result(BaseModel):
+            ok: bool
 
+        provider = UniversalOpenAICompatibleProvider("http://mock/v1", "k", "m", max_retries=3)
         resp_429 = MagicMock()
         resp_429.status_code = 429
         err_429 = requests.exceptions.HTTPError("429", response=resp_429)
@@ -95,15 +93,19 @@ class TestBatch1CriticalFixes(unittest.TestCase):
 
         def fake_post(url, headers=None, json=None, timeout=None):
             sent_payloads.append(dict(json))
-            return [resp_400, resp_429, resp_ok][len(sent_payloads) - 1]
+            return [resp_429, resp_ok][len(sent_payloads) - 1]
 
         with patch.object(provider, "_get_session") as mock_sess, patch("case_builder.model.provider.time.sleep"):
             mock_sess.return_value.post.side_effect = fake_post
-            out = provider.complete_json("sys", "usr", reasoning_effort="none")
-        self.assertEqual(out, {"ok": True})
-        self.assertEqual(len(sent_payloads), 3)
-        self.assertIn("reasoning_effort", sent_payloads[0])
-        self.assertNotIn("reasoning_effort", sent_payloads[1])
+            out = provider.generate_structured_json("sys", "usr", Result, reasoning_effort="none")
+        self.assertTrue(out.ok)
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[0]["reasoning_effort"], "none")
+        self.assertEqual(sent_payloads[0], sent_payloads[1])
+        response_format = sent_payloads[0]["response_format"]
+        self.assertEqual(response_format["type"], "json_schema")
+        self.assertEqual(response_format["json_schema"]["schema"]["type"], "object")
+        self.assertEqual(response_format["json_schema"]["schema"]["required"], ["ok"])
         self.assertEqual(provider.total_prompt_tokens, 100)
         self.assertEqual(provider.total_completion_tokens, 20)
 
@@ -197,6 +199,9 @@ class TestBatch1CriticalFixes(unittest.TestCase):
                   ('d1', '1', '生效', '0'),
                   ('d1', '2', '已废弃', '1');
                 """)
+            from unittest.mock import Mock
+            from case_builder.knowledge.sql_mapping import discover_dictionary_mappings
+
             cat = StaticRepoDictProvider().load(tmp)
             # sys_user 的 UPDATE 绝不能误删菜单 m1
             m1 = cat.match_menu_node("/keep")
@@ -206,8 +211,22 @@ class TestBatch1CriticalFixes(unittest.TestCase):
             self.assertTrue(m1.visible)
             self.assertIsNotNone(m2)
             self.assertFalse(m2.visible)
-            # 2-table FK dict_id 关联且过滤 del_flag='1'
-            ds = cat.get("DOC_STATUS")
+            # 2-table FK dict_id 关联且过滤 del_flag='1' -> 由 discover_dictionary_mappings 验真
+            mock_model = Mock()
+            mock_model.generate_structured_json.return_value = {
+                "metadata_mapping": {
+                    "sys_dict_item": {
+                        "dict_code": "dict_id",
+                        "item_value": "item_value",
+                        "item_label": "item_name",
+                        "dict_name": "dict_name",
+                        "parent_table": "sys_dict",
+                        "parent_key": "id",
+                        "parent_code": "dict_code",
+                    }
+                }
+            }
+            ds = discover_dictionary_mappings(tmp, mock_model).catalog.get("DOC_STATUS")
             self.assertIsNotNone(ds)
             self.assertEqual([(i.value, i.label) for i in ds.items], [("1", "生效")])
 
@@ -239,11 +258,7 @@ class TestBatch1CriticalFixes(unittest.TestCase):
             entry = ClientEntry(entry_id="1", entry_title="Big", route_path="/big", component_path="src/big.js")
 
             mock = _SeqMockProvider([
-                {
-                    "status": "NEED_CONTEXT",
-                    "reasoning": "read big file",
-                    "requests": [{"tool": "read_code_lines", "file_path": "src/big.js", "start": 1, "end": 140}],
-                },
+                tool_turn([('read_code_lines', {'file_path': 'src/big.js', 'start': 1, 'end': 140})]),
                 # Step 2: 故意缺必填字段触发 Pydantic ValidationError，验证不崩溃而是自修正
                 {"status": "READY", "feature_name": "Big"},
                 {
@@ -268,6 +283,8 @@ class TestBatch1CriticalFixes(unittest.TestCase):
 class TestBatch2CoreUpgrades(unittest.TestCase):
     def test_stage2_receives_sub_use_cases_and_retries_on_critic_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
+            component = Path(tmp, "index.vue")
+            component.write_text('<input name="evalName" required>', encoding="utf-8")
             tk = LocalCodeGraphToolkit(tmp)
             tk.register_observed_file("index.vue")
             entry = ClientEntry(entry_id="1", entry_title="评测", route_path="/eval", component_path="index.vue")
@@ -318,7 +335,7 @@ class TestBatch2CoreUpgrades(unittest.TestCase):
                 ]
             }
             mock = _SeqMockProvider([srs_resp, bad_s2, good_s2])
-            asset, rep = AgenticInvestigator(mock, max_steps=2).investigate_and_build(
+            asset, rep = AgenticInvestigator(mock, max_steps=2, semantic_critic="off").investigate_and_build(
                 "base", entry, tk, [], [], [], mode="full", source_corpus=""
             )
             self.assertTrue(rep.passed)
@@ -403,10 +420,10 @@ class TestBatch2CoreUpgrades(unittest.TestCase):
             self.assertEqual(gidx.get("ordermaincomp"), "src/views/order/index.vue")
 
             ui = va.extract_ui_rules(tmp, "src/views/order/index.vue")
-            fmap = {(f.prop, f.source_section): f for f in ui.fields}
-            self.assertIn(("orderTitle", "表单"), fmap)
-            self.assertTrue(fmap[("orderTitle", "表单")].required)
-            self.assertIn(("orderStatus", "列表"), fmap)
+            joined = "\n".join(ui.raw_snippets)
+            self.assertIn("orderTitle", joined)
+            self.assertIn("源码已截断", joined)
+            self.assertEqual(ui.fields, [])
 
             calls = va.extract_network_calls(tmp, "src/views/order/index.vue")
             cset = {(c.method, c.path) for c in calls}
@@ -482,9 +499,9 @@ class TestBatch2CoreUpgrades(unittest.TestCase):
 
     def test_three_way_filename_dedup_only_menu_empty_and_list_dict_export(self):
         used: set = set()
-        f1 = PipelineOrchestrator._allocate_unique_feature_file("详情", "/modA/detail", "1", used)
-        f2 = PipelineOrchestrator._allocate_unique_feature_file("详情", "/modB/detail", "2", used)
-        f3 = PipelineOrchestrator._allocate_unique_feature_file("详情", "/modC/detail", "3", used)
+        f1 = AssetRepository.allocate_unique_feature_file("详情", "/modA/detail", "1", used)
+        f2 = AssetRepository.allocate_unique_feature_file("详情", "/modB/detail", "2", used)
+        f3 = AssetRepository.allocate_unique_feature_file("详情", "/modC/detail", "3", used)
         self.assertEqual(len({f1, f2, f3}), 3)
 
         # --only-menu 在无任何菜单节点时必须返回空列表而不是静默返回全量
@@ -531,7 +548,7 @@ class TestBatch3SafetyAndArchitecture(unittest.TestCase):
         # 1. 在测试代码或补丁中注入 subprocess / eval / importlib 必须被 AST 闸门拦截
         evil_test = "def test_evil(self):\n    import subprocess\n    subprocess.run(['echo', 'pwned'])\n"
         with self.assertRaises(ValueError) as ctx:
-            HealerToolkit.validate_python_safety(evil_test, "test_method_code", strict_imports=True)
+            PatchPolicy.validate_python_safety(evil_test, "test_method_code", strict_imports=True)
         self.assertIn("安全策略禁止", str(ctx.exception))
 
         # 2. CLI 子命令参数隔离：非构建类命令不再背无关的 LLM / 记忆 / 并发 / 旧 --self-heal 参数
@@ -634,12 +651,12 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
         orig = "def f(x):\n    if x == 1:\n        return 'a'\n    return 'z'\n"
         good_new = "def f(x):\n    if x == 1:\n        return 'a'\n    elif x == 2:\n        return 'b'\n    return 'z'\n"
         # 合法局部 elif 补丁必须放行
-        HealerToolkit.validate_patch_ast_diff(orig, good_new, "test")
+        PatchPolicy.validate_patch_ast_diff(orig, good_new, "test")
 
         # 新增危险导入 importlib / 调用 import_module 必须被拦截
         bad_new = "import importlib\ndef f(x):\n    return importlib.import_module('os')\n"
         with self.assertRaises(ValueError):
-            HealerToolkit.validate_patch_ast_diff(orig, bad_new, "test")
+            PatchPolicy.validate_patch_ast_diff(orig, bad_new, "test")
 
     def test_batch4_git_porcelain_leading_space_preserves_first_char(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,8 +665,8 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
             fake_top = MagicMock(returncode=0, stdout=tmp + "\n")
             fake_diff = MagicMock(returncode=1, stdout="")
             fake_status = MagicMock(returncode=0, stdout=" M src/views/order.vue\n?? src/views/new.vue\n")
-            with patch("case_builder.orchestrator.subprocess.run", side_effect=[fake_top, fake_diff, fake_status]):
-                changed = orch._get_git_changed_files("HEAD")
+            with patch("case_builder.analyzer.subprocess.run", side_effect=[fake_top, fake_diff, fake_status]):
+                changed = orch.analyzer.get_git_changed_files("HEAD")
             self.assertIn("src/views/order.vue", changed)
             self.assertNotIn("rc/views/order.vue", changed)
             self.assertIn("src/views/new.vue", changed)
@@ -727,8 +744,9 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/shell/index.vue")
             self.assertIn("src/views/businessPage/ret/detail.vue", ui.aggregated_components)
-            self.assertTrue(any(a.name == "导出报表" for a in ui.actions))
-            self.assertTrue(any(f.prop == "assistantName" and f.label == "助手名称" for f in ui.fields))
+            joined = "\n".join(ui.raw_snippets)
+            self.assertIn("导出报表", joined)
+            self.assertIn("assistantName", joined)
             self.assertEqual(
                 set(ui.referenced_dict_codes),
                 {
@@ -765,9 +783,10 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
                 """)
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/task/index.vue")
-            req_props = {f.prop for f in ui.fields if f.required}
-            self.assertEqual(req_props, {"fdName", "fdPolicy", "cronExpr"})
-            self.assertNotIn("trigger", {f.prop for f in ui.fields})
+            joined = "\n".join(ui.raw_snippets)
+            self.assertIn("fdName", joined)
+            self.assertIn("fdPolicy", joined)
+            self.assertIn("cronExpr", joined)
 
             entry = ClientEntry(entry_id="1", entry_title="任务", route_path="/task", component_path="src/views/task/index.vue")
             sigs = AnomalyDetector.inspect(tmp, entry, ui, [], [], [])
@@ -831,7 +850,7 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
                 ],
             )
             orch = PipelineOrchestrator(project_root=tmp, model_provider=None, output_dir=os.path.join(tmp, "out"), auto_index=False)
-            formatted = orch._format_backend_slices([fake_slice])
+            formatted = orch.analyzer.format_backend_slices([fake_slice])
             self.assertIn("public void doSave()", formatted)
             self.assertIn("单文件切片已截断", formatted)
             self.assertLess(len(formatted), 10000)
@@ -857,27 +876,32 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
             self.assertEqual(len(routes), 1)
             self.assertEqual(routes[0]["id"], "r:prod")
 
-            # 2. 薄壳穿透后的真实业务子组件自动晋升 8000 字符脚本预算
+            # 2. 长模板耗尽模板预算时，薄壳子组件仍可使用完整的 8000 字符脚本预算。
             os.makedirs(os.path.join(tmp, "src", "views", "shell"), exist_ok=True)
             os.makedirs(os.path.join(tmp, "src", "views", "biz"), exist_ok=True)
             with open(os.path.join(tmp, "src", "views", "shell", "index.vue"), "w", encoding="utf-8") as f:
                 f.write('<template><x-page><component is="bizDetail" /></x-page></template><script>export default {}</script>')
             big_script = "const x = 1;\n" * 450  # ~5850 chars (>4000, <8000)
+            big_template = "<span>订单</span>" * 400 + "<span>模板末尾</span>"
             with open(os.path.join(tmp, "src", "views", "biz", "bizDetail.vue"), "w", encoding="utf-8") as f:
-                f.write(f"<template><div/></template><script>{big_script}export default {{ name: 'bizDetail' }}</script>")
+                f.write(f"<template><div>{big_template}</div></template><script>{big_script}export default {{ name: 'bizDetail' }}</script>")
             ui = VueAdapter().extract_ui_rules(tmp, "src/views/shell/index.vue")
-            biz_snip = "\n".join(s for s in ui.raw_snippets if "bizDetail.vue" in s)
-            self.assertIn("export default { name: 'bizDetail' }", biz_snip)
-            self.assertNotIn("script 已截断", biz_snip)
+            template, = (s for s in ui.raw_snippets if s.startswith("### 组件模板 (src/views/biz/bizDetail.vue)\n"))
+            script, = (s for s in ui.raw_snippets if s.startswith("### 组件脚本 (src/views/biz/bizDetail.vue)\n"))
+            self.assertIn("<span>订单</span>", template)
+            self.assertIn("源码已截断", template)
+            self.assertNotIn("模板末尾", template)
+            self.assertIn("export default { name: 'bizDetail' }", script)
+            self.assertNotIn("源码已截断", script)
 
-        # 3. _merge_deterministic_srs 合并 LLM 带括号简称与真实物理 SQL 表名，消除重复
+        # 3. 只读 Critic 覆盖检查 + 后置 enrich_deterministic_appendix 不篡改 LLM 语义表名
+        from case_builder.agent.critic import CriticValidator, EvidenceContext
         asset = FeatureAsset(
             feature_name="助手管理",
             menu_path="/ast",
             api_endpoint="POST /ast/save",
             table_schemas=[
-                TableSchemaEntity(table_name="assistant（依据 assistant_mysql.xml 映射）", constraints="主表"),
-                TableSchemaEntity(table_name="kb_assistant_rel（关联表）", constraints="关联"),
+                TableSchemaEntity(table_name="kb_assistant", constraints="主表"),
             ],
         )
         bs = BackendSlice(
@@ -887,10 +911,11 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
                 {"table_name": "kb_assistant_rel", "primary_key": "rel_id", "key_columns": ["rel_id"], "source_anchor": "rel_mysql.xml"},
             ],
         )
-        PipelineOrchestrator._merge_deterministic_srs(asset, UIRules(), [], [bs])
-        self.assertEqual([t.table_name for t in asset.table_schemas], ["kb_assistant", "kb_assistant_rel（关联表）"])
-        self.assertEqual(asset.table_schemas[0].primary_key, "id")
-        self.assertEqual(asset.table_schemas[1].primary_key, "rel_id")
+        rep = CriticValidator.verify_with_context(asset, EvidenceContext(backend_slices=[bs], require_test_cases=False))
+        self.assertTrue(any(f.code == "MISSING_TABLE_SCHEMA" and "kb_assistant_rel" in f.message for f in rep.findings))
+        ProjectAnalyzer.enrich_deterministic_appendix(asset, UIRules(permissions=["ast:view"]))
+        self.assertEqual([t.table_name for t in asset.table_schemas], ["kb_assistant"])
+        self.assertEqual(asset.access_control.roles_or_permissions, ["ast:view"])
 
     def test_p1_p2_x_ui_library_dynamic_is_var_and_js_ast_with_regex_fallback(self):
         from case_builder.client import js_ast
@@ -966,20 +991,19 @@ class TestBatch4SecondRoundFixes(unittest.TestCase):
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/graph/index.vue")
             self.assertIn("src/views/biz/kbGraphDetail.vue", ui.aggregated_components)
-            by_prop = {f.prop: f for f in ui.fields}
-            self.assertTrue(by_prop["issueTitle"].required)
-            self.assertTrue(by_prop["issueType"].required)
-            self.assertEqual(by_prop["issueType"].dict_code, "KB$QuestionType")
-            self.assertEqual(by_prop["status"].dict_code, "KB$StatusEnum")
+            joined = "\n".join(ui.raw_snippets)
+            self.assertIn("issueTitle", joined)
+            self.assertIn("issueType", joined)
+            self.assertIn("status", joined)
+            self.assertIn("提交", joined)
             self.assertEqual(set(ui.referenced_dict_codes), {"KB$QuestionType", "KB$StatusEnum"})
-            self.assertTrue(any(a.name == "提交" for a in ui.actions))
 
             # 3. 禁用 AST 时验证正则平滑回退一致性
-            with patch.object(js_ast, "extract_object_arrays_ast", return_value=None), \
-                 patch.object(js_ast, "extract_component_string_bindings_ast", return_value=None):
+            with patch.object(js_ast, "extract_component_string_bindings_ast", return_value=None):
                 ui_fb = VueAdapter().extract_ui_rules(tmp, "src/views/graph/index.vue")
                 self.assertIn("src/views/biz/kbGraphDetail.vue", ui_fb.aggregated_components)
-                self.assertTrue(any(f.prop == "issueTitle" and f.required for f in ui_fb.fields))
+                self.assertEqual(set(ui_fb.referenced_dict_codes), {"KB$QuestionType", "KB$StatusEnum"})
+                self.assertIn("issueTitle", "\n".join(ui_fb.raw_snippets))
 
 
 class TestPhase1Hardening(unittest.TestCase):
@@ -1044,9 +1068,10 @@ class TestPhase1Hardening(unittest.TestCase):
                 """)
             va = VueAdapter()
             ui = va.extract_ui_rules(tmp, "src/views/order/index.vue")
-            props = {f.prop for f in ui.fields}
-            self.assertIn("orderCode", props)
-            self.assertIn("amount", props)
+            joined = "\n".join(ui.raw_snippets)
+            self.assertIn("OrderPage", joined)
+            self.assertIn("orderCode", joined)
+            self.assertIn("amount", joined)
 
             calls = va.extract_network_calls(tmp, "src/views/order/index.vue")
             self.assertTrue(any(c.method == "POST" and c.path == "/orders/submit" for c in calls))
@@ -1087,21 +1112,10 @@ class TestPhase1Hardening(unittest.TestCase):
             calls = va.extract_network_calls(tmp, "src/views/home.vue")
             self.assertTrue(any(c.path == "/svc/v3/ping" for c in calls))
 
-    def test_healer_skips_when_prior_patch_clears_all_clusters_and_warns_stacked_bundle(self):
-        from case_builder.agent.healer import OfflineHealer
-        from case_builder.audit.models import AuditMetrics, AuditReport, RootCauseCluster, SampleEvidence
+    def test_stacked_pr_bundle_warns_incremental_apply(self):
+        from case_builder.agent.patch_verifier import export_pr_bundle
+        from case_builder.audit.models import RootCauseCluster, SampleEvidence
 
-        c1 = RootCauseCluster(
-            cluster_id="C1_FIRST",
-            probe_id="INV-05",
-            severity="HIGH",
-            impact_score=6,
-            affected_entries=2,
-            recommended_layer="ENGINE_HEAL",
-            suggested_targets=["vue_adapter"],
-            summary="first",
-            samples=[SampleEvidence(entry_title="P1", route_path="/p1", component_path="a.vue", detail="d1")],
-        )
         c2 = RootCauseCluster(
             cluster_id="C2_SECOND",
             probe_id="INV-05",
@@ -1113,29 +1127,12 @@ class TestPhase1Hardening(unittest.TestCase):
             summary="second",
             samples=[SampleEvidence(entry_title="P2", route_path="/p2", component_path="b.vue", detail="d2")],
         )
-        rep = AuditReport(project_root="/tmp", client_root="/tmp", generated_at="now", metrics=AuditMetrics(), clusters=[c1, c2])
-        cleared_rep = AuditReport(project_root="/tmp", client_root="/tmp", generated_at="now", metrics=AuditMetrics(), clusters=[])
-
         with tempfile.TemporaryDirectory() as tmp:
-            healer = OfflineHealer(engine_repo_root=tmp, model_provider=MagicMock(), output_dir=tmp)
-            mock_res = MagicMock()
-            mock_res.success = True
-            from case_builder.agent.healer import HealClusterResult
-            r1 = HealClusterResult(cluster_id="C1_FIRST", success=True, steps_used=3, message="ok")
-            with patch.object(healer, "_heal_single_cluster_internal", return_value=(r1, {"a.py": "x"}, cleared_rep)) as m_heal:
-                sess = healer.heal_from_audit(rep, top_k=2)
-                self.assertEqual(m_heal.call_count, 1)
-                self.assertEqual(len(sess.results), 2)
-                self.assertIn("顺带消解", sess.results[1].message)
-
-            # 验证堆叠集群的 REPORT.md 给出增量合入警示
             sandbox = MagicMock()
             sandbox.generate_unified_diff.return_value = "--- a/x.py\n+++ b/x.py\n"
             sandbox.get_changed_files.return_value = ["x.py"]
-            toolkit = MagicMock()
-            toolkit.repro_test_name = "test_evolved_demo"
-            bundle = healer._export_pr_bundle(
-                c2, sandbox, toolkit,
+            bundle = export_pr_bundle(
+                tmp, c2, sandbox, ["test_evolved_demo"],
                 {"gate1": True, "gate2": True, "gate3": True, "target_diff": None, "golden_details": {}},
                 "summary",
                 stacked_on=["C1_FIRST"],

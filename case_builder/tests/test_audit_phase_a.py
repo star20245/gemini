@@ -24,16 +24,13 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
             set(details.keys()),
             {"fixture_kb_dialect", "fixture_legacy_extend", "fixture_precision_guard", "fixture_vue3_modern"},
         )
-        self.assertEqual(details["fixture_precision_guard"]["metrics"]["total_fields"], 0)
+        self.assertEqual(details["fixture_precision_guard"]["metrics"]["unique_dict_codes"], 0)
 
     def test_probes_inv01_to_inv06_and_root_cause_clustering(self):
         metrics = AuditMetrics(
             total_entries=10,
             registered_routes=1,
             backend_controller_files=8,
-            total_fields=4,
-            zero_field_entries=6,
-            zero_field_with_hint_entries=4,
             zero_call_entries=1,
             matched_be_entries=4,
             matched_unique_routes=4,
@@ -51,8 +48,6 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
                 "entry_title": "页面A",
                 "route_path": "/a",
                 "component_path": "src/views/a.vue",
-                "fields_count": 0,
-                "has_form_hint": True,
                 "calls_count": 2,
                 "matched_routes_count": 1,
                 "tables_count": 0,
@@ -86,7 +81,6 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
         self.assertIn("INV04_CONTROLLER_STARVATION", cids)
         starv = next(c for c in clusters if c.cluster_id == "INV04_CONTROLLER_STARVATION")
         self.assertEqual(starv.recommended_layer, "MANUAL")
-        self.assertIn("INV05_ZERO_FIELD_WITH_FORM_HINT", cids)
         self.assertIn("INV05_ANOMALY_SHELL_COMPONENT", cids)
         self.assertIn("INV06_TELEMETRY_HOTSPOT_FILES", cids)
         self.assertIn("INV06_HIGH_CRITIC_REJECTION", cids)
@@ -101,7 +95,6 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
             generated_at="2026-01-01",
             metrics=AuditMetrics(
                 total_entries=5,
-                total_fields=20,
                 matched_be_entries=4,
                 matched_unique_routes=6,
                 entries_with_tables=4,
@@ -111,7 +104,7 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
             ),
         )
         better = base.model_copy(deep=True)
-        better.metrics.total_fields = 25
+        better.metrics.matched_be_entries = 5
         better.metrics.total_unique_tables = 7
         diff_ok = compare_audit_reports(base, better)
         self.assertTrue(diff_ok.passed)
@@ -159,7 +152,7 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
                 project_root=tmp,
                 client_root=tmp,
                 generated_at="2026-01-01",
-                metrics=AuditMetrics(total_fields=99, matched_unique_routes=10),
+                metrics=AuditMetrics(matched_be_entries=99, matched_unique_routes=10),
             )
             AuditRunner.save_report(high_base, base_path)
             out_path = os.path.join(tmp, "curr_audit.json")
@@ -175,13 +168,13 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
             project_root="demo",
             client_root="demo",
             generated_at="2026-01-01",
-            metrics=AuditMetrics(total_entries=1, total_fields=0, controller_survival_rate=1.0),
+            metrics=AuditMetrics(total_entries=1, unique_dict_codes=0, controller_survival_rate=1.0),
         )
         inflated = base.model_copy(deep=True)
-        inflated.metrics.total_fields = 8
-        diff_over = compare_audit_reports(base, inflated, max_metrics={"total_fields": 0})
+        inflated.metrics.unique_dict_codes = 8
+        diff_over = compare_audit_reports(base, inflated, max_metrics={"unique_dict_codes": 0})
         self.assertFalse(diff_over.passed)
-        self.assertEqual(diff_over.regressions[0].metric, "max:total_fields")
+        self.assertEqual(diff_over.regressions[0].metric, "max:unique_dict_codes")
 
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
