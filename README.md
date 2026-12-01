@@ -67,6 +67,9 @@ code_to_requirements/
 │   ├── 07-verified-sql-dictionary-trial.md                    # SQL 字典映射试点与对账记录
 │   ├── 08-exploration-confirmation-roadmap.md                 # 探索与确认的实现进度路线图
 │   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告（Phase 1–5）
+├── skills/
+│   └── code2req/
+│       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
 ├── case_builder/
 │   ├── agent/                 # 智能体运行时与验收内核 (AgentLoop / ToolRegistry / Investigator / CriticValidator / SemanticEvidenceVerifier / PatchPolicy / PatchVerifier)
 │   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
@@ -113,7 +116,30 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 3. 常用命令示例
+### 3. 标准使用步骤（4 步）
+
+1. **建/同步图谱索引**（在目标项目根目录执行）：
+   ```bash
+   codegraph init -i   # 首次建立索引；已有 .codegraph/ 则用 codegraph sync
+   ```
+2. **0-Token 扫描与离线体检**（先看清入口与范围，避免盲目全量运行）：
+   ```bash
+   python run_builder.py scan --project /path/to/your_project
+   python run_builder.py audit --project /path/to/your_project
+   ```
+3. **按需生成需求规格（`--mode srs`）或测试用例（默认 `--mode full`）**：
+   ```bash
+   # 建议大项目先用 --include 跑通核心业务模块
+   python run_builder.py all --project /path/to/your_project --include "/核心模块/" --mode srs --workers 3
+   ```
+4. **断点续跑与重导出**：
+   ```bash
+   python run_builder.py all --project /path/to/your_project --resume
+   ```
+
+> **AI 助手 Skill 驱动**：仓库内置了 [skills/code2req/SKILL.md](skills/code2req/SKILL.md)（可复制到全局 `~/.agents/skills/code2req/SKILL.md` 或直接在支持 Skill 的助手中引用），用于规范 AI 编程助手自动执行上述 4 步流程。
+
+### 4. 常用命令示例
 
 ```bash
 # 1. 扫描目标工程的全部前端菜单与业务入口 (默认菜单优先并聚合子组件)
@@ -143,7 +169,7 @@ python run_builder.py build \
   --entry 部门管理
 ```
 
-### 4. SQL 字典发现与反向关联
+### 5. SQL 字典发现与反向关联
 
 `build` 与 `all` 默认开启 SQL 字典自动发现与验真（可通过 `--no-sql-dicts` 关闭），也可单独运行：
 
@@ -158,7 +184,7 @@ python run_builder.py discover-dicts --project /path/to/project --refresh
 2. 验真器全量回放 `INSERT`、过滤软删除（`del_flag`），并执行主键基数门禁（拦截纯数字或每组 1 条的主键误判）、值/标签倒置门禁与跨端源码字面存在性校验。
 3. 通过后写入统一的 `.casebuilder/facts.json`（`kind="sql_dict"`），指纹仅绑定 `.sql` 文件 Hash（修改业务代码不失效）。随后在入口解析阶段用已加载字典编码反向扫描前端组件源码，自动关联到对应页面与 `DATA_DICTIONARY.md`。
 
-### 5. CLI 关键参数说明
+### 6. CLI 关键参数说明
 
 > CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit`/`verify-patch` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
 
