@@ -272,11 +272,16 @@ class PipelineOrchestrator:
                 toolkit.register_observed_file(bfile)
         for agg_comp in ui_rules.aggregated_components:
             toolkit.register_observed_file(agg_comp)
-        comp_dir = os.path.dirname(entry.component_path)
-        for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-            extra_rel = os.path.join(comp_dir, extra)
-            if os.path.isfile(os.path.join(self.client_root, extra_rel)):
-                toolkit.register_observed_file(extra_rel)
+        comp_dirs = [os.path.dirname(entry.component_path)]
+        for agg_comp in ui_rules.aggregated_components:
+            agg_dir = os.path.dirname(agg_comp)
+            if agg_dir and agg_dir not in comp_dirs:
+                comp_dirs.append(agg_dir)
+        for comp_dir in comp_dirs:
+            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+                extra_rel = os.path.join(comp_dir, extra)
+                if os.path.isfile(os.path.join(self.client_root, extra_rel)):
+                    toolkit.register_observed_file(extra_rel)
         for call in network_calls:
             if call.api_file:
                 toolkit.register_observed_file(call.api_file)
