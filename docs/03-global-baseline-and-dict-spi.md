@@ -1,6 +1,6 @@
 # 工程全局基座与外部先验字典 SPI 扩展设计方案
 
-> **文档状态**：✅ 已落地实现（Phase 1~3 全部合入 `case_builder/`，全量单元测试通过）  
+> **文档状态**：✅ 已落地并演进至统一事实库与验真字典链路（`BaselineDistiller` 缓存已由 `.codegraph/baseline_cache.json` 迁入 `.casebuilder/facts.json`；SQL 字典已由 `StaticRepoDictProvider` 猜列升级为 [sql_mapping.py](../case_builder/knowledge/sql_mapping.py) LLM 发现 + 数据级确定性验真 + 反向词元匹配，详见 [09 演进报告](09-agentic-architecture-evolution.md)）  
 > **关联文档**：作为 [系统总体架构设计书](01-system-architecture-guide.md) 的演进专题，与 [智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 共同构成系统“全量上下文、高保真 SRS 与可执行级用例”的设计与实现基线。
 
 ---

@@ -1,6 +1,6 @@
 # 实证项目记忆、自适应调查与三速学习闭环设计方案
 
-> **文档状态**：✅ 已落地实现（`case_builder/memory/`、`AgenticInvestigator` 解耦双预算、`ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 反馈账本）  
+> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/` + `case_builder/memory/`、`AgenticInvestigator` 双预算与 `audit --emit-brief` + `verify-patch` 慢环；原 `.codegraph/project_memory.json` 已迁至 `.casebuilder/facts.json`，内置 `OfflineHealer` 已在 Phase 4 下线）  
 > **关联文档**：承接 [总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构](02-agentic-self-healing-architecture.md) 与 [全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md)，补齐运行期跨页经验复用与反馈沉淀层，完成从“单页失忆流水线”向“三速学习自主智能体”的演进。
 
 ---
@@ -27,8 +27,8 @@ flowchart TD
 
     subgraph L1 ["1. 快路径装载与实证记忆召回 (<= 2500 字)"]
         Static["确定性快路径\nVueAdapter / GraphSlicer / DictCatalog"]:::fast
-        MemStore[("Verified Project Memory\n.codegraph/project_memory.json\nApiMapping / Table / ModuleSummary")]:::mem
-        HumanFb["人工审阅与 Critic 避坑规则\n.codegraph/human_feedback.md\nCRITIC_AUTO (hit >= 2)"]:::fb
+        MemStore[("Verified Fact Store\n.casebuilder/facts.json\nApiMapping / Table / ModuleSummary / SQLDict")]:::mem
+        HumanFb["人工审阅与 Critic 避坑规则\n.casebuilder/human_feedback.md\nCRITIC_AUTO (hit >= 2)"]:::fb
     end
 
     subgraph L2 ["2. 自适应调查与副产物上报 (Adaptive InnerLoop I)"]
@@ -44,7 +44,7 @@ flowchart TD
     subgraph L4 ["4. 三速反馈输出与离线代码编译 (Three-Speed Outputs)"]
         FastOut["快环 (秒级)\n同仓后续页面直通匹配后端路由与物理表"]:::mem
         MedOut["中环 (分钟级)\nCritic 教训累计与真实补查热点 (INV-06)"]:::fb
-        SlowOut["慢环 (离线编译)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> OfflineHealer 编译为引擎代码+单测"]:::gate
+        SlowOut["慢环 (离线编译)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> audit --emit-brief + verify-patch 验收"]:::gate
     end
 
     Static --> Investigator
@@ -71,12 +71,12 @@ flowchart TD
 
 ## 四、 核心契约与模块说明
 
-### 4.1 记忆存储模型（`case_builder/memory/`）
-持久化于目标仓库 `.codegraph/project_memory.json`（原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.codegraph/human_feedback.md` 严格只读：
+### 4.1 记忆存储模型（`case_builder/facts/` + `case_builder/memory/`）
+持久化于目标仓库 `.casebuilder/facts.json`（由 `VerifiedFactStore` 统一管理，原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.casebuilder/human_feedback.md` 严格只读：
 1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `ProjectAnalyzer.extract_and_slice()` 在静态解析失败时直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
 2. **`TableFact`**：`table_name`、`entity_name`、`mapper_file`、`primary_key`、`key_columns`、`file_hash`。
 3. **`ModuleSummaryFact`**：`file_path`、`summary`（≤ 300 字）、`key_rules`、`file_hash`，加速同域后续页理解大型 Service。
-4. **`FeedbackLesson`**：区分 `CRITIC_AUTO`（Critic 高频驳回/告警归因，仅在 `hit_count >= 2` 或命中作用域时注入）与 `HUMAN_OVERRIDE`（解析 `.codegraph/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入）。
+4. **`FeedbackLesson`**：区分 `CRITIC_AUTO`（Critic 高频驳回/告警归因，仅在 `hit_count >= 2` 或命中作用域时注入）与 `HUMAN_OVERRIDE`（解析 `.casebuilder/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入）。
 
 ### 4.2 自适应 `AgenticInvestigator`（`case_builder/agent/investigator.py`）
 - **解耦双预算**：将探索步数 `explore_budget = max_steps - 1`（默认 `max_steps=5`，支持 `--max-steps 1` 单轮快速直出）与 Critic 修正步数 `critic_retry_budget = max_critic_retries`（默认 `1`）分离。简单页或命中记忆页可在 Turn 1 直接 `READY` 早停；复杂页耗尽探索轮次后，仍保留独立的 Critic 驳回修正机会。
@@ -96,4 +96,4 @@ flowchart TD
 | `--max-critic-retries` | Critic 裁判独立修正次数配额 | `1` |
 | `--no-memory` | 禁用项目实证记忆读写（用于 Cold vs Warm A/B 对照） | `False` |
 | `--clear-memory` | 清空已有自动记忆并重建（绝不删除 `human_feedback.md`） | `False` |
-| `--memory-file` | 自定义项目记忆 JSON 路径（默认 `<project>/.codegraph/project_memory.json`） | `None` |
+| `--memory-file` | 自定义统一实证事实库 JSON 路径（默认 `<project>/.casebuilder/facts.json`） | `None` |

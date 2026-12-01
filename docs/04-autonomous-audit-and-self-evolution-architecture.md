@@ -1,6 +1,6 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
-> **文档状态**：✅ 已落地实现（Phase A `audit` + `--emit-brief` + 4 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、Phase C 离线 `git worktree` `heal` + `AgentLoop`/`ToolRegistry` + 独立确定性验收 `verify-patch` (`PatchPolicy`/`PatchVerifier`) 均已合入 `case_builder/` 并通过全量单元测试）  
+> **文档状态**：✅ 已演进落地（Phase A `audit --emit-brief` + 4 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、独立确定性验收裁判 `verify-patch` (`PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`) 已落地；原内置 `OfflineHealer` / `HealerToolkit` / `heal` CLI 已在 Phase 4 下线，由外部编码智能体消费 `--emit-brief` + `verify-patch` 替代，详见 [09 演进报告](09-agentic-architecture-evolution.md)）  
 > **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**；并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为三速闭环提供向离线自愈编译的反馈账本）。
 
 ---
@@ -380,7 +380,7 @@ sequenceDiagram
 1. **门禁 1 — 复现闭环（Red-to-Green）**：针对该集群在 `test_evolved_cases.py` 新增的最小单元测试，必须在**未改引擎前明确 FAIL**，在**改引擎后 PASS**（杜绝写出永真的空壳测试）。
 2. **门禁 2 — 全量单元零回归**：`python -m unittest discover -s case_builder/tests` 100% PASS。
 3. **门禁 3 — 黄金基准零退化（Golden Audit Gate）**：
-   - **目标仓库**：被修复集群的 `affected_entries` 下降 $\ge 30\%$（或核心对应指标如 `matched_unique_routes` / `total_fields` / `entries_with_tables` 严格正向提升；纯重构提交可通过 `--allow-no-improvement` 声明零退化放行）；
+   - **目标仓库**：被修复集群的 `affected_entries` 下降 $\ge 30\%$（或核心对应指标如 `matched_unique_routes` / `entries_with_tables` 严格正向提升；纯重构提交可通过 `--allow-no-improvement` 声明零退化放行）；
    - **所有 Golden Fixtures**：全部核心指标满足 `after >= before`（零退化），且 `max_call_tree_nodes`、`max_prompt_slice_chars` 不超过预算上限，`controller_survival_rate >= 0.90`。
 
 **外部编码智能体协同闭环**：开发者可将 `audit --emit-brief` 生成的修复任务单交给任意外部编码智能体修改引擎源码，随后运行独立确定性裁判 `verify-patch` 对当前工作区或外部 `.patch` 执行四重门禁验收并可选导出审阅包：

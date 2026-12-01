@@ -74,14 +74,13 @@ flowchart TD
         Critic -->|"驳回并指明 stage_issues"| Investigator
     end
 
-    subgraph InnerLoop2 ["4. 工程期离线自演化 (由 docs/04 的 audit -> heal / verify-patch 替代)"]
+    subgraph InnerLoop2 ["4. 工程期离线体检与外部验收 (audit --emit-brief -> verify-patch)"]
         direction TB
-        RepairAgent["离线修复智能体 OfflineHealer\n(复用 AgentLoop + git worktree 沙箱)"]:::loop2
+        RepairAgent["外部编码智能体\n(消费 audit --emit-brief 修复任务单)"]:::loop2
         PatchGen["复现单测 + 引擎补丁 (PatchPolicy 审计)"]:::loop2
         SandboxTest{"PatchVerifier 四重验收门禁\n(策略锁 + Red->Green + 单测 + 黄金基准)"}:::loop2
 
         RepairAgent --> PatchGen --> SandboxTest
-        SandboxTest -->|"失败: 自我修正"| RepairAgent
     end
 
     subgraph Delivery ["5. 资产交付层 (Asset Exporter)"]
@@ -103,9 +102,9 @@ flowchart TD
 
 ### 3.1 原生工具回合与结构化输出
 
-`AgenticInvestigator` 与 `OfflineHealer` 共用 `AgentLoop` 和 `ToolRegistry`。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求。
+`AgenticInvestigator` 基于 `AgentLoop` 和 `ToolRegistry` 运行（原内置 `OfflineHealer` 已在 Phase 4 下线）。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求；单轮严格遵守 `tools` XOR `response_format` 互斥。
 
-收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁。门禁可以给出修正反馈，携带上一版草稿继续同一对话。`keep_recent_tool_turns` 和 `max_history_tool_chars` 限制早期工具结果占用的上下文。
+收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + Tier-2 `SemanticEvidenceVerifier` 锚点语义盲审）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars`）与探索预算控制上下文长度；驳回后允许在剩余探索预算内重新调用工具查证。
 
 Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode full` 下，若规则通过 Critic 且尚无测试用例，Stage 2 再基于规则生成带 `related_rules` 的用例。
 
@@ -278,11 +277,6 @@ classDiagram
         +verify(asset, observed_files, network_calls, backend_slices, require_test_cases) CriticReport
     }
 
-    class OfflineHealer {
-        <<offline CLI: heal>>
-        +heal_from_audit(audit_report, top_k) HealSessionResult
-    }
-
     class PatchVerifier {
         <<offline CLI: verify-patch>>
         +verify_external_changes(...) PatchVerificationResult
@@ -292,27 +286,25 @@ classDiagram
     PipelineOrchestrator --> AnomalyDetector
     PipelineOrchestrator --> AgenticInvestigator
     AgenticInvestigator --> AgentLoop
-    OfflineHealer --> AgentLoop
     AgentLoop --> ToolRegistry
     AgenticInvestigator --> IInvestigationToolkit
     AgenticInvestigator --> CriticValidator
-    OfflineHealer --> PatchVerifier
-    OfflineHealer ..> AnomalyDetector : 离线消费 audit_report.json
+    PatchVerifier ..> AnomalyDetector : 离线消费 audit_report.json
 ```
 
 ---
 
 ## 六、 落地实现状态与当前默认策略
 
-上述双闭环自愈架构、统一智能体运行时及标准 SRS 升级均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
+上述运行期智能体闭环、统一智能体运行时及标准 SRS 升级均已在 `case_builder/` 中完成落地（详情另见 [Phase 1–5 演进报告](09-agentic-architecture-evolution.md)）：
 
 ### 各阶段落地状态
 1. **Phase 1（统一 `AgentLoop` 与内循环 I）— ✅ 已落地**：
-   * 在 `case_builder/agent/` 实现了 `AgentLoop`（`loop.py`）+ `ToolRegistry`（`tool_registry.py`）统一 ReAct 内核、`LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code`，SQLite FTS5 `nodes_fts` + 路径忽略规则）、`AgenticInvestigator`（探索 `--max-steps 5` 与修正 `--max-critic-retries 1` 双预算解耦）与 `CriticValidator`（结构化 `CriticFinding` + `EvidenceContext` 规则表 + `grounding_score` / `memory_safe`）。
+   * 在 `case_builder/agent/` 实现了 `AgentLoop`（`loop.py`）+ `ToolRegistry`（`tool_registry.py`）统一 ReAct 内核、`LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code`，SQLite FTS5 `nodes_fts` + 路径忽略规则）、`AgenticInvestigator`（探索 `--max-steps 5` 与修正 `--max-critic-retries 1` 双预算解耦）、`CriticValidator` 与 Tier-2 `SemanticEvidenceVerifier`（`--semantic-critic strict|warn|off`）。
 2. **Phase 2（微内核解耦、Schema 单一事实源与可观测体系）— ✅ 已落地**：
    * 将 `PipelineOrchestrator` 拆分为 `ProjectAnalyzer`（`analyzer.py`，纯静态分析与切片）、`AssetRepository`（`exporter/repository.py`，增量落盘与离线重导出）与 `PipelineOrchestrator` 调度内核；引入 `schema_prompt.py` 从 Pydantic 自动生成 Prompt 示例，`LLMBaseModel`（`utils.py`）统一 null 容错；全仓日志走标准库 `logging`，产出 `output_cases/run_summary.json`、`critic_history` 与 `critic_first_pass`。
-3. **Phase 3（内循环 II 线上单步自进化）— 🗄️ 已退役并由 Phase C 离线 `heal` / `verify-patch` 替代**：
-   * 早期线上热修 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode`）已正式清理移除；AST 与路径隔离策略统一收口至 `PatchPolicy`（`patch_policy.py`），验收门禁收口至 `PatchVerifier`（`patch_verifier.py`），统一走 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 的 `audit [--emit-brief] -> heal / verify-patch` 隔离 `git worktree` 闭环。
+3. **Phase 3/4（`OfflineHealer` 与 `AdapterMaintainer` 退役）— 🗄️ 已下线**：
+   * 早期线上热修 `AdapterMaintainer` 与内置离线修复智能体 `OfflineHealer`（`healer.py` / `healer_toolkit.py` / `heal` CLI）均已退役清理；AST 与路径隔离策略统一收口至 `PatchPolicy`（`patch_policy.py`），验收门禁收口至 `PatchVerifier`（`patch_verifier.py`），现行统一走 `audit --emit-brief` + 外部编码智能体 + `verify-patch` 隔离 `git worktree` 验收闭环。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 5. **实证项目记忆与自适应三速学习闭环 — ✅ 已落地**：

@@ -102,15 +102,15 @@ flowchart TD
 
     subgraph L3 ["3. 核心数据底座与中间缓存 (Data Foundation & Cache)"]
         D_Graph[(".codegraph/codegraph.db\nNodes / Edges / FTS5 拓扑图库")]:::store
-        D_Meta[("DictCatalog & baseline_cache\n字典 / MenuNode / RoleBinding\nProjectBaseline / state_action_index")]:::store
+        D_Meta[("DictCatalog & facts.json(baseline)\n字典 / MenuNode / RoleBinding\nProjectBaseline / state_action_index")]:::store
         D_Gov[(".casebuilder.yml & audit_report\nProjectDialectProfile 方言契约\n全仓指标快照 / 根因聚类")]:::store
-        D_Mem[(".codegraph/project_memory.json\n& human_feedback.md\n实证记忆(SHA256) / 反馈账本")]:::store
+        D_Mem[(".casebuilder/facts.json\n& human_feedback.md\n统一实证事实库(SHA256) / 反馈账本")]:::store
     end
 
     subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
         E_Fast["确定性快路径\nProjectAnalyzer + PathNormalizer\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
-        E_Loop["运行期智能体闭环 (InnerLoop I)\nAgentLoop + ToolRegistry (native/JSON)\nCritic 结构化实证门禁 (CriticFinding)"]:::loop
-        E_Heal["离线沙箱自演化 (Heal + verify-patch)\ngit worktree 顺延叠合补丁\nPatchVerifier 四重硬门禁"]:::loop
+        E_Loop["运行期智能体闭环 (InnerLoop I)\nAgentLoop + ToolRegistry (tools XOR schema)\nTier-1 Critic + Tier-2 语义盲审"]:::loop
+        E_Heal["外部编码智能体 + 独立验收裁判\naudit --emit-brief 修复任务单\nverify-patch (PatchVerifier 四重门禁)"]:::loop
     end
 
     subgraph L5 ["5. 交付资产与产后遥测 (Output Assets & Telemetry)"]
@@ -216,9 +216,9 @@ flowchart TD
 | **角色与权限绑定** | 初始化 SQL（角色/角色-菜单关联）或 `--context-file` | `CompositeDictProvider` → `DictCatalog.roles`（`RoleBinding`） | 参与者实证约束（无快照时防编造岗位名） | ✅ 已落地 |
 | **流程与工作流数据** | 外部流程定义快照 / BPMN / 工作流配置（可通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
 | **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
-| **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.codegraph/baseline_cache.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
-| **体检、黄金基准与运行账单** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`run_summary.json`、`heal_reports/` | `ProjectProfiler`、`OfflineHealer` 三层硬门禁、人工排障与 CI 回归对比 | ✅ 已落地 |
-| **实证项目记忆与人工反馈** | 运行期 Critic PASS 事实、`.codegraph/human_feedback.md` | `ProjectMemoryStore`（`.codegraph/project_memory.json`，`SHA256[:12]` 防腐化） | `PipelineOrchestrator` API 快路径、`AgenticInvestigator` 精准上下文（详见 [05 文档](05-verified-memory-and-adaptive-agent.md)） | ✅ 已落地 |
+| **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.casebuilder/facts.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
+| **体检、黄金基准与运行账单** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`run_summary.json`、`heal_reports/` | `ProjectProfiler`、`PatchVerifier`（`verify-patch`）四重门禁与 CI 回归对比 | ✅ 已落地 |
+| **实证项目记忆与人工反馈** | 运行期 Critic PASS 事实、`.casebuilder/human_feedback.md` | `VerifiedFactStore` + `ProjectMemoryStore`（`.casebuilder/facts.json`，`SHA256[:12]` 防腐化） | `PipelineOrchestrator` API 快路径、`AgenticInvestigator` 精准上下文（详见 [05 文档](05-verified-memory-and-adaptive-agent.md)） | ✅ 已落地 |
 
 ---
 
@@ -442,7 +442,7 @@ ORDER BY ct.depth ASC;
 > * **工具协议**。模型通过原生 `tools` 声明工具调用，终稿 JSON 经过分阶段 Schema 校验。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
-3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，并与静态/图谱确定性提取要素在 `ProjectAnalyzer.merge_deterministic_srs`中差集直通合并；`--mode full` 下再进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
+3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，通过 Tier-1 Critic 与 Tier-2 `SemanticEvidenceVerifier` 实证门禁后，再由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加确定性静态接口/表附录；`--mode full` 下进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
 
 ```mermaid
 classDiagram
