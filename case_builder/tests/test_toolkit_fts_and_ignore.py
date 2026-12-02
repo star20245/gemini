@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
@@ -300,6 +301,70 @@ class TestToolkitFtsDomainAndIgnoreConfig(unittest.TestCase):
             )
             res_mcp_fb = tk_mcp_err.codegraph_explore("createOrder")
             self.assertIn("OrderController.createOrder", res_mcp_fb)
+
+    def test_search_code_path_glob_focus_dir_per_file_cap_and_line_range_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "src/views/dept").mkdir(parents=True)
+            Path(tmp, "src/views/other").mkdir(parents=True)
+            Path(tmp, "backend").mkdir(parents=True)
+            Path(tmp, "src/views/dept/Page.vue").write_text(
+                "needle_1\nneedle_2\nneedle_3\nneedle_4\n", encoding="utf-8"
+            )
+            Path(tmp, "src/views/other/Big.vue").write_text(
+                "needle_a\nneedle_b\nneedle_c\nneedle_d\n", encoding="utf-8"
+            )
+            Path(tmp, "backend/Svc.java").write_text(
+                "// needle_java\n" + "\n".join(f"// line {i}" for i in range(2, 60)) + "\nint limit = 100;\n",
+                encoding="utf-8",
+            )
+
+            tk = LocalCodeGraphToolkit(tmp, focus_dir="src/views/dept")
+            res = tk.search_code("needle", scope="all", path_glob="*.vue")
+            self.assertNotIn("Svc.java", res)
+            # focus_dir 优先且每文件最多命中 3 条
+            self.assertLess(res.index("src/views/dept/Page.vue"), res.index("src/views/other/Big.vue"))
+            self.assertEqual(res.count("src/views/dept/Page.vue:"), 3)
+            self.assertEqual(res.count("src/views/other/Big.vue:"), 3)
+
+            # search_code 仅登记命中的行号，未读的远端行必须被 Critic 拦截为 ANCHOR_LINE_UNOBSERVED
+            res_java = tk.search_code("needle_java", scope="backend")
+            self.assertIn("backend/Svc.java:1:", res_java)
+            self.assertEqual(tk.get_observed_ranges().get("backend/Svc.java"), [(1, 1)])
+
+            from case_builder.agent.critic import CriticValidator, EvidenceContext
+            from case_builder.model.entities import BusinessRuleEntity, FeatureAsset
+
+            asset = FeatureAsset(
+                feature_name="测试", menu_path="/t", api_endpoint="",
+                business_rules=[BusinessRuleEntity(
+                    rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                    code_anchor="backend/Svc.java:60", description="上限 100",
+                )],
+            )
+            rep_unobs = CriticValidator.verify_with_context(
+                asset,
+                EvidenceContext(
+                    observed_files=tk.get_observed_files(),
+                    observed_ranges=tk.get_observed_ranges(),
+                    require_test_cases=False,
+                    project_root=tmp,
+                ),
+            )
+            self.assertFalse(rep_unobs.passed)
+            self.assertIn("ANCHOR_LINE_UNOBSERVED", {f.code for f in rep_unobs.findings})
+
+            # 调用 read_code_lines 补读第 55-61 行后通过
+            tk.read_code_lines("backend/Svc.java", 55, 61)
+            rep_obs = CriticValidator.verify_with_context(
+                asset,
+                EvidenceContext(
+                    observed_files=tk.get_observed_files(),
+                    observed_ranges=tk.get_observed_ranges(),
+                    require_test_cases=False,
+                    project_root=tmp,
+                ),
+            )
+            self.assertTrue(rep_obs.passed)
 
 
 if __name__ == "__main__":

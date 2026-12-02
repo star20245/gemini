@@ -104,19 +104,19 @@ flowchart TD
 
 `AgenticInvestigator` 基于 `AgentLoop` 和 `ToolRegistry` 运行（原内置 `OfflineHealer` 已在 Phase 4 下线）。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求；单轮严格遵守 `tools` XOR `response_format` 互斥。
 
-收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + Tier-2 `SemanticEvidenceVerifier` 锚点语义盲审）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars`）与探索预算控制上下文长度；驳回后允许在剩余探索预算内重新调用工具查证。
+收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + Tier-2 `SemanticEvidenceVerifier` 封闭方法级源码语义盲审，驳回时直接将磁盘源码原文内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余探索预算内重新调用工具查证。
 
-Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode full` 下，若规则通过 Critic 且尚无测试用例，Stage 2 再基于规则生成带 `related_rules` 的用例。
+Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode full` 下，若规则通过 Critic 且尚无测试用例，Stage 2 默认直接接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，100% 命中前缀 KV-Cache；仅当历史超过 `60,000` 字符时降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`），基于完整上下文生成带 `related_rules` 的测试用例。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 
-为防止智能体瞎翻目录或产生越权副作用，内循环仅开放 3 个只读、高信噪比的工具：
+为防止智能体瞎翻目录或产生越权副作用，内循环仅开放 3 个只读、高信噪比的工具，并维护行区间级证据账本（`observed_ranges`）：
 
 | 工具名 | 底层实现 | 解决的具体问题 |
 | :--- | :--- | :--- |
-| `codegraph_explore(query)` | 调用本地 `codegraph explore` 或查询 `codegraph.db` | 追踪跨文件调用链、接口实现类、Vuex Action 到 API 的跳转 |
-| `read_code_lines(file, start, end)` | 安全路径校验 + 行号范围读取（单次限 120 行） | 精准补读被截断的 MyBatis XML 尾部 SQL、Vue `methods` 方法体 |
-| `search_code(keyword, scope)` | 限定在工程内的快速正则/FTS5 检索 | 检索 `v-permission` 权限定义、系统字典 `dicCode`、全局拦截器白名单 |
+| `codegraph_explore(query)` | 优先本地 SQLite FTS5 + `GraphSlicer`（可选 `cli` / 外部回调） | 追踪跨文件调用链、接口实现类、Vuex Action 到 API 的跳转，并按实际读取行区间登记 |
+| `read_code_lines(file, start, end)` | 安全路径校验 + 行号范围读取（单次限 200 行） | 精准补读被截断的 MyBatis XML 尾部 SQL、Vue `methods` 方法体，并精确合并 `observed_ranges` |
+| `search_code(keyword, scope, path_glob)` | 支持 `path_glob` 过滤、`focus_dir` 同目录优先、每文件最多 3 条（总上限 24 条） | 检索 `v-permission` 权限定义、系统字典 `dicCode`、全局拦截器白名单；仅登记命中行号，防止单行命中绕过整文件锚点核查 |
 
 ### 3.3 Critic 裁判门禁（Self-Critique Gate）
 
@@ -125,29 +125,35 @@ Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode f
 ```mermaid
 sequenceDiagram
     participant Orch as 调度微内核
-    participant Inv as 调查/推理智能体
-    participant CG as CodeGraph / 源码工具
-    participant Critic as Critic 裁判
+    participant Inv as AgenticInvestigator
+    participant CG as 只读工具箱 (observed_ranges)
+    participant T1 as Tier-1 Critic (纯函数)
+    participant T2 as Tier-2 SemanticVerifier
 
-    Orch->>Inv: 投喂快路径初始切片 (Vue规则 + 已知后端切片)
-    Inv->>Orch: 原生 tool_calls (请求补查 store/user 与 PzglXmlx.xml 尾部)
-    Orch->>CG: 执行 codegraph_explore & read_code_lines
-    CG-->>Orch: 返回 /doLogin.do 链路与 checkCodeExists SQL
-    Orch->>Inv: 追加补充证据 (Loop 2/4)
-    Inv->>Orch: status=READY (产出 FeatureAsset 草稿)
-    Orch->>Critic: 核对草稿真实性与覆盖度
-    alt 存在硬伤 (如虚构锚点 / 把 loading 状态当输入 / 漏掉删除按钮链路)
-        Critic-->>Orch: REJECT + 具体纠偏意见
-        Orch->>Inv: 带纠偏意见打回重写 (Loop 3/4)
+    Orch->>Inv: 投喂 EvidenceManifest + 切片 + 实证记忆
+    Inv->>Orch: 原生 tool_calls (codegraph_explore / read_code_lines / search_code)
+    Orch->>CG: 并发执行只读工具并登记行区间 observed_ranges
+    CG-->>Orch: 返回链路与带行号源码片段
+    Orch->>Inv: Append-Only 追加 tool 结果 (命中 KV-Cache)
+    Inv->>Orch: 产出 Stage 1 FeatureAsset JSON (response_format)
+    Orch->>T1: 核对锚点行区间 / 覆盖度 / 角色实证
+    T1->>T2: Tier-1 通过 -> 封闭方法级切片 (含 @ 注解) 独立盲审
+    alt 存在硬伤 (未读行区间 / 源码语义矛盾)
+        T2-->>Orch: REJECT + 纠偏意见 + 磁盘源码原文内联
+        Orch->>Inv: 保留草稿打回修正 (剩余预算内可继续调工具)
         Inv->>Orch: 修正后的 FeatureAsset
     end
-    Critic-->>Orch: PASS (附带 Grounding 置信度评分)
-    Orch->>Orch: 导出 MD / JSON / CSV
+    T2-->>Orch: PASS
+    opt --mode full 且尚未生成用例
+        Orch->>Inv: 接续 Stage 1 messages 前缀 (KV-Cache 复用) 生成 Stage 2 用例
+        Inv->>Orch: Stage2TestCasesOutput -> Tier-1 用例门禁校验
+    end
+    Orch->>Orch: 追加确定性附录并导出 MD / JSON / CSV
 ```
 
 **Critic 的结构化规则表与 7 条实证/召回门禁（`CriticValidator`，`CriticFinding` + `EvidenceContext`；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
 > 内部采用 `CriticFinding(code, severity, stage, message, blocks_memory)` 与只读 `EvidenceContext` 规则表分离“Stage 1 SRS / Stage 2 用例”检查与记忆准入判定（`CriticReport.memory_safe`），替代脆弱的中文子串匹配：
-1. **代码锚点真实性核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名，是否在已读取/已检索的 `observed_files`（含 Phase 0 基线源文件）中真实存在。
+1. **代码锚点真实性与行区间覆盖核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名、行号区间与符号，是否在已读取的 `observed_files` / `observed_ranges`（行区间级账本，未读远端行触发 `ANCHOR_LINE_UNOBSERVED`）中真实存在。
 2. **伪用例拦截（Precision）**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
 3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）且未通过工具读到后端源码时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
 4. **关键写操作/认证接口覆盖与规则引用一致性（Recall & Integrity）**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），检查其在规则与用例正文中的覆盖情况，并核查测试用例 `related_rules` 与 `business_rules.rule_id` 的引用一致性。
@@ -169,44 +175,16 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `ANOMALY_ZERO_API` | 组件脚本出现 `axios`/`request`/`fetch`/`dispatch` 或 `@/api` 导入，但 `extract_network_calls()` 返回 0 条 | 遇到了未支持的新 API 封装写法（如 `this.$api.post`、新别名形式） |
 | `ANOMALY_PARTIAL_API_LOSS` | 组件/子组件从有效 HTTP API 模块导入函数，但存在未解析出 URL 的导入函数（即使同页混有 `/common/` 等其他调用） | 局部自定义 HTTP 包装函数（如 `post()`）未被静态解析器展开，可触发 `ENGINE_HEAL` 或跨页实证记忆复用 |
-| `ANOMALY_ZERO_UI_RULES` | 组件或同级配置文件出现 `required`/`rules`/`validate`/`v-permission` 关键字，但 `extract_ui_rules()` 返回空 | 遇到了未支持的表单定义风格（如 `el-form :rules="rules"` 对象形式、TS 装饰器） |
-| `ANOMALY_PARTIAL_DICT_LOSS` | 源码守恒对账：去注释后的源码声明了多个 `dicCode`/`dictCode`/`dictType`，但结构化提取丢失了部分编码 | 遇到了同名字段去重覆盖或新型字典声明写法（可触发内循环 II 自愈） |
-| `ANOMALY_PARTIAL_RULE_LOSS` | 源码守恒对账：源码中 `required: true` 数量 (`>=2`) 高于结构化提取捕获数 | 遇到了部分表单配置块未被适配器完整解析（可触发内循环 II 自愈） |
+| `ANOMALY_SHELL_COMPONENT` | 入口为薄壳包装组件（如低代码壳 `<x-page>` 或 `<component :is=...>`），静态提取未能穿透底层业务组件 | 需配置 `shell_component_tags` 或由内循环 I 追踪底层业务组件 |
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
-| `ANOMALY_SHELL_COMPONENT` | 入口为薄壳包装组件（如低代码壳或桶注册组件），静态提取未能穿透底层业务组件 | 需配置 `shell_component_tags` 或由内循环 I 追踪底层业务组件 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
-### 4.2 沙箱进化与回归门禁（历史演进说明：线上热修已退役）
+### 4.2 离线体检、外部编码智能体协同与独立裁判闭环
 
-> **⚠️ 实现状态更新**：本节原设计的线上单步热修模块 `AdapterMaintainer`（`--self-heal` / `--self-heal-mode` / `self_heal_patches/`）**已正式从 `case_builder/` 退役清理**，其静态 AST 安全审计能力已迁入 `HealerToolkit`。现行引擎级自演化统一采用 [04 全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md) 中的离线 `audit -> heal` 隔离 `git worktree` 闭环（三层硬门禁 + 裁判只读锁 + 导出 `heal_reports/`）。以下保留原始状态机作为演进背景参考。
-
-为了让“自我修改代码”可控且不引入回归破坏，内循环 II 遵循严格的**状态机流转与测试门禁**：
-
-```mermaid
-stateDiagram-v2
-    [*] --> FastScanning: 批量执行快路径扫描
-    FastScanning --> AnomalyDetected: 触发异常信号 (如 ANOMALY_ZERO_API)
-    FastScanning --> Completed: 全部入口扫描正常
-
-    AnomalyDetected --> Diagnosing: 唤醒修复智能体 (样本源码 + 适配器源码)
-    Diagnosing --> PatchSynthesized: 生成最小化解析器补丁 + 针对该样本的新增单元测试
-    PatchSynthesized --> RegressionTesting: 在隔离沙箱运行 unittest 全量测试
-
-    RegressionTesting --> Diagnosing: 测试失败 (收集 traceback 自我修复，最多 3 次)
-    RegressionTesting --> VerifiedReady: 新测试 + 全部历史测试 100% 通过
-    Diagnosing --> Quarantined: 超过最大尝试次数 -> 降级交由内循环 I 兜底处理
-
-    VerifiedReady --> FastScanning: 热加载 / 提交补丁后继续高速批量扫描
-    Quarantined --> FastScanning: 仅当前页面走内循环 I
-    Completed --> [*]
-```
-
-**关键工程约束（`AdapterMaintainer` 五道安全闸门）**：
-* **修改白名单隔离**：仅允许修改 `case_builder/client/`、`case_builder/normalizer/` 和 `case_builder/tests/`，禁止越权改动调度内核。
-* **AST 静态语法与危险调用拦截**：在写盘与执行 `unittest` 前先对补丁源码与生成的回归单测做 AST 静态审计，严禁注入 `subprocess`/`os.system`/`eval`/`exec` 或网络模块，阻断不受信任目标仓库带来的 Prompt Injection 风险。
-* **Test-First 自愈**：修复智能体每次修改解析器，**必须同步生成覆现该异常样本的回归单元测试**。
-* **磁盘 + 内存原子双回滚**：新测试和原有全部回归测试必须 100% 通过，且热加载（含 `ClientAdapterRegistry` 与 `PathNormalizer` 刷新）后复验异常消除才算修复成功；任一步失败立即回滚磁盘并重新加载旧模块回内存，杜绝失败补丁残留。
-* **默认审阅补丁模式（`--self-heal-mode patch | apply`）**：CLI 默认采用 `patch` 模式，全部验证通过后导出统一 diff `.patch` 至 `output_cases/self_heal_patches/` 并还原主仓工作区供人工审阅；仅显式传入 `--self-heal-mode apply` 时才原地保留补丁并持续热更新。
+引擎代码在线上运行期（`build` / `all`）严格只读；当 `audit` 发现 `ENGINE_HEAL` 级解析盲区时，统一通过离线闭环演进（详见 [全仓自动体检、项目方言配置与离线沙箱验收架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)）：
+1. `python run_builder.py audit --project <repo> --emit-brief brief.md`：零 LLM 成本聚类根因并导出面向外部编码智能体的修复任务单；
+2. 外部编码智能体（Claude Code / Codex / Cursor 等）按任务单修改引擎源码并补充最小回归单测至 `case_builder/tests/test_evolved_cases.py`；
+3. `python run_builder.py verify-patch --project <repo> --audit audit_report.json --export-bundle`：由独立确定性裁判 `PatchVerifier` 在隔离 `git worktree` 内执行四重硬门禁（`PatchPolicy` 裁判锁与 AST 差集审计 + Red-to-Green + 全量单测 + 目标仓改善与黄金基准零退化）并导出人工审阅包。
 
 ---
 
@@ -307,10 +285,10 @@ classDiagram
    * 早期线上热修 `AdapterMaintainer` 与内置离线修复智能体 `OfflineHealer`（`healer.py` / `healer_toolkit.py` / `heal` CLI）均已退役清理；AST 与路径隔离策略统一收口至 `PatchPolicy`（`patch_policy.py`），验收门禁收口至 `PatchVerifier`（`patch_verifier.py`），现行统一走 `audit --emit-brief` + 外部编码智能体 + `verify-patch` 隔离 `git worktree` 验收闭环。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
-5. **实证项目记忆与自适应三速学习闭环 — ✅ 已落地**：
-   * 跨页实证记忆复用（`.codegraph/project_memory.json` + `.codegraph/human_feedback.md`）、自适应早停/重试解耦及反馈账本细节，详见 **[实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md)**。
+5. **实证项目记忆与自适应闭环 — ✅ 已落地**：
+   * 跨页实证记忆复用（统一持久化于 `.casebuilder/facts.json` + 只读 `.casebuilder/human_feedback.md`）、自适应早停/重试解耦及反馈账本细节，详见 **[实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md)**。
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；引擎修复统一通过离线 `audit -> heal / verify-patch` 在隔离 `git worktree` 内执行 `PatchPolicy` 策略审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化四重硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
+2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；引擎修复统一通过离线 `audit --emit-brief -> 外部编码智能体 -> verify-patch` 在隔离 `git worktree` 内执行 `PatchPolicy` 策略审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化四重硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
 3. **模型网关**。默认使用 `Qoder-dsf4.1` 与原生工具协议。网关超时或返回 HTTP 502/504 时，提供商按重试预算重发原请求。

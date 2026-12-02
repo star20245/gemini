@@ -162,7 +162,14 @@ class TestP1Optimizations(unittest.TestCase):
                 feature_name="订单列表",
                 menu_path="/order/index",
                 api_endpoint="POST /order/task/list",
-                api_contracts=[ApiContractEntity(endpoint="POST /order/task/delete", purpose="错配接口", grounding_type="源码实证")],
+                api_contracts=[
+                    # 真实：task/list 确实在 order$list 函数体内 -> 放行
+                    ApiContractEntity(endpoint="POST /order/task/list", purpose="真实接口", grounding_type="源码实证"),
+                    # 错配：task/get 在相邻函数 order$get 中，不在 order$list 内 -> 拦截
+                    ApiContractEntity(endpoint="POST /order/task/get", purpose="错配接口", grounding_type="源码实证"),
+                    # 幻觉：/order/ghost/remove 完全不在文件内 -> 拦截
+                    ApiContractEntity(endpoint="POST /order/ghost/remove", purpose="幻觉接口", grounding_type="源码实证"),
+                ],
                 business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="order.vue:1", description="x")],
             )
 
@@ -175,20 +182,19 @@ class TestP1Optimizations(unittest.TestCase):
                 unresolved_api_imports={"src/api/order/index.js": ["order$list"]},
                 backend_slices=[],
                 registered_routes=[],
-                raw_discoveries={
-                    "api_mappings": [
-                        # 真实：task/list 确实在 order$list 函数体内 -> 放行
-                        {"api_file": "src/api/order/index.js", "func_name": "order$list", "method": "POST", "path": "/order/task/list"},
-                        # 错配：task/get 在相邻函数 order$get 中，不在 order$list 内 -> 拦截
-                        {"api_file": "src/api/order/index.js", "func_name": "order$list", "method": "POST", "path": "/order/task/get"},
-                        # 幻觉：/order/ghost 完全不在文件内 -> 拦截
-                        {"api_file": "src/api/order/index.js", "func_name": "order$list", "method": "POST", "path": "/order/ghost/remove"},
-                    ]
-                },
             )
-            self.assertEqual(stats["api_mappings"], 1)
+            # 真实映射 order$list -> /order/task/list 与 order$get -> /order/task/get 入库，幻觉 /order/ghost/remove 被拦截
+            self.assertEqual(stats["api_mappings"], 2)
             snap = store.get_snapshot()
-            self.assertEqual([(m.func_name, m.path) for m in snap.api_mappings], [("order$list", "/order/task/list")])
+            self.assertEqual(
+                {(m.func_name, m.path) for m in snap.api_mappings},
+                {("order$list", "/order/task/list"), ("order$get", "/order/task/get")},
+            )
+            # 显式验证函数体边界核验：task/get 在 order$get 内，绝不允许归属给 order$list
+            with open(order_api, "r", encoding="utf-8") as f:
+                order_src = f.read()
+            self.assertTrue(store._verify_api_mapping_in_source(order_src, "order$list", "/order/task/list"))
+            self.assertFalse(store._verify_api_mapping_in_source(order_src, "order$list", "/order/task/get"))
 
             # 正确文件命中并带 source="memory" 标记
             hits_order = store.lookup_api_mappings("src/api/order/index.js", ["order$list"])

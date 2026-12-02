@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -5,13 +6,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from pydantic import AliasChoices, BaseModel, Field
 
 from ..client.base import ClientEntry, NetworkCall
+from ..config import EntryEvidenceBundle
 from ..graph.graph_slicer import BackendSlice
 from ..model.entities import (
     FeatureAsset,
     FieldDictionaryEntity,
     Stage2TestCasesOutput,
 )
-from ..model.prompts import TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
+from ..model.prompts import (
+    STAGE2_FOLLOWUP_PROMPT_TEMPLATE,
+    TESTCASE_SYSTEM_PROMPT,
+    TESTCASE_USER_PROMPT_TEMPLATE,
+)
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from .anomaly_detector import AnomalySignal
@@ -60,11 +66,13 @@ class SearchCodeArgs(BaseModel):
         default="all",
         description="搜索范围: all | client | backend",
     )
+    path_glob: str = Field(
+        default="",
+        description="可选文件路径通配符过滤，如 '*.java' 或 'src/api/*'",
+    )
 
 
-class InvestigatorStage1Output(FeatureAsset):
-    """Stage 1 产出契约：在 FeatureAsset 基础上附带可选零成本记忆发现副产物"""
-    memory_discoveries: Optional[Dict[str, Any]] = Field(default=None)
+InvestigatorStage1Output = FeatureAsset
 
 
 def _investigator_tool_specs(
@@ -129,7 +137,7 @@ def _investigator_tool_specs(
             handler=lambda a: _record_and_wrap(
                 "search_code",
                 "",
-                lambda: toolkit.search_code(keyword=a.keyword, scope=a.scope),
+                lambda: toolkit.search_code(keyword=a.keyword, scope=a.scope, path_glob=a.path_glob),
             ),
             max_output_chars=max_output_chars,
             parallel_safe=True,
@@ -158,10 +166,6 @@ _STAGE1_SCHEMA_TEMPLATE = render_pydantic_prompt_template(
         "api_contracts[].endpoint": "POST /sys/dept/save.do",
         "business_rules[].rule_id": "BR_001",
         "business_rules[].code_anchor": "真实相对路径:起始行-结束行 或 {file, line_start, line_end, symbol}；外部接口写【契约推演】",
-        "memory_discoveries": {
-            "api_mappings": [{"api_file": "src/api/xxx.js", "func_name": "fnName", "method": "POST", "path": "/a/b"}],
-            "module_summaries": [{"file_path": "backend/.../FooService.java", "summary": "核心规则一句话摘要(<=150字)", "key_rules": ["规则1"]}],
-        },
     },
 )
 
@@ -183,7 +187,6 @@ AGENTIC_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品�
 
 【严格实证与面向对象（需求人员）规范】
 - **确定性主键锁定**：若上下文提供了【已锁定的确定性主键骨架】，`api_contracts` 与 `table_schemas` 必须直接复用其中给出的精确 `endpoint` 与物理 `table_name`（严禁改写简称或加括号注释），你只需补齐 `purpose`/`request_params`/`response_schema`/`error_handling`/`constraints` 等业务语义。
-- **`memory_discoveries`（可选，最多各 3 条）**：仅记录本轮通过真实读取源码新查明的 API 封装映射或高频共享服务摘要，供后续页面零成本复用；严禁臆测，无新发现可省略或留空。
 - **去技术黑话**：`summary` 与 `sub_use_cases` 全文面向需求人员阅读，**禁止出现 `modelPop`、`where`、`BwResult`、`authFilterType` 等代码变量/包装类名**；所有源码细节放进附录的 `business_rules.code_anchor`、`table_schemas` 和 `api_contracts`。
 - **界面字段与技术字段分离**：`form_fields` / `list_columns` / `filters` **只保留用户在界面可见或可输入的业务字段**；`id`、`deptId`、`createUserId`、`updateTime` 等隐藏主键/外键/技术审计字段统一归入 `table_schemas`。
 - **严禁伪造代码锚点**：`code_anchor` 中出现的文件路径与行号必须真实存在于本轮已展示或工具读取过的文件中；无本地后端源码的外部依赖接口，请注明“【契约推演】”且不要编造 `.java:行号`。
@@ -201,6 +204,7 @@ class AgenticInvestigator:
     """
 
     MAX_TOOL_OUTPUT_CHARS = 8000
+    STAGE2_SHARED_PREFIX_MAX_CHARS = 60000
 
     def __init__(
         self,
@@ -214,6 +218,27 @@ class AgenticInvestigator:
         self.max_critic_retries = max(0, int(max_critic_retries))
         norm_sem = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = norm_sem if norm_sem in ("strict", "warn", "off") else "strict"
+
+    def investigate_bundle(
+        self,
+        bundle: EntryEvidenceBundle,
+        toolkit: IInvestigationToolkit,
+        *,
+        mode: str = "full",
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        """基于强类型 EntryEvidenceBundle 执行内循环调查与构建。"""
+        return self.investigate_and_build(
+            base_user_prompt=bundle.base_user_prompt,
+            entry=bundle.entry,
+            toolkit=toolkit,
+            anomalies=bundle.anomalies,
+            network_calls=bundle.network_calls,
+            backend_slices=bundle.backend_slices,
+            mode=mode,
+            prefused_data_dictionary=bundle.prefused_data_dictionary,
+            dict_context_text=bundle.dict_context_text,
+            evidence_context=bundle.evidence_context,
+        )
 
     def investigate_and_build(
         self,
@@ -297,6 +322,7 @@ class AgenticInvestigator:
                 corpus_joined = "\n".join(p for p in observed_corpus_parts if p)
             return base_evidence_ctx.with_updates(
                 observed_files=toolkit.get_observed_files(),
+                observed_ranges=toolkit.get_observed_ranges(),
                 require_test_cases=require_cases,
                 source_corpus=corpus_joined,
             )
@@ -346,6 +372,19 @@ class AgenticInvestigator:
                     "### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]\n"
                     + "\n".join(f"- {iss}" for iss in rep.issues)
                 )
+                if sem_res and sem_res.contradicted_excerpts:
+                    excerpt_parts: List[str] = []
+                    used_ex = 0
+                    for _rid, ex_blk in sem_res.contradicted_excerpts.items():
+                        if used_ex + len(ex_blk) > 3000 and excerpt_parts:
+                            break
+                        excerpt_parts.append(ex_blk)
+                        used_ex += len(ex_blk)
+                    if excerpt_parts:
+                        feedback += (
+                            "\n\n#### [盲审器核对到的磁盘源码原文（可直接据此修正，无需重复读取）]\n"
+                            + "\n".join(excerpt_parts)
+                        )
                 # 只要探索预算未耗尽，驳回后统一允许继续调用只读工具补查源码
                 allow_tools_on_reject = state.tool_turns < explore_budget
             return GateResult(
@@ -363,7 +402,6 @@ class AgenticInvestigator:
             max_calls_per_turn=4,
             dedup_tool_calls=True,
             allow_tools_after_reject=True,
-            allow_abort=False,
             max_parse_errors=1,
             raise_on_final_parse_error=True,
             effort_for_turn=lambda t: "none" if (t == 1 and explore_budget > 0 and has_high_anomaly) else None,
@@ -389,9 +427,7 @@ class AgenticInvestigator:
 
         if loop_res.output is None:
             raise RuntimeError(loop_res.error_message or "AgenticLoop 未产出 FeatureAsset")
-        stage1_out: InvestigatorStage1Output = loop_res.output
-        raw_discoveries = stage1_out.memory_discoveries if isinstance(stage1_out.memory_discoveries, dict) else {}
-        last_asset = FeatureAsset.model_validate(stage1_out.model_dump(exclude={"memory_discoveries"}))
+        last_asset: FeatureAsset = loop_res.output
         last_critic: CriticReport = (
             loop_res.gate_result.payload
             if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport))
@@ -401,7 +437,8 @@ class AgenticInvestigator:
 
         stage2_skipped_reason = ""
         stage2_error = ""
-        # Stage 2: 若为 full 模式且 Stage 1 通过 Critic 且尚未产出 test_cases，复用统一 AgentLoop 生成可追溯测试用例
+        stage2_shared_prefix: Optional[bool] = None
+        # Stage 2: 若为 full 模式且 Stage 1 通过 Critic 且尚未产出 test_cases，优先复用 Stage 1 会话前缀（KV-Cache 命中）
         if mode == "full" and not last_asset.test_cases:
             if not last_critic.passed:
                 stage2_skipped_reason = "stage1_critic_failed"
@@ -410,16 +447,19 @@ class AgenticInvestigator:
                     len(last_critic.issues),
                 )
             else:
-                tc_prompt = self._build_stage2_user_prompt(
-                    last_asset,
-                    prefused_data_dictionary=prefused_data_dictionary,
-                    dict_context_text=dict_context_text,
-                    evidence_context=_make_live_ctx(True),
-                )
+                live_s2_ctx = _make_live_ctx(True)
+                prefix_msgs = list(loop_res.messages)
+                if prefix_msgs and prefix_msgs[-1].get("role") != "assistant":
+                    assistant_payload = loop_res.raw_final_dict or last_asset.model_dump()
+                    prefix_msgs.append({
+                        "role": "assistant",
+                        "content": json.dumps(assistant_payload, ensure_ascii=False),
+                    })
+                prefix_chars = sum(len(str(m.get("content") or "")) for m in prefix_msgs)
 
                 def _stage2_gate(s2_out: Stage2TestCasesOutput, state: LoopState) -> GateResult:
                     last_asset.test_cases = list(s2_out.test_cases)
-                    rep = CriticValidator.verify_with_context(last_asset, _make_live_ctx(True))
+                    rep = CriticValidator.verify_with_context(last_asset, live_s2_ctx)
                     record = {
                         "turn": loop_res.steps_taken,
                         "stage": "STAGE2_CASES",
@@ -459,7 +499,26 @@ class AgenticInvestigator:
                         log_prefix="Stage2Loop",
                     ),
                 )
-                s2_res = s2_loop.run(TESTCASE_SYSTEM_PROMPT, tc_prompt)
+                if prefix_msgs and prefix_chars <= self.STAGE2_SHARED_PREFIX_MAX_CHARS:
+                    stage2_shared_prefix = True
+                    history_text = "\n".join(str(m.get("content") or "") for m in prefix_msgs)
+                    followup_prompt = STAGE2_FOLLOWUP_PROMPT_TEMPLATE
+                    if dict_context_text and dict_context_text not in history_text:
+                        followup_prompt += f"\n\n【系统字典枚举参考】\n{dict_context_text}"
+                    excerpt_block = self._extract_stage2_excerpts(last_asset, live_s2_ctx, history_text=history_text)
+                    if excerpt_block:
+                        followup_prompt += f"\n\n【规则关联原始源码片段 (用于精准设计边界与异常用例)】\n{excerpt_block}"
+                    s2_res = s2_loop.run("", followup_prompt, initial_messages=prefix_msgs)
+                else:
+                    stage2_shared_prefix = False
+                    tc_prompt = self._build_stage2_fallback_prompt(
+                        last_asset,
+                        prefused_data_dictionary=prefused_data_dictionary,
+                        dict_context_text=dict_context_text,
+                        evidence_context=live_s2_ctx,
+                    )
+                    s2_res = s2_loop.run(TESTCASE_SYSTEM_PROMPT, tc_prompt)
+
                 critic_history.extend(s2_res.gate_history)
                 if s2_res.error_message or s2_res.output is None:
                     stage2_error = s2_res.error_message or "Stage 2 未产出合法测试用例 JSON"
@@ -505,56 +564,64 @@ class AgenticInvestigator:
             "critic_issues": last_critic.issues,
             "critic_warnings": last_critic.warnings,
         }
+        if stage2_shared_prefix is not None:
+            meta_dict["stage2_shared_prefix"] = stage2_shared_prefix
         if stage2_skipped_reason:
             meta_dict["stage2_skipped_reason"] = stage2_skipped_reason
         if stage2_error:
             meta_dict["stage2_error"] = stage2_error
-        if raw_discoveries:
-            meta_dict["memory_discoveries"] = raw_discoveries
         last_asset.agent_metadata = meta_dict
         return last_asset, last_critic
 
     @staticmethod
-    def _summarize_sub_use_cases(asset: FeatureAsset) -> str:
-        """浓缩 Stage 1 的 sub_use_cases 供 Stage 2 构造高保真、可执行级测试用例"""
-        if not asset.sub_use_cases:
-            return "无细分功能子用例"
-        blocks: List[str] = []
-        for idx, uc in enumerate(asset.sub_use_cases, 1):
-            lines = [f"{idx}. [{uc.scene_type}] {uc.use_case_name} (参与者: {uc.actors or '-'})"]
-            if uc.pre_condition:
-                lines.append(f"   - 前置: {uc.pre_condition}")
-            if uc.form_fields:
-                ff_str = "；".join(
-                    f"{ff.label}({ff.widget_type or '-'}): {ff.business_rule}"
-                    for ff in uc.form_fields[:15]
-                )
-                lines.append(f"   - 表单字段: {ff_str}")
-            if uc.list_columns:
-                lines.append("   - 列表列: " + "、".join(c.label for c in uc.list_columns[:15]))
-            if uc.filters:
-                flt_str = "；".join(f"{fl.label}({fl.widget_type or '-'}): {fl.description}" for fl in uc.filters[:10])
-                lines.append(f"   - 筛选条件: {flt_str}")
-            if uc.buttons:
-                btn_str = "；".join(f"{b.name}->{b.logic}" for b in uc.buttons[:12])
-                lines.append(f"   - 按钮操作: {btn_str}")
-            if uc.case_business_rules:
-                lines.append(f"   - 用例规则: {uc.case_business_rules}")
-            if uc.permissions and uc.permissions != "无":
-                lines.append(f"   - 权限约束: {uc.permissions}")
-            blocks.append("\n".join(lines))
-        text = "\n".join(blocks)
-        return text[:4500] + ("\n... (子用例摘要已截断)" if len(text) > 4500 else "")
+    def _extract_stage2_excerpts(
+        asset: FeatureAsset,
+        evidence_context: Optional[EvidenceContext],
+        *,
+        history_text: str = "",
+        max_chars: int = 3500,
+    ) -> str:
+        """提取尚未出现在历史上下文中的规则关联源码片段，用于精准设计边界与异常用例"""
+        if evidence_context is None or not asset.business_rules:
+            return ""
+        sources = ObservedSourceIndex(evidence_context)
+        if not sources.on_disk:
+            return ""
+        excerpt_blocks: List[str] = []
+        used_chars = 0
+        for idx, r in enumerate(asset.business_rules, 1):
+            if r.anchor is None or r.anchor.grounding == "inferred":
+                continue
+            excerpt = sources.extract_excerpt(r.anchor, radius=3, max_lines=16)
+            if not excerpt:
+                continue
+            if history_text:
+                core_lines = [ln.split(": ", 1)[1].strip() for ln in excerpt.splitlines() if ": " in ln]
+                sample_lines = [cl for cl in core_lines if len(cl) >= 8]
+                if sample_lines and all(cl in history_text for cl in sample_lines[:3]):
+                    continue
+            rid = (r.rule_id or f"BR_{idx:03d}").strip()
+            block = f"### [{rid}] {r.code_anchor or r.anchor.format_str()}\n```\n{excerpt}\n```"
+            if used_chars + len(block) > max_chars and excerpt_blocks:
+                break
+            excerpt_blocks.append(block)
+            used_chars += len(block)
+        return "\n".join(excerpt_blocks)
 
-    def _build_stage2_user_prompt(
+    def _build_stage2_fallback_prompt(
         self,
         asset: FeatureAsset,
         prefused_data_dictionary: Optional[List[FieldDictionaryEntity]] = None,
         dict_context_text: str = "",
-        critic_feedback: str = "",
         evidence_context: Optional[EvidenceContext] = None,
     ) -> str:
-        """构造 Stage 2 可追溯测试用例生成的用户输入上下文"""
+        """超长上下文降级回退：当 Stage 1 历史超过共享前缀阈值时独立构造 Stage 2 摘要提示"""
+        uc_lines = [
+            f"- [{uc.scene_type}] {uc.use_case_name} (参与者: {uc.actors or '-'}): {uc.case_business_rules or uc.description}"
+            for uc in asset.sub_use_cases
+        ]
+        sub_use_cases_text = "\n".join(uc_lines)[:4000] or "无细分功能子用例"
+
         merged_fields: List[FieldDictionaryEntity] = list(asset.data_dictionary)
         if prefused_data_dictionary:
             existing_keys = {(f.prop or f.label).lower() for f in merged_fields}
@@ -568,7 +635,7 @@ class AgenticInvestigator:
             f"- {f.label} ({f.prop}) | 控件={f.widget_type} | 必填={f.required} | 约束={f.constraints_or_dict}"
             for f in merged_fields
         ]
-        data_dict_block = "\n".join(dict_lines) or "无结构化字段字典（请参考上方功能子用例中的表单/列表字段）"
+        data_dict_block = "\n".join(dict_lines) or "无结构化字段字典"
         if dict_context_text:
             data_dict_block += f"\n\n【系统字典枚举参考】\n{dict_context_text}"
 
@@ -585,30 +652,12 @@ class AgenticInvestigator:
             menu_path=asset.menu_path,
             api_endpoint=asset.api_endpoint,
             summary=asset.summary or "",
-            sub_use_cases_text=self._summarize_sub_use_cases(asset),
+            sub_use_cases_text=sub_use_cases_text,
             data_dictionary_text=data_dict_block,
             api_contracts_text="\n".join(contract_lines) or asset.api_endpoint,
             business_rules_text="\n".join(rule_lines) or "无",
         )
-        if evidence_context is not None and asset.business_rules:
-            sources = ObservedSourceIndex(evidence_context)
-            if sources.on_disk:
-                excerpt_blocks: List[str] = []
-                used_chars = 0
-                for idx, r in enumerate(asset.business_rules, 1):
-                    if r.anchor is None or r.anchor.grounding == "inferred":
-                        continue
-                    excerpt = sources.extract_excerpt(r.anchor, radius=3, max_lines=16)
-                    if not excerpt:
-                        continue
-                    rid = (r.rule_id or f"BR_{idx:03d}").strip()
-                    block = f"### [{rid}] {r.code_anchor or r.anchor.format_str()}\n```\n{excerpt}\n```"
-                    if used_chars + len(block) > 3500 and excerpt_blocks:
-                        break
-                    excerpt_blocks.append(block)
-                    used_chars += len(block)
-                if excerpt_blocks:
-                    tc_prompt += "\n\n【规则关联原始源码片段 (用于精准设计边界与异常用例)】\n" + "\n".join(excerpt_blocks)
-        if critic_feedback:
-            tc_prompt += f"\n\n【上次用例生成被 Critic 驳回，请逐项修正】\n{critic_feedback}"
+        excerpt_block = self._extract_stage2_excerpts(asset, evidence_context)
+        if excerpt_block:
+            tc_prompt += f"\n\n【规则关联原始源码片段 (用于精准设计边界与异常用例)】\n{excerpt_block}"
         return tc_prompt

@@ -27,13 +27,13 @@ flowchart TD
 
     subgraph L1 ["1. 快路径装载与实证记忆召回 (<= 2500 字)"]
         Static["确定性快路径\nVueAdapter / GraphSlicer / DictCatalog"]:::fast
-        MemStore[("Verified Fact Store\n.casebuilder/facts.json\nApiMapping / Table / ModuleSummary / SQLDict")]:::mem
-        HumanFb["人工审阅与 Critic 避坑规则\n.casebuilder/human_feedback.md\nCRITIC_AUTO (hit >= 2)"]:::fb
+        MemStore[("Verified Fact Store\n.casebuilder/facts.json\nApiMapping / Baseline / SQLDict")]:::mem
+        HumanFb["人工审阅强制约束\n.casebuilder/human_feedback.md\nHUMAN_OVERRIDE (只读)"]:::fb
     end
 
-    subgraph L2 ["2. 自适应调查与副产物上报 (Adaptive InnerLoop I)"]
-        Investigator["AgenticInvestigator\nexplore_budget (可早停 READY)\n+ 独立 critic_retry_budget"]:::ai
-        Discover["零额外调用副产物\nREADY.memory_discoveries\n+ 确定性 API/路由配对兜底"]:::ai
+    subgraph L2 ["2. 自适应调查与确定性配对 (Adaptive InnerLoop I)"]
+        Investigator["AgenticInvestigator\nexplore_budget (可早停直出)\n+ 独立 critic_retry_budget"]:::ai
+        Discover["确定性 API/路由配对\nunresolved_api_imports + api_contracts\n+ js_ast 函数体源码核验"]:::ai
     end
 
     subgraph L3 ["3. 实证准入门禁与防污染写盘 (Verification Gates)"]
@@ -43,7 +43,7 @@ flowchart TD
 
     subgraph L4 ["4. 三速反馈输出与离线代码编译 (Three-Speed Outputs)"]
         FastOut["快环 (秒级)\n同仓后续页面直通匹配后端路由与物理表"]:::mem
-        MedOut["中环 (分钟级)\nCritic 教训累计与真实补查热点 (INV-06)"]:::fb
+        MedOut["中环 (分钟级)\n运行账单 run_summary.json 与真实补查热点 (INV-06)"]:::fb
         SlowOut["慢环 (离线编译)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> audit --emit-brief + verify-patch 验收"]:::gate
     end
 
@@ -62,25 +62,23 @@ flowchart TD
 
 | 防线原则 | 核心约束 | 工程实现（`case_builder/memory/store.py`） |
 | :--- | :--- | :--- |
-| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 或触发 `blocks_memory` 阻断告警的事实绝不入库；LLM 上报的发现必须经过磁盘存在性、符号/文件锚点与路由核验。 | `record_from_run` 检查 `critic_report.passed` 与 `critic_report.memory_safe`（结构化 `CriticFinding` 判定）；任一不满足时**仅累计 `FeedbackLesson`**，绝不写入 `ApiMappingFact` / `TableFact` / `ModuleSummaryFact`。 |
-| **2. 指纹自动淘汰**<br>(`SHA256 Anti-Rot`) | 目标代码一旦修改或删除，旧记忆必须立刻失效，避免过期规则误导。 | 每条事实绑定目标文件 `sha256[:12]`；加载、快路径检索与 Prompt 召回前自动运行 `prune_stale()`，哈希变化即毫秒级剔除。 |
-| **3. 精准检索 + 硬预算**<br>(`Scoped <= 2500 chars`) | 避免 Context Rot 与注意力稀释，仅注入与当前页面相关的记忆。 | 按当前组件、API 文件、后端调用树与路由域前缀精准过滤，按 `HUMAN_OVERRIDE > CRITIC_AUTO > ApiMapping > ModuleSummary > TableFact` 优先级裁剪至 `<= 2500` 字符，且**不混入 `source_corpus`**。 |
-| **4. 运动员与裁判隔离**<br>(`Referee Isolation`) | 记忆只帮“运动员”提速与避坑，绝不能跳过或放宽“裁判”门禁。 | 每次产出仍须完整通过 `CriticValidator` 七项校验；离线静态 `AuditRunner` 默认 `use_memory=False`，保证体检与黄金基准可重现。 |
+| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 或触发 `blocks_memory` 阻断告警的事实绝不入库；API 映射必须经过磁盘存在性、`js_ast` 函数体源码字面核验与路由校验。 | `record_from_run` 检查 `critic_report.passed` 与 `critic_report.memory_safe`（结构化 `CriticFinding` 判定）；任一不满足时直接返回，绝不写入 `ApiMappingFact`。 |
+| **2. 指纹自动淘汰**<br>(`SHA256 Anti-Rot`) | 目标代码一旦修改或删除，旧记忆必须立刻失效，避免过期规则误导。 | 每条事实绑定目标文件 `sha256[:12]`；加载、快路径检索（纯只读 `lookup_api_mappings`）与 Prompt 召回前自动校验指纹，哈希变化即毫秒级剔除。 |
+| **3. 精准检索 + 硬预算**<br>(`Scoped <= 2500 chars`) | 避免 Context Rot 与注意力稀释，仅注入与当前页面相关的记忆。 | 按当前组件、API 文件与路由域前缀精准过滤，按 `HUMAN_OVERRIDE > ApiMapping` 优先级裁剪至 `<= 2500` 字符，且**不混入 `source_corpus`**。 |
+| **4. 运动员与裁判隔离**<br>(`Referee Isolation`) | 记忆只帮“运动员”提速与避坑，绝不能跳过或放宽“裁判”门禁。 | 每次产出仍须完整通过 `CriticValidator` 校验；离线静态 `AuditRunner` 默认 `use_memory=False`，保证体检与黄金基准可重现。 |
 
 ---
 
 ## 四、 核心契约与模块说明
 
 ### 4.1 记忆存储模型（`case_builder/facts/` + `case_builder/memory/`）
-持久化于目标仓库 `.casebuilder/facts.json`（由 `VerifiedFactStore` 统一管理，原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.casebuilder/human_feedback.md` 严格只读：
-1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `ProjectAnalyzer.extract_and_slice()` 在静态解析失败时直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
-2. **`TableFact`**：`table_name`、`entity_name`、`mapper_file`、`primary_key`、`key_columns`、`file_hash`。
-3. **`ModuleSummaryFact`**：`file_path`、`summary`（≤ 300 字）、`key_rules`、`file_hash`，加速同域后续页理解大型 Service。
-4. **`FeedbackLesson`**：区分 `CRITIC_AUTO`（Critic 高频驳回/告警归因，仅在 `hit_count >= 2` 或命中作用域时注入）与 `HUMAN_OVERRIDE`（解析 `.casebuilder/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入）。
+持久化于目标仓库 `.casebuilder/facts.json`（由 `VerifiedFactStore` 统一管理，原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.casebuilder/human_feedback.md` 严格只读（Phase 6 已裁撤冗余的 `TableFact`、`ModuleSummaryFact`、`CRITIC_AUTO` 静态复读与主模型 `memory_discoveries` 副产物）：
+1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `ProjectAnalyzer.extract_and_slice()` 在静态解析失败时通过纯只读 `lookup_api_mappings()` 直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
+2. **`FeedbackLesson`（`HUMAN_OVERRIDE`）**：只读解析 `.casebuilder/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入 Prompt。
 
 ### 4.2 自适应 `AgenticInvestigator`（`case_builder/agent/investigator.py`）
-- **解耦双预算**：将探索步数 `explore_budget = max_steps - 1`（默认 `max_steps=5`，支持 `--max-steps 1` 单轮快速直出）与 Critic 修正步数 `critic_retry_budget = max_critic_retries`（默认 `1`）分离。简单页或命中记忆页可在 Turn 1 直接 `READY` 早停；复杂页耗尽探索轮次后，仍保留独立的 Critic 驳回修正机会。
-- **单轮 4 并发工具 + 零额外调用回流 + 逐轮 Critic 轨迹**：每轮最多并发执行 4 个工具请求；`READY` JSON 新增可选 `memory_discoveries` 字段，单轮顺带回收新发现，零额外 LLM 开销；每轮 Critic 校验结果独立追加至 `agent_metadata.critic_history` 并产出 `critic_first_pass` 与 `duration_ms`，配合运行结束的 `output_cases/run_summary.json` 支撑 Cold vs Warm 指标对照。
+- **解耦双预算**：将探索步数 `explore_budget = max_steps - 1`（默认 `max_steps=5`，支持 `--max-steps 1` 单轮快速直出）与 Critic 修正步数 `critic_retry_budget = max_critic_retries`（默认 `1`）分离。简单页或命中记忆页可在 Turn 1 直接收口；复杂页耗尽探索轮次后，仍保留独立的 Critic 驳回修正机会。
+- **单轮 4 并发工具 + 确定性配对回流 + 逐轮 Critic 轨迹**：每轮最多并发执行 4 个工具请求；主模型专注产出纯净 `FeatureAsset`，由 `record_from_run` 在 Critic 通过后做确定性 API/路由配对回流；每轮 Critic 校验结果独立追加至 `agent_metadata.critic_history` 并产出 `critic_first_pass` 与 `duration_ms`，配合运行结束的 `output_cases/run_summary.json` 支撑 Cold vs Warm 指标对照。
 
 ### 4.3 闭合“反馈账本 → 离线自愈”断点
 - **`ANOMALY_PARTIAL_API_LOSS`**（[vue_adapter.py](../case_builder/client/vue_adapter.py)、[anomaly_detector.py](../case_builder/agent/anomaly_detector.py)、[clustering.py](../case_builder/audit/clustering.py)）：当页面/子组件从有效 HTTP API 模块导入函数但未解析出 URL 时抛出高危异常并路由至 `ENGINE_HEAL`，避免被 `/common/` 等外部豁免调用掩盖。

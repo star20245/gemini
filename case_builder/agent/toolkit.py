@@ -1,3 +1,4 @@
+import fnmatch
 import logging
 import os
 import re
@@ -6,7 +7,7 @@ import sqlite3
 import subprocess
 import threading
 from abc import ABC, abstractmethod
-from typing import Any, Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..graph.graph_slicer import GraphSlicer
 from ..profile.loader import load_project_profile
@@ -29,7 +30,7 @@ class IInvestigationToolkit(ABC):
         pass
 
     @abstractmethod
-    def search_code(self, keyword: str, scope: str = "all") -> str:
+    def search_code(self, keyword: str, scope: str = "all", path_glob: str = "") -> str:
         """在工程源码中按关键字检索匹配行 (用于补充 Store、权限码、字典、XML SQL 等)"""
         pass
 
@@ -37,6 +38,10 @@ class IInvestigationToolkit(ABC):
     def get_observed_files(self) -> Set[str]:
         """返回本轮调查已实际查证过的文件路径集合"""
         pass
+
+    def get_observed_ranges(self) -> Dict[str, Optional[List[Tuple[int, int]]]]:
+        """返回本轮调查已实际查证过的文件行区间账本（None 表示整文件已观察）"""
+        return {}
 
 
 class LocalCodeGraphToolkit(IInvestigationToolkit):
@@ -68,12 +73,16 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         ignore_path_patterns: Optional[List[str]] = None,
         explore_backend: Optional[str] = None,
         external_explore_fn: Optional[Callable[[str], Optional[str]]] = None,
+        focus_dir: Optional[str] = None,
     ):
         self.project_root = os.path.abspath(project_root)
         self.client_root = os.path.abspath(client_root) if client_root else self.project_root
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
         self.observed_files: Set[str] = set()
+        self.observed_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
         self._obs_lock = threading.Lock()
+        norm_focus = (focus_dir or "").strip().replace("\\", "/").strip("/")
+        self.focus_dir = norm_focus
 
         if dialect_profile is None:
             if graph_slicer is not None:
@@ -105,16 +114,55 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         self.explore_backend = str(raw_backend).strip().lower() or "sqlite"
         self.external_explore_fn = external_explore_fn
 
-    def register_observed_file(self, path: str):
-        if path:
-            norm = path.replace("\\", "/").lstrip("/")
-            with self._obs_lock:
-                self.observed_files.add(norm)
-                self.observed_files.add(os.path.basename(norm))
+    @staticmethod
+    def _merge_line_ranges(ranges: List[Tuple[int, int]], new_range: Tuple[int, int]) -> List[Tuple[int, int]]:
+        merged: List[Tuple[int, int]] = []
+        for s, e in sorted([*ranges, new_range]):
+            if not merged or s > merged[-1][1] + 1:
+                merged.append((s, e))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        return merged
+
+    def register_observed_file(
+        self,
+        path: str,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ):
+        if not path:
+            return
+        norm = path.replace("\\", "/").lstrip("/")
+        resolved_abs = self._safe_resolve(path)
+        canon_rel = (
+            os.path.relpath(resolved_abs, self.project_root).replace("\\", "/")
+            if resolved_abs
+            else norm
+        )
+        with self._obs_lock:
+            self.observed_files.add(norm)
+            self.observed_files.add(os.path.basename(norm))
+            if start_line is None:
+                self.observed_ranges[canon_rel] = None
+            else:
+                s = max(1, int(start_line))
+                e = max(s, int(end_line) if end_line is not None else s)
+                existing = self.observed_ranges.get(canon_rel)
+                if canon_rel not in self.observed_ranges:
+                    self.observed_ranges[canon_rel] = [(s, e)]
+                elif existing is not None:
+                    self.observed_ranges[canon_rel] = self._merge_line_ranges(existing, (s, e))
 
     def get_observed_files(self) -> Set[str]:
         with self._obs_lock:
             return set(self.observed_files)
+
+    def get_observed_ranges(self) -> Dict[str, Optional[List[Tuple[int, int]]]]:
+        with self._obs_lock:
+            return {
+                k: (None if v is None else list(v))
+                for k, v in self.observed_ranges.items()
+            }
 
     def _safe_resolve(self, file_path: str) -> Optional[str]:
         hit = safe_resolve_within((self.project_root, self.client_root), file_path, require_file=True)
@@ -138,8 +186,6 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
             return f"[read_code_lines] 未找到工程内文件或路径受限: {file_path}"
 
         rel = os.path.relpath(abs_path, self.project_root).replace("\\", "/")
-        self.register_observed_file(rel)
-        self.register_observed_file(file_path)
 
         try:
             with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -151,6 +197,9 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         s = max(1, int(start))
         # 单次最多读取 200 行，减少长组件分页浪费轮次
         e = min(total, max(s, int(end)), s + 199)
+        self.register_observed_file(rel, start_line=s, end_line=e)
+        if file_path and file_path != rel:
+            self.register_observed_file(file_path, start_line=s, end_line=e)
 
         numbered = [f"{idx}: {lines[idx - 1].rstrip()}" for idx in range(s, e + 1)]
         return f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(numbered)
@@ -270,13 +319,12 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                     ]
                     node_parts.append("  <- 入边调用: " + "; ".join(in_desc))
 
-                # 附带精简源码
+                # 附带精简源码（由 read_code_lines 精准登记实际读取行区间，不整文件登记）
                 s = node["start_line"]
                 e = min(node["end_line"], s + 45)
                 snippet = self.read_code_lines(node["file_path"], s, e)
                 node_parts.append(snippet)
                 block = "\n".join(node_parts)
-                self.register_observed_file(node["file_path"])
                 out.append(block)
                 cur_len += len(block) + 1
 
@@ -290,14 +338,15 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                 except Exception:
                     pass
 
-    def search_code(self, keyword: str, scope: str = "all") -> str:
+    def search_code(self, keyword: str, scope: str = "all", path_glob: str = "") -> str:
         kw = keyword.strip()
         if not kw:
             return "[search_code] 关键字为空。"
 
-        matches: List[str] = []
         kw_lower = kw.lower()
+        glob_pat = (path_glob or "").strip().replace("\\", "/")
         search_root = self.client_root if scope == "client" else self.project_root
+        candidates: List[Tuple[int, str, str]] = []
 
         for root, dirs, files in os.walk(search_root):
             pruned_dirs: List[str] = []
@@ -322,16 +371,33 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
                 rel = os.path.relpath(full, self.project_root).replace("\\", "/")
                 if self._is_ignored(rel):
                     continue
-                try:
-                    with open(full, "r", encoding="utf-8", errors="ignore") as fp:
-                        for lineno, line in enumerate(fp, 1):
-                            if kw_lower in line.lower():
-                                self.register_observed_file(rel)
-                                matches.append(f"{rel}:{lineno}: {line.strip()[:160]}")
-                                if len(matches) >= 20:
-                                    return f"=== 搜索 '{kw}' 命中前 20 条 ===\n" + "\n".join(matches)
-                except Exception:
+                if glob_pat and not (fnmatch.fnmatch(rel, glob_pat) or fnmatch.fnmatch(f, glob_pat)):
                     continue
+                priority = 1
+                if self.focus_dir and (rel.startswith(self.focus_dir + "/") or rel == self.focus_dir):
+                    priority = 0
+                candidates.append((priority, rel, full))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        max_hits_per_file = 3
+        max_total_hits = 24
+        matches: List[str] = []
+        for _prio, rel, full in candidates:
+            file_hits = 0
+            try:
+                with open(full, "r", encoding="utf-8", errors="ignore") as fp:
+                    for lineno, line in enumerate(fp, 1):
+                        if kw_lower in line.lower():
+                            self.register_observed_file(rel, start_line=lineno, end_line=lineno)
+                            matches.append(f"{rel}:{lineno}: {line.strip()[:160]}")
+                            file_hits += 1
+                            if len(matches) >= max_total_hits:
+                                return f"=== 搜索 '{kw}' 命中前 {max_total_hits} 条 ===\n" + "\n".join(matches)
+                            if file_hits >= max_hits_per_file:
+                                break
+            except Exception:
+                continue
 
         if not matches:
             return f"[search_code] 未在工程内搜到 '{kw}'。"

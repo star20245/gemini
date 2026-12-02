@@ -153,3 +153,20 @@ class DictionaryDiscoveryTest(unittest.TestCase):
         self.assertTrue(all(r.status == "verified" for r in results))
         self.assertEqual(sum(r.model_calls for r in results), 1)
         self.assertEqual(sum(r.cache_hit for r in results), 2)
+
+    def test_sql_parser_decoupled_from_dict_providers(self):
+        import inspect
+        from case_builder.knowledge import sql_mapping, sql_parser
+
+        self.assertNotIn("dict_providers", inspect.getsource(sql_mapping))
+        schemas = {}
+        sql_parser.collect_create_table_schemas(
+            "CREATE TABLE t_demo (id INT, code VARCHAR(32), PRIMARY KEY (id));",
+            schemas,
+        )
+        self.assertEqual(schemas["t_demo"], ["id", "code"])
+        stmts = sql_parser.iter_sql_statements("INSERT INTO t_demo VALUES (1, 'a;b'); -- tail")
+        self.assertEqual(len(stmts), 1)
+        tuples = sql_parser.extract_sql_value_tuples("(1, 'a;b'), (2, CONCAT('x', 'y'))")
+        self.assertEqual(len(tuples), 2)
+        self.assertEqual(sql_parser.split_sql_values(tuples[0]), ["1", "a;b"])

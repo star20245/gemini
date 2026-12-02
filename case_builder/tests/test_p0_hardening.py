@@ -204,6 +204,7 @@ class TestP0Hardening(unittest.TestCase):
             self.assertEqual(bslice.table_schemas[0]["source_anchor"], "resources/mapper/OrderMapper.xml")
             self.assertIn("order_no(orderNo)", bslice.table_schemas[0].key_columns)
 
+            # TableFact 已从 memory 精简下线，table_schemas 由 GraphSlicer 确定性提取，不再冗余入库
             store = ProjectMemoryStore(tmp, tmp, clear=True)
             entry = ClientEntry(entry_id="1", entry_title="订单", route_path="/order", component_path="src/views/order.vue")
             asset = FeatureAsset(
@@ -212,7 +213,7 @@ class TestP0Hardening(unittest.TestCase):
                 api_endpoint="GET /order/list",
                 business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="OrderController.java:1", description="x")],
             )
-            store.record_from_run(
+            stats = store.record_from_run(
                 entry=entry,
                 asset=asset,
                 critic_report=CriticReport(passed=True),
@@ -222,20 +223,8 @@ class TestP0Hardening(unittest.TestCase):
                 backend_slices=[bslice],
                 registered_routes=[],
             )
-            snap = store.get_snapshot()
-            self.assertEqual(len(snap.table_facts), 1)
-            tf = snap.table_facts[0]
-            self.assertEqual(tf.table_name, "t_order")
-            self.assertEqual(tf.mapper_file, "resources/mapper/OrderMapper.xml")
-            self.assertTrue(bool(tf.file_hash))
-            self.assertIn("order_no(orderNo)", tf.key_columns)
-
-            # 修改源码 XML 后，prune_stale 必须立刻淘汰该 TableFact（修复前因 mapper_file/file_hash 为空永不淘汰）
-            with open(mapper_abs, "w", encoding="utf-8") as f:
-                f.write(xml_v1 + "<!-- modified -->\n")
-            pruned = store.prune_stale()
-            self.assertEqual(pruned, 1)
-            self.assertEqual(len(store.get_snapshot().table_facts), 0)
+            self.assertEqual(stats, {"api_mappings": 0})
+            self.assertEqual(store.fact_store.list_fresh("table_fact"), [])
 
     def test_format_backend_slices_only_registers_prompt_included_files(self):
         """超过预算被裁掉或被过滤为 DTO 的后端文件，不得出现在 _format_backend_slices_with_files 的已展示集合中"""

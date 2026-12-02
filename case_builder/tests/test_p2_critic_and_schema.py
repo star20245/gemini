@@ -226,20 +226,14 @@ class TestP2CriticAndSchema(unittest.TestCase):
                 critic_report=rep,
                 observed_files={"src/api/demo.js"},
                 tool_queried_files={"src/api/demo.js"},
-                unresolved_api_imports={},
+                unresolved_api_imports={"src/api/demo.js": ["saveDemo"]},
                 backend_slices=[],
                 registered_routes=[],
-                raw_discoveries={
-                    "api_mappings": [{"api_file": "src/api/demo.js", "func_name": "saveDemo", "method": "POST", "path": "/demo/save"}],
-                    "module_summaries": [{"file_path": "src/api/demo.js", "summary": "摘要"}],
-                },
             )
-            # Gate 1: 结构化 code 沉淀了 CRITIC_ACTOR_GROUNDING 教训
-            self.assertEqual(stats["feedback_lessons"], 1)
-            self.assertEqual(store.get_snapshot().feedback_lessons[0].lesson_id, "CRITIC_ACTOR_GROUNDING")
-            # Gate 2: memory_safe=False 阻止了事实入库
+            # Gate 2: memory_safe=False 阻止了确定性 api_mapping 入库，且不再写入 feedback_lesson / module_summary
             self.assertEqual(stats["api_mappings"], 0)
-            self.assertEqual(stats["module_summaries"], 0)
+            self.assertEqual(store.fact_store.list_fresh("feedback_lesson"), [])
+            self.assertEqual(store.fact_store.list_fresh("module_summary"), [])
 
             # 对比：召回类告警 (MISSING_WRITE_ENDPOINT) 不阻断 memory_safe
             rep_recall = CriticValidator.verify_with_context(
@@ -274,12 +268,12 @@ class TestP2CriticAndSchema(unittest.TestCase):
         expected_stage1 = {
             "feature_name", "menu_path", "api_endpoint", "summary",
             "sub_use_cases", "access_control", "table_schemas",
-            "api_contracts", "business_rules", "memory_discoveries",
+            "api_contracts", "business_rules",
         }
         for fname in expected_stage1:
             self.assertIn(f'"{fname}"', AGENTIC_SYSTEM_PROMPT)
             self.assertIn(fname, InvestigatorStage1Output.model_fields)
-        for excluded in ("agent_metadata", "section_no", "menu_breadcrumb", "data_dictionary"):
+        for excluded in ("agent_metadata", "section_no", "menu_breadcrumb", "data_dictionary", "memory_discoveries"):
             self.assertNotIn(f'"{excluded}"', AGENTIC_SYSTEM_PROMPT)
 
         # 3. TESTCASE_SYSTEM_PROMPT 自动包含 TestCaseEntity 全部字段

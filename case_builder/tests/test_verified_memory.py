@@ -128,50 +128,43 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 feature_name="评测列表",
                 menu_path="/eval/index",
                 api_endpoint="POST /evaluation/task/list",
-                table_schemas=[TableSchemaEntity(table_name="kb_eval_task", source_anchor="backend/src/main/resources/mapper/kbevaltask_mysql.xml")],
+                api_contracts=[
+                    ApiContractEntity(endpoint="POST /evaluation/task/list", purpose="列表", grounding_type="源码实证"),
+                    ApiContractEntity(endpoint="POST /ghost/api", purpose="幻觉接口", grounding_type="契约推演"),
+                ],
                 business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="x")],
                 test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
             )
 
-            # 1. Critic FAIL 时绝不写入事实记忆，但记录 CRITIC_AUTO 教训
+            # 1. Critic FAIL 时绝不写入事实记忆
             fail_critic = CriticReport(passed=False, issues=["静态源码已实证存在以下关键字段，但生成的子用例规格中完全遗漏: 名称"])
             stats_fail = store.record_from_run(
                 entry=entry, asset=asset, critic_report=fail_critic,
-                observed_files={"src/api/evaluationApis.js", "backend/src/main/resources/mapper/kbevaltask_mysql.xml"},
+                observed_files={"src/api/evaluationApis.js"},
                 tool_queried_files={"src/api/evaluationApis.js"},
-                unresolved_api_imports={}, backend_slices=[], registered_routes=[],
-                raw_discoveries={
-                    "api_mappings": [{"api_file": "src/api/evaluationApis.js", "func_name": "evalTask$list", "method": "POST", "path": "/evaluation/task/list"}],
-                    "module_summaries": [{"file_path": "src/api/evaluationApis.js", "summary": "评测API"}],
-                },
+                unresolved_api_imports={"src/api/evaluationApis.js": ["evalTask$list"]},
+                backend_slices=[], registered_routes=[],
             )
             self.assertEqual(stats_fail["api_mappings"], 0)
-            self.assertEqual(stats_fail["feedback_lessons"], 1)
             self.assertEqual(len(store.get_snapshot().api_mappings), 0)
 
-            # 2. Critic PASS 且绑定真实文件才入库；未存在于磁盘的假文件/假符号被拦截
+            # 2. Critic PASS 且绑定真实文件 + 源码实证才入库；契约推演或未观察文件被拦截
             pass_critic = CriticReport(passed=True)
             stats_ok = store.record_from_run(
                 entry=entry, asset=asset, critic_report=pass_critic,
-                observed_files={"src/api/evaluationApis.js", "backend/src/main/resources/mapper/kbevaltask_mysql.xml", "src/views/eval/index.vue"},
+                observed_files={"src/api/evaluationApis.js", "src/views/eval/index.vue"},
                 tool_queried_files={"src/api/evaluationApis.js"},
-                unresolved_api_imports={}, backend_slices=[], registered_routes=[],
-                raw_discoveries={
-                    "api_mappings": [
-                        {"api_file": "src/api/evaluationApis.js", "func_name": "evalTask$list", "method": "POST", "path": "/evaluation/task/list"},
-                        {"api_file": "src/api/fakeNotExist.js", "func_name": "x", "method": "POST", "path": "/a/b"},
-                        {"api_file": "src/api/evaluationApis.js", "func_name": "ghostFn", "method": "POST", "path": "/a/b"},
-                    ],
-                    "module_summaries": [
-                        {"file_path": "src/api/evaluationApis.js", "summary": "使用 post(path, data) 封装 /evaluation 接口"},
-                        {"file_path": "src/api/missing.js", "summary": "应被拒绝"},
-                    ],
+                unresolved_api_imports={
+                    "src/api/evaluationApis.js": ["evalTask$list"],
+                    "src/api/fakeNotExist.js": ["ghostFn"],
                 },
+                backend_slices=[], registered_routes=[],
             )
             self.assertEqual(stats_ok["api_mappings"], 1)
-            self.assertEqual(stats_ok["table_facts"], 1)
-            self.assertEqual(stats_ok["module_summaries"], 1)
-            self.assertEqual(len(store.lookup_api_mappings("src/api/evaluationApis.js", ["evalTask$list"])), 1)
+            # lookup_api_mappings 为纯只读操作，不会产生写副作用
+            reused = store.lookup_api_mappings("src/api/evaluationApis.js", ["evalTask$list"])
+            self.assertEqual(len(reused), 1)
+            self.assertEqual(reused[0].path, "/evaluation/task/list")
 
             # 3. 源文件修改导致 SHA256 变化 -> 自动淘汰过期记忆
             api_file_abs = os.path.join(tmp, "web", "src", "api", "evaluationApis.js")
@@ -180,8 +173,6 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             self.assertEqual(store.lookup_api_mappings("src/api/evaluationApis.js", ["evalTask$list"]), [])
             reloaded = ProjectMemoryStore(tmp, client_root)
             self.assertEqual(len(reloaded.get_snapshot().api_mappings), 0)
-            self.assertEqual(len(reloaded.get_snapshot().module_summaries), 0)
-            self.assertEqual(len(reloaded.get_snapshot().table_facts), 1)
 
     def test_fast_path_memory_reuse_across_pages(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,24 +254,18 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 passed=True,
                 warnings=["以下关键变更/认证接口未在用例描述中显式体现: POST /evaluation/task/save"],
             )
-            # 1 次告警不晋升，第 2 次告警自动晋升
+            # human_feedback.md 按 scope 严格过滤注入，且绝不混入静态提示的 CRITIC_AUTO 复读规则
             store.record_from_run(entry, asset, warn_critic, {"src/views/eval/index.vue"}, set(), {}, [], [])
             ctx1 = store.format_context_for_prompt(entry, UIRules(), [], [], max_chars=2500)
             self.assertIn("评测任务删除前必须二次确认", ctx1)
             self.assertNotIn("仅其他模块生效", ctx1)
             self.assertNotIn("高频实证避坑经验", ctx1)
-
-            store.record_from_run(entry, asset, warn_critic, {"src/views/eval/index.vue"}, set(), {}, [], [])
-            ctx2 = store.format_context_for_prompt(entry, UIRules(), [], [], max_chars=2500)
-            self.assertIn("高频实证避坑经验", ctx2)
-            self.assertIn("每个核心写接口", ctx2)
-            self.assertLessEqual(len(ctx2), 2500)
+            self.assertEqual(store.fact_store.list_fresh("feedback_lesson"), [])
 
             # 并发读写压力验证 + human_feedback.md 未被篡改
-            def _worker(i: int):
+            def _worker(_i: int):
                 store.record_from_run(
                     entry, asset, warn_critic, {"src/views/eval/index.vue"}, set(), {}, [], [],
-                    raw_discoveries={"module_summaries": [{"file_path": "src/views/eval/index.vue", "summary": f"并发摘要 {i} " * 40}]}
                 )
                 return store.format_context_for_prompt(entry, UIRules(), [], [], max_chars=600)
 
@@ -308,14 +293,14 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 "memory_discoveries": {"module_summaries": [{"file_path": "index.vue", "summary": "首页"}]},
             }
 
-            # 1. 首轮早停 READY，且 memory_discoveries 不破坏 FeatureAsset 校验
+            # 1. 首轮早停 READY，且模型即使附带未定义字段也不破坏 FeatureAsset 校验
             mock_early = _SeqMockProvider([good_ready])
             inv_early = AgenticInvestigator(mock_early, max_steps=5, max_critic_retries=1)
             asset_e, crit_e = inv_early.investigate_and_build("base", entry, tk, [], [], [], mode="full", source_corpus="")
             self.assertTrue(crit_e.passed)
             self.assertEqual(asset_e.agent_metadata["steps_taken"], 1)
             self.assertEqual(asset_e.agent_metadata["explore_steps"], 0)
-            self.assertIn("module_summaries", asset_e.agent_metadata["memory_discoveries"])
+            self.assertNotIn("memory_discoveries", asset_e.agent_metadata)
 
             # 2. 耗尽探索步数后仍保留独立 Critic 修正机会（max_steps=2 -> explore=1, critic_retry=1）
             bad_ready = dict(good_ready)
@@ -400,11 +385,12 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
 
     def test_memory_models_preserve_defaults_on_missing_and_null(self):
         mem = ProjectMemoryData()
-        self.assertEqual(mem.schema_version, "1.0")
+        self.assertEqual(mem.schema_version, "2.0")
 
-        mem_null = ProjectMemoryData.model_validate({"schema_version": None, "api_mappings": None})
-        self.assertEqual(mem_null.schema_version, "1.0")
+        mem_null = ProjectMemoryData.model_validate({"schema_version": None, "api_mappings": None, "human_lessons": None})
+        self.assertEqual(mem_null.schema_version, "2.0")
         self.assertEqual(mem_null.api_mappings, [])
+        self.assertEqual(mem_null.human_lessons, [])
 
         fact = ApiMappingFact(api_file="src/api/a.js", path="/x")
         self.assertEqual(fact.func_name, "*")
@@ -424,10 +410,10 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
         self.assertEqual(fact_null.method, "POST")
         self.assertEqual(fact_null.hit_count, 1)
 
-        lesson = FeedbackLesson(lesson_id="L1", rule_text="r")
-        self.assertEqual(lesson.source, "CRITIC_AUTO")
+        lesson = FeedbackLesson(lesson_id="HUMAN_001", rule_text="r")
+        self.assertEqual(lesson.source, "HUMAN_OVERRIDE")
         self.assertEqual(lesson.scope, "*")
-        self.assertEqual(lesson.hit_count, 1)
+        self.assertEqual(lesson.hit_count, 99)
 
 
 if __name__ == "__main__":

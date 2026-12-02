@@ -461,6 +461,175 @@ class TestUnifiedAgentLoop(unittest.TestCase):
         # 第 3 轮超出预算后，仅新输出被紧凑截断
         self.assertIn("已达历史工具字符预算", tool_msgs[2]["content"])
 
+    def test_stage2_reuses_stage1_messages_prefix_and_falls_back_when_oversized(self):
+        """Stage 2 应字节级复用 Stage 1 messages 前缀命中 KV-Cache，超限时降级独立摘要"""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "views"), exist_ok=True)
+            with open(os.path.join(tmp, "src", "views", "Order.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div>Order</div></template>\n")
+
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("src/views/Order.vue")
+            entry = ClientEntry(entry_id="1", entry_title="订单", route_path="/order", component_path="src/views/Order.vue")
+
+            sent_payloads: List[Dict[str, Any]] = []
+            srs_json = {
+                "feature_name": "订单",
+                "menu_path": "/order",
+                "api_endpoint": "POST /order/save",
+                "business_rules": [{
+                    "rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI",
+                    "code_anchor": "src/views/Order.vue:1", "description": "订单校验",
+                }],
+            }
+            tc_json = {
+                "test_cases": [{
+                    "case_id": "TC_001", "type": "POSITIVE", "title": "提交订单",
+                    "pre_condition": "已登录", "input_and_steps": "点击保存",
+                    "expected_ui": "提示成功", "expected_db": "写入订单表", "related_rules": ["BR_001"],
+                }]
+            }
+
+            provider = UniversalOpenAICompatibleProvider("http://127.0.0.1:9999/v1", "k", "m")
+            resps = [
+                _make_http_resp({"role": "assistant", "content": json.dumps(srs_json, ensure_ascii=False)}),
+                _make_http_resp({"role": "assistant", "content": json.dumps(tc_json, ensure_ascii=False)}),
+            ]
+
+            def _fake_post(_url, headers=None, json=None, timeout=None):
+                sent_payloads.append(_copy(json))
+                return resps.pop(0)
+
+            import json as _j
+            _copy = lambda obj: _j.loads(_j.dumps(obj, ensure_ascii=False))
+
+            sess = MagicMock()
+            sess.post.side_effect = _fake_post
+            inv = AgenticInvestigator(provider, max_steps=1, semantic_critic="off")
+            with patch.object(provider, "_get_session", return_value=sess):
+                asset, rep = inv.investigate_and_build("BASE_PROMPT", entry, tk, [], [], [], mode="full")
+
+            self.assertTrue(rep.passed)
+            self.assertTrue(asset.agent_metadata.get("stage2_shared_prefix"))
+            self.assertEqual(len(sent_payloads), 2)
+            s1_msgs = sent_payloads[0]["messages"]
+            s2_msgs = sent_payloads[1]["messages"]
+            # Stage 2 的前缀与 Stage 1 的 [system, user] 字节级一致，且附带 Stage 1 assistant 终稿 + Stage 2 指令
+            self.assertEqual(s2_msgs[:2], s1_msgs)
+            self.assertEqual(s2_msgs[2]["role"], "assistant")
+            self.assertEqual(s2_msgs[3]["role"], "user")
+            self.assertIn("阶段二任务", s2_msgs[3]["content"])
+            self.assertNotIn("tools", sent_payloads[1])
+            self.assertIn("response_format", sent_payloads[1])
+
+            # 2. 超出 STAGE2_SHARED_PREFIX_MAX_CHARS 时自动降级到独立摘要会话
+            sent_fallback: List[Dict[str, Any]] = []
+            resps_fb = [
+                _make_http_resp({"role": "assistant", "content": json.dumps(srs_json, ensure_ascii=False)}),
+                _make_http_resp({"role": "assistant", "content": json.dumps(tc_json, ensure_ascii=False)}),
+            ]
+
+            def _fake_post_fb(_url, headers=None, json=None, timeout=None):
+                sent_fallback.append(_copy(json))
+                return resps_fb.pop(0)
+
+            sess_fb = MagicMock()
+            sess_fb.post.side_effect = _fake_post_fb
+            with patch.object(provider, "_get_session", return_value=sess_fb), \
+                 patch.object(AgenticInvestigator, "STAGE2_SHARED_PREFIX_MAX_CHARS", 10):
+                asset_fb, rep_fb = inv.investigate_and_build("BASE_PROMPT", entry, tk, [], [], [], mode="full")
+
+            self.assertTrue(rep_fb.passed)
+            self.assertFalse(asset_fb.agent_metadata.get("stage2_shared_prefix"))
+            self.assertEqual(len(sent_fallback[1]["messages"]), 2)
+            self.assertIn("资深测试架构师", sent_fallback[1]["messages"][0]["content"])
+
+    def test_explore_prose_wrapup_transitions_smoothly_to_response_schema_without_penalty(self):
+        """探索轮（无 response_schema）返回自然语言总结时，应平滑切换至终稿 Schema 轮且不扣门禁配额"""
+        reg = ToolRegistry([
+            ToolSpec(name="echo", description="echo", args_model=_EchoArgs, handler=lambda a: a.text),
+        ])
+        seen_schemas: List[Any] = []
+        seen_tools: List[bool] = []
+
+        class _ProseWrapupProvider:
+            def __init__(self):
+                self.n = 0
+
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
+                seen_tools.append(bool(tools))
+                seen_schemas.append(response_schema)
+                self.n += 1
+                if self.n == 1:
+                    return TurnResponse(
+                        content="探索已完成，准备撰写最终 JSON。",
+                        parsed_dict=None,
+                        raw_assistant_msg={"role": "assistant", "content": "探索已完成，准备撰写最终 JSON。"},
+                    )
+                return TurnResponse(
+                    content='{"answer": "ok"}',
+                    parsed_dict={"answer": "ok"},
+                    raw_assistant_msg={"role": "assistant", "content": '{"answer": "ok"}'},
+                )
+
+        loop = AgentLoop(
+            model_provider=_ProseWrapupProvider(),
+            tools=reg,
+            final_schema=_SimpleOutput,
+            gate=lambda _out, _st: GateResult(passed=True),
+            config=LoopConfig(max_tool_turns=3, max_gate_retries=1, max_total_turns=4),
+        )
+        res = loop.run("sys", "usr")
+        self.assertEqual(res.output.answer, "ok")
+        self.assertEqual(res.gate_retries, 0)
+        self.assertEqual(res.gate_history, [])
+        self.assertEqual(seen_tools, [True, False])
+        self.assertEqual(seen_schemas, [None, _SimpleOutput])
+
+    def test_pipeline_config_and_entry_evidence_bundle_roundtrip(self):
+        """PipelineConfig 与 EntryEvidenceBundle 可驱动 PipelineOrchestrator 完整构建"""
+        from case_builder.config import PipelineConfig
+        from case_builder.orchestrator import PipelineOrchestrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src", "router"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src", "views", "cfg"), exist_ok=True)
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(tmp, "src", "router", "index.js"), "w", encoding="utf-8") as f:
+                f.write("export default [{ path: '/cfg', meta: { title: '配置' }, component: () => import('@/views/cfg/index.vue') }]\n")
+            with open(os.path.join(tmp, "src", "views", "cfg", "index.vue"), "w", encoding="utf-8") as f:
+                f.write("<template><div>cfg</div></template>\n")
+
+            class _OneTurnProvider:
+                def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
+                    c = json.dumps({
+                        "feature_name": "配置",
+                        "menu_path": "/cfg",
+                        "api_endpoint": "无",
+                        "business_rules": [{
+                            "rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI",
+                            "code_anchor": "src/views/cfg/index.vue:1", "description": "展示配置页",
+                        }],
+                    }, ensure_ascii=False)
+                    return TurnResponse(content=c, parsed_dict=json.loads(c), raw_assistant_msg={"role": "assistant", "content": c})
+
+            cfg = PipelineConfig(
+                project_root=tmp,
+                client_dir=tmp,
+                auto_index=False,
+                mode="srs",
+                max_steps=1,
+                use_memory=False,
+                verify_sql_dicts=False,
+                semantic_critic="off",
+            )
+            orch = PipelineOrchestrator(config=cfg, model_provider=_OneTurnProvider())
+            assets = orch.run_pipeline(workers=1)
+            self.assertEqual(len(assets), 1)
+            self.assertEqual(assets[0].feature_name, "配置")
+            self.assertTrue(assets[0].agent_metadata["critic_passed"])
+
     def test_cli_retires_tool_mode_and_heal_subcommand(self):
         parser = build_parser()
         parsed = parser.parse_args(["build", "--entry", "x"])

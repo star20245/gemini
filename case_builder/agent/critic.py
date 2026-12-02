@@ -1,5 +1,6 @@
 import os
 import re
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ class CriticReport(BaseModel):
 class EvidenceContext:
     """运行期实证上下文（一次性构造，贯穿 Investigator 与 Critic 各检查规则）"""
     observed_files: Set[str] = field(default_factory=set)
+    observed_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = field(default_factory=dict)
     network_calls: List[NetworkCall] = field(default_factory=list)
     backend_slices: List[BackendSlice] = field(default_factory=list)
     require_test_cases: bool = True
@@ -59,6 +61,10 @@ class EvidenceContext:
     def with_updates(self, **kwargs) -> "EvidenceContext":
         data = {
             "observed_files": set(self.observed_files),
+            "observed_ranges": {
+                k: (None if v is None else list(v))
+                for k, v in self.observed_ranges.items()
+            },
             "network_calls": list(self.network_calls),
             "backend_slices": list(self.backend_slices),
             "require_test_cases": self.require_test_cases,
@@ -103,9 +109,16 @@ class ObservedSourceIndex:
 
     def __init__(self, ctx: EvidenceContext):
         self.on_disk = bool(ctx.project_root or ctx.client_root)
+        self.project_root = Path(ctx.project_root).resolve() if ctx.project_root and Path(ctx.project_root).is_dir() else None
         self.roots = {Path(r).resolve() for r in (ctx.project_root, ctx.client_root) if r and Path(r).is_dir()}
+        self._db_path: Optional[Path] = (
+            self.project_root / ".codegraph" / "codegraph.db"
+            if self.project_root and (self.project_root / ".codegraph" / "codegraph.db").is_file()
+            else None
+        )
         self.observed: Set[Path] = set()
         self.by_name: Dict[Path, Set[Path]] = defaultdict(set)
+        self.observed_ranges: Dict[Path, Optional[List[Tuple[int, int]]]] = {}
         self._lines_cache: Dict[Path, List[str]] = {}
         paths = {Path(p.replace("\\", "/")) for p in ctx.observed_files if p}
         qualified = {p for p in paths if p.parent != Path(".")}
@@ -120,6 +133,18 @@ class ObservedSourceIndex:
         if not self.on_disk:
             for path in self.basename_only:
                 self._register(path)
+        for raw_p, ranges in (ctx.observed_ranges or {}).items():
+            if not raw_p:
+                continue
+            p_obj = Path(raw_p.replace("\\", "/"))
+            targets = self._files(p_obj) if self.on_disk else {p_obj}
+            for tgt in targets:
+                if ranges is None:
+                    self.observed_ranges[tgt] = None
+                elif tgt not in self.observed_ranges:
+                    self.observed_ranges[tgt] = list(ranges)
+                elif self.observed_ranges[tgt] is not None:
+                    self.observed_ranges[tgt].extend(ranges)
 
     def _register(self, path: Path) -> None:
         self.observed.add(path)
@@ -181,8 +206,64 @@ class ObservedSourceIndex:
                 return None
         return self._lines_cache[source]
 
-    def extract_excerpt(self, anchor: Optional[CodeAnchor], radius: int = 5, max_lines: int = 40) -> Optional[str]:
-        """Extract numbered source lines around an observed CodeAnchor."""
+    def is_range_observed(
+        self,
+        source: Path,
+        start: int,
+        end: int,
+        tolerance: int = 2,
+    ) -> Tuple[bool, Optional[List[Tuple[int, int]]]]:
+        """Check whether [start, end] falls inside any observed line range for `source`."""
+        if source not in self.observed_ranges or self.observed_ranges[source] is None:
+            return True, None
+        ranges = self.observed_ranges[source] or []
+        for rs, re_ln in ranges:
+            if start >= rs - tolerance and end <= re_ln + tolerance:
+                return True, None
+        return False, sorted(ranges)
+
+    def _find_enclosing_node(self, source: Path, line_no: int) -> Optional[Tuple[int, int]]:
+        if self._db_path is None or self.project_root is None:
+            return None
+        try:
+            rel = source.relative_to(self.project_root).as_posix()
+        except ValueError:
+            rel = source.as_posix()
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            row = conn.execute(
+                """
+                SELECT start_line, end_line FROM nodes
+                WHERE kind IN ('method', 'function', 'constructor', 'route')
+                  AND start_line <= ? AND end_line >= ?
+                  AND (replace(file_path, '\\', '/') = ? OR replace(file_path, '\\', '/') LIKE ?)
+                ORDER BY (end_line - start_line) ASC
+                LIMIT 1
+                """,
+                (line_no, line_no, rel, f"%/{source.name}"),
+            ).fetchone()
+            if row and row[0] and row[1] and int(row[1]) >= int(row[0]):
+                return int(row[0]), int(row[1])
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return None
+
+    def extract_excerpt(
+        self,
+        anchor: Optional[CodeAnchor],
+        radius: int = 5,
+        max_lines: int = 40,
+        *,
+        expand_enclosing: bool = False,
+    ) -> Optional[str]:
+        """Extract numbered source lines around an observed CodeAnchor (optionally expanding to enclosing method)."""
         if not self.on_disk or anchor is None or not anchor.file or anchor.grounding == "inferred":
             return None
         source = self.match(anchor.file)
@@ -200,6 +281,35 @@ class ObservedSourceIndex:
             e_base = end if (end is not None and end >= start) else start
             if start < 1 or start > total:
                 return None
+            if expand_enclosing:
+                enc = self._find_enclosing_node(source, start)
+                if enc is not None:
+                    node_start = max(1, enc[0])
+                    node_end = min(total, enc[1])
+                    # Include contiguous @annotations / decorators immediately above method header
+                    ann_steps = 0
+                    while node_start > 1 and ann_steps < 6:
+                        prev_txt = lines[node_start - 2].strip()
+                        if prev_txt.startswith("@"):
+                            node_start -= 1
+                            ann_steps += 1
+                        else:
+                            break
+                    if node_end - node_start + 1 <= max_lines:
+                        return "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(node_start, node_end + 1))
+                    head_end = min(node_end, node_start + 11)
+                    win_s = max(head_end + 1, start - max(0, radius))
+                    win_e = min(node_end, e_base + max(0, radius))
+                    remain = max(1, max_lines - (head_end - node_start + 1))
+                    if win_e - win_s + 1 > remain:
+                        win_e = min(node_end, win_s + remain - 1)
+                    parts = [f"{ln}: {lines[ln - 1]}" for ln in range(node_start, head_end + 1)]
+                    if win_s <= win_e:
+                        if win_s > head_end + 1:
+                            parts.append("... (方法体中间省略)")
+                        parts.extend(f"{ln}: {lines[ln - 1]}" for ln in range(win_s, win_e + 1))
+                    return "\n".join(parts)
+
             s_idx = max(1, start - max(0, radius))
             e_idx = min(total, e_base + max(0, radius), s_idx + max(1, max_lines) - 1)
         elif anchor.symbol and anchor.symbol.strip():
@@ -289,6 +399,15 @@ def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tup
                     if start is None or not 1 <= start <= end <= len(lines):
                         reject("ANCHOR_LINE_OUT_OF_RANGE",
                                f"规则 {rid} 的源码行区间 '{ref.file}:{start}-{end}' 无效，文件共有 {len(lines)} 行。")
+                        continue
+                    ok_range, seen_ranges = sources.is_range_observed(source, start, end)
+                    if not ok_range:
+                        fmt = ", ".join(f"L{rs}-L{re_ln}" for rs, re_ln in (seen_ranges or []))
+                        reject(
+                            "ANCHOR_LINE_UNOBSERVED",
+                            f"规则 {rid} 引用了 '{ref.file}:{start}-{end}'，但本轮仅观察过该文件的行区间 {fmt}，"
+                            f"请先调用 read_code_lines 核实该区段代码后再引用。",
+                        )
                         continue
                     lines = lines[start - 1:end]
                 symbol = ref.symbol.strip()

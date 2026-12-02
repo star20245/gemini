@@ -1,6 +1,6 @@
-# 智能体架构全面演进与实测报告（Phase 1–5）
+# 智能体架构全面演进与实测报告（Phase 1–6）
 
-本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成五个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
+本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成六个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
 
 ---
 
@@ -36,11 +36,24 @@
   - 写入 `.casebuilder/facts.json`（`kind="sql_dict"`），指纹仅绑定 `.sql` 文件 Hash；`build`/`all` 默认开启。
 - `analyzer.py` 新增 `_match_catalog_dicts_in_components` 反向词元匹配，替代各前后端框架的字典引用正则。
 
+### Phase 6：会话复用、行级证据账本、记忆瘦身与配置收敛
+1. **Stage 2 共享前缀 KV-Cache 复用 + 死分支清理**（`agent/loop.py`、`agent/investigator.py`、`model/prompts.py`）
+   - `AgentLoop.run` 支持 `initial_messages` 前缀接续；Stage 2 默认复用 Stage 1 完整 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，超 `60,000` 字符时自动降级 `TESTCASE_SYSTEM_PROMPT` 独立摘要），并清理退役的 `allow_abort` 死分支。
+2. **行区间级证据账本、`search_code` 升级与 Tier-2 方法级切片**（`agent/toolkit.py`、`agent/critic.py`、`agent/semantic_verifier.py`、`analyzer.py`、`orchestrator.py`）
+   - 引入 `observed_ranges` 行区间账本，未读远端行触发 `ANCHOR_LINE_UNOBSERVED`；`search_code` 支持 `path_glob`、`focus_dir` 优先排序、每文件最多 3 条（总上限 24 条）且仅登记命中行；
+   - Tier-2 `SemanticEvidenceVerifier` 结合 `.codegraph/codegraph.db` 展开封闭方法体及 `@` 注解（`radius=8, max_lines=60`），`strict` 模式采用默认推理深度，驳回反馈直接内联磁盘源码原文。
+3. **`memory/` 瘦身与纯 `sql_parser.py` 抽离**（`memory/store.py`、`memory/models.py`、`knowledge/sql_parser.py`、`knowledge/sql_mapping.py`、`knowledge/dict_providers.py`）
+   - 裁撤 `TableFact`、`ModuleSummaryFact`、`CRITIC_AUTO` 静态规则复读与主模型 `memory_discoveries` 副产物，保留只读 `human_feedback.md` 与确定性 `api_mapping` 缓存（`lookup_api_mappings` 纯只读无副作用）；
+   - 抽离无依赖 `knowledge/sql_parser.py`，解除 `sql_mapping.py` 对 `dict_providers.py` 私有方法的反向导入。
+4. **探索→收口平滑协议过渡与配置对象收敛**（`agent/loop.py`、`config.py`、`analyzer.py`、`orchestrator.py`、`cli.py`）
+   - 探索轮纯文本收尾时平滑切入 `response_schema` 终稿轮，不误扣 `gate_retries`；
+   - 新增 `PipelineConfig` 与 `EntryEvidenceBundle`，`PipelineOrchestrator` 对 `analyzer` 的 16 个镜像字段收敛为只读 `@property` 委托。
+
 ---
 
 ## 二、测试与真实项目实测基线
 
-- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **142/142 全部通过（OK）**。
+- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **148/148 全部通过（OK）**。
 - **黄金基准审计**：`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` → **4/4 PASS**。
 - **EntKnowledgeBase 实测**（`Qoder-dsf4.1`）：
   - `audit`：89 入口、287 路由、后端命中 44/89 页（42 张去重表），核心代码留存率 100%。

@@ -438,11 +438,11 @@ ORDER BY ct.depth ASC;
    * **附录 B**：`BusinessRuleEntity`（带 `related_action`、`code_anchor`、`VALIDATION/PERMISSION/STATE_MACHINE/CALCULATION/EXCEPTION`）与 `TestCaseEntity`（带 `related_rules` 实现用例到规则的双向追溯）。
    * **附录 C**：`agent_metadata` 智能体实证统计（源码实证 vs 契约推演、迭代轮次、工具补查轨迹）。
 > **微内核职责拆分与多协议网关演进**：
-> * **调度与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、并发编排与断点恢复；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
-> * **工具协议**。模型通过原生 `tools` 声明工具调用，终稿 JSON 经过分阶段 Schema 校验。
+> * **调度、配置与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、并发编排与断点恢复；跨层参数收敛于 `case_builder/config.py`（`PipelineConfig` 与 `EntryEvidenceBundle`）；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；无依赖 SQL 词法解析独立为 `case_builder/knowledge/sql_parser.py`；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
+> * **工具协议**。模型通过原生 `tools` 声明工具调用，单轮 `tools` XOR `response_format` 互斥；探索轮纯文本收尾时平滑切入结构化终稿轮，终稿 JSON 经过分阶段 Schema 校验。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
-3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，通过 Tier-1 Critic 与 Tier-2 `SemanticEvidenceVerifier` 实证门禁后，再由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加确定性静态接口/表附录；`--mode full` 下进入 Stage 2 基于 Stage 1 资产生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
+3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，通过 Tier-1 Critic（含行区间证据账本 `observed_ranges`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级语义盲审）实证门禁后，再由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加确定性静态接口/表附录；`--mode full` 下 Stage 2 默认直接接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，命中前缀 KV-Cache，超长上下文自动降级 `TESTCASE_SYSTEM_PROMPT` 独立摘要）生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
 
 ```mermaid
 classDiagram
@@ -521,12 +521,11 @@ classDiagram
 
 ### 6.1 大模型产出物强契约定义（两阶段 JSON Schema 示例）
 
-为防止长文档单次生成截断，当前实现将大模型输出拆分为 **Stage 1（SRS 需求规格资产，见 `AGENTIC_SYSTEM_PROMPT`）** 与 **Stage 2（可追溯验收测试用例，见 `TESTCASE_SYSTEM_PROMPT`，`--mode srs` 时跳过）**，并在代码层通过 Pydantic 模型（`case_builder/model/entities.py`）强校验：
+为防止长文档单次生成截断，当前实现将大模型输出拆分为 **Stage 1（SRS 需求规格资产，见 `AGENTIC_SYSTEM_PROMPT`）** 与 **Stage 2（可追溯验收测试用例，默认复用 Stage 1 会话前缀 `STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，超长时降级 `TESTCASE_SYSTEM_PROMPT`，`--mode srs` 时跳过）**，并在代码层通过 Pydantic 模型（`case_builder/model/entities.py`）强校验：
 
-#### Stage 1：功能需求规格资产（`status = "READY"`）
+#### Stage 1：功能需求规格资产（`FeatureAsset`）
 ```json
 {
-  "status": "READY",
   "feature_name": "项目工程类型",
   "menu_path": "/pzgl/xmlx",
   "api_endpoint": "POST /pzgl/pzglXmlx/save.do",

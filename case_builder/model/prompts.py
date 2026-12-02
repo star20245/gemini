@@ -59,3 +59,15 @@ TESTCASE_USER_PROMPT_TEMPLATE = """请基于以下已实证的功能需求规格
 {business_rules_text}
 
 请只输出 `{{"test_cases": [...]}}` 合法 JSON。"""
+
+STAGE2_FOLLOWUP_PROMPT_TEMPLATE = f"""【阶段二任务：基于已实证 SRS 与上述完整源码生成端到端测试用例】
+Stage 1 需求规格（SRS）已通过实证门禁。请直接结合**上文完整的原始源码切片、工具补查结果及已确认的 SRS**，作为资深测试架构师输出 6~10 条高价值、可追溯的测试用例。
+
+【严格规范】
+1. 只输出合法 JSON，格式为 `{{"test_cases": [ ... ]}}`。
+2. 必须覆盖 `POSITIVE | NEGATIVE | BOUNDARY | SECURITY` 四类，总计 6~10 条。
+3. **严禁把前端内部 UI/Loading 状态变量（如 `width == 80`、`loading`、`dialogVisible`）当成用户可手动输入的测试项**。
+4. 每条用例必须在 `related_rules` 中关联上文已确认的业务规则编号（如 `["BR_001", "BR_003"]`）。
+5. JSON 模式：
+{_TESTCASE_SCHEMA_TEMPLATE}
+"""

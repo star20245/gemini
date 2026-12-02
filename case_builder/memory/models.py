@@ -17,43 +17,19 @@ class ApiMappingFact(LLMBaseModel):
     updated_at: str = Field(default="")
 
 
-class TableFact(LLMBaseModel):
-    """经源码/XML/实体核验的物理表记忆"""
-    table_name: str = Field(description="真实物理表名")
-    entity_name: str = Field(default="")
-    mapper_file: str = Field(default="")
-    primary_key: str = Field(default="")
-    key_columns: List[str] = Field(default_factory=list)
-    file_hash: str = Field(default="")
-    hit_count: int = Field(default=1)
-    updated_at: str = Field(default="")
-
-
-class ModuleSummaryFact(LLMBaseModel):
-    """经源码实证的高频共享模块摘要记忆"""
-    file_path: str = Field(description="模块相对路径")
-    summary: str = Field(default="", description="核心逻辑摘要 (<= 300 字)")
-    key_rules: List[str] = Field(default_factory=list)
-    file_hash: str = Field(default="")
-    hit_count: int = Field(default=1)
-    updated_at: str = Field(default="")
-
-
 class FeedbackLesson(LLMBaseModel):
-    """中环反馈经验规则 (Critic 高频驳回/告警教训 或 人工审阅覆盖)"""
+    """人工审阅覆盖规则（只读加载自 .casebuilder/human_feedback.md）"""
     lesson_id: str
-    source: str = Field(default="CRITIC_AUTO", description="CRITIC_AUTO | HUMAN_OVERRIDE")
+    source: str = Field(default="HUMAN_OVERRIDE")
     scope: str = Field(default="*", description="适用作用域: '*' 全局，或路由/模块前缀")
     rule_text: str
     evidence_entries: List[str] = Field(default_factory=list)
-    hit_count: int = Field(default=1)
+    hit_count: int = Field(default=99)
     updated_at: str = Field(default="")
 
 
 class ProjectMemoryData(LLMBaseModel):
     """项目级实证记忆快照视图（底层持久化于 .casebuilder/facts.json）"""
-    schema_version: str = Field(default="1.0")
+    schema_version: str = Field(default="2.0")
     api_mappings: List[ApiMappingFact] = Field(default_factory=list)
-    table_facts: List[TableFact] = Field(default_factory=list)
-    module_summaries: List[ModuleSummaryFact] = Field(default_factory=list)
-    feedback_lessons: List[FeedbackLesson] = Field(default_factory=list)
+    human_lessons: List[FeedbackLesson] = Field(default_factory=list)

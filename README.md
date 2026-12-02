@@ -42,9 +42,9 @@
          │  SQLite 递归 CTE · 同语言域隔离 · Spring 继承型 Controller · MyBatis XML 保留
          ▼
 [智能体运行与验收引擎]
-         ├─ 内循环 I: tools/response_format 严格互斥 + Append-Only 上下文 + 证据地图 (EvidenceManifest)
-         ├─ 双层门禁: Tier-1 结构化 Critic + Tier-2 锚点源码语义盲审 (SemanticEvidenceVerifier)
-         ├─ 统一事实库: .casebuilder/facts.json + human_feedback.md (SHA256 绑定 + 内容寻址 --resume)
+         ├─ 内循环 I: tools/response_format 互斥 + 平滑收口 + Stage 2 共享前缀 KV-Cache + 证据地图 (EvidenceManifest)
+         ├─ 双层门禁: Tier-1 行区间账本 Critic (observed_ranges) + Tier-2 封闭方法级语义盲审 (SemanticEvidenceVerifier)
+         ├─ 统一事实库: .casebuilder/facts.json (api_mapping/sql_dict/baseline) + 只读 human_feedback.md (SHA256 绑定 + 内容寻址 --resume)
          └─ 离线自演化: audit --emit-brief 生成外部编码智能体任务单 -> verify-patch 隔离沙箱四重门禁验收
          ▼
 [多端资产交付层 (Exporters)]
@@ -74,15 +74,16 @@ code_to_requirements/
 │   ├── agent/                 # 智能体运行时与验收内核 (AgentLoop / ToolRegistry / Investigator / CriticValidator / SemanticEvidenceVerifier / PatchPolicy / PatchVerifier)
 │   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
 │   ├── facts/                 # 统一实证事实库底座 (.casebuilder/facts.json / human_feedback.md / SHA256 防腐化)
-│   ├── memory/                # 运行期跨页实证记忆视图 (基于 VerifiedFactStore 读写 api_mapping / table_fact / module_summary)
+│   ├── memory/                # 运行期跨页实证记忆视图 (基于 VerifiedFactStore 读写 api_mapping + 只读 human_feedback.md)
 │   ├── profile/               # Phase B 项目方言声明式配置 (.casebuilder.yml Schema / 加载器 / Phase 0 自动探测)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / js_ast / Registry)
-│   ├── knowledge/             # 全局基座浓缩器、SQL 字典 LLM 发现与数据级验真 (sql_mapping) 及多源字典 SPI
+│   ├── knowledge/             # 全局基座浓缩器、独立 SQL 词法解析 (sql_parser)、SQL 字典发现验真 (sql_mapping) 及多源字典 SPI
 │   ├── normalizer/            # 网关与路由路径归一化器
 │   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器
 │   ├── model/                 # 原生工具与结构化输出网关、Pydantic 实体、schema_prompt 与 Prompts
 │   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储
 │   ├── tests/                 # 单元测试与自进化回归测试集
+│   ├── config.py              # 统一配置与证据包契约 (PipelineConfig / EntryEvidenceBundle)
 │   ├── analyzer.py            # 纯静态扫描、切片、EvidenceManifest 构建与反向字典匹配引擎 (ProjectAnalyzer)
 │   ├── orchestrator.py        # 生命周期与并发调度微内核 (PipelineOrchestrator)
 │   ├── utils.py               # 公共底座模型 (LLMBaseModel)、安全路径解析与原子写盘工具

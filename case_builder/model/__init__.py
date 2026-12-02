@@ -12,7 +12,12 @@ from .provider import (
     TurnResponse,
     UniversalOpenAICompatibleProvider,
 )
-from .prompts import USER_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
+from .prompts import (
+    STAGE2_FOLLOWUP_PROMPT_TEMPLATE,
+    TESTCASE_SYSTEM_PROMPT,
+    TESTCASE_USER_PROMPT_TEMPLATE,
+    USER_PROMPT_TEMPLATE,
+)
 
 __all__ = [
     "BusinessRuleEntity",
@@ -26,6 +31,7 @@ __all__ = [
     "TurnResponse",
     "UniversalOpenAICompatibleProvider",
     "USER_PROMPT_TEMPLATE",
+    "STAGE2_FOLLOWUP_PROMPT_TEMPLATE",
     "TESTCASE_SYSTEM_PROMPT",
     "TESTCASE_USER_PROMPT_TEMPLATE",
 ]

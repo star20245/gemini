@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from .client.base import ClientEntry, IClientAdapter, NetworkCall, UIRules
 from .client.registry import ClientAdapterRegistry
+from .config import PipelineConfig
 from .graph.graph_slicer import BackendSlice, GraphSlicer
 from .knowledge import (
     DictCatalog,
@@ -48,7 +49,7 @@ class ProjectAnalyzer:
 
     def __init__(
         self,
-        project_root: str,
+        project_root: str = ".",
         client_dir: Optional[str] = None,
         framework: Optional[str] = None,
         auto_index: bool = False,
@@ -63,7 +64,22 @@ class ProjectAnalyzer:
         noise_backend_symbols: Optional[List[str]] = None,
         profile_path: Optional[str] = None,
         sql_dictionary_result: Optional[DiscoveryResult] = None,
+        config: Optional[PipelineConfig] = None,
     ):
+        if config is not None:
+            project_root = config.project_root if project_root == "." else project_root
+            client_dir = client_dir if client_dir is not None else config.client_dir
+            framework = framework if framework is not None else config.framework
+            auto_index = auto_index or config.auto_index
+            include_standalone = include_standalone or config.include_standalone
+            dict_file = dict_file if dict_file is not None else config.dict_file
+            context_file = context_file if context_file is not None else config.context_file
+            include_patterns = include_patterns if include_patterns is not None else config.include_patterns
+            exclude_patterns = exclude_patterns if exclude_patterns is not None else config.exclude_patterns
+            only_menu = only_menu or config.only_menu
+            changed_since = changed_since if changed_since is not None else config.changed_since
+            noise_backend_symbols = noise_backend_symbols if noise_backend_symbols is not None else config.noise_backend_symbols
+            profile_path = profile_path if profile_path is not None else config.profile_path
         raw_abs_root = os.path.abspath(project_root)
         self.project_root = raw_abs_root if sql_dictionary_result is not None else self.resolve_project_root(raw_abs_root)
         self.dialect_profile, self.profile_source_path = load_project_profile(
@@ -428,19 +444,19 @@ class ProjectAnalyzer:
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
     @staticmethod
-    def format_backend_slices_with_files(
+    def format_backend_slices_with_ranges(
         slices: List[BackendSlice],
         noise_symbols: Optional[frozenset] = None,
         max_total_chars: int = DEFAULT_MAX_BACKEND_SLICE_CHARS,
         max_single_chars: int = DEFAULT_MAX_SINGLE_SNIPPET_CHARS,
-    ) -> Tuple[str, Set[str]]:
+    ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
         if not slices:
-            return "未关联或未检测到后端调用切片。", set()
+            return "未关联或未检测到后端调用切片。", {}
 
         noise_set = noise_symbols if noise_symbols is not None else ProjectAnalyzer.NOISE_BACKEND_SYMBOLS
         summary_lines = []
         unique_snippets = {}
-        included_files: Set[str] = set()
+        included_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
 
         for s in slices:
             if not s.matched:
@@ -450,7 +466,7 @@ class ProjectAnalyzer:
             if s.notes:
                 summary_lines.append(f"  * {s.notes}")
             if s.controller_file and not s.call_tree:
-                included_files.add(s.controller_file)
+                included_ranges[s.controller_file] = None
             for item in s.call_tree:
                 if item.name in noise_set:
                     continue
@@ -500,12 +516,34 @@ class ProjectAnalyzer:
                     omitted += 1
                     continue
                 parts.append(block)
-                included_files.add(fpath)
+                if sline > 0 and eline >= sline:
+                    cur_list = included_ranges.get(fpath)
+                    if fpath not in included_ranges:
+                        included_ranges[fpath] = [(sline, eline)]
+                    elif cur_list is not None:
+                        cur_list.append((sline, eline))
+                else:
+                    included_ranges[fpath] = None
                 used_chars += len(block)
             if omitted > 0:
                 parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
 
-        return "\n".join(parts), included_files
+        return "\n".join(parts), included_ranges
+
+    @staticmethod
+    def format_backend_slices_with_files(
+        slices: List[BackendSlice],
+        noise_symbols: Optional[frozenset] = None,
+        max_total_chars: int = DEFAULT_MAX_BACKEND_SLICE_CHARS,
+        max_single_chars: int = DEFAULT_MAX_SINGLE_SNIPPET_CHARS,
+    ) -> Tuple[str, Set[str]]:
+        text, included_ranges = ProjectAnalyzer.format_backend_slices_with_ranges(
+            slices,
+            noise_symbols=noise_symbols,
+            max_total_chars=max_total_chars,
+            max_single_chars=max_single_chars,
+        )
+        return text, set(included_ranges.keys())
 
     def format_backend_slices(self, slices: List[BackendSlice]) -> str:
         text, _included = self.format_backend_slices_with_files(

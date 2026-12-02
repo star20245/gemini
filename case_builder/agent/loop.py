@@ -34,14 +34,13 @@ class LoopState:
 
 @dataclass
 class LoopConfig:
-    """AgentLoop 运行策略配置（将 Investigator 与 Healer 的节奏差异收敛为显式参数）"""
+    """AgentLoop 运行策略配置（统一控制探索轮次、门禁修正配额与上下文预算）"""
     max_tool_turns: int = 4
     max_gate_retries: int = 1
     max_total_turns: int = 6
     max_calls_per_turn: int = 4
     dedup_tool_calls: bool = False
     allow_tools_after_reject: bool = True
-    allow_abort: bool = False
     max_parse_errors: int = 1
     raise_on_final_parse_error: bool = False
     max_history_tool_chars: int = 28000
@@ -66,8 +65,6 @@ class LoopResult:
     gate_retries: int = 0
     tool_history: List[str] = field(default_factory=list)
     protocol: str = "native"
-    aborted: bool = False
-    abort_reason: str = ""
     error_message: str = ""
     messages: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -102,13 +99,24 @@ class AgentLoop:
         self.gate = gate
         self.config = config or LoopConfig()
 
-    def run(self, system_prompt: str, initial_user_prompt: str) -> LoopResult:
+    def run(
+        self,
+        system_prompt: str,
+        initial_user_prompt: str,
+        *,
+        initial_messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> LoopResult:
         cfg = self.config
         result = LoopResult()
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": initial_user_prompt},
-        ]
+        if initial_messages:
+            messages: List[Dict[str, Any]] = list(initial_messages)
+            if initial_user_prompt:
+                messages.append({"role": "user", "content": initial_user_prompt})
+        else:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": initial_user_prompt},
+            ]
         result.messages = messages
 
         tools_payload = self.tools.to_openai_tools() if len(self.tools) > 0 else None
@@ -323,6 +331,14 @@ class AgentLoop:
 
             parsed_dict = turn.parsed_dict
             if parsed_dict is None:
+                # 探索轮（未开启 response_schema）模型返回纯文本收尾时，直接平滑切换至结构化终稿轮，不误扣门禁配额
+                if can_use_tools and not is_hard_final_turn:
+                    force_finalize_next = True
+                    messages.append({
+                        "role": "user",
+                        "content": "探索阶段已结束，请直接按要求的 JSON Schema 输出完整最终结果。",
+                    })
+                    continue
                 parse_err = "响应正文未包含合法 JSON 对象"
                 if is_hard_final_turn:
                     result.error_message = f"最终输出不是合法 JSON: {parse_err}"
@@ -370,16 +386,6 @@ class AgentLoop:
                 })
                 continue
 
-            # 支持终稿内显式声明 ABORT（如 Healer 统一协议）
-            if cfg.allow_abort and str(getattr(final_obj, "action", "") or "").upper() == "ABORT":
-                result.aborted = True
-                result.abort_reason = (
-                    str(getattr(final_obj, "root_cause_summary", "") or "").strip()
-                    or str(getattr(final_obj, "thought", "") or "").strip()
-                    or "智能体主动中止"
-                )
-                return result
-
             state = LoopState(
                 turn=turn_no,
                 tool_turns=result.tool_turns,
@@ -417,7 +423,7 @@ class AgentLoop:
                 "content": gate_res.feedback or "验收门禁未通过，请基于上一轮草稿修正后重新提交。",
             })
 
-        if result.output is None and not result.aborted:
+        if result.output is None:
             if not result.error_message:
                 result.error_message = f"达到最大步数 ({cfg.max_total_turns}) 仍未产出合法终稿 JSON"
             if cfg.raise_on_final_parse_error:

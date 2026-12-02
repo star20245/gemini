@@ -4,6 +4,7 @@ import os
 import sys
 from typing import Optional, Sequence
 
+from .config import PipelineConfig
 from .orchestrator import PipelineOrchestrator
 from .model.provider import UniversalOpenAICompatibleProvider
 from .audit import AuditRunner, compare_audit_reports, run_golden_suite
@@ -395,9 +396,8 @@ def main(argv: Optional[Sequence[str]] = None):
     # scan 与 export 为纯本地/离线子命令，绝不自动触发耗时 codegraph init，也不读写项目记忆
     should_auto_index = is_build_cmd and (not getattr(args, "no_auto_index", False))
 
-    orchestrator = PipelineOrchestrator(
+    cfg = PipelineConfig(
         project_root=args.project,
-        model_provider=provider,
         client_dir=args.client_dir,
         framework=args.framework,
         output_dir=args.output,
@@ -419,6 +419,7 @@ def main(argv: Optional[Sequence[str]] = None):
         verify_sql_dicts=args.verified_sql_dicts if is_build_cmd else False,
         semantic_critic=getattr(args, "semantic_critic", "strict"),
     )
+    orchestrator = PipelineOrchestrator(config=cfg, model_provider=provider)
 
     if args.command == "scan":
         entries = orchestrator.scan_entries()

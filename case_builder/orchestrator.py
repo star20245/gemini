@@ -11,6 +11,7 @@ from .agent.investigator import AgenticInvestigator
 from .agent.toolkit import LocalCodeGraphToolkit
 from .analyzer import ProjectAnalyzer
 from .client.base import ClientEntry, ProjectBaseline
+from .config import EntryEvidenceBundle, PipelineConfig
 from .exporter.markdown_exporter import MarkdownExporter
 from .exporter.repository import AssetRepository, DeliveryRejected
 from .facts import VerifiedFactStore
@@ -34,8 +35,8 @@ class PipelineOrchestrator:
 
     def __init__(
         self,
-        project_root: str,
-        model_provider: Optional[IModelProvider],
+        project_root: Optional[str] = None,
+        model_provider: Optional[IModelProvider] = None,
         client_dir: Optional[str] = None,
         framework: Optional[str] = None,
         output_dir: Optional[str] = None,
@@ -58,12 +59,40 @@ class PipelineOrchestrator:
         memory_path: Optional[str] = None,
         verify_sql_dicts: bool = True,
         semantic_critic: str = "strict",
+        *,
+        config: Optional[PipelineConfig] = None,
     ):
         from .knowledge.sql_mapping import discover_dictionary_mappings
 
-        resolved_root = ProjectAnalyzer.resolve_project_root(os.path.abspath(project_root))
-        if clear_memory and use_memory:
-            target_facts = os.path.abspath(memory_path or os.path.join(resolved_root, VerifiedFactStore.DEFAULT_REL_PATH))
+        cfg = config or PipelineConfig(
+            project_root=project_root or ".",
+            client_dir=client_dir,
+            framework=framework,
+            output_dir=output_dir,
+            auto_index=auto_index,
+            max_steps=max_steps,
+            max_critic_retries=max_critic_retries,
+            mode=mode,
+            include_standalone=include_standalone,
+            dict_file=dict_file,
+            context_file=context_file,
+            include_patterns=include_patterns,
+            exclude_patterns=exclude_patterns,
+            only_menu=only_menu,
+            changed_since=changed_since,
+            noise_backend_symbols=noise_backend_symbols,
+            profile_path=profile_path,
+            use_memory=use_memory,
+            clear_memory=clear_memory,
+            memory_path=memory_path,
+            verify_sql_dicts=verify_sql_dicts,
+            semantic_critic=semantic_critic,
+        )
+        self.config = cfg
+
+        resolved_root = ProjectAnalyzer.resolve_project_root(os.path.abspath(cfg.project_root))
+        if cfg.clear_memory and cfg.use_memory:
+            target_facts = os.path.abspath(cfg.memory_path or os.path.join(resolved_root, VerifiedFactStore.DEFAULT_REL_PATH))
             if os.path.isfile(target_facts):
                 try:
                     os.remove(target_facts)
@@ -71,50 +100,20 @@ class PipelineOrchestrator:
                     pass
 
         sql_result = None
-        if dict_provider is None and verify_sql_dicts is not False:
+        if dict_provider is None and cfg.verify_sql_dicts is not False:
             sql_result = discover_dictionary_mappings(resolved_root, model_provider)
-            project_root = resolved_root
         self.analyzer = ProjectAnalyzer(
-            project_root=project_root,
-            client_dir=client_dir,
-            framework=framework,
-            auto_index=auto_index,
-            include_standalone=include_standalone,
-            dict_file=dict_file,
-            context_file=context_file,
+            config=cfg,
+            project_root=resolved_root if sql_result is not None else cfg.project_root,
             dict_provider=dict_provider,
-            include_patterns=include_patterns,
-            exclude_patterns=exclude_patterns,
-            only_menu=only_menu,
-            changed_since=changed_since,
-            noise_backend_symbols=noise_backend_symbols,
-            profile_path=profile_path,
             sql_dictionary_result=sql_result,
         )
-        self.project_root = self.analyzer.project_root
-        self.client_root = self.analyzer.client_root
-        self.dialect_profile = self.analyzer.dialect_profile
-        self.profile_source_path = self.analyzer.profile_source_path
-        self.framework = self.analyzer.framework
-        self.include_standalone = self.analyzer.include_standalone
-        self.dict_file = self.analyzer.dict_file
-        self.context_file = self.analyzer.context_file
-        self.include_patterns = self.analyzer.include_patterns
-        self.exclude_patterns = self.analyzer.exclude_patterns
-        self.only_menu = self.analyzer.only_menu
-        self.changed_since = self.analyzer.changed_since
-
-        self.client_adapter = self.analyzer.client_adapter
-        self.normalizer = self.analyzer.normalizer
-        self.slicer = self.analyzer.slicer
-        self.registered_routes = self.analyzer.registered_routes
-        self.dict_catalog = self.analyzer.dict_catalog
 
         self.model_provider = model_provider
-        self.output_dir = output_dir or os.path.join(self.project_root, "output_cases")
-        self.max_steps = max(1, max_steps)
-        self.max_critic_retries = max(0, max_critic_retries)
-        self.mode = mode if mode in ("full", "srs") else "full"
+        self.output_dir = cfg.output_dir or os.path.join(self.project_root, "output_cases")
+        self.max_steps = max(1, cfg.max_steps)
+        self.max_critic_retries = max(0, cfg.max_critic_retries)
+        self.mode = cfg.mode if cfg.mode in ("full", "srs") else "full"
 
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
@@ -124,29 +123,97 @@ class PipelineOrchestrator:
                 model_provider,
                 self.max_steps,
                 self.max_critic_retries,
-                semantic_critic=semantic_critic,
+                semantic_critic=cfg.semantic_critic,
             )
             if model_provider is not None else None
         )
         self.fact_store = VerifiedFactStore(
             self.project_root,
             self.client_root,
-            facts_path=memory_path,
+            facts_path=cfg.memory_path,
             clear=False,
-            load_existing=use_memory,
+            load_existing=cfg.use_memory,
         )
         self.memory_store = (
             ProjectMemoryStore(
                 self.project_root,
                 self.client_root,
-                memory_path=memory_path,
+                memory_path=cfg.memory_path,
                 clear=False,
                 fact_store=self.fact_store,
             )
-            if use_memory else None
+            if cfg.use_memory else None
         )
         self.repository = AssetRepository(self.output_dir, self.dict_catalog)
         self.last_failed_entries: List[Dict[str, str]] = []
+
+    @property
+    def project_root(self) -> str:
+        return self.analyzer.project_root
+
+    @property
+    def client_root(self) -> str:
+        return self.analyzer.client_root
+
+    @property
+    def dialect_profile(self):
+        return self.analyzer.dialect_profile
+
+    @property
+    def profile_source_path(self) -> Optional[str]:
+        return self.analyzer.profile_source_path
+
+    @property
+    def framework(self) -> str:
+        return self.analyzer.framework
+
+    @property
+    def include_standalone(self) -> bool:
+        return self.analyzer.include_standalone
+
+    @property
+    def dict_file(self) -> Optional[str]:
+        return self.analyzer.dict_file
+
+    @property
+    def context_file(self) -> Optional[str]:
+        return self.analyzer.context_file
+
+    @property
+    def include_patterns(self) -> List[str]:
+        return self.analyzer.include_patterns
+
+    @property
+    def exclude_patterns(self) -> List[str]:
+        return self.analyzer.exclude_patterns
+
+    @property
+    def only_menu(self) -> bool:
+        return self.analyzer.only_menu
+
+    @property
+    def changed_since(self) -> Optional[str]:
+        return self.analyzer.changed_since
+
+    @property
+    def client_adapter(self):
+        return self.analyzer.client_adapter
+
+    @property
+    def normalizer(self):
+        return self.analyzer.normalizer
+
+    @property
+    def slicer(self):
+        return self.analyzer.slicer
+
+    @property
+    def registered_routes(self):
+        return self.analyzer.registered_routes
+
+    @property
+    def dict_catalog(self):
+        return self.analyzer.dict_catalog
 
     def scan_entries(self) -> List[ClientEntry]:
         return self.analyzer.scan_entries()
@@ -193,7 +260,7 @@ class PipelineOrchestrator:
             unresolved_api_imports=unresolved_api_imports,
         )
         client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_slice_text, included_backend_files = self.analyzer.format_backend_slices_with_files(
+        backend_slice_text, included_backend_ranges = self.analyzer.format_backend_slices_with_ranges(
             backend_slices, noise_symbols=self.analyzer.noise_backend_symbols,
             max_total_chars=self.analyzer.max_backend_slice_chars,
             max_single_chars=self.analyzer.max_single_snippet_chars,
@@ -265,6 +332,7 @@ class PipelineOrchestrator:
             self.client_root,
             dialect_profile=self.dialect_profile,
             graph_slicer=self.slicer,
+            focus_dir=os.path.dirname(entry.component_path or ""),
         )
         toolkit.register_observed_file(entry.component_path)
         if baseline_text:
@@ -285,8 +353,12 @@ class PipelineOrchestrator:
         for call in network_calls:
             if call.api_file:
                 toolkit.register_observed_file(call.api_file)
-        for inc_file in sorted(included_backend_files):
-            toolkit.register_observed_file(inc_file)
+        for inc_file, inc_ranges in sorted(included_backend_ranges.items()):
+            if inc_ranges is None:
+                toolkit.register_observed_file(inc_file)
+            else:
+                for s_ln, e_ln in inc_ranges:
+                    toolkit.register_observed_file(inc_file, start_line=s_ln, end_line=e_ln)
 
         expected_action_names = list(dict.fromkeys(
             a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
@@ -295,6 +367,7 @@ class PipelineOrchestrator:
         raw_source_corpus = "\n\n".join(filter(None, [client_snippets_text, backend_slice_text]))
         evidence_ctx = EvidenceContext(
             observed_files=toolkit.get_observed_files(),
+            observed_ranges=toolkit.get_observed_ranges(),
             network_calls=network_calls,
             backend_slices=backend_slices,
             unresolved_dict_codes=unresolved_dict_codes,
@@ -315,17 +388,23 @@ class PipelineOrchestrator:
             client_root=self.client_root,
         )
 
-        asset, critic_report = self.investigator.investigate_and_build(
-            base_user_prompt=user_prompt,
+        bundle = EntryEvidenceBundle(
             entry=entry,
-            toolkit=toolkit,
+            base_user_prompt=user_prompt,
+            evidence_context=evidence_ctx,
             anomalies=anomalies,
             network_calls=network_calls,
             backend_slices=backend_slices,
-            mode=self.mode,
             prefused_data_dictionary=prefused_fields,
             dict_context_text=dict_context_text,
-            evidence_context=evidence_ctx,
+            ui_rules=ui_rules,
+            unresolved_api_imports=unresolved_api_imports,
+            memory_context_text=memory_context_text,
+        )
+        asset, critic_report = self.investigator.investigate_bundle(
+            bundle,
+            toolkit,
+            mode=self.mode,
         )
         if critic_report.passed:
             self.analyzer.enrich_deterministic_appendix(asset, ui_rules, dict_catalog=self.dict_catalog)
@@ -368,7 +447,6 @@ class PipelineOrchestrator:
             }
 
         if self.memory_store:
-            raw_disc = asset.agent_metadata.get("memory_discoveries")
             queried_set = set(asset.agent_metadata.get("tool_queried_files") or [])
             mem_stats = self.memory_store.record_from_run(
                 entry=entry,
@@ -380,7 +458,6 @@ class PipelineOrchestrator:
                 backend_slices=backend_slices,
                 registered_routes=self.registered_routes,
                 normalizer=self.normalizer,
-                raw_discoveries=raw_disc if isinstance(raw_disc, dict) else None,
             )
             asset.agent_metadata["memory_context_injected"] = bool(memory_context_text)
             asset.agent_metadata["memory_learned"] = mem_stats

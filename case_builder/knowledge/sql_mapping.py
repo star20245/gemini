@@ -16,6 +16,7 @@ from ..facts.models import VerifiedFact
 from ..facts.store import VerifiedFactStore
 from ..model.provider import IModelProvider
 from ..utils import DEFAULT_IGNORE_DIRS
+from . import sql_parser
 from .base import DictCatalog, DictDefinition, DictItem
 
 _FACT_KIND = "sql_dict"
@@ -101,8 +102,6 @@ def _literal(token: str) -> str | None:
 
 
 def _scan_sql_tables(root: Path):
-    from .dict_providers import StaticRepoDictProvider as SQL
-
     if not root.is_dir():
         raise FileNotFoundError(f"工程目录不存在：{root}")
 
@@ -139,10 +138,10 @@ def _scan_sql_tables(root: Path):
     for path in sql_files:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
         scripts.append(text)
-        SQL._collect_create_table_schemas(text, layouts)
+        sql_parser.collect_create_table_schemas(text, layouts)
 
     for script in scripts:
-        for statement in SQL._iter_sql_statements(script):
+        for statement in sql_parser.iter_sql_statements(script):
             match = _INSERT.fullmatch(statement)
             if not match:
                 mutation = _MUTATION.match(statement)
@@ -159,8 +158,8 @@ def _scan_sql_tables(root: Path):
                 incomplete_tables.add(table)
                 continue
             table_cols.setdefault(table, names)
-            for item in SQL._extract_sql_value_tuples(values):
-                cells = SQL._split_sql_values(item, preserve_literals=True)
+            for item in sql_parser.extract_sql_value_tuples(values):
+                cells = sql_parser.split_sql_values(item, preserve_literals=True)
                 if len(cells) != len(names):
                     incomplete_tables.add(table)
                     continue

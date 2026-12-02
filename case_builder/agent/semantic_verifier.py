@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -42,6 +42,7 @@ class SemanticVerificationResult(BaseModel):
     verified_ratio: Optional[float] = None
     verdicts: List[RuleSemanticVerdict] = Field(default_factory=list)
     findings: List[CriticFinding] = Field(default_factory=list)
+    contradicted_excerpts: Dict[str, str] = Field(default_factory=dict)
 
 
 SEMANTIC_VERIFIER_SYSTEM_PROMPT = """你是一个独立、冷酷的代码实证审计裁判。
@@ -69,8 +70,8 @@ class SemanticEvidenceVerifier:
     def extract_items(
         asset: FeatureAsset,
         ctx: EvidenceContext,
-        radius: int = 5,
-        max_lines: int = 40,
+        radius: int = 8,
+        max_lines: int = 60,
     ) -> List[RuleEvidenceItem]:
         sources = ObservedSourceIndex(ctx)
         if not sources.on_disk:
@@ -82,7 +83,9 @@ class SemanticEvidenceVerifier:
             anchor = rule.anchor
             if anchor is None or anchor.grounding == "inferred" or not anchor.file:
                 continue
-            excerpt = sources.extract_excerpt(anchor, radius=radius, max_lines=max_lines)
+            excerpt = sources.extract_excerpt(
+                anchor, radius=radius, max_lines=max_lines, expand_enclosing=True
+            )
             if not excerpt:
                 continue
             items.append(RuleEvidenceItem(
@@ -102,7 +105,7 @@ class SemanticEvidenceVerifier:
         ctx: EvidenceContext,
         model_provider: Optional[IModelProvider],
         mode: str = "strict",
-        radius: int = 5,
+        radius: int = 8,
     ) -> SemanticVerificationResult:
         norm_mode = (mode or "strict").strip().lower()
         if norm_mode == "off" or model_provider is None:
@@ -122,7 +125,7 @@ class SemanticEvidenceVerifier:
                 user_prompt=user_payload,
                 schema_model=SemanticAuditOutput,
                 temperature=0.0,
-                reasoning_effort="none",
+                reasoning_effort=None if norm_mode == "strict" else "none",
                 max_attempts=1,
             )
             parsed = SemanticAuditOutput.model_validate(audit_out)
@@ -142,8 +145,10 @@ class SemanticEvidenceVerifier:
             )
 
         known_ids = {it.rule_id.upper(): it.rule_id for it in items}
+        item_map = {it.rule_id.upper(): it for it in items}
         findings: List[CriticFinding] = []
         verdicts: List[RuleSemanticVerdict] = []
+        contradicted_excerpts: Dict[str, str] = {}
         supported_count = 0
 
         for v in parsed.verdicts:
@@ -156,13 +161,19 @@ class SemanticEvidenceVerifier:
             elif v.verdict == "CONTRADICTED":
                 sev = "ISSUE" if norm_mode == "strict" else "WARNING"
                 quote_part = f" (源码依据: `{v.evidence_quote}`)" if v.evidence_quote else ""
+                rid_orig = known_ids[v_id_norm]
                 findings.append(CriticFinding(
                     code="SEMANTIC_CONTRADICTION",
                     severity=sev,
                     stage="STAGE1_SRS",
-                    message=f"规则 {known_ids[v_id_norm]} 与锚点源码矛盾: {v.reason or '语义/边界不一致'}{quote_part}",
+                    message=f"规则 {rid_orig} 与锚点源码矛盾: {v.reason or '语义/边界不一致'}{quote_part}",
                     blocks_memory=True,
                 ))
+                it = item_map.get(v_id_norm)
+                if it is not None:
+                    contradicted_excerpts[rid_orig] = (
+                        f"### [{rid_orig}] {it.anchor_str}\n```\n{it.code_excerpt}\n```"
+                    )
             elif v.verdict == "UNVERIFIABLE":
                 findings.append(CriticFinding(
                     code="SEMANTIC_UNVERIFIABLE",
@@ -179,4 +190,5 @@ class SemanticEvidenceVerifier:
             verified_ratio=ratio,
             verdicts=verdicts,
             findings=findings,
+            contradicted_excerpts=contradicted_excerpts,
         )

@@ -421,6 +421,88 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
             self.assertIn("src/api/item.js", seen_prompts[0])
             self.assertNotIn("前端界面显性规则", seen_prompts[0])
 
+    def test_enclosing_method_excerpt_and_tier2_contradiction_inlines_source_in_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import sqlite3
+            java_file = Path(tmp, "RoleController.java")
+            java_file.write_text(
+                "public class RoleController {\n"
+                "  @PreAuthorize(\"@ss.hasPermi('system:role:edit')\")\n"
+                "  public void updateRole(int maxLen) {\n"
+                "    // line 4\n"
+                "    // line 5\n"
+                "    // line 6\n"
+                "    // line 7\n"
+                "    // line 8\n"
+                "    if (maxLen > 100) throw new IllegalArgumentException();\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            cg_dir = Path(tmp, ".codegraph")
+            cg_dir.mkdir()
+            conn = sqlite3.connect(str(cg_dir / "codegraph.db"))
+            conn.execute(
+                "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)"
+            )
+            conn.execute(
+                "INSERT INTO nodes VALUES ('m:1', 'method', 'updateRole', 'RoleController.updateRole', 'RoleController.java', 'java', 3, 10)"
+            )
+            conn.commit()
+            conn.close()
+
+            ctx = EvidenceContext(observed_files={"RoleController.java"}, require_test_cases=False, project_root=tmp)
+            idx = ObservedSourceIndex(ctx)
+            excerpt = idx.extract_excerpt(CodeAnchor(file="RoleController.java", line_start=9), radius=2, max_lines=30, expand_enclosing=True)
+            self.assertIsNotNone(excerpt)
+            self.assertIn("@PreAuthorize", excerpt)
+            self.assertIn("if (maxLen > 100)", excerpt)
+
+            # Tier-2 驳回反馈应直接内联盲审器读取到的磁盘源码原文
+            from case_builder.agent.toolkit import LocalCodeGraphToolkit
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("RoleController.java")
+            entry = ClientEntry(entry_id="1", entry_title="角色", route_path="/role", component_path="RoleController.java")
+            seen_feedback_prompts: List[str] = []
+
+            class _Tier2FeedbackProvider(ScriptedProvider):
+                def __init__(self):
+                    self.step = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    if response_schema and response_schema.__name__ == "SemanticAuditOutput":
+                        payload = json.loads(messages[1]["content"])
+                        desc = payload["rules"][0]["description"]
+                        if "101" in desc:
+                            return self._json_turn({"verdicts": [{"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": ">100 表示上限为 100", "evidence_quote": "maxLen > 100"}]})
+                        return self._json_turn({"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "maxLen > 100"}]})
+                    self.step += 1
+                    if self.step == 1:
+                        return self._json_turn({
+                            "feature_name": "角色", "menu_path": "/role", "api_endpoint": "PUT /role",
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "RoleController.java:9", "description": "上限为 101"}],
+                        })
+                    seen_feedback_prompts.append(str(messages[-1]["content"]))
+                    return self._json_turn({
+                        "feature_name": "角色", "menu_path": "/role", "api_endpoint": "PUT /role",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "RoleController.java:9", "description": "上限为 100"}],
+                    })
+
+                @staticmethod
+                def _json_turn(obj):
+                    from case_builder.model.provider import TurnResponse
+                    c = json.dumps(obj, ensure_ascii=False)
+                    return TurnResponse(content=c, parsed_dict=obj, raw_assistant_msg={"role": "assistant", "content": c})
+
+            inv = AgenticInvestigator(_Tier2FeedbackProvider(), max_steps=3, max_critic_retries=1, semantic_critic="strict")
+            asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep.passed)
+            self.assertEqual(len(seen_feedback_prompts), 1)
+            self.assertIn("盲审器核对到的磁盘源码原文", seen_feedback_prompts[0])
+            self.assertIn("@PreAuthorize", seen_feedback_prompts[0])
+            self.assertIn("if (maxLen > 100)", seen_feedback_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
