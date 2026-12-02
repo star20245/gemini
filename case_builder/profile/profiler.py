@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from ..audit import AuditDiffReport, AuditReport, AuditRunner, compare_audit_reports
 from ..knowledge.baseline_distiller import BaselineDistiller
+from ..languages import CLIENT_CODE_EXTS
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from ..utils import DEFAULT_IGNORE_DIRS, merge_pydantic_models
@@ -84,7 +85,7 @@ class ProjectProfiler:
             for root, dirs, files in os.walk(client_root):
                 dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".")]
                 for fname in sorted(files):
-                    if not fname.endswith((".vue", ".js", ".ts")):
+                    if not fname.endswith(CLIENT_CODE_EXTS):
                         continue
                     if scanned_fe >= 40:
                         break

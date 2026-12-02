@@ -25,6 +25,9 @@ class VueAdapter(IClientAdapter):
         self._cache_lock = threading.Lock()
         self.dialect_profile = dialect_profile
 
+    def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
+        return type(self)(dialect_profile=dialect_profile)
+
     def _get_ui_dialect(self) -> Any:
         return getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
 

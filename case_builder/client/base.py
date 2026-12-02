@@ -183,6 +183,10 @@ class IClientAdapter(ABC):
         """可选：定位工程内路由守卫、全局状态、公共组件及配置文件"""
         return BaselineSourceBundle()
 
+    def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
+        """返回绑定项目方言配置的适配器实例（默认不持有状态，直接返回自身）。"""
+        return self
+
     def extract_project_baseline(self, client_root: str) -> ProjectBaseline:
         """可选：确定性提取部分全局基线与状态索引"""
         bundle = self.discover_baseline_sources(client_root)

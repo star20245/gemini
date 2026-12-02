@@ -20,6 +20,7 @@ from .knowledge import (
     StaticRepoDictProvider,
 )
 from .knowledge.sql_mapping import DiscoveryResult, discover_dictionary_mappings
+from .languages import CLIENT_CODE_EXTS, fence_language_for_path
 from .model.entities import (
     AccessControlSpec,
     ApiContractEntity,
@@ -29,6 +30,7 @@ from .model.entities import (
 )
 from .normalizer.path_normalizer import PathNormalizer
 from .profile import load_project_profile
+from .utils import DEFAULT_IGNORE_DIRS
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +92,13 @@ class ProjectAnalyzer:
             if (self.dialect_profile is None or self.dialect_profile.is_empty())
             else hashlib.sha256(self.dialect_profile.model_dump_json().encode("utf-8")).hexdigest()[:12]
         )
-        self.framework = framework or self.dialect_profile.project.framework or "vue"
+        eff_client_dir = client_dir or self.dialect_profile.project.client_dir
+        self.client_root = self.resolve_client_root(self.project_root, eff_client_dir)
+        self.framework = (
+            framework
+            or self.dialect_profile.project.framework
+            or self.detect_client_framework(self.client_root)
+        )
         self.include_standalone = include_standalone
         self.dict_file = dict_file
         self.context_file = context_file
@@ -115,8 +123,6 @@ class ProjectAnalyzer:
             self.dialect_profile.backend_slicing.max_single_snippet_chars or self.DEFAULT_MAX_SINGLE_SNIPPET_CHARS
         )
 
-        eff_client_dir = client_dir or self.dialect_profile.project.client_dir
-        self.client_root = self.resolve_client_root(self.project_root, eff_client_dir)
         self.client_adapter = self._make_client_adapter()
         self.normalizer = PathNormalizer.from_project(
             self.project_root,
@@ -187,33 +193,145 @@ class ProjectAnalyzer:
         return raw_root
 
     @staticmethod
-    def resolve_client_root(project_root: str, client_dir: Optional[str]) -> str:
+    def _has_client_sources(dir_path: str) -> bool:
+        if not os.path.isdir(dir_path):
+            return False
+        for root, dirs, files in os.walk(dir_path):
+            dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS and not d.startswith(".")]
+            for fn in files:
+                if fn.lower().endswith(CLIENT_CODE_EXTS) and not fn.lower().endswith(".html"):
+                    return True
+        return False
+
+    @staticmethod
+    def _count_client_sources(cand_dir: str, excluded_abs: Set[str]) -> int:
+        src_sub = os.path.join(cand_dir, "src")
+        scan_root = src_sub if os.path.isdir(src_sub) else cand_dir
+        count = 0
+        for root, dirs, files in os.walk(scan_root):
+            dirs[:] = [
+                d for d in dirs
+                if d not in DEFAULT_IGNORE_DIRS
+                and not d.startswith(".")
+                and os.path.abspath(os.path.join(root, d)) not in excluded_abs
+            ]
+            for fn in files:
+                low = fn.lower()
+                if low.endswith(CLIENT_CODE_EXTS) and not low.endswith(".html"):
+                    count += 1
+        return count
+
+    @classmethod
+    def resolve_client_root(cls, project_root: str, client_dir: Optional[str]) -> str:
         if client_dir:
             path = os.path.join(project_root, client_dir) if not os.path.isabs(client_dir) else client_dir
             if os.path.isdir(path):
                 return path
+
+        root_abs = os.path.abspath(project_root)
+        candidates: List[str] = []
+        seen_abs: Set[str] = set()
+
+        def _add_candidate(path: str) -> None:
+            ap = os.path.abspath(path)
+            if ap not in seen_abs and os.path.isdir(ap):
+                seen_abs.add(ap)
+                candidates.append(path)
 
         if os.path.isdir(project_root):
             for item in sorted(os.listdir(project_root)):
                 sub = os.path.join(project_root, item)
                 if os.path.isdir(sub) and item.endswith(("-vue", "-web", "-frontend", "-ui", "-client")):
                     if os.path.isdir(os.path.join(sub, "src")):
-                        return sub
+                        _add_candidate(sub)
 
         for candidate in ("vue", "frontend", "client", "web", "ui", "src/client"):
             p = os.path.join(project_root, candidate)
             if os.path.isdir(p):
-                return p
+                _add_candidate(p)
 
-        return project_root
+        has_root_pkg = os.path.isfile(os.path.join(project_root, "package.json"))
+        if has_root_pkg or cls._has_client_sources(os.path.join(project_root, "src")):
+            _add_candidate(project_root)
+
+        if not candidates:
+            return project_root
+        if len(candidates) == 1:
+            return candidates[0]
+
+        scored: List[Tuple[int, int, int, str, str]] = []
+        for cand in candidates:
+            c_abs = os.path.abspath(cand)
+            excluded = seen_abs - {c_abs}
+            file_count = cls._count_client_sources(cand, excluded)
+            is_not_root = 0 if c_abs == root_abs else 1
+            rel = os.path.relpath(c_abs, root_abs).replace("\\", "/")
+            scored.append((-file_count, is_not_root, len(rel), rel, cand))
+
+        scored.sort()
+        chosen = scored[0][4]
+        logger.info(
+            "[ClientDetect] 发现多个前端候选目录 %s，按源码文件数择优选择: %s",
+            [(s[3], -s[0]) for s in scored],
+            os.path.relpath(os.path.abspath(chosen), root_abs).replace("\\", "/"),
+        )
+        return chosen
+
+    @staticmethod
+    def detect_client_framework(client_root: str) -> str:
+        """极简二元探测：判定前端目录是否为 Vue，否则归入通用适配器（空目录兼容回落 vue）。"""
+        pkg_path = os.path.join(client_root, "package.json")
+        if os.path.isfile(pkg_path):
+            try:
+                with open(pkg_path, "r", encoding="utf-8", errors="ignore") as f:
+                    pkg = json.load(f)
+                deps: Dict[str, Any] = {}
+                for sec in ("dependencies", "devDependencies", "peerDependencies"):
+                    if isinstance(pkg.get(sec), dict):
+                        deps.update(pkg[sec])
+                dep_names = {str(k).lower() for k in deps.keys()}
+                if any(d in ("vue", "nuxt", "nuxt3") or d.startswith("@vue/") for d in dep_names):
+                    return "vue"
+                if any(
+                    d in ("react", "react-dom", "next", "svelte", "@angular/core", "preact", "solid-js")
+                    for d in dep_names
+                ):
+                    return "generic"
+            except Exception:
+                pass
+
+        src_dir = os.path.join(client_root, "src")
+        scan_root = src_dir if os.path.isdir(src_dir) else client_root
+        has_vue = False
+        has_other_client = False
+        scanned = 0
+        if os.path.isdir(scan_root):
+            for root, dirs, files in os.walk(scan_root):
+                dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS and not d.startswith(".")]
+                for fn in files:
+                    scanned += 1
+                    low = fn.lower()
+                    if low.endswith(".vue"):
+                        has_vue = True
+                        break
+                    if low.endswith(CLIENT_CODE_EXTS) and not low.endswith(".html"):
+                        has_other_client = True
+                    if scanned >= 200:
+                        break
+                if has_vue or scanned >= 200:
+                    break
+
+        if has_vue:
+            return "vue"
+        if has_other_client:
+            return "generic"
+        return "vue"
 
     def _make_client_adapter(self) -> IClientAdapter:
-        """获取客户端适配器实例；当存在项目方言配置且使用 Vue 适配器时返回隔离实例避免污染全局单例"""
+        """获取客户端适配器实例；当存在项目方言配置时返回隔离实例避免污染全局单例"""
         base_adapter = ClientAdapterRegistry.get(self.framework)
         if self.dialect_profile and not self.dialect_profile.is_empty():
-            from .client.vue_adapter import VueAdapter
-            if isinstance(base_adapter, VueAdapter):
-                return type(base_adapter)(dialect_profile=self.dialect_profile)
+            return base_adapter.with_dialect_profile(self.dialect_profile)
         return base_adapter
 
     def scan_entries(self) -> List[ClientEntry]:
@@ -338,6 +456,22 @@ class ProjectAnalyzer:
                         for node in bs.call_tree:
                             if node.file_path:
                                 entry_files.add(node.file_path.replace("\\", "/"))
+                if self.slicer.is_indexed():
+                    fe_proj = [
+                        self._to_project_rel(r)
+                        for r in [entry.component_path, *list(entry.consumed_components or [])]
+                        if r
+                    ]
+                    for tgt in self.slicer.discover_cross_tier_targets(fe_proj, max_fe_depth=4):
+                        if tgt.get("source_file"):
+                            entry_files.add(tgt["source_file"].replace("\\", "/"))
+                        bs = self._slice_cross_tier_target(tgt)
+                        if bs:
+                            if bs.controller_file:
+                                entry_files.add(bs.controller_file.replace("\\", "/"))
+                            for node in bs.call_tree:
+                                if node.file_path:
+                                    entry_files.add(node.file_path.replace("\\", "/"))
             except Exception:
                 pass
 
@@ -349,6 +483,48 @@ class ProjectAnalyzer:
 
         logger.info("[Analyzer] 增量变更筛选 (`%s`): 变更文件 %s 个 -> 受影响入口 %s/%s 个", git_ref, len(changed_files), len(affected), len(entries))
         return affected
+
+    def _to_project_rel(self, client_rel: str) -> str:
+        """将相对 client_root 的路径转为相对 project_root 的 POSIX 路径。"""
+        raw = (client_rel or "").replace("\\", "/").lstrip("./")
+        if not raw:
+            return ""
+        if os.path.abspath(self.client_root) != os.path.abspath(self.project_root):
+            rel = os.path.relpath(os.path.join(self.client_root, raw), self.project_root).replace("\\", "/")
+            return "" if rel.startswith("..") else rel.lstrip("./")
+        return raw
+
+    def _to_client_rel(self, proj_rel: str) -> str:
+        """将相对 project_root 的路径转为相对 client_root 的 POSIX 路径。"""
+        raw = (proj_rel or "").replace("\\", "/").lstrip("./")
+        if not raw:
+            return ""
+        if os.path.abspath(self.client_root) != os.path.abspath(self.project_root):
+            rel = os.path.relpath(os.path.join(self.project_root, raw), self.client_root).replace("\\", "/")
+            return raw if rel.startswith("..") else rel.lstrip("./")
+        return raw
+
+    def _slice_cross_tier_target(
+        self,
+        tgt: Dict[str, Any],
+        route_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Optional[BackendSlice]:
+        """将 CodeGraph 跨层边命中的目标节点（route 或函数符号）统一转为后端调用树切片。"""
+        if tgt.get("target_kind") == "route":
+            rmap = route_by_id if route_by_id is not None else {
+                r["id"]: r for r in self.registered_routes if r.get("id")
+            }
+            rdict = rmap.get(tgt["target_id"]) or {
+                "id": tgt["target_id"],
+                "name": tgt.get("target_name") or f"{tgt.get('method', 'POST')} {tgt.get('path', '')}".strip(),
+                "method": tgt.get("method") or "POST",
+                "path": tgt.get("path") or tgt.get("target_name") or "",
+                "file_path": tgt.get("target_file") or "",
+                "start_line": tgt.get("target_start_line") or 0,
+                "language": tgt.get("target_language") or "",
+            }
+            return self.slicer.slice_by_route(rdict, max_depth=4)
+        return self.slicer.slice_by_symbol(tgt, max_depth=3)
 
     def match_and_slice_call(
         self, raw_path: str, http_method: str, fallback_external: bool = True
@@ -431,6 +607,87 @@ class ProjectAnalyzer:
             if bslice:
                 backend_slices.append(bslice)
 
+        # 消费 CodeGraph 合成的跨层调用边 (`tier = 'client→server'`)，框架无关地补齐 Tauri IPC / HTTP / Socket / Event 后端切片
+        if self.slicer.is_indexed():
+            fe_proj_files = list(dict.fromkeys(
+                pr for pr in (
+                    self._to_project_rel(rel)
+                    for rel in [entry.component_path, *list(ui_rules.aggregated_components or [])]
+                )
+                if pr
+            ))
+            cross_targets = self.slicer.discover_cross_tier_targets(fe_proj_files, max_fe_depth=4)
+            if cross_targets:
+                route_by_id = {r["id"]: r for r in self.registered_routes if r.get("id")}
+                matched_ctrl_locs = {
+                    (s.controller_file, s.controller_line)
+                    for s in backend_slices
+                    if s.matched and s.controller_file
+                }
+                seen_call_keys = {f"{c.method.upper()}:{c.path}" for c in network_calls}
+                resolved_src_by_file: Dict[str, Tuple[Set[str], Set[int]]] = {}
+
+                for tgt in cross_targets:
+                    src_file = tgt.get("source_file") or ""
+                    if src_file:
+                        sym_set, line_set = resolved_src_by_file.setdefault(src_file, (set(), set()))
+                        if tgt.get("source_symbol"):
+                            sym_set.add(tgt["source_symbol"])
+                        if tgt.get("source_line"):
+                            line_set.add(int(tgt["source_line"]))
+
+                    bslice = self._slice_cross_tier_target(tgt, route_by_id=route_by_id)
+                    if bslice is None:
+                        continue
+
+                    skey = bslice.route_id or f"{tgt['method']}:{tgt['path']}"
+                    ctrl_loc = (bslice.controller_file, bslice.controller_line)
+                    is_dup_slice = (
+                        skey in seen_slice_keys
+                        or (bool(bslice.controller_file) and ctrl_loc in matched_ctrl_locs)
+                    )
+                    if not is_dup_slice:
+                        # 若先前 HTTP 正则路径产生了同端点的未命中兜底切片，用已命中的跨层切片替代
+                        ep_key = f"{bslice.route_method.upper()}:{bslice.route_path}"
+                        backend_slices = [
+                            s for s in backend_slices
+                            if s.matched or f"{s.route_method.upper()}:{s.route_path}" != ep_key
+                        ]
+                        seen_slice_keys.add(skey)
+                        if bslice.controller_file:
+                            matched_ctrl_locs.add(ctrl_loc)
+                        backend_slices.append(bslice)
+
+                    ckey = f"{tgt['method'].upper()}:{tgt['path']}"
+                    if ckey not in seen_call_keys:
+                        seen_call_keys.add(ckey)
+                        network_calls.append(
+                            NetworkCall(
+                                method=tgt["method"].upper(),
+                                path=tgt["path"],
+                                callee_name=tgt.get("source_symbol") or tgt.get("target_name") or "cross_tier",
+                                api_file=self._to_client_rel(src_file) if src_file else entry.component_path,
+                                source="codegraph",
+                            )
+                        )
+
+                # 按实际产生跨层边的源文件与行号覆盖范围，以及纯类型符号过滤，精准消解 unresolved_api_imports
+                if unresolved_api_imports:
+                    for api_rel, funcs in list(unresolved_api_imports.items()):
+                        api_proj = self._to_project_rel(api_rel)
+                        resolved_names: Set[str] = self.slicer.get_non_callable_symbol_names(api_proj)
+                        if api_proj in resolved_src_by_file:
+                            src_syms, src_lines = resolved_src_by_file[api_proj]
+                            covering_syms = self.slicer.get_covering_symbol_names(api_proj, src_lines)
+                            resolved_names |= src_syms | covering_syms
+                        if not resolved_names:
+                            continue
+                        remaining = [fn for fn in funcs if fn not in resolved_names]
+                        if not remaining:
+                            unresolved_api_imports.pop(api_rel, None)
+                        else:
+                            unresolved_api_imports[api_rel] = remaining
+
         anomalies = AnomalyDetector.inspect(
             client_root=self.client_root,
             entry=entry,
@@ -504,7 +761,7 @@ class ProjectAnalyzer:
             used_chars = 0
             omitted = 0
             for (fpath, sline, eline), (_depth, kind, name, code) in ordered:
-                lang = "xml" if fpath.endswith(".xml") else ("java" if fpath.endswith((".java", ".kt")) else "javascript")
+                lang = fence_language_for_path(fpath)
                 trimmed_code = code
                 if len(trimmed_code) > max_single_chars:
                     trimmed_code = (
@@ -586,7 +843,19 @@ class ProjectAnalyzer:
                 tag = "入口" if idx == 0 else "子组件"
                 lc = _line_cnt(self.client_root, rel)
                 lc_str = f"{lc} 行" if lc is not None else "未知行数"
-                lines.append(f"  * [{tag}] `{rel}` ({lc_str})")
+                sym_str = ""
+                if getattr(self, "slicer", None) is not None and self.slicer.is_indexed():
+                    proj_rel = (
+                        os.path.relpath(os.path.join(self.client_root, rel), self.project_root).replace("\\", "/")
+                        if os.path.abspath(self.client_root) != os.path.abspath(self.project_root)
+                        else rel.replace("\\", "/")
+                    )
+                    syms = self.slicer.get_file_symbols(proj_rel, limit=12)
+                    if syms:
+                        sym_str = " | 符号: " + ", ".join(
+                            f"{s['name']}(L{s['start_line']}-{s['end_line']})" for s in syms[:10]
+                        )
+                lines.append(f"  * [{tag}] `{rel}` ({lc_str}{sym_str})")
             comp_dir = os.path.dirname(entry.component_path or "")
             for cfg in ("custom.js", "custom.ts", "config.js", "rules.js"):
                 cfg_rel = os.path.join(comp_dir, cfg).replace("\\", "/") if comp_dir else cfg
@@ -675,7 +944,11 @@ class ProjectAnalyzer:
                 seen_eps.add(ep.lower())
                 is_matched = matched_map.get(ep, any(s.matched and c.path in s.route_path for s in backend_slices))
                 gtype = "源码实证" if is_matched else "契约推演"
-                src_tag = ", 来源=实证记忆" if getattr(c, "source", "static") == "memory" else ""
+                src_val = getattr(c, "source", "static")
+                src_tag = (
+                    ", 来源=实证记忆" if src_val == "memory"
+                    else (", 来源=CodeGraph跨层图谱" if src_val == "codegraph" else "")
+                )
                 ep_lines.append(f"  * `{ep}` [{gtype}{src_tag}]")
             if ep_lines:
                 lines.append("- 已锁定接口主键 (`api_contracts[].endpoint` 请原样复用，仅补齐用途/入参/响应/异常处理):")

@@ -68,7 +68,7 @@ def _make_project_parser(
     g.add_argument("--project", default=d_proj, help="待分析的目标工程根目录 (默认当前目录，可用 CODEGRAPH_PROJECT 覆盖)")
     if include_frontend_opts:
         g.add_argument("--client-dir", default=d_none, help="前端客户端子目录相对路径 (默认自动探测)")
-        g.add_argument("--framework", default=d_none, help="客户端技术栈 (vue / generic 等，默认 vue)")
+        g.add_argument("--framework", default=d_none, help="客户端技术栈 (vue / generic 等，默认自动探测)")
         g.add_argument("--profile", default=d_none, help="项目方言配置文件 .casebuilder.yml 路径 (默认自动探测项目根目录)")
     if include_output:
         g.add_argument("--output", default=d_none, help="产物输出目录或文件路径 (默认在项目根目录 output_cases)")

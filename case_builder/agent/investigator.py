@@ -112,7 +112,7 @@ def _investigator_tool_specs(
     return [
         ToolSpec(
             name="codegraph_explore",
-            description="在 CodeGraph 知识图谱中按符号名或路径关键字检索节点、调用边与源码片段",
+            description="【首选】在 CodeGraph 图谱中按函数/接口/命令名检索定义体及上下游 2 跳调用链（追踪后端逻辑与跨文件调用时优先使用，避免整段翻读大文件）",
             args_model=CodeGraphExploreArgs,
             handler=lambda a: _record_and_wrap("codegraph_explore", "", lambda: toolkit.codegraph_explore(a.query)),
             max_output_chars=max_output_chars,
@@ -173,8 +173,11 @@ AGENTIC_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品�
 你的产出物是给**产品经理/需求人员（BA/PM）**阅读的【功能需求规格说明书（SRS）】，同时在附录保留技术溯源信息。
 
 【自主调查与取证原则】
-1. **当上下文存在盲区、关键方法/SQL被截断、或存在间接调用（如 store.dispatch、未知封装 API）时**：
-   按需调用只读工具（`codegraph_explore` / `read_code_lines` / `search_code`）主动取证（每轮最多可并发请求 4 个工具；若已有实证记忆且关键逻辑已清晰，请直接输出最终结果 JSON，避免重复分页读取）。
+1. **当上下文存在盲区、关键方法/SQL被截断、或存在间接调用（如 store.dispatch、API 封装、IPC/RPC 命令）时**：
+   按需调用只读工具主动取证（每轮最多并发 4 个工具；若证据已清晰，直接输出 JSON，避免机械翻页）：
+   - **追踪后端接口/命令/服务实现与调用链时，首选 `codegraph_explore`**（1 次调用即可返回目标符号定义体 + 上下游 2 跳调用链）；
+   - **仅需补读证据地图已标出行号的特定小段区间时**，再用 `read_code_lines` 定向精读，不要从头到尾整文件分页读取；
+   - **仅在图谱未命中或需全局搜字面量/SQL/配置时**，使用 `search_code`。
 
 2. **当证据充足时，直接输出需求规格资产 JSON**（不要附带额外解释，结构化生成 `sub_use_cases` 以对齐需求团队功能用例模板）：
    - **子用例自动拆分原则**：

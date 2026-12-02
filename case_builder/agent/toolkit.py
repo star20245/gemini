@@ -10,6 +10,13 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..graph.graph_slicer import GraphSlicer
+from ..languages import (
+    ALL_CODEGRAPH_TEXT_EXTS,
+    BACKEND_CODE_EXTS,
+    CLIENT_CODE_EXTS,
+    CODE_FILE_PATTERN,
+    CONFIG_DATA_EXTS,
+)
 from ..profile.loader import load_project_profile
 from ..utils import DEFAULT_IGNORE_DIRS, safe_resolve_within
 
@@ -55,14 +62,8 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
     """
 
     IGNORE_DIRS = DEFAULT_IGNORE_DIRS
-    ALLOWED_EXTS = (
-        ".vue", ".js", ".ts", ".jsx", ".tsx",
-        ".java", ".kt", ".py", ".go",
-        ".xml", ".yml", ".yaml", ".properties", ".sql", ".json", ".md"
-    )
-    _PATH_TOKEN_RE = re.compile(
-        r"([A-Za-z0-9_./\\-]+\.(?:vue|js|ts|jsx|tsx|java|kt|py|go|cs|xml|yml|yaml|properties|sql|json|md))"
-    )
+    ALLOWED_EXTS = ALL_CODEGRAPH_TEXT_EXTS
+    _PATH_TOKEN_RE = re.compile(CODE_FILE_PATTERN)
 
     def __init__(
         self,
@@ -351,7 +352,7 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         for root, dirs, files in os.walk(search_root):
             pruned_dirs: List[str] = []
             for d in dirs:
-                if d in self.IGNORE_DIRS:
+                if d in self.IGNORE_DIRS or d.startswith("output_cases"):
                     continue
                 dir_full = os.path.join(root, d)
                 dir_rel = os.path.relpath(dir_full, self.project_root).replace("\\", "/")
@@ -363,9 +364,9 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
             for f in files:
                 if not f.endswith(self.ALLOWED_EXTS):
                     continue
-                if scope == "backend" and not f.endswith((".java", ".kt", ".py", ".go", ".cs", ".xml", ".sql", ".yml", ".yaml", ".properties")):
+                if scope == "backend" and not f.endswith(BACKEND_CODE_EXTS + CONFIG_DATA_EXTS):
                     continue
-                if scope == "client" and not f.endswith((".vue", ".js", ".ts", ".jsx", ".tsx")):
+                if scope == "client" and not f.endswith(CLIENT_CODE_EXTS):
                     continue
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, self.project_root).replace("\\", "/")

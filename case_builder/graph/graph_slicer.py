@@ -1,4 +1,5 @@
 import fnmatch
+import json
 import logging
 import os
 import re
@@ -8,6 +9,7 @@ import threading
 from typing import List, Dict, Any, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
+from ..languages import fence_language_for_path, language_family
 from ..model.entities import TableSchemaEntity
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,14 @@ class GraphSlicer:
         "go": ("go",),
         "python": ("python",),
         "csharp": ("csharp",),
+        "rust": ("rust",),
+        "php": ("php",),
+        "ruby": ("ruby",),
+        "swift": ("swift",),
+        "dart": ("dart",),
+        "scala": ("scala",),
+        "c": ("c", "cpp"),
+        "cpp": ("c", "cpp"),
         "typescript": ("typescript", "javascript"),
         "javascript": ("javascript", "typescript"),
     }
@@ -85,6 +95,12 @@ class GraphSlicer:
         "success", "fail", "ok", "error", "toString", "equals", "hashCode", "getId", "setId", "builder", "build"
     )
     MAX_SLICE_NODES = 35
+    CROSS_TIER_CLIENT_TO_SERVER = "client→server"
+    FRONTEND_TRAVERSAL_LANGS = ("typescript", "javascript", "tsx", "jsx", "vue", "svelte", "astro")
+    _TEST_FILE_RE = re.compile(
+        r"(?:^|/)(?:__tests__|tests|test)/|\.(?:test|spec)\.[^/]+$|_tests?\.[a-z0-9]+$",
+        re.IGNORECASE,
+    )
     DB_VENDOR_SUFFIX_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.IGNORECASE)
 
     def __init__(
@@ -128,13 +144,302 @@ class GraphSlicer:
         self._xml_by_stem: Optional[Dict[str, List[str]]] = None
         self._entity_file_index: Optional[Dict[str, str]] = None
         self._route_slice_cache: Dict[Any, BackendSlice] = {}
+        self._symbol_slice_cache: Dict[Any, BackendSlice] = {}
         self._inherited_slice_cache: Dict[Any, Optional[BackendSlice]] = {}
+        self._edge_metadata_supported: Optional[bool] = None
         self._lock = threading.Lock()
         if auto_index and not self.is_indexed():
             self.ensure_indexed()
 
     def is_indexed(self) -> bool:
         return os.path.isfile(self.db_path)
+
+    def get_file_symbols(self, rel_path: str, limit: int = 16) -> List[Dict[str, Any]]:
+        """从 CodeGraph 索引读取指定文件的核心符号起止行号（按代码行序返回）。"""
+        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        if not norm or not self.is_indexed():
+            return []
+        conn = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            rows = conn.execute(
+                """
+                SELECT name, kind, start_line, end_line
+                FROM nodes
+                WHERE file_path = ?
+                  AND kind IN ('function', 'method', 'component', 'class', 'struct', 'interface')
+                  AND start_line IS NOT NULL AND end_line IS NOT NULL
+                  AND (end_line - start_line) >= 3
+                ORDER BY (end_line - start_line) DESC, start_line ASC
+                LIMIT ?
+                """,
+                (norm, max(1, int(limit))),
+            ).fetchall()
+            syms = [
+                {
+                    "name": r[0],
+                    "kind": r[1],
+                    "start_line": int(r[2]),
+                    "end_line": int(r[3]),
+                }
+                for r in rows
+            ]
+            syms.sort(key=lambda s: (s["start_line"], -s["end_line"]))
+            return syms
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _has_edge_metadata(self, conn: sqlite3.Connection) -> bool:
+        """检查 CodeGraph edges 表是否包含 metadata 列且当前 SQLite 支持 json_extract。"""
+        if self._edge_metadata_supported is not None:
+            return self._edge_metadata_supported
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(edges)").fetchall()}
+            if "metadata" not in cols:
+                self._edge_metadata_supported = False
+                return False
+            conn.execute("SELECT json_extract('{}', '$.tier')").fetchone()
+            self._edge_metadata_supported = True
+            return True
+        except Exception:
+            self._edge_metadata_supported = False
+            return False
+
+    def get_covering_symbol_names(self, rel_path: str, lines: Set[int]) -> Set[str]:
+        """返回指定文件内起止行号区间覆盖给定行号集合的全部符号名（如导出对象容器 apiKeyApi）。"""
+        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        if not norm or not lines or not self.is_indexed():
+            return set()
+        conn = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            rows = conn.execute(
+                """
+                SELECT name, start_line, end_line
+                FROM nodes
+                WHERE file_path = ?
+                  AND kind != 'file'
+                  AND start_line IS NOT NULL AND end_line IS NOT NULL
+                """,
+                (norm,),
+            ).fetchall()
+            matched: Set[str] = set()
+            for name, sl, el in rows:
+                if not name:
+                    continue
+                s_i, e_i = int(sl), int(el)
+                if any(s_i <= ln <= e_i for ln in lines):
+                    matched.add(name)
+            return matched
+        except Exception:
+            return set()
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def get_non_callable_symbol_names(self, rel_path: str) -> Set[str]:
+        """返回指定文件内纯类型定义符号名（interface / type_alias / enum），用于过滤非调用类导入。"""
+        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        if not norm or not self.is_indexed():
+            return set()
+        conn = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            rows = conn.execute(
+                """
+                SELECT name
+                FROM nodes
+                WHERE file_path = ?
+                  AND kind IN ('interface', 'type_alias', 'enum')
+                """,
+                (norm,),
+            ).fetchall()
+            return {r[0] for r in rows if r and r[0]}
+        except Exception:
+            return set()
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _parse_cross_tier_endpoint(
+        target_kind: str,
+        target_name: str,
+        meta: Dict[str, Any],
+    ) -> Tuple[str, str]:
+        """将 CodeGraph 跨层边元数据归一化为 (method/channel, endpoint_path/command)。"""
+        channel = str(meta.get("channel") or "").strip().lower()
+        if target_kind == "route" or channel == "http":
+            raw_method = str(meta.get("method") or "").strip().upper()
+            raw_href = str(meta.get("href") or "").strip()
+            if (not raw_method or not raw_href) and target_name:
+                m = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ALL|ANY)\s+(.+)$", target_name.strip(), re.I)
+                if m:
+                    raw_method = raw_method or m.group(1).upper()
+                    raw_href = raw_href or m.group(2).strip()
+            return raw_method or "POST", raw_href or target_name
+        cmd = str(meta.get("command") or "").strip()
+        if cmd:
+            return "IPC", cmd
+        ev = str(meta.get("event") or "").strip()
+        if ev:
+            return (channel.upper() if channel else "EVENT"), ev
+        return (channel.upper() if channel else "RPC"), target_name
+
+    def discover_cross_tier_targets(
+        self,
+        entry_files: List[str],
+        max_fe_depth: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """
+        沿 CodeGraph 已合成的跨层调用边 (`metadata.tier = 'client→server'`)，
+        从前端入口及子组件出发，框架无关地发现后端目标节点（支持 Tauri IPC / HTTP / Socket / Event 等）。
+        """
+        norm_files = list(dict.fromkeys(
+            (f or "").replace("\\", "/").lstrip("./")
+            for f in (entry_files or [])
+            if f and (f or "").strip()
+        ))
+        if not norm_files or not self.is_indexed():
+            return []
+
+        conn = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            if not self._has_edge_metadata(conn):
+                return []
+
+            file_ph = ",".join(["?"] * len(norm_files))
+            seed_langs = {
+                str(r[0]).lower()
+                for r in conn.execute(
+                    f"SELECT DISTINCT language FROM nodes WHERE file_path IN ({file_ph}) AND language IS NOT NULL",
+                    tuple(norm_files),
+                ).fetchall()
+                if r and r[0]
+            }
+            fe_langs = tuple(dict.fromkeys((*self.FRONTEND_TRAVERSAL_LANGS, *sorted(seed_langs))))
+            lang_ph = ",".join(["?"] * len(fe_langs))
+
+            sql = f"""
+            WITH RECURSIVE fe(node_id, depth) AS (
+                SELECT id, 0
+                FROM nodes
+                WHERE file_path IN ({file_ph})
+
+                UNION
+
+                SELECT e.target, fe.depth + 1
+                FROM edges e
+                JOIN fe ON e.source = fe.node_id
+                JOIN nodes t ON e.target = t.id
+                WHERE fe.depth < ?
+                  AND e.kind IN ('calls', 'references')
+                  AND t.kind NOT IN ('file', 'route')
+                  AND (e.metadata IS NULL OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
+                  AND LOWER(COALESCE(t.language, '')) IN ({lang_ph})
+            )
+            SELECT
+                fe.depth,
+                s.file_path,
+                s.name,
+                s.start_line,
+                t.id,
+                t.kind,
+                t.name,
+                t.file_path,
+                t.start_line,
+                t.end_line,
+                t.language,
+                e.metadata
+            FROM fe
+            JOIN edges e ON e.source = fe.node_id
+            JOIN nodes s ON e.source = s.id
+            JOIN nodes t ON e.target = t.id
+            WHERE json_extract(e.metadata, '$.tier') = ?
+            ORDER BY fe.depth ASC, t.file_path ASC, t.start_line ASC
+            """
+            params: List[Any] = [
+                *norm_files,
+                max(0, int(max_fe_depth)),
+                self.CROSS_TIER_CLIENT_TO_SERVER,
+                *fe_langs,
+                self.CROSS_TIER_CLIENT_TO_SERVER,
+            ]
+            rows = conn.execute(sql, tuple(params)).fetchall()
+
+            results: List[Dict[str, Any]] = []
+            seen_targets: Set[str] = set()
+            for (
+                fe_depth,
+                src_file,
+                src_name,
+                src_line,
+                tgt_id,
+                tgt_kind,
+                tgt_name,
+                tgt_file,
+                tgt_sline,
+                tgt_eline,
+                tgt_lang,
+                raw_meta,
+            ) in rows:
+                if not tgt_id or tgt_id in seen_targets:
+                    continue
+                norm_tgt_file = (tgt_file or "").replace("\\", "/")
+                if not norm_tgt_file or self.is_ignored_path(norm_tgt_file):
+                    continue
+                if self._TEST_FILE_RE.search(norm_tgt_file):
+                    continue
+                try:
+                    meta = json.loads(raw_meta) if isinstance(raw_meta, str) and raw_meta.strip() else {}
+                except Exception:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+
+                method, path = self._parse_cross_tier_endpoint(str(tgt_kind or ""), str(tgt_name or ""), meta)
+                seen_targets.add(tgt_id)
+                results.append({
+                    "target_id": tgt_id,
+                    "target_kind": str(tgt_kind or ""),
+                    "target_name": str(tgt_name or ""),
+                    "target_file": norm_tgt_file,
+                    "target_start_line": int(tgt_sline or 1),
+                    "target_end_line": int(tgt_eline or tgt_sline or 1),
+                    "target_language": str(tgt_lang or "").lower(),
+                    "source_file": (src_file or "").replace("\\", "/"),
+                    "source_symbol": str(src_name or ""),
+                    "source_line": int(src_line or 0),
+                    "channel": str(meta.get("channel") or "rpc").strip().lower(),
+                    "synthesized_by": str(meta.get("synthesizedBy") or "cross-tier").strip(),
+                    "registered_at": str(meta.get("registeredAt") or "").strip(),
+                    "method": method,
+                    "path": path,
+                    "fe_depth": int(fe_depth or 0),
+                })
+            return results
+        except Exception as exc:
+            logger.debug("[GraphSlicer] 跨层边发现失败: %s", exc)
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def ensure_indexed(self) -> bool:
         if self.is_indexed():
@@ -167,7 +472,7 @@ class GraphSlicer:
         if not lang:
             return None
         groups = cls.EXPLORE_LANG_GROUPS if for_explore else cls.BACKEND_LANG_GROUPS
-        return groups.get(lang)
+        return groups.get(lang) or language_family(lang)
 
     @classmethod
     def matches_ignore_patterns(cls, file_path: str, patterns: Tuple[str, ...] = ()) -> bool:
@@ -1082,39 +1387,23 @@ class GraphSlicer:
         if ent_added:
             self._extract_table_schemas(bslice)
 
-    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
-        """根据 Route 节点执行深度调用链路切片（内置噪声方法/DTO 过滤与节点上限防扇出爆炸）"""
-        route_id = route_dict["id"]
-        route_name = route_dict.get("name", "")
-        route_method = route_dict.get("method", "GET")
-        route_path = route_dict.get("path", "")
-        controller_file = route_dict.get("file_path", "")
-        controller_line = route_dict.get("start_line", 0)
-        route_lang = (route_dict.get("language") or "").lower()
-
-        cache_key = (route_id, max_depth)
-        with self._lock:
-            cached = self._route_slice_cache.get(cache_key)
-        if cached is not None:
-            return cached.model_copy(deep=True)
-
-        bslice = BackendSlice(
-            matched=True,
-            route_id=route_id,
-            route_name=route_name,
-            route_method=route_method,
-            route_path=route_path,
-            controller_file=controller_file,
-            controller_line=controller_line
-        )
-
-        # 按同语言域隔离，既阻断 Java->angular.js 等跨语言误连，也完整支持 Go / Python / C# / TS 后端
+    def _populate_slice_from_cte(
+        self,
+        bslice: BackendSlice,
+        *,
+        seed_sql: str,
+        seed_id: str,
+        lang: str,
+        max_depth: int,
+        skip_test_files: bool = False,
+    ) -> BackendSlice:
+        """执行同语言域递归 CTE、接口实现类反查、MyBatis/实体表补全并渲染切片上下文。"""
         lang_filter_sql = ""
         noise_methods = getattr(self, "_cte_noise_methods", self.CTE_NOISE_METHODS)
         max_nodes = getattr(self, "_max_slice_nodes", self.MAX_SLICE_NODES)
         noise_ph = ",".join(["?"] * len(noise_methods))
-        params: List[Any] = [route_id, max_depth]
-        allowed_langs = self.BACKEND_LANG_GROUPS.get(route_lang)
+        params: List[Any] = [seed_id, max_depth]
+        allowed_langs = self.BACKEND_LANG_GROUPS.get(lang) or language_family(lang)
         if allowed_langs:
             ph = ",".join(["?"] * len(allowed_langs))
             lang_filter_sql = f"AND n.language IN ({ph})"
@@ -1124,29 +1413,27 @@ class GraphSlicer:
 
         query = f"""
         WITH RECURSIVE call_tree(node_id, depth) AS (
-            SELECT target, 0 
-            FROM edges 
-            WHERE source = ? AND kind = 'references'
-            
+            {seed_sql}
+
             UNION
-            
+
             SELECT e.target, ct.depth + 1
             FROM edges e
             JOIN call_tree ct ON e.source = ct.node_id
             JOIN nodes n ON e.target = n.id
-            WHERE e.kind IN ('calls', 'references') 
+            WHERE e.kind IN ('calls', 'references')
               AND ct.depth < ?
               {lang_filter_sql}
               AND n.name NOT IN ({noise_ph})
               AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
         )
-        SELECT DISTINCT 
-            n.id, 
-            n.kind, 
-            n.name, 
-            n.file_path, 
-            n.start_line, 
-            n.end_line, 
+        SELECT DISTINCT
+            n.id,
+            n.kind,
+            n.name,
+            n.file_path,
+            n.start_line,
+            n.end_line,
             MIN(ct.depth) as min_depth
         FROM call_tree ct
         JOIN nodes n ON ct.node_id = n.id
@@ -1155,6 +1442,7 @@ class GraphSlicer:
         LIMIT ?;
         """
 
+        conn = None
         try:
             conn = sqlite3.connect(self.db_path)
             c = conn.cursor()
@@ -1165,6 +1453,8 @@ class GraphSlicer:
             for r in rows:
                 nid, kind, name, fpath, sline, eline, depth = r
                 if nid in seen_ids or self.is_ignored_path(fpath):
+                    continue
+                if skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/")):
                     continue
                 seen_ids.add(nid)
                 snippet = self._read_source_snippet(fpath, sline, eline)
@@ -1199,6 +1489,8 @@ class GraphSlicer:
                 impl_files: List[str] = []
                 for nid, kind, name, fpath, sline, eline in c.fetchall():
                     if nid not in seen_ids and not self.is_ignored_path(fpath):
+                        if skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/")):
+                            continue
                         seen_ids.add(nid)
                         impl_files.append(fpath)
                         snippet = self._read_source_snippet(fpath, sline, eline)
@@ -1227,6 +1519,8 @@ class GraphSlicer:
                         LIMIT 20
                     """, tuple(impl_files) + (tuple(allowed_langs) if allowed_langs else ()))
                     for nid, kind, name, fpath, sline, eline in c.fetchall():
+                        if skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/")):
+                            continue
                         if nid not in seen_ids and not self.is_ignored_path(fpath) and (not called_method_names or kind in ("class", "interface") or name in called_method_names or "dao" in fpath.lower() or "mapper" in fpath.lower() or "repo" in fpath.lower()):
                             seen_ids.add(nid)
                             snippet = self._read_source_snippet(fpath, sline, eline)
@@ -1241,18 +1535,103 @@ class GraphSlicer:
                                 code_snippet=snippet
                             ))
 
-            conn.close()
-
             # 关联所有涉及的 MyBatis XML (namespace / *_mysql.xml / 词干) 与 JPA/MyBatis-Plus 实体表
-            self._append_related_xml_and_entities(bslice, controller_file)
+            self._append_related_xml_and_entities(bslice, bslice.controller_file)
             self._extract_table_schemas(bslice)
             bslice.markdown_context = self._format_markdown_context(bslice)
-            with self._lock:
-                self._route_slice_cache[cache_key] = bslice.model_copy(deep=True)
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {str(e)}"
             logger.warning("[GraphSlicer] 切片失败: %s", e)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return bslice
 
+    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
+        """根据 Route 节点执行深度调用链路切片（内置噪声方法/DTO 过滤与节点上限防扇出爆炸）"""
+        route_id = route_dict["id"]
+        route_name = route_dict.get("name", "")
+        route_method = route_dict.get("method", "GET")
+        route_path = route_dict.get("path", "")
+        controller_file = route_dict.get("file_path", "")
+        controller_line = route_dict.get("start_line", 0)
+        route_lang = (route_dict.get("language") or "").lower()
+
+        cache_key = (route_id, max_depth)
+        with self._lock:
+            cached = self._route_slice_cache.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
+        bslice = BackendSlice(
+            matched=True,
+            route_id=route_id,
+            route_name=route_name,
+            route_method=route_method,
+            route_path=route_path,
+            controller_file=controller_file,
+            controller_line=controller_line,
+        )
+        self._populate_slice_from_cte(
+            bslice,
+            seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'",
+            seed_id=route_id,
+            lang=route_lang,
+            max_depth=max_depth,
+            skip_test_files=False,
+        )
+        if not bslice.notes.startswith("切片过程发生异常"):
+            with self._lock:
+                self._route_slice_cache[cache_key] = bslice.model_copy(deep=True)
+        return bslice
+
+    def slice_by_symbol(self, target_dict: Dict[str, Any], max_depth: int = 3) -> BackendSlice:
+        """根据 CodeGraph 跨层边命中的后端符号节点（如 Tauri 命令/Socket/Event/RPC 处理函数）执行调用链路切片。"""
+        target_id = target_dict["target_id"]
+        method = (target_dict.get("method") or "RPC").upper()
+        path = target_dict.get("path") or target_dict.get("target_name") or ""
+        route_name = f"{method} {path}".strip()
+        controller_file = target_dict.get("target_file", "")
+        controller_line = int(target_dict.get("target_start_line") or 0)
+        lang = (target_dict.get("target_language") or "").lower()
+        synthesized_by = (target_dict.get("synthesized_by") or "cross-tier").strip()
+        registered_at = (target_dict.get("registered_at") or "").strip()
+
+        cache_key = (target_id, max_depth)
+        with self._lock:
+            cached = self._symbol_slice_cache.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
+        note = (
+            f"CodeGraph 跨层边直连 ({synthesized_by}, 注册点: {registered_at})"
+            if registered_at
+            else f"CodeGraph 跨层边直连 ({synthesized_by})"
+        )
+        bslice = BackendSlice(
+            matched=True,
+            route_id=target_id,
+            route_name=route_name,
+            route_method=method,
+            route_path=path,
+            controller_file=controller_file,
+            controller_line=controller_line,
+            notes=note,
+        )
+        self._populate_slice_from_cte(
+            bslice,
+            seed_sql="SELECT ?, 0",
+            seed_id=target_id,
+            lang=lang,
+            max_depth=max_depth,
+            skip_test_files=True,
+        )
+        if not bslice.notes.startswith("切片过程发生异常"):
+            with self._lock:
+                self._symbol_slice_cache[cache_key] = bslice.model_copy(deep=True)
         return bslice
 
     def create_external_slice(self, raw_path: str, method: str) -> BackendSlice:
@@ -1301,7 +1680,7 @@ class GraphSlicer:
 
         for item in bslice.call_tree:
             indent = "  " * (item.depth + 1)
-            lang = "xml" if item.file_path.endswith(".xml") else ("java" if item.file_path.endswith((".java", ".kt")) else "javascript")
+            lang = fence_language_for_path(item.file_path)
             md.append(f"{indent}* [深度 {item.depth}] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
             if item.code_snippet:
                 md.append(f"```{lang}\n{item.code_snippet}\n```")

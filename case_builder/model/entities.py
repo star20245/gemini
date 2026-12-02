@@ -2,6 +2,7 @@ import re
 from typing import List, Optional, Dict, Any
 from pydantic import Field, model_validator
 
+from ..languages import CODE_FILE_PATTERN
 from ..utils import LLMBaseModel
 
 
@@ -52,7 +53,6 @@ class ApiContractEntity(LLMBaseModel):
     grounding_type: str = Field(default="源码实证", description="源码实证 | 契约推演")
 
 
-CODE_FILE_PATTERN = r"([\w./\\-]+\.(?:java|kt|py|go|cs|vue|jsx?|tsx?|xml|sql|ya?ml|json|md))(?![\w.])"
 _STR_ANCHOR_RE = re.compile(CODE_FILE_PATTERN + r"(?::(-?\d+)(?:\s*[-~]\s*(-?\d+))?)?(?:\s*\(([\w$][\w$.#]*)\))?")
 
 

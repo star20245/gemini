@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from ..client.base import NetworkCall
 from ..graph.graph_slicer import BackendSlice
+from ..languages import BACKEND_CODE_EXTS, BACKEND_LINE_REF_PATTERN
 from ..model.entities import CODE_FILE_PATTERN, CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from ..utils import DEFAULT_IGNORE_DIRS
 
@@ -213,14 +214,25 @@ class ObservedSourceIndex:
         end: int,
         tolerance: int = 2,
     ) -> Tuple[bool, Optional[List[Tuple[int, int]]]]:
-        """Check whether [start, end] falls inside any observed line range for `source`."""
+        """Check whether [start, end] falls inside observed line ranges for `source` (merging adjacent/overlapping spans)."""
         if source not in self.observed_ranges or self.observed_ranges[source] is None:
             return True, None
-        ranges = self.observed_ranges[source] or []
-        for rs, re_ln in ranges:
+        raw_ranges = sorted(self.observed_ranges[source] or [])
+        if not raw_ranges:
+            return False, []
+        # 合并重叠、紧邻或仅隔少量空行/属性行 (<= max(1, tolerance)) 的已观察区间，避免跨相邻函数误驳回
+        merge_gap = max(1, int(tolerance))
+        merged: List[Tuple[int, int]] = [raw_ranges[0]]
+        for rs, re_ln in raw_ranges[1:]:
+            prev_s, prev_e = merged[-1]
+            if rs <= prev_e + merge_gap:
+                merged[-1] = (prev_s, max(prev_e, re_ln))
+            else:
+                merged.append((rs, re_ln))
+        for rs, re_ln in merged:
             if start >= rs - tolerance and end <= re_ln + tolerance:
                 return True, None
-        return False, sorted(ranges)
+        return False, merged
 
     def _find_enclosing_node(self, source: Path, line_no: int) -> Optional[Tuple[int, int]]:
         if self._db_path is None or self.project_root is None:
@@ -452,13 +464,13 @@ def check_external_backend_honesty(asset: FeatureAsset, ctx: EvidenceContext) ->
     findings: List[CriticFinding] = []
     observed_lower = {p.replace("\\", "/").lower() for p in ctx.observed_files if p}
     has_observed_backend = any(
-        obs.endswith((".java", ".kt", ".py", ".go", ".cs"))
+        obs.endswith(BACKEND_CODE_EXTS)
         for obs in observed_lower
     )
     has_any_local_backend = any(s.matched for s in ctx.backend_slices) or has_observed_backend
     if ctx.network_calls and not has_any_local_backend:
         for rule in asset.business_rules:
-            if rule.tier == "BACKEND_SERVICE" and re.search(r"\.(?:java|kt):\d+", rule.code_anchor or ""):
+            if rule.tier == "BACKEND_SERVICE" and re.search(BACKEND_LINE_REF_PATTERN, rule.code_anchor or "", re.IGNORECASE):
                 findings.append(CriticFinding(
                     code="FABRICATED_BACKEND_LINE",
                     severity="ISSUE",

@@ -12,6 +12,7 @@ from ..client.base import (
     ProjectBaseline,
 )
 from ..facts import VerifiedFact, VerifiedFactStore
+from ..languages import BACKEND_CODE_EXTS
 from ..model.provider import IModelProvider
 from ..utils import DEFAULT_IGNORE_DIRS
 
@@ -112,7 +113,7 @@ class BaselineDistiller:
                 if fl in ("application.yml", "application.yaml", "application.properties", "bootstrap.yml"):
                     cfg_hits.append(rel)
                     continue
-                if fl.endswith((".java", ".kt", ".py", ".go", ".cs")):
+                if fl.endswith(BACKEND_CODE_EXTS):
                     stem = os.path.splitext(fl)[0]
                     if any(h in stem for h in cls.BACKEND_FILENAME_HINTS):
                         code_hits.append(rel)

@@ -202,9 +202,9 @@ def extract_component_string_bindings_ast(js_code: str) -> Dict[str, str]:
     return bindings
 
 
-def extract_es_imports_ast(js_code: str) -> Dict[str, Any]:
+def extract_es_imports_ast(js_code: str, is_tsx: bool = False) -> Dict[str, Any]:
     """提取 ES Module 静态 named / default / namespace 导入与动态 `import('...')` 路径（自动忽略 TS `import type`）"""
-    tree = _parse_tree(js_code)
+    tree = _parse_tree(js_code, is_tsx=is_tsx)
 
     named: List[Tuple[str, List[Tuple[str, str]]]] = []
     default_or_ns: List[Tuple[str, str]] = []

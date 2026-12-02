@@ -286,7 +286,7 @@ class PatchVerifier:
             "rep = AuditRunner.run(\n"
             "    project_root=target,\n"
             "    client_dir=opts.get('client_dir'),\n"
-            "    framework=opts.get('framework') or 'vue',\n"
+            "    framework=opts.get('framework'),\n"
             "    include_standalone=bool(opts.get('include_standalone', False)),\n"
             "    include_patterns=opts.get('include_patterns') or None,\n"
             "    exclude_patterns=opts.get('exclude_patterns') or None,\n"

@@ -75,6 +75,22 @@ def build_clusters(
             samples=[],
         )
 
+    # ── INV-00: 后端有路由但前端扫描 0 入口（阻断假绿灯）──
+    if metrics.total_entries == 0 and metrics.registered_routes >= 3:
+        _add(
+            cluster_id="INV00_ZERO_CLIENT_ENTRIES",
+            probe_id="INV-00",
+            severity="HIGH",
+            affected=max(1, metrics.registered_routes),
+            recommended_layer="ENGINE_HEAL",
+            suggested_targets=["analyzer", "client_adapter"],
+            summary=(
+                f"后端已索引 {metrics.registered_routes} 条路由，但前端扫描入口数为 0，"
+                f"请检查前端根目录探测 (--client-dir) 或技术栈适配器 (--framework)。"
+            ),
+            samples=[],
+        )
+
     # ── INV-01: 路由匹配与占位符退化率 ──
     param_prefix_samples: List[SampleEvidence] = []
     param_prefix_entries = set()
