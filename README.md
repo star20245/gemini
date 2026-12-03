@@ -22,8 +22,8 @@
    阐述“全仓守恒体检（`audit --emit-brief` + 4 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）+ 独立确定性验收裁判（`verify-patch` + `PatchPolicy`/`PatchVerifier` + `WorktreeSandbox` 四重门禁）”落地架构。
 5. **[实证项目记忆、自适应调查与三速学习闭环设计方案](docs/05-verified-memory-and-adaptive-agent.md)**  
    阐述运行期实证项目记忆、解耦双预算自适应 `InnerLoop I` 与反馈账本的三速学习闭环。
-6. **[智能体架构全面演进与实测报告（Phase 1–5）](docs/09-agentic-architecture-evolution.md)**  
-   阐述协议严格互斥（`tools` XOR `response_format`）、KV-Cache Append-Only 前缀保护、Tier-2 语义盲审（`SemanticEvidenceVerifier`）、统一实证事实库（`.casebuilder/facts.json`）、瘦身前端正则与 `EvidenceManifest`、下线内置 `OfflineHealer`，以及框架无关 SQL 字典验真与反向词元匹配。
+6. **[智能体架构全面演进与实测报告（Phase 1–7）](docs/09-agentic-architecture-evolution.md)**  
+   阐述协议严格互斥（`tools` XOR `response_format`）、KV-Cache Append-Only 前缀保护、Tier-2 语义盲审（`SemanticEvidenceVerifier`）、统一实证事实库（`.casebuilder/facts.json`）、瘦身前端正则与 `EvidenceManifest`、下线内置 `OfflineHealer`、框架无关 SQL 字典验真与反向词元匹配，以及 Phase 6–7 会话前缀复用、行区间 `EvidenceLedger`、`Stage1BusinessRuleEntity`/`UnifiedFeatureOutput` 契约收敛与治理隔离。
 
 ---
 
@@ -42,7 +42,7 @@
          │  SQLite 递归 CTE · 同语言域隔离 · Spring 继承型 Controller · MyBatis XML 保留
          ▼
 [智能体运行与验收引擎]
-         ├─ 内循环 I: 两阶段 AgentLoop (EXPLORE/SYNTHESIZE + ready_to_draft) + Stage 2 共享前缀 KV-Cache + 统一证据账本 (EvidenceLedger)
+         ├─ 内循环 I: 两阶段 AgentLoop (EXPLORE/SYNTHESIZE + ready_to_draft + arun 异步) + UnifiedFeatureOutput / Stage 2 共享前缀 KV-Cache + 统一证据账本 (EvidenceLedger)
          ├─ 多层实证门禁: Tier-1 行区间账本 Critic + Tier-2 语义盲审 (SemanticEvidenceVerifier) + 可插拔 IVerifier (verification_tier)
          ├─ 统一事实库: .casebuilder/facts.json (api_mapping/sql_dict/baseline) + 只读 human_feedback.md (SHA256 绑定 + 内容寻址 --resume)
          └─ 离线自演化 (governance/): audit --emit-brief 生成外部编码智能体任务单 -> verify-patch 隔离沙箱四重门禁验收
@@ -66,7 +66,7 @@ code_to_requirements/
 │   ├── 06-entknowledgebase-scan-findings.md                   # 全仓瘦身与过度兼容排查清单
 │   ├── 07-verified-sql-dictionary-trial.md                    # SQL 字典映射试点与对账记录
 │   ├── 08-exploration-confirmation-roadmap.md                 # 探索与确认的实现进度路线图
-│   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告（Phase 1–5）
+│   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告（Phase 1–7）
 ├── skills/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
@@ -84,6 +84,8 @@ code_to_requirements/
 │   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储
 │   ├── tests/                 # 单元测试与自进化回归测试集
 │   ├── config.py              # 统一配置与证据包契约 (PipelineConfig / EntryEvidenceBundle)
+│   ├── languages.py           # 统一多语言扩展名、后缀与源码行锚点正则定义
+│   ├── repo_index.py          # 全仓单次遍历线程安全文件与 SHA256[:12] 缓存索引 (RepoIndex)
 │   ├── analyzer.py            # 纯静态扫描、切片、EvidenceManifest 构建与反向字典匹配引擎 (ProjectAnalyzer)
 │   ├── orchestrator.py        # 生命周期与并发调度微内核 (PipelineOrchestrator)
 │   ├── utils.py               # 公共底座模型 (LLMBaseModel)、安全路径解析与原子写盘工具

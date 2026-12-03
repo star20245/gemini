@@ -94,8 +94,9 @@ def build_clusters(
         _add(f"INV05_{code}", "INV-05", sev, cnt, layer, tgts, f"全仓共 {cnt} 个入口触发 `{code}` 异常信号。", samps)
 
     if hot := (telemetry.get("hotspots") or []):
+        hot_desc = ", ".join(f"`{h['file']}` ({h['queried_entries']}页)" for h in hot[:3])
         _add("INV06_TELEMETRY_HOTSPOT_FILES", "INV-06", "MEDIUM", hot[0]["queried_entries"], "DIALECT_CONFIG", [".casebuilder.yml", "baseline_distiller"],
-             f"运行期重复补查热点: {', '.join(f'`{h[\"file\"]}` ({h[\"queried_entries\"]}页)' for h in hot[:3])}。", [])
+             f"运行期重复补查热点: {hot_desc}。", [])
     rej_rate = float(telemetry.get("critic_rejection_rate") or 0.0)
     if telemetry.get("critic_evaluated_count", telemetry.get("total_assets", 0)) >= 3 and rej_rate > 0.30:
         _add("INV06_HIGH_CRITIC_REJECTION", "INV-06", "MEDIUM", int(telemetry.get("critic_failed_count") or 1), "MANUAL", ["prompts", "orchestrator"],

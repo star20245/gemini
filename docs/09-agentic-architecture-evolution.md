@@ -4,7 +4,7 @@
 
 ---
 
-## 一、五个演进阶段总览
+## 一、七个演进阶段总览
 
 ### Phase 1：协议正交、KV-Cache 稳定与 Tier-2 语义盲审
 1. **单轮 `tools` XOR `response_format` 严格互斥**（`model/provider.py`、`agent/loop.py`）
@@ -50,19 +50,20 @@
    - 新增 `PipelineConfig` 与 `EntryEvidenceBundle`，`PipelineOrchestrator` 对 `analyzer` 的 16 个镜像字段收敛为只读 `@property` 委托。
 
 ### Phase 7：智能体内核对齐、统一证据账本、领域解耦与治理隔离
-1. **Stage 1 契约硬收口与 Tier-2 盲审增强**（`model/entities.py`、`agent/critic.py`、`agent/semantic_verifier.py`）
-   - 新增 `Stage1SrsOutput(LLMBaseModel)` 彻底与 `test_cases` 解耦，`CRITIC_GATE_VERSION` 升级至 `"4"`，移除 Phase 3/6 遗留的死字段与静态召回门禁；Tier-2 语义盲审新增 `SEMANTIC_OMITTED`、`SEMANTIC_BODY_CONTRADICTION`、`srs_claims` 及独立 `verifier_provider` 注入。
-2. **统一区间证据账本 `EvidenceLedger` 与两阶段 `AgentLoop`**（`agent/evidence_ledger.py`、`agent/loop.py`、`agent/toolkit.py`、`client/`）
-   - 上下文注入统一经 `EvidenceLedger` 登记精确真实行号区间；`AgentLoop` 演进为 `EXPLORE` / `SYNTHESIZE` 两阶段状态机并新增 `ready_to_draft` 工具与按阶段推理深度控制；工具箱新增 `outline_file` 与 `search_code(..., regex=False, context_lines=0)`。
-3. **事实库合并、SQL 菜单/角色泛化与架构分层隔离**（`facts/`、`knowledge/`、`graph/`、`governance/`、`agent/critic.py`）
-   - 删除 `case_builder/memory/` 并收敛至 `case_builder/facts/`，抽离单文件 `knowledge/api_mapping.py`；泛化 `knowledge/sql_mapping.py` 统一发现/验真/离线提取 `menu_tables`、`role_tables`、`role_menu_tables`；
+1. **Stage 1 契约硬收口、单轮一体化与 Tier-2 盲审增强**（`model/entities.py`、`agent/critic.py`、`agent/semantic_verifier.py`）
+   - 抽取 `Stage1BusinessRuleEntity` 供 `Stage1SrsOutput` 使用，仅向模型暴露 `code_anchor`（隐藏 `anchor` / `verification_tier` 避免模型误填 `symbol`），`to_feature_asset()` 转换时由 `BusinessRuleEntity._normalize_anchor` 确定性解析结构化 `CodeAnchor`；
+   - 新增 `UnifiedFeatureOutput(Stage1SrsOutput)` 支持 `mode="full"` 下单轮一体化产出 SRS 与测试用例（未产齐时自动接续 Stage 2）；`CRITIC_GATE_VERSION` 升级至 `"4"`，Tier-2 语义盲审新增 `SEMANTIC_OMITTED`、`SEMANTIC_BODY_CONTRADICTION`、`srs_claims` 及独立 `verifier_provider` 注入。
+2. **统一区间证据账本 `EvidenceLedger`、异步内核与两阶段 `AgentLoop`**（`agent/evidence_ledger.py`、`agent/loop.py`、`agent/toolkit.py`、`client/`）
+   - 上下文注入统一经 `EvidenceLedger` 登记精确真实行号区间；`AgentLoop` 演进为 `EXPLORE` / `SYNTHESIZE` 两阶段状态机（支持 `arun` / `ainvestigate_bundle` / `averify` 异步链路），新增 `ready_to_draft`、`outline_file` 与 `search_code(..., regex=False, context_lines=0)`。
+3. **事实库合并、单次索引缓存、SQL 菜单/角色泛化与架构分层隔离**（`facts/`、`repo_index.py`、`knowledge/`、`graph/`、`governance/`）
+   - 删除 `case_builder/memory/` 并收敛至 `case_builder/facts/`（`VerifiedFactStore._load` 自动过滤旧版废弃 `kind` 条目），抽离 `knowledge/api_mapping.py` 与线程安全单次遍历文件/哈希缓存 `repo_index.py`（`RepoIndex`）；泛化 `knowledge/sql_mapping.py` 统一发现/验真/离线提取 `menu_tables`、`role_tables`、`role_menu_tables`；
    - 将 `GraphSlicer` 拆分为 `graph/models.py` + `graph/java_mybatis_plugin.py`（`JavaMyBatisEnricher`）；将离线补丁门禁隔离至 `case_builder/governance/`；新增 `BusinessRuleEntity.verification_tier`（`ANCHOR | SEMANTIC | EXECUTED | INFERRED`）与 `IVerifier` 扩展协议。
 
 ---
 
 ## 二、测试与真实项目实测基线
 
-- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **165/165 全部通过（OK）**。
+- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **160/160 全部通过（OK）**。
 - **黄金基准审计**：`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` → **4/4 PASS**。
 - **EntKnowledgeBase 实测**（`Qoder-dsf4.1`）：
   - `audit`：89 入口、287 路由、后端命中 44/89 页（42 张去重表），核心代码留存率 100%。

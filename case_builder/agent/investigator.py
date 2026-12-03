@@ -347,7 +347,7 @@ class AgenticInvestigator:
                 sem = SemanticEvidenceVerifier.verify(asset, live_ctx, self.verifier_provider, mode=self.semantic_critic)
                 st["sem"] = sem
                 _merge_findings(rep, sem.findings)
-            return build_gate_res(asset, live_ctx, rep, sem, loop_state)
+            return build_gate(asset, live_ctx, rep, sem, loop_state)
 
         loop_res = AgentLoop(self.model_provider, reg, schema, gate, loop_cfg).run(sys_prompt, init_prompt)
         if loop_res.output is None:
@@ -379,7 +379,7 @@ class AgenticInvestigator:
                 sem = await SemanticEvidenceVerifier.averify(asset, live_ctx, self.verifier_provider, mode=self.semantic_critic)
                 st["sem"] = sem
                 _merge_findings(rep, sem.findings)
-            return build_gate_res(asset, live_ctx, rep, sem, loop_state)
+            return build_gate(asset, live_ctx, rep, sem, loop_state)
 
         loop_res = await AgentLoop(self.model_provider, reg, schema, lambda o, s: GateResult(passed=False), loop_cfg).arun(sys_prompt, init_prompt, agate=agate)
         if loop_res.output is None:
