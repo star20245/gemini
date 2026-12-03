@@ -4,6 +4,7 @@ from .entities import (
     FeatureAsset,
     Stage2TestCasesOutput,
     TestCaseEntity,
+    UnifiedFeatureOutput,
 )
 from .schema_prompt import render_pydantic_prompt_template
 from .provider import (
@@ -24,6 +25,7 @@ __all__ = [
     "CodeAnchor",
     "TestCaseEntity",
     "Stage2TestCasesOutput",
+    "UnifiedFeatureOutput",
     "FeatureAsset",
     "render_pydantic_prompt_template",
     "IModelProvider",

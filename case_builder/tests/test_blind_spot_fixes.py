@@ -19,7 +19,6 @@ from case_builder.tests.model_fixtures import ScriptedProvider, tool_turn
 from case_builder.agent.anomaly_detector import AnomalyDetector, AnomalySignal
 from case_builder.agent.critic import CriticValidator
 from case_builder.agent.investigator import AgenticInvestigator
-from case_builder.agent.patch_policy import PatchPolicy
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.cli import build_parser
 from case_builder.client.base import ClientEntry, FieldSpec, NetworkCall, ProjectBaseline, UIRules
@@ -544,14 +543,8 @@ class TestBatch2CoreUpgrades(unittest.TestCase):
 
 
 class TestBatch3SafetyAndArchitecture(unittest.TestCase):
-    def test_healer_toolkit_ast_safety_blocks_rce_and_cli_flag_isolation(self):
-        # 1. 在测试代码或补丁中注入 subprocess / eval / importlib 必须被 AST 闸门拦截
-        evil_test = "def test_evil(self):\n    import subprocess\n    subprocess.run(['echo', 'pwned'])\n"
-        with self.assertRaises(ValueError) as ctx:
-            PatchPolicy.validate_python_safety(evil_test, "test_method_code", strict_imports=True)
-        self.assertIn("安全策略禁止", str(ctx.exception))
-
-        # 2. CLI 子命令参数隔离：非构建类命令不再背无关的 LLM / 记忆 / 并发 / 旧 --self-heal 参数
+    def test_cli_flag_isolation(self):
+        # CLI 子命令参数隔离：非构建类命令不再背无关的 LLM / 记忆 / 并发 / 旧 --self-heal 参数
         p = build_parser()
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
@@ -647,17 +640,6 @@ class TestBatch3SafetyAndArchitecture(unittest.TestCase):
 
 
 class TestBatch4SecondRoundFixes(unittest.TestCase):
-    def test_batch4_healer_ast_diff_allows_partial_elif_and_blocks_new_danger(self):
-        orig = "def f(x):\n    if x == 1:\n        return 'a'\n    return 'z'\n"
-        good_new = "def f(x):\n    if x == 1:\n        return 'a'\n    elif x == 2:\n        return 'b'\n    return 'z'\n"
-        # 合法局部 elif 补丁必须放行
-        PatchPolicy.validate_patch_ast_diff(orig, good_new, "test")
-
-        # 新增危险导入 importlib / 调用 import_module 必须被拦截
-        bad_new = "import importlib\ndef f(x):\n    return importlib.import_module('os')\n"
-        with self.assertRaises(ValueError):
-            PatchPolicy.validate_patch_ast_diff(orig, bad_new, "test")
-
     def test_batch4_git_porcelain_leading_space_preserves_first_char(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "src", "views"), exist_ok=True)
@@ -1111,36 +1093,6 @@ class TestPhase1Hardening(unittest.TestCase):
             va = VueAdapter(dialect_profile=orch.dialect_profile)
             calls = va.extract_network_calls(tmp, "src/views/home.vue")
             self.assertTrue(any(c.path == "/svc/v3/ping" for c in calls))
-
-    def test_stacked_pr_bundle_warns_incremental_apply(self):
-        from case_builder.agent.patch_verifier import export_pr_bundle
-        from case_builder.audit.models import RootCauseCluster, SampleEvidence
-
-        c2 = RootCauseCluster(
-            cluster_id="C2_SECOND",
-            probe_id="INV-05",
-            severity="MEDIUM",
-            impact_score=2,
-            affected_entries=1,
-            recommended_layer="ENGINE_HEAL",
-            suggested_targets=["vue_adapter"],
-            summary="second",
-            samples=[SampleEvidence(entry_title="P2", route_path="/p2", component_path="b.vue", detail="d2")],
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            sandbox = MagicMock()
-            sandbox.generate_unified_diff.return_value = "--- a/x.py\n+++ b/x.py\n"
-            sandbox.get_changed_files.return_value = ["x.py"]
-            bundle = export_pr_bundle(
-                tmp, c2, sandbox, ["test_evolved_demo"],
-                {"gate1": True, "gate2": True, "gate3": True, "target_diff": None, "golden_details": {}},
-                "summary",
-                stacked_on=["C1_FIRST"],
-            )
-            with open(bundle["report_path"], "r", encoding="utf-8") as rf:
-                md_text = rf.read()
-            self.assertIn("顺序叠加补丁提示", md_text)
-            self.assertIn("*_session_combined.patch", md_text)
 
     def test_profiler_detects_external_prefix_above_50_percent_match_rate(self):
         from case_builder.audit.models import AuditMetrics, AuditReport

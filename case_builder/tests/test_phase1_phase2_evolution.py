@@ -13,7 +13,6 @@ from case_builder.analyzer import ProjectAnalyzer
 from case_builder.client.base import ClientEntry, FieldSpec, NetworkCall, UIRules
 from case_builder.facts import VerifiedFact, VerifiedFactStore
 from case_builder.knowledge.baseline_distiller import BaselineDistiller
-from case_builder.memory import ProjectMemoryStore
 from case_builder.model.entities import (
     CRITIC_GATE_VERSION,
     BusinessRuleEntity,
@@ -294,9 +293,9 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
             store = VerifiedFactStore(tmp, str(Path(tmp, "web")))
             self.assertTrue(store.facts_path.endswith(os.path.join(".casebuilder", "facts.json")))
             h_a = store.compute_file_hashes(["backend/ServiceA.java"])
-            self.assertTrue(store.put(VerifiedFact(kind="module_summary", key="svc_a", payload={"s": "ok"}, evidence_hashes=h_a)))
-            self.assertIsNotNone(store.get_fresh("module_summary", "svc_a"))
-            self.assertIsNone(store.get_fresh("module_summary", "svc_a", verifier_version="999"))
+            self.assertTrue(store.put(VerifiedFact(kind="api_mapping", key="svc_a", payload={"s": "ok"}, evidence_hashes=h_a)))
+            self.assertIsNotNone(store.get_fresh("api_mapping", "svc_a"))
+            self.assertIsNone(store.get_fresh("api_mapping", "svc_a", verifier_version="999"))
 
             # 2. Content-addressed resume via PipelineOrchestrator
             class _ResumeMockProvider(ScriptedProvider):
@@ -502,6 +501,180 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
             self.assertIn("盲审器核对到的磁盘源码原文", seen_feedback_prompts[0])
             self.assertIn("@PreAuthorize", seen_feedback_prompts[0])
             self.assertIn("if (maxLen > 100)", seen_feedback_prompts[0])
+
+    def test_stage1_schema_purity_omitted_verdict_body_contradiction_and_verifier_provider(self):
+        from case_builder.model.entities import Stage1SrsOutput, SubUseCaseSpec, FormFieldSpec
+        full_schema = Stage1SrsOutput.model_json_schema()
+        schema_props = full_schema.get("properties", {})
+        for excluded in ("menu_breadcrumb", "section_no", "data_dictionary", "test_cases", "agent_metadata"):
+            self.assertNotIn(excluded, schema_props)
+        rule_defs = full_schema.get("$defs", {}).get("Stage1BusinessRuleEntity", {}).get("properties", {})
+        self.assertNotIn("anchor", rule_defs)
+        self.assertNotIn("verification_tier", rule_defs)
+        self.assertIn("code_anchor", rule_defs)
+        parsed_asset = Stage1SrsOutput(
+            feature_name="测试",
+            menu_path="/test",
+            api_endpoint="GET /test",
+            business_rules=[
+                {
+                    "rule_id": "BR_1",
+                    "rule_type": "VALIDATION",
+                    "tier": "BACKEND_SERVICE",
+                    "code_anchor": "SaveMcp.java:10-20",
+                    "description": "测试规则",
+                }
+            ],
+        ).to_feature_asset()
+        self.assertIsNotNone(parsed_asset.business_rules[0].anchor)
+        self.assertEqual(parsed_asset.business_rules[0].anchor.file, "SaveMcp.java")
+        self.assertEqual(parsed_asset.business_rules[0].anchor.line_start, 10)
+        self.assertEqual(parsed_asset.business_rules[0].anchor.line_end, 20)
+        self.assertEqual(parsed_asset.business_rules[0].anchor.symbol, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            java_file = Path(tmp, "SaveMcp.java")
+            java_file.write_text("if (mcpName.length() > 200) throw new IllegalArgumentException();\n", encoding="utf-8")
+            ctx = EvidenceContext(observed_files={"SaveMcp.java"}, require_test_cases=False, project_root=tmp)
+            asset = FeatureAsset(
+                feature_name="MCP",
+                menu_path="/mcp",
+                api_endpoint="POST /mcp",
+                sub_use_cases=[
+                    SubUseCaseSpec(
+                        use_case_name="保存",
+                        scene_type="FORM",
+                        form_fields=[FormFieldSpec(label="名称", business_rule="最大长度 201")],
+                    )
+                ],
+                business_rules=[
+                    BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="SaveMcp.java:1", description="上限 200"),
+                    BusinessRuleEntity(rule_id="BR_2", rule_type="EXCEPTION", tier="BACKEND_SERVICE", code_anchor="SaveMcp.java:1", description="超长抛异常"),
+                ],
+            )
+
+            class _OmitAndBodyProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    payload = json.loads(user_prompt)
+                    assert "srs_claims" in payload
+                    return {
+                        "verdicts": [
+                            {"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "> 200"},
+                            {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "表单写201但源码上限200", "evidence_quote": "length() > 200"},
+                        ]
+                    }
+
+            res = SemanticEvidenceVerifier.verify(asset, ctx, _OmitAndBodyProvider(), mode="strict")
+            codes = {f.code for f in res.findings}
+            self.assertIn("SEMANTIC_OMITTED", codes)
+            self.assertIn("SEMANTIC_BODY_CONTRADICTION", codes)
+            self.assertEqual(res.omitted_count, 1)
+            self.assertEqual(res.contradicted_count, 1)
+            self.assertEqual(res.verified_ratio, 0.5)
+
+            # 独立 verifier_provider 路由验证
+            from case_builder.agent.toolkit import LocalCodeGraphToolkit
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("SaveMcp.java")
+            entry = ClientEntry(entry_id="1", entry_title="MCP", route_path="/mcp", component_path="SaveMcp.java")
+
+            class _MainOnlyProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    return {
+                        "feature_name": "MCP", "menu_path": "/mcp", "api_endpoint": "POST /mcp",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:1", "description": "上限 200"}],
+                    }
+
+            class _DedicatedVerifier(ScriptedProvider):
+                def __init__(self):
+                    self.called = 0
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    self.called += 1
+                    return {"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "> 200"}]}
+
+            dedicated = _DedicatedVerifier()
+            inv = AgenticInvestigator(_MainOnlyProvider(), max_steps=1, semantic_critic="strict", verifier_provider=dedicated)
+            _asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep.passed)
+            self.assertEqual(dedicated.called, 1)
+
+    def test_verification_tiers_and_custom_iverifier_plugin(self):
+        from case_builder.agent import CriticFinding, IVerifier
+        from case_builder.agent.toolkit import LocalCodeGraphToolkit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            java_file = Path(tmp, "OrderCtrl.java")
+            java_file.write_text("public void submit(int qty) { if (qty <= 0) throw new IllegalArgumentException(); }\n", encoding="utf-8")
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("OrderCtrl.java")
+            entry = ClientEntry(entry_id="1", entry_title="下单", route_path="/order", component_path="OrderCtrl.java")
+
+            class _DraftProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    return {
+                        "feature_name": "下单",
+                        "menu_path": "/order",
+                        "api_endpoint": "POST /order",
+                        "business_rules": [
+                            {"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "OrderCtrl.java:1", "description": "数量必须大于 0"},
+                            {"rule_id": "BR_2", "rule_type": "EXCEPTION", "tier": "BACKEND_SERVICE", "code_anchor": "【契约推演】POST /ext/pay", "description": "外部支付超时返回错误"},
+                        ],
+                    }
+
+            class _SemProvider(ScriptedProvider):
+                def reply(self, system_prompt, user_prompt, reasoning_effort=None):
+                    return {"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "qty <= 0"}]}
+
+            class _PassExecVerifier(IVerifier):
+                name = "exec_pass"
+
+                def verify(self, asset, ctx):
+                    for r in asset.business_rules:
+                        if r.rule_id == "BR_1":
+                            r.verification_tier = "EXECUTED"
+                    return []
+
+            inv_pass = AgenticInvestigator(
+                _DraftProvider(),
+                max_steps=1,
+                semantic_critic="strict",
+                verifier_provider=_SemProvider(),
+                extra_verifiers=[_PassExecVerifier()],
+            )
+            asset_ok, rep_ok = inv_pass.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep_ok.passed)
+            tiers = {r.rule_id: r.verification_tier for r in asset_ok.business_rules}
+            self.assertEqual(tiers["BR_1"], "EXECUTED")
+            self.assertEqual(tiers["BR_2"], "INFERRED")
+
+            inv_sem = AgenticInvestigator(
+                _DraftProvider(),
+                max_steps=1,
+                semantic_critic="strict",
+                verifier_provider=_SemProvider(),
+            )
+            asset_sem, rep_sem = inv_sem.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep_sem.passed)
+            tiers_sem = {r.rule_id: r.verification_tier for r in asset_sem.business_rules}
+            self.assertEqual(tiers_sem["BR_1"], "SEMANTIC")
+            self.assertEqual(tiers_sem["BR_2"], "INFERRED")
+
+            class _FailExecVerifier(IVerifier):
+                name = "exec_fail"
+
+                def verify(self, asset, ctx):
+                    return [CriticFinding(code="CUSTOM_EXEC_FAIL", severity="ISSUE", stage="STAGE1_SRS", message="动态执行失败")]
+
+            inv_fail = AgenticInvestigator(
+                _DraftProvider(),
+                max_steps=1,
+                semantic_critic="strict",
+                verifier_provider=_SemProvider(),
+                extra_verifiers=[_FailExecVerifier()],
+            )
+            _asset_fail, rep_fail = inv_fail.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertFalse(rep_fail.passed)
+            self.assertIn("CUSTOM_EXEC_FAIL", {f.code for f in rep_fail.findings})
 
 
 if __name__ == "__main__":

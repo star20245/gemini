@@ -326,7 +326,7 @@ sequenceDiagram
 
 ### 5.2 安全与防作弊红线（`PatchPolicy` 统一策略内核）
 
-任何引擎自演化闭环最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案将全部路径权限与 AST 安全规则收口于唯一权威模块 `case_builder/agent/patch_policy.py`（`PatchPolicy`），由 `PatchVerifier` 在 Gate 0 终审强制执行：
+任何引擎自演化闭环最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案将全部路径权限与 AST 安全规则收口于唯一权威模块 `case_builder/governance/patch_policy.py`（`PatchPolicy`），由 `PatchVerifier` 在 Gate 0 终审强制执行：
 
 1. **允许修改列表（运动员模块）**：
    - `case_builder/client/*.py`（显式排除 `base.py`、`registry.py`、`__init__.py`）
@@ -336,7 +336,7 @@ sequenceDiagram
    - `case_builder/tests/test_evolved_cases.py`（仅允许追加新测试方法，禁止删除既有测试）
 2. **绝对禁止修改列表（只读裁判与安全围栏）**：
    - `case_builder/agent/critic.py`、`case_builder/agent/semantic_verifier.py`、`case_builder/agent/anomaly_detector.py`
-   - `case_builder/agent/patch_policy.py`、`case_builder/agent/patch_verifier.py`、`case_builder/agent/worktree_sandbox.py`、`case_builder/agent/loop.py`、`case_builder/agent/tool_registry.py`
+   - `case_builder/governance/`（`patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`）、`case_builder/agent/evidence_ledger.py`、`case_builder/agent/loop.py`、`case_builder/agent/tool_registry.py`
    - `case_builder/audit/**`
    - `case_builder/tests/golden_fixtures/**`、`test_case_builder.py`、`test_blind_spot_fixes.py`、`test_audit_phase_a.py`、`test_profile_phase_b.py`、`test_patch_verifier.py`
 3. **AST 静态安全审计**：由 `PatchPolicy` 对改写前后的源码执行 AST 差集分析（`validate_patch_ast_diff`），禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`socket`/`http`/`urllib`/`requests`/`ctypes`/`shutil`/`webbrowser`/`ftplib`/`smtplib`/`importlib` 及 `eval`/`exec`/`compile`/`__import__`/`import_module`/`system`/`popen`/`spawn`/`rmtree`/`unlink`）。
@@ -344,7 +344,7 @@ sequenceDiagram
 
 ### 5.3 四重硬验收门禁与独立验收命令（`PatchVerifier` / `verify-patch`）
 
-所有面向引擎代码的补丁统一由 `case_builder/agent/patch_verifier.py`（`PatchVerifier`）在隔离 `git worktree` 中执行以下门禁，**100% 同时通过**后才允许生成交付包：
+所有面向引擎代码的补丁统一由 `case_builder/governance/patch_verifier.py`（`PatchVerifier`）在隔离 `git worktree` 中执行以下门禁，**100% 同时通过**后才允许生成交付包：
 
 0. **门禁 0 — 策略合规与裁判只读锁（Gate 0）**：通过 `PatchPolicy` 复核全部变更文件路径白名单、裁判文件不可变、`test_evolved_cases.py` 仅追加、修改文件数/净变更行数上限以及 AST 差集安全无违规。
 1. **门禁 1 — 复现闭环（Red-to-Green）**：针对该集群在 `test_evolved_cases.py` 新增的最小单元测试，必须在**未改引擎前明确 FAIL**，在**改引擎后 PASS**（杜绝写出永真的空壳测试）。
@@ -384,7 +384,7 @@ heal_reports/20261127_INV03_ZERO_TABLE_XML_MYSQL/
 | :--- | :--- | :--- | :--- |
 | **Phase A：全仓体检与黄金基准**（最高 ROI，优先落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` 新增 `audit` 子命令 | `case_builder audit` 纯离线 10 秒体检 + 6 类不变量 + 根因聚类 Top-K + 4 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对 `entKnowledgeBase` / `demo_new` 输出完整 `audit_report.json`，无 LLM 调用。<br>2. 人工破坏 1 项规则（如撤回 `*_mysql.xml` 匹配），`audit` 自动产出 `INV-03` 告警且 `--fail-on-regression` 返回非零退出码。<br>3. 全量 `unittest` 通过。 |
 | **Phase B：项目方言配置与自动探测**（治本降维） | `case_builder/profile/`（`schema.py`、`loader.py`、`profiler.py`）<br>`VueAdapter` / `PathNormalizer` / `GraphSlicer` / `BaselineDistiller` 接入配置<br>`case_builder/cli.py` 新增 `profile` 子命令 | `.casebuilder.yml` 声明式契约 + `case_builder profile` 自动采样生成与 `audit` 自验闭环 | 1. 无 `.casebuilder.yml` 时 100% 向后兼容现有行为。<br>2. 新增一个含自定义方言（如自定义字典函数 `fetchEnum` + 自定义表单数组 `customCols`）的测试工程，仅靠 `.casebuilder.yml`（零改引擎代码）即可实现完整字段/字典/路由提取。<br>3. `profile` 在模拟 provider 下能端到端生成并通过 `audit` 校验。 |
-| **Phase C：任务单派发与独立沙箱验收裁判**（外部编码智能体协同闭环） | `case_builder/agent/patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`<br>`case_builder/cli.py` 新增 `verify-patch` 及 `audit --emit-brief` | `PatchPolicy` 裁判只读硬锁 + `PatchVerifier` 隔离 `git worktree` 四重硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `semantic_verifier.py` / `anomaly_detector.py` / `patch_policy.py` / `patch_verifier.py` / `audit/` 或注入危险 AST 调用时被 `PatchPolicy` 硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 外部编码智能体修改工作区或 `.patch` 后，可由 `verify-patch` 端到端完成复现、四重门禁验收并导出审阅包。 |
+| **Phase C：任务单派发与独立沙箱验收裁判**（外部编码智能体协同闭环） | `case_builder/governance/patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`<br>`case_builder/cli.py` 新增 `verify-patch` 及 `audit --emit-brief` | `PatchPolicy` 裁判只读硬锁 + `PatchVerifier` 隔离 `git worktree` 四重硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `semantic_verifier.py` / `anomaly_detector.py` / `governance/` 或注入危险 AST 调用时被 `PatchPolicy` 硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 外部编码智能体修改工作区或 `.patch` 后，可由 `verify-patch` 端到端完成复现、四重门禁验收并导出审阅包。 |
 
 ---
 

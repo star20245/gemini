@@ -11,7 +11,7 @@ from case_builder.agent.critic import (
 )
 from case_builder.agent.investigator import AGENTIC_SYSTEM_PROMPT, InvestigatorStage1Output
 from case_builder.client.base import ClientEntry, NetworkCall
-from case_builder.memory.store import ProjectMemoryStore
+from case_builder.facts import VerifiedFactStore
 from case_builder.model.entities import (
     BusinessRuleEntity,
     CodeAnchor,
@@ -218,22 +218,9 @@ class TestP2CriticAndSchema(unittest.TestCase):
             self.assertFalse(rep.memory_safe)
             self.assertEqual([f.code for f in rep.findings], ["UNGROUNDED_ACTOR"])
 
-            store = ProjectMemoryStore(tmp, tmp, clear=True)
-            entry = ClientEntry(entry_id="1", entry_title="演示", route_path="/demo", component_path="src/views/demo.vue")
-            stats = store.record_from_run(
-                entry=entry,
-                asset=asset,
-                critic_report=rep,
-                observed_files={"src/api/demo.js"},
-                tool_queried_files={"src/api/demo.js"},
-                unresolved_api_imports={"src/api/demo.js": ["saveDemo"]},
-                backend_slices=[],
-                registered_routes=[],
-            )
-            # Gate 2: memory_safe=False 阻止了确定性 api_mapping 入库，且不再写入 feedback_lesson / module_summary
-            self.assertEqual(stats["api_mappings"], 0)
-            self.assertEqual(store.fact_store.list_fresh("feedback_lesson"), [])
-            self.assertEqual(store.fact_store.list_fresh("module_summary"), [])
+            store = VerifiedFactStore(tmp, tmp, clear=True)
+            self.assertFalse(rep.memory_safe)
+            self.assertEqual(store.list_fresh("api_mapping"), [])
 
             # 对比：召回类告警 (MISSING_WRITE_ENDPOINT) 不阻断 memory_safe
             rep_recall = CriticValidator.verify_with_context(

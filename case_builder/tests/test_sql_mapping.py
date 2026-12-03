@@ -170,3 +170,35 @@ class DictionaryDiscoveryTest(unittest.TestCase):
         tuples = sql_parser.extract_sql_value_tuples("(1, 'a;b'), (2, CONCAT('x', 'y'))")
         self.assertEqual(len(tuples), 2)
         self.assertEqual(sql_parser.split_sql_values(tuples[0]), ["1", "a;b"])
+
+    def test_non_standard_menu_and_role_sql_discovery_and_offline_replay(self):
+        self.sql.write_text(
+            "CREATE TABLE portal_nav (nav_pk VARCHAR(16), nav_pid VARCHAR(16), nav_caption VARCHAR(64), nav_uri VARCHAR(64));"
+            "INSERT INTO portal_nav VALUES ('n1', '0', '运营中心', '#'), ('n2', 'n1', '工单管理', '/ops/ticket');"
+            "CREATE TABLE portal_grp (grp_pk VARCHAR(16), grp_title VARCHAR(64));"
+            "INSERT INTO portal_grp VALUES ('g1', '值班工程师');"
+            "CREATE TABLE portal_grp_nav (grp_fk VARCHAR(16), nav_fk VARCHAR(16));"
+            "INSERT INTO portal_grp_nav VALUES ('g1', 'n2');",
+            encoding="utf-8",
+        )
+        self.model.generate_structured_json.return_value = {
+            "metadata_mapping": {},
+            "menu_tables": {
+                "portal_nav": {"menu_id": "nav_pk", "parent_id": "nav_pid", "menu_name": "nav_caption", "url": "nav_uri"}
+            },
+            "role_tables": {
+                "portal_grp": {"role_id": "grp_pk", "role_name": "grp_title"}
+            },
+            "role_menu_tables": {
+                "portal_grp_nav": {"role_id": "grp_fk", "menu_id": "nav_fk"}
+            },
+        }
+        res = discover_dictionary_mappings(self.root, self.model)
+        self.assertEqual(res.status, "verified")
+        self.assertEqual(res.catalog.resolve_menu_breadcrumb("/ops/ticket"), "运营中心 > 工单管理")
+        self.assertEqual(res.catalog.resolve_roles_for_entry("/ops/ticket"), ["值班工程师"])
+
+        offline = discover_dictionary_mappings(self.root)
+        self.assertTrue(offline.cache_hit)
+        self.assertEqual(offline.model_calls, 0)
+        self.assertEqual(offline.catalog.resolve_roles_for_entry("/ops/ticket"), ["值班工程师"])

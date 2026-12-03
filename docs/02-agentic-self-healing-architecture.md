@@ -210,7 +210,7 @@ classDiagram
         +AssetRepository repository
         +AnomalyDetector detector
         +AgenticInvestigator investigator
-        +ProjectMemoryStore memory_store
+        +VerifiedFactStore fact_store
         +build_feature(entry) FeatureAsset
         +run_pipeline(...)
     }

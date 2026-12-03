@@ -17,7 +17,7 @@ from case_builder.agent.tool_registry import ToolRegistry, ToolSpec
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.client.base import ClientEntry
 from case_builder.graph.graph_slicer import BackendSlice, CallTreeNode, GraphSlicer
-from case_builder.memory.store import ProjectMemoryStore
+from case_builder.facts import VerifiedFactStore
 from case_builder.model.entities import BusinessRuleEntity, FeatureAsset, TableSchemaEntity
 from case_builder.model.provider import (
     ToolCall,
@@ -204,27 +204,9 @@ class TestP0Hardening(unittest.TestCase):
             self.assertEqual(bslice.table_schemas[0]["source_anchor"], "resources/mapper/OrderMapper.xml")
             self.assertIn("order_no(orderNo)", bslice.table_schemas[0].key_columns)
 
-            # TableFact 已从 memory 精简下线，table_schemas 由 GraphSlicer 确定性提取，不再冗余入库
-            store = ProjectMemoryStore(tmp, tmp, clear=True)
-            entry = ClientEntry(entry_id="1", entry_title="订单", route_path="/order", component_path="src/views/order.vue")
-            asset = FeatureAsset(
-                feature_name="订单",
-                menu_path="/order",
-                api_endpoint="GET /order/list",
-                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="OrderController.java:1", description="x")],
-            )
-            stats = store.record_from_run(
-                entry=entry,
-                asset=asset,
-                critic_report=CriticReport(passed=True),
-                observed_files={"backend/OrderController.java", "resources/mapper/OrderMapper.xml"},
-                tool_queried_files=set(),
-                unresolved_api_imports={},
-                backend_slices=[bslice],
-                registered_routes=[],
-            )
-            self.assertEqual(stats, {"api_mappings": 0})
-            self.assertEqual(store.fact_store.list_fresh("table_fact"), [])
+            # TableFact 已下线，table_schemas 由 GraphSlicer 确定性提取，facts.json 仅保存实证事实
+            store = VerifiedFactStore(tmp, tmp, clear=True)
+            self.assertEqual(store.list_fresh("api_mapping"), [])
 
     def test_format_backend_slices_only_registers_prompt_included_files(self):
         """超过预算被裁掉或被过滤为 DTO 的后端文件，不得出现在 _format_backend_slices_with_files 的已展示集合中"""

@@ -93,7 +93,6 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
             prof.routing.gateway_prefixes = ["/gw-erp"]
             prof.routing.strip_suffixes = [".act"]
             prof.ui_extraction.field_config_files = ["extraMeta.js"]
-            prof.ui_extraction.form_config_array_names = ["customMeta"]
             prof.ui_extraction.dict_call_functions = ["fetchBizEnum"]
             prof.ui_extraction.dict_code_arg_keys = ["bizDictKey"]
             prof.backend_slicing.xml_vendor_suffixes = ["_hana"]
@@ -125,7 +124,6 @@ class TestPhaseBDialectProfileSystem(unittest.TestCase):
             self.assertEqual(res.written_path, out_cfg)
             self.assertTrue(os.path.isfile(out_cfg))
             self.assertIn("fetchBizEnum", res.profile.ui_extraction.dict_call_functions)
-            self.assertIn("customMeta", res.profile.ui_extraction.form_config_array_names)
             self.assertIn("_hana", res.profile.backend_slicing.xml_vendor_suffixes)
             self.assertGreaterEqual(res.after_report.metrics.unique_dict_codes, 1)
 

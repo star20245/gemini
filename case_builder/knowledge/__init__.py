@@ -14,6 +14,7 @@ from .dict_providers import (
     CompositeDictProvider,
 )
 from .baseline_distiller import BaselineDistiller
+from .api_mapping import ApiDiscoveryResult, discover_api_file_mappings, verify_api_mapping_in_source
 
 __all__ = [
     "DictItem",
@@ -28,4 +29,7 @@ __all__ = [
     "SnapshotDictProvider",
     "CompositeDictProvider",
     "BaselineDistiller",
+    "ApiDiscoveryResult",
+    "discover_api_file_mappings",
+    "verify_api_mapping_in_source",
 ]

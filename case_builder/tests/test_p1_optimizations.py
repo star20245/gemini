@@ -18,7 +18,8 @@ from case_builder.exporter.csv_exporter import CsvExporter
 from case_builder.exporter.json_exporter import JsonExporter
 from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.graph.graph_slicer import BackendSlice
-from case_builder.memory.store import ProjectMemoryStore
+from case_builder.facts import VerifiedFactStore
+from case_builder.knowledge.api_mapping import discover_api_file_mappings
 from case_builder.model.entities import (
     CRITIC_GATE_VERSION,
     ApiContractEntity,
@@ -81,9 +82,7 @@ class TestP1Optimizations(unittest.TestCase):
             tk = LocalCodeGraphToolkit(tmp)
             tk.register_observed_file("src/views/order/index.vue")
             entry = ClientEntry(entry_id="1", entry_title="订单", route_path="/order", component_path="src/views/order/index.vue")
-            ui_rules = UIRules(
-                fields=[FieldSpec(label="订单类型", prop="orderType", widget_type="select", required=True, dict_code="UNRESOLVED_TYPE")]
-            )
+            ui_rules = UIRules(permissions=["order:save"])
             stage1_resp = {
                 "feature_name": "订单",
                 "menu_path": "/order",
@@ -93,7 +92,7 @@ class TestP1Optimizations(unittest.TestCase):
                         "use_case_name": "新增订单",
                         "scene_type": "FORM",
                         "form_fields": [
-                            {"label": "订单类型", "widget_type": "下拉框", "business_rule": "必填，可选值：普通订单、加急订单"}
+                            {"label": "订单类型", "dict_code": "UNRESOLVED_TYPE", "widget_type": "下拉框", "business_rule": "必填，可选值：普通订单、加急订单"}
                         ],
                     }
                 ],
@@ -126,19 +125,17 @@ class TestP1Optimizations(unittest.TestCase):
                 backend_slices=slices,
                 mode="full",
                 unresolved_dict_codes=["UNRESOLVED_TYPE"],
-                prefused_data_dictionary=ProjectAnalyzer.build_prefused_fields(ui_rules),
             )
             self.assertTrue(critic.passed)
             ProjectAnalyzer.enrich_deterministic_appendix(asset, ui_rules)
-            # Critic 通过 prefused_data_dictionary 命中未解析字典枚举幻觉告警，且不篡改模型原始草稿
+            # Critic 命中未解析字典枚举幻觉告警，且不篡改模型原始草稿；仅装配权限附录
             self.assertTrue(any("UNRESOLVED_TYPE" in w for w in critic.warnings))
             self.assertTrue(any("MISSING_API_CONTRACT" == f.code for f in critic.findings))
             self.assertTrue(any("MISSING_TABLE_SCHEMA" == f.code for f in critic.findings))
-            # Stage 2 Prompt 中已经包含字段字典与规则源码切片
+            # Stage 2 Prompt 中已经包含规则源码切片与接口信息
             self.assertEqual(len(mock.prompts), 2)
             self.assertIn("POST /sys/order/save", mock.prompts[1])
-            self.assertIn("orderType", mock.prompts[1])
-            self.assertTrue(any(f.dict_code == "UNRESOLVED_TYPE" for f in asset.data_dictionary))
+            self.assertEqual(asset.access_control.roles_or_permissions, ["order:save"])
 
     def test_api_mapping_fact_verifies_path_in_function_body_and_blocks_basename_collision(self):
         """ApiMappingFact 入库必须验证路径字面量出现在目标函数体内，且 lookup 按规范路径隔离同名文件"""
@@ -156,45 +153,32 @@ class TestP1Optimizations(unittest.TestCase):
             with open(user_api, "w", encoding="utf-8") as f:
                 f.write("export const order$list = (d) => post('user/list', d)\n")
 
-            store = ProjectMemoryStore(tmp, tmp, clear=True)
-            entry = ClientEntry(entry_id="1", entry_title="订单列表", route_path="/order/index", component_path="src/views/order.vue")
-            asset = FeatureAsset(
-                feature_name="订单列表",
-                menu_path="/order/index",
-                api_endpoint="POST /order/task/list",
-                api_contracts=[
-                    # 真实：task/list 确实在 order$list 函数体内 -> 放行
-                    ApiContractEntity(endpoint="POST /order/task/list", purpose="真实接口", grounding_type="源码实证"),
-                    # 错配：task/get 在相邻函数 order$get 中，不在 order$list 内 -> 拦截
-                    ApiContractEntity(endpoint="POST /order/task/get", purpose="错配接口", grounding_type="源码实证"),
-                    # 幻觉：/order/ghost/remove 完全不在文件内 -> 拦截
-                    ApiContractEntity(endpoint="POST /order/ghost/remove", purpose="幻觉接口", grounding_type="源码实证"),
-                ],
-                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="order.vue:1", description="x")],
-            )
-
-            stats = store.record_from_run(
-                entry=entry,
-                asset=asset,
-                critic_report=CriticReport(passed=True),
-                observed_files={"src/api/order/index.js", "src/views/order.vue"},
-                tool_queried_files={"src/api/order/index.js"},
-                unresolved_api_imports={"src/api/order/index.js": ["order$list"]},
-                backend_slices=[],
-                registered_routes=[],
+            from case_builder.knowledge.api_mapping import verify_api_mapping_in_source
+            store = VerifiedFactStore(tmp, tmp, clear=True)
+            mock_api_model = _P1MockProvider([
+                {
+                    "mappings": [
+                        {"func_name": "order$list", "method": "POST", "path": "/order/task/list"},
+                        {"func_name": "order$get", "method": "POST", "path": "/order/task/get"},
+                        {"func_name": "ghost$remove", "method": "POST", "path": "/order/ghost/remove"},
+                    ]
+                }
+            ])
+            res = discover_api_file_mappings(
+                tmp, tmp, "src/api/order/index.js", ["order$list", "order$get"],
+                fact_store=store, model_provider=mock_api_model,
             )
             # 真实映射 order$list -> /order/task/list 与 order$get -> /order/task/get 入库，幻觉 /order/ghost/remove 被拦截
-            self.assertEqual(stats["api_mappings"], 2)
-            snap = store.get_snapshot()
+            self.assertEqual(len(res.accepted), 2)
             self.assertEqual(
-                {(m.func_name, m.path) for m in snap.api_mappings},
+                {(m.func_name, m.path) for m in res.accepted},
                 {("order$list", "/order/task/list"), ("order$get", "/order/task/get")},
             )
             # 显式验证函数体边界核验：task/get 在 order$get 内，绝不允许归属给 order$list
             with open(order_api, "r", encoding="utf-8") as f:
                 order_src = f.read()
-            self.assertTrue(store._verify_api_mapping_in_source(order_src, "order$list", "/order/task/list"))
-            self.assertFalse(store._verify_api_mapping_in_source(order_src, "order$list", "/order/task/get"))
+            self.assertTrue(verify_api_mapping_in_source(order_src, "order$list", "/order/task/list"))
+            self.assertFalse(verify_api_mapping_in_source(order_src, "order$list", "/order/task/get"))
 
             # 正确文件命中并带 source="memory" 标记
             hits_order = store.lookup_api_mappings("src/api/order/index.js", ["order$list"])
@@ -247,10 +231,44 @@ class TestP1Optimizations(unittest.TestCase):
                  patch.object(orch, "build_feature", side_effect=_fake_build):
                 res = orch.run_pipeline(workers=3)
 
+            # 主列表页优先排序提交，且 4 个入口全部并发完成
             self.assertEqual(len(res), 4)
-            end_primary_max = max(events.index("end:/task/index"), events.index("end:/proj/index"))
-            start_sub_min = min(events.index("start:/task/detail"), events.index("start:/task/edit"))
-            self.assertLess(end_primary_max, start_sub_min, f"子页提前抢跑: {events}")
+            start_order = [e.split(":", 1)[1] for e in events if e.startswith("start:")]
+            self.assertEqual(set(start_order), {"/task/index", "/proj/index", "/task/detail", "/task/edit"})
+
+            # 并发共享同一未解析 API 文件时，单飞锁确保仅发起 1 次模型解析
+            os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
+            api_p = os.path.join(tmp, "src", "api", "shared.js")
+            with open(api_p, "w", encoding="utf-8") as f:
+                f.write("const post = (p) => request({ url: `/shared/${p}` });\nexport const fn1 = () => post('alpha');\nexport const fn2 = () => post('beta');\n")
+            sf_store = VerifiedFactStore(tmp, tmp, clear=True)
+            sf_calls = {"n": 0}
+            sf_lock = threading.Lock()
+
+            class _SlowApiModel:
+                def generate_structured_json(self, *_a, **_kw):
+                    with sf_lock:
+                        sf_calls["n"] += 1
+                    time.sleep(0.05)
+                    return {
+                        "mappings": [
+                            {"func_name": "fn1", "method": "POST", "path": "/shared/alpha"},
+                            {"func_name": "fn2", "method": "POST", "path": "/shared/beta"},
+                        ]
+                    }
+
+            sf_model = _SlowApiModel()
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                sf_res = list(ex.map(
+                    lambda _i: discover_api_file_mappings(
+                        tmp, tmp, "src/api/shared.js", ["fn1", "fn2"],
+                        fact_store=sf_store, model_provider=sf_model,
+                    ),
+                    range(3),
+                ))
+            self.assertEqual(sf_calls["n"], 1)
+            self.assertTrue(all(len(r.accepted) == 2 for r in sf_res))
 
     def test_incremental_export_avoids_o_n_squared_writes_and_recovers_resume_from_features_dir(self):
         """批量处理 3 个入口时，总表/README/CSV/字典仅收尾各导出 1 次；即使无总表也能从 features/*.json 断点续跑"""

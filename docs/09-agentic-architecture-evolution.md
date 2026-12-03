@@ -1,6 +1,6 @@
-# 智能体架构全面演进与实测报告（Phase 1–6）
+# 智能体架构全面演进与实测报告（Phase 1–7）
 
-本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成六个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
+本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成七个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
 
 ---
 
@@ -49,11 +49,20 @@
    - 探索轮纯文本收尾时平滑切入 `response_schema` 终稿轮，不误扣 `gate_retries`；
    - 新增 `PipelineConfig` 与 `EntryEvidenceBundle`，`PipelineOrchestrator` 对 `analyzer` 的 16 个镜像字段收敛为只读 `@property` 委托。
 
+### Phase 7：智能体内核对齐、统一证据账本、领域解耦与治理隔离
+1. **Stage 1 契约硬收口与 Tier-2 盲审增强**（`model/entities.py`、`agent/critic.py`、`agent/semantic_verifier.py`）
+   - 新增 `Stage1SrsOutput(LLMBaseModel)` 彻底与 `test_cases` 解耦，`CRITIC_GATE_VERSION` 升级至 `"4"`，移除 Phase 3/6 遗留的死字段与静态召回门禁；Tier-2 语义盲审新增 `SEMANTIC_OMITTED`、`SEMANTIC_BODY_CONTRADICTION`、`srs_claims` 及独立 `verifier_provider` 注入。
+2. **统一区间证据账本 `EvidenceLedger` 与两阶段 `AgentLoop`**（`agent/evidence_ledger.py`、`agent/loop.py`、`agent/toolkit.py`、`client/`）
+   - 上下文注入统一经 `EvidenceLedger` 登记精确真实行号区间；`AgentLoop` 演进为 `EXPLORE` / `SYNTHESIZE` 两阶段状态机并新增 `ready_to_draft` 工具与按阶段推理深度控制；工具箱新增 `outline_file` 与 `search_code(..., regex=False, context_lines=0)`。
+3. **事实库合并、SQL 菜单/角色泛化与架构分层隔离**（`facts/`、`knowledge/`、`graph/`、`governance/`、`agent/critic.py`）
+   - 删除 `case_builder/memory/` 并收敛至 `case_builder/facts/`，抽离单文件 `knowledge/api_mapping.py`；泛化 `knowledge/sql_mapping.py` 统一发现/验真/离线提取 `menu_tables`、`role_tables`、`role_menu_tables`；
+   - 将 `GraphSlicer` 拆分为 `graph/models.py` + `graph/java_mybatis_plugin.py`（`JavaMyBatisEnricher`）；将离线补丁门禁隔离至 `case_builder/governance/`；新增 `BusinessRuleEntity.verification_tier`（`ANCHOR | SEMANTIC | EXECUTED | INFERRED`）与 `IVerifier` 扩展协议。
+
 ---
 
 ## 二、测试与真实项目实测基线
 
-- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **148/148 全部通过（OK）**。
+- **单元测试**：`python -m unittest discover -s case_builder/tests -b -q` → **165/165 全部通过（OK）**。
 - **黄金基准审计**：`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` → **4/4 PASS**。
 - **EntKnowledgeBase 实测**（`Qoder-dsf4.1`）：
   - `audit`：89 入口、287 路由、后端命中 44/89 页（42 张去重表），核心代码留存率 100%。

@@ -1,6 +1,6 @@
 # 实证项目记忆、自适应调查与三速学习闭环设计方案
 
-> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/` + `case_builder/memory/`、`AgenticInvestigator` 双预算与 `audit --emit-brief` + `verify-patch` 慢环；原 `.codegraph/project_memory.json` 已迁至 `.casebuilder/facts.json`，内置 `OfflineHealer` 已在 Phase 4 下线）  
+> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/`、`AgenticInvestigator` 双预算与 `audit --emit-brief` + `verify-patch` 慢环；原 `.codegraph/project_memory.json` 与 `case_builder/memory/` 已统一收敛至 `case_builder/facts/` 与 `.casebuilder/facts.json`，内置 `OfflineHealer` 已在 Phase 4 下线）  
 > **关联文档**：承接 [总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构](02-agentic-self-healing-architecture.md) 与 [全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md)，补齐运行期跨页经验复用与反馈沉淀层，完成从“单页失忆流水线”向“三速学习自主智能体”的演进。
 
 ---
@@ -60,7 +60,7 @@ flowchart TD
 
 ## 三、 四大防线原则（防止记忆退化为幻觉污染）
 
-| 防线原则 | 核心约束 | 工程实现（`case_builder/memory/store.py`） |
+| 防线原则 | 核心约束 | 工程实现（`case_builder/facts/store.py`） |
 | :--- | :--- | :--- |
 | **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 或触发 `blocks_memory` 阻断告警的事实绝不入库；API 映射必须经过磁盘存在性、`js_ast` 函数体源码字面核验与路由校验。 | `record_from_run` 检查 `critic_report.passed` 与 `critic_report.memory_safe`（结构化 `CriticFinding` 判定）；任一不满足时直接返回，绝不写入 `ApiMappingFact`。 |
 | **2. 指纹自动淘汰**<br>(`SHA256 Anti-Rot`) | 目标代码一旦修改或删除，旧记忆必须立刻失效，避免过期规则误导。 | 每条事实绑定目标文件 `sha256[:12]`；加载、快路径检索（纯只读 `lookup_api_mappings`）与 Prompt 召回前自动校验指纹，哈希变化即毫秒级剔除。 |
@@ -71,8 +71,8 @@ flowchart TD
 
 ## 四、 核心契约与模块说明
 
-### 4.1 记忆存储模型（`case_builder/facts/` + `case_builder/memory/`）
-持久化于目标仓库 `.casebuilder/facts.json`（由 `VerifiedFactStore` 统一管理，原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护），人工规则文件 `.casebuilder/human_feedback.md` 严格只读（Phase 6 已裁撤冗余的 `TableFact`、`ModuleSummaryFact`、`CRITIC_AUTO` 静态复读与主模型 `memory_discoveries` 副产物）：
+### 4.1 记忆存储模型（`case_builder/facts/`）
+持久化于目标仓库 `.casebuilder/facts.json`（由 `VerifiedFactStore` 统一管理，原子写盘 `tmp + os.replace`，`threading.RLock` 并发保护；原 `case_builder/memory/` 已合并至 `case_builder/facts/`），人工规则文件 `.casebuilder/human_feedback.md` 严格只读（已裁撤冗余的 `TableFact`、`ModuleSummaryFact`、`CRITIC_AUTO` 静态复读与主模型 `memory_discoveries` 副产物）：
 1. **`ApiMappingFact`**：`api_file`、`func_name`、`method`、`path`、`file_hash`、`backend_route`、`hit_count`。用于 `ProjectAnalyzer.extract_and_slice()` 在静态解析失败时通过纯只读 `lookup_api_mappings()` 直接还原 `NetworkCall` 并切出后端源码与物理 SQL 表。
 2. **`FeedbackLesson`（`HUMAN_OVERRIDE`）**：只读解析 `.casebuilder/human_feedback.md`，支持 `[scope: /prefix]` 限定域，最高优先级注入 Prompt。
 

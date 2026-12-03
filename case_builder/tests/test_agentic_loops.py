@@ -87,7 +87,7 @@ class TestAgenticInnerLoop1(unittest.TestCase):
             self.assertNotIn("ANOMALY_PARTIAL_DICT_LOSS", sig_codes)
             self.assertNotIn("ANOMALY_PARTIAL_RULE_LOSS", sig_codes)
 
-    def test_critic_recall_gate_rejects_missing_critical_fields_and_warns_missing_button(self):
+    def test_critic_blocks_unresolved_dict_enum_hallucination(self):
         from case_builder.model.entities import SubUseCaseSpec, FormFieldSpec, BusinessRuleEntity
         asset = FeatureAsset(
             feature_name="资料配置",
@@ -97,11 +97,11 @@ class TestAgenticInnerLoop1(unittest.TestCase):
                 SubUseCaseSpec(
                     use_case_name="新增资料",
                     scene_type="FORM",
-                    form_fields=[FormFieldSpec(label="资料名称", widget_type="文本输入框", business_rule="必填")]
+                    form_fields=[FormFieldSpec(label="版本类型", dict_code="VERSION_TYPE", widget_type="下拉框", business_rule="可选值：基础版、高级版")]
                 )
             ],
             business_rules=[
-                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="资料名称必填")
+                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="版本类型必填")
             ],
             test_cases=[]
         )
@@ -111,12 +111,11 @@ class TestAgenticInnerLoop1(unittest.TestCase):
             network_calls=[],
             backend_slices=[],
             require_test_cases=False,
-            expected_field_labels=["资料名称", "对应系统文件类型", "版本类型字典值"],
-            expected_action_names=["返回"]
+            unresolved_dict_codes=["VERSION_TYPE"],
         )
-        self.assertFalse(rep.passed)
-        self.assertTrue(any("对应系统文件类型" in iss and "版本类型字典值" in iss for iss in rep.issues))
-        self.assertTrue(any("返回" in w for w in rep.warnings))
+        self.assertTrue(rep.passed)
+        self.assertFalse(rep.memory_safe)
+        self.assertTrue(any("VERSION_TYPE" in w for w in rep.warnings))
 
     def test_critic_rejects_hallucinated_anchor_and_pseudo_input(self):
         asset = FeatureAsset(

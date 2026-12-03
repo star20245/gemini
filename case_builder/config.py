@@ -10,8 +10,7 @@ if TYPE_CHECKING:
     from .agent.anomaly_detector import AnomalySignal
     from .agent.critic import EvidenceContext
     from .client.base import ClientEntry, NetworkCall, UIRules
-    from .graph.graph_slicer import BackendSlice
-    from .model.entities import FieldDictionaryEntity
+    from .graph.models import BackendSlice
 
 
 class PipelineConfig(BaseModel):
@@ -68,7 +67,6 @@ class EntryEvidenceBundle:
     anomalies: List["AnomalySignal"] = field(default_factory=list)
     network_calls: List["NetworkCall"] = field(default_factory=list)
     backend_slices: List["BackendSlice"] = field(default_factory=list)
-    prefused_data_dictionary: List["FieldDictionaryEntity"] = field(default_factory=list)
     dict_context_text: str = ""
     ui_rules: Optional["UIRules"] = None
     unresolved_api_imports: Dict[str, List[str]] = field(default_factory=dict)

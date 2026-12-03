@@ -14,8 +14,8 @@ from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.audit.probes import analyze_post_generation_telemetry
 from case_builder.client.base import ClientEntry, UIRules
 from case_builder.client.vue_adapter import VueAdapter
-from case_builder.memory import ProjectMemoryStore
-from case_builder.memory.models import ApiMappingFact, FeedbackLesson, ProjectMemoryData
+from case_builder.facts import ApiMappingFact, FactLedger, FeedbackLesson, VerifiedFactStore
+from case_builder.knowledge.api_mapping import discover_api_file_mappings
 from case_builder.model.entities import (
     ApiContractEntity,
     BusinessRuleEntity,
@@ -119,85 +119,93 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
         conn.close()
 
     def test_evidence_gated_write_and_sha256_staleness_eviction(self):
+        from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as tmp:
             self._build_mini_repo(tmp)
             client_root = os.path.join(tmp, "web")
-            store = ProjectMemoryStore(tmp, client_root)
-            entry = ClientEntry(entry_id="1", entry_title="评测列表", route_path="/eval/index", component_path="src/views/eval/index.vue")
-            asset = FeatureAsset(
-                feature_name="评测列表",
-                menu_path="/eval/index",
-                api_endpoint="POST /evaluation/task/list",
-                api_contracts=[
-                    ApiContractEntity(endpoint="POST /evaluation/task/list", purpose="列表", grounding_type="源码实证"),
-                    ApiContractEntity(endpoint="POST /ghost/api", purpose="幻觉接口", grounding_type="契约推演"),
-                ],
-                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="x")],
-                test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
-            )
+            store = VerifiedFactStore(tmp, client_root)
+            from case_builder.normalizer.path_normalizer import PathNormalizer
+            norm = PathNormalizer()
+            routes = [{"method": "POST", "path": "/evaluation/task/list", "name": "POST /evaluation/task/list"}]
 
-            # 1. Critic FAIL 时绝不写入事实记忆
-            fail_critic = CriticReport(passed=False, issues=["静态源码已实证存在以下关键字段，但生成的子用例规格中完全遗漏: 名称"])
-            stats_fail = store.record_from_run(
-                entry=entry, asset=asset, critic_report=fail_critic,
-                observed_files={"src/api/evaluationApis.js"},
-                tool_queried_files={"src/api/evaluationApis.js"},
-                unresolved_api_imports={"src/api/evaluationApis.js": ["evalTask$list"]},
-                backend_slices=[], registered_routes=[],
+            # 1. 模型幻觉（函数体未出现路径或未命中后端路由）被拒绝且不写入事实库
+            bad_model = Mock()
+            bad_model.generate_structured_json.return_value = {
+                "mappings": [
+                    {"func_name": "evalTask$list", "method": "POST", "path": "/ghost/api"},
+                ]
+            }
+            res_bad = discover_api_file_mappings(
+                tmp, client_root, "src/api/evaluationApis.js", ["evalTask$list"],
+                fact_store=store, model_provider=bad_model, registered_routes=routes, normalizer=norm,
             )
-            self.assertEqual(stats_fail["api_mappings"], 0)
-            self.assertEqual(len(store.get_snapshot().api_mappings), 0)
+            self.assertEqual(len(res_bad.accepted), 0)
+            self.assertIn("evalTask$list", res_bad.rejected)
+            self.assertEqual(store.list_fresh("api_mapping"), [])
 
-            # 2. Critic PASS 且绑定真实文件 + 源码实证才入库；契约推演或未观察文件被拦截
-            pass_critic = CriticReport(passed=True)
-            stats_ok = store.record_from_run(
-                entry=entry, asset=asset, critic_report=pass_critic,
-                observed_files={"src/api/evaluationApis.js", "src/views/eval/index.vue"},
-                tool_queried_files={"src/api/evaluationApis.js"},
-                unresolved_api_imports={
-                    "src/api/evaluationApis.js": ["evalTask$list"],
-                    "src/api/fakeNotExist.js": ["ghostFn"],
-                },
-                backend_slices=[], registered_routes=[],
+            # 2. 源码字面量 + 路由双验真通过后入库；lookup_api_mappings 纯只读复用
+            good_model = Mock()
+            good_model.generate_structured_json.return_value = {
+                "mappings": [
+                    {"func_name": "evalTask$list", "method": "POST", "path": "/evaluation/task/list"},
+                ]
+            }
+            res_ok = discover_api_file_mappings(
+                tmp, client_root, "src/api/evaluationApis.js", ["evalTask$list"],
+                fact_store=store, model_provider=good_model, registered_routes=routes, normalizer=norm,
             )
-            self.assertEqual(stats_ok["api_mappings"], 1)
-            # lookup_api_mappings 为纯只读操作，不会产生写副作用
+            self.assertEqual(len(res_ok.accepted), 1)
             reused = store.lookup_api_mappings("src/api/evaluationApis.js", ["evalTask$list"])
             self.assertEqual(len(reused), 1)
             self.assertEqual(reused[0].path, "/evaluation/task/list")
+
+            # 命中缓存不再调用模型
+            res_cached = discover_api_file_mappings(
+                tmp, client_root, "src/api/evaluationApis.js", ["evalTask$list"],
+                fact_store=store, model_provider=good_model, registered_routes=routes, normalizer=norm,
+            )
+            self.assertTrue(res_cached.cache_hit)
+            self.assertEqual(res_cached.model_calls, 0)
 
             # 3. 源文件修改导致 SHA256 变化 -> 自动淘汰过期记忆
             api_file_abs = os.path.join(tmp, "web", "src", "api", "evaluationApis.js")
             with open(api_file_abs, "a", encoding="utf-8") as f:
                 f.write("\n// modified\n")
             self.assertEqual(store.lookup_api_mappings("src/api/evaluationApis.js", ["evalTask$list"]), [])
-            reloaded = ProjectMemoryStore(tmp, client_root)
-            self.assertEqual(len(reloaded.get_snapshot().api_mappings), 0)
+            reloaded = VerifiedFactStore(tmp, client_root)
+            self.assertEqual(reloaded.list_fresh("api_mapping"), [])
 
     def test_fast_path_memory_reuse_across_pages(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._build_mini_repo(tmp)
-            # Cold Run: 评测列表页发现 post() 映射并产出真实 api_contracts
-            cold_mock = _SeqMockProvider([
-                tool_turn([('read_code_lines', {'file_path': 'src/api/evaluationApis.js', 'start': 1, 'end': 40})]),
-                {
-                    "status": "READY",
-                    "feature_name": "评测列表",
-                    "menu_path": "/eval/index",
-                    "api_endpoint": "POST /evaluation/task/list",
-                    "summary": "查询评测任务列表",
-                    "api_contracts": [
-                        {"endpoint": "POST /evaluation/task/list", "purpose": "列表查询", "grounding_type": "源码实证"}
-                    ],
-                    "table_schemas": [{"table_name": "kb_eval_task", "source_anchor": "kbevaltask_mysql.xml"}],
-                    "business_rules": [
-                        {"rule_id": "BR_1", "rule_type": "CALCULATION", "tier": "CLIENT_UI", "code_anchor": "evaluationApis.js:4", "description": "调用任务列表"}
-                    ],
-                    "test_cases": [
-                        {"case_id": "TC_1", "type": "POSITIVE", "title": "查询列表", "pre_condition": "已登录", "input_and_steps": "点击查询", "expected_ui": "显示列表", "expected_db": "查询成功"}
-                    ],
-                },
-            ])
+            # Cold Run: extract_and_slice 调用单文件 API 解析，1 次轻量提炼即命中后端 EvalController
+            class _ColdApiAndPageProvider(ScriptedProvider):
+                def reply(self, system_prompt: str, user_prompt: str, reasoning_effort=None):
+                    if "前端 API 模块解析器" in system_prompt:
+                        return {
+                            "mappings": [
+                                {"func_name": "evalTask$list", "method": "POST", "path": "/evaluation/task/list"},
+                                {"func_name": "evalTask$get", "method": "POST", "path": "/evaluation/task/get"},
+                            ]
+                        }
+                    return {
+                        "feature_name": "评测列表",
+                        "menu_path": "/eval/index",
+                        "api_endpoint": "POST /evaluation/task/list",
+                        "summary": "查询评测任务列表",
+                        "api_contracts": [
+                            {"endpoint": "POST /evaluation/task/list", "purpose": "列表查询", "grounding_type": "源码实证"}
+                        ],
+                        "table_schemas": [{"table_name": "kb_eval_task", "source_anchor": "kbevaltask_mysql.xml"}],
+                        "business_rules": [
+                            {"rule_id": "BR_1", "rule_type": "CALCULATION", "tier": "CLIENT_UI", "code_anchor": "evaluationApis.js:4", "description": "调用任务列表"}
+                        ],
+                        "test_cases": [
+                            {"case_id": "TC_1", "type": "POSITIVE", "title": "查询列表", "pre_condition": "已登录", "input_and_steps": "点击查询", "expected_ui": "显示列表", "expected_db": "查询成功"}
+                        ],
+                    }
+
+            cold_mock = _ColdApiAndPageProvider()
             orch_cold = PipelineOrchestrator(
                 project_root=tmp,
                 model_provider=cold_mock,
@@ -210,10 +218,10 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             orch_cold.run_pipeline(target_entry_id="/eval/index", workers=1)
 
             # 验证快环记忆已自动将 evalTask$list -> POST /evaluation/task/list 配对入库
-            mem = orch_cold.memory_store.get_snapshot()
-            self.assertTrue(any(m.func_name == "evalTask$list" and m.path == "/evaluation/task/list" for m in mem.api_mappings))
+            saved_facts = [ApiMappingFact.model_validate(f.payload) for f in orch_cold.fact_store.list_fresh("api_mapping")]
+            self.assertTrue(any(m.func_name == "evalTask$list" and m.path == "/evaluation/task/list" for m in saved_facts))
 
-            # Warm Run: 下一次直接复用同一份 memory_store，_extract_and_slice 静态即可命中后端 EvalController!
+            # Warm Run: 下一次直接复用同一份 fact_store，0 模型调用即可静态命中后端 EvalController!
             orch_warm = PipelineOrchestrator(
                 project_root=tmp,
                 model_provider=cold_mock,
@@ -222,7 +230,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 use_memory=True,
             )
             entry_idx = ClientEntry(entry_id="1", entry_title="评测列表", route_path="/eval/index", component_path="src/views/eval/index.vue")
-            _ui, calls, slices, anomalies, unresolved = orch_warm.analyzer.extract_and_slice(entry_idx, memory_store=orch_warm.memory_store)
+            _ui, calls, slices, anomalies, unresolved = orch_warm.analyzer.extract_and_slice(entry_idx, fact_store=orch_warm.fact_store)
             self.assertTrue(any(c.path == "/evaluation/task/list" for c in calls))
             self.assertTrue(any(s.matched and "EvalController.java" in s.controller_file for s in slices))
             self.assertEqual(unresolved, {})
@@ -241,33 +249,19 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                     "- [scope: /other/] 仅其他模块生效的规则不应注入评测页。\n"
                 )
 
-            store = ProjectMemoryStore(tmp, client_root)
+            store = VerifiedFactStore(tmp, client_root)
             entry = ClientEntry(entry_id="1", entry_title="评测列表", route_path="/eval/index", component_path="src/views/eval/index.vue")
-            asset = FeatureAsset(
-                feature_name="评测列表",
-                menu_path="/eval/index",
-                api_endpoint="POST /evaluation/task/list",
-                business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="index.vue:1", description="x")],
-                test_cases=[TestCaseEntity(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p", input_and_steps="s", expected_ui="u", expected_db="d")],
-            )
-            warn_critic = CriticReport(
-                passed=True,
-                warnings=["以下关键变更/认证接口未在用例描述中显式体现: POST /evaluation/task/save"],
-            )
-            # human_feedback.md 按 scope 严格过滤注入，且绝不混入静态提示的 CRITIC_AUTO 复读规则
-            store.record_from_run(entry, asset, warn_critic, {"src/views/eval/index.vue"}, set(), {}, [], [])
-            ctx1 = store.format_context_for_prompt(entry, UIRules(), [], [], max_chars=2500)
+            ctx1 = store.format_context_for_prompt(entry, UIRules(), [], max_chars=2500)
             self.assertIn("评测任务删除前必须二次确认", ctx1)
             self.assertNotIn("仅其他模块生效", ctx1)
             self.assertNotIn("高频实证避坑经验", ctx1)
-            self.assertEqual(store.fact_store.list_fresh("feedback_lesson"), [])
 
             # 并发读写压力验证 + human_feedback.md 未被篡改
-            def _worker(_i: int):
-                store.record_from_run(
-                    entry, asset, warn_critic, {"src/views/eval/index.vue"}, set(), {}, [], [],
-                )
-                return store.format_context_for_prompt(entry, UIRules(), [], [], max_chars=600)
+            def _worker(i: int):
+                api_abs = os.path.join(client_root, "src", "api", "evaluationApis.js")
+                fhash = store.file_sha12(api_abs)
+                store.upsert_api_mapping("src/api/evaluationApis.js", f"fn_{i}", "POST", "/evaluation/task/list", fhash, persist=False)
+                return store.format_context_for_prompt(entry, UIRules(), [], max_chars=600)
 
             with ThreadPoolExecutor(max_workers=4) as ex:
                 results = list(ex.map(_worker, range(8)))
@@ -384,18 +378,13 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             self.assertEqual(tel["avg_steps_taken"], 3.0)
 
     def test_memory_models_preserve_defaults_on_missing_and_null(self):
-        mem = ProjectMemoryData()
-        self.assertEqual(mem.schema_version, "2.0")
-
-        mem_null = ProjectMemoryData.model_validate({"schema_version": None, "api_mappings": None, "human_lessons": None})
-        self.assertEqual(mem_null.schema_version, "2.0")
-        self.assertEqual(mem_null.api_mappings, [])
-        self.assertEqual(mem_null.human_lessons, [])
+        ledger = FactLedger()
+        self.assertEqual(ledger.schema_version, "2.0")
 
         fact = ApiMappingFact(api_file="src/api/a.js", path="/x")
         self.assertEqual(fact.func_name, "*")
         self.assertEqual(fact.method, "POST")
-        self.assertEqual(fact.verified_by, "CRITIC_AND_SOURCE")
+        self.assertEqual(fact.verified_by, "SOURCE_AND_ROUTE")
         self.assertEqual(fact.hit_count, 1)
 
         fact_null = ApiMappingFact.model_validate({
@@ -406,7 +395,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
             "hit_count": None,
         })
         self.assertEqual(fact_null.api_file, "")
-        self.assertEqual(fact_null.verified_by, "CRITIC_AND_SOURCE")
+        self.assertEqual(fact_null.verified_by, "SOURCE_AND_ROUTE")
         self.assertEqual(fact_null.method, "POST")
         self.assertEqual(fact_null.hit_count, 1)
 
@@ -414,6 +403,29 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
         self.assertEqual(lesson.source, "HUMAN_OVERRIDE")
         self.assertEqual(lesson.scope, "*")
         self.assertEqual(lesson.hit_count, 99)
+
+    def test_store_ignores_deprecated_fact_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            facts_path = Path(tmp, ".casebuilder", "facts.json")
+            facts_path.parent.mkdir(parents=True, exist_ok=True)
+            facts_path.write_text(json.dumps({
+                "schema_version": "2.0",
+                "facts": {
+                    "table_fact:kb_old": {
+                        "kind": "table_fact",
+                        "key": "kb_old",
+                        "payload": {},
+                    },
+                    "baseline:global": {
+                        "kind": "baseline",
+                        "key": "global",
+                        "payload": {"summary": "ok"},
+                    },
+                },
+            }), encoding="utf-8")
+            store = VerifiedFactStore(project_root=tmp)
+            self.assertIn("baseline:global", store._ledger.facts)
+            self.assertNotIn("table_fact:kb_old", store._ledger.facts)
 
 
 if __name__ == "__main__":

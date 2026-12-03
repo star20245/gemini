@@ -42,10 +42,10 @@
          │  SQLite 递归 CTE · 同语言域隔离 · Spring 继承型 Controller · MyBatis XML 保留
          ▼
 [智能体运行与验收引擎]
-         ├─ 内循环 I: tools/response_format 互斥 + 平滑收口 + Stage 2 共享前缀 KV-Cache + 证据地图 (EvidenceManifest)
-         ├─ 双层门禁: Tier-1 行区间账本 Critic (observed_ranges) + Tier-2 封闭方法级语义盲审 (SemanticEvidenceVerifier)
+         ├─ 内循环 I: 两阶段 AgentLoop (EXPLORE/SYNTHESIZE + ready_to_draft) + Stage 2 共享前缀 KV-Cache + 统一证据账本 (EvidenceLedger)
+         ├─ 多层实证门禁: Tier-1 行区间账本 Critic + Tier-2 语义盲审 (SemanticEvidenceVerifier) + 可插拔 IVerifier (verification_tier)
          ├─ 统一事实库: .casebuilder/facts.json (api_mapping/sql_dict/baseline) + 只读 human_feedback.md (SHA256 绑定 + 内容寻址 --resume)
-         └─ 离线自演化: audit --emit-brief 生成外部编码智能体任务单 -> verify-patch 隔离沙箱四重门禁验收
+         └─ 离线自演化 (governance/): audit --emit-brief 生成外部编码智能体任务单 -> verify-patch 隔离沙箱四重门禁验收
          ▼
 [多端资产交付层 (Exporters)]
          └─ Markdown 规格书 · 结构化 JSON · Excel/CSV 矩阵 · 运行账单
@@ -71,15 +71,15 @@ code_to_requirements/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
 ├── case_builder/
-│   ├── agent/                 # 智能体运行时与验收内核 (AgentLoop / ToolRegistry / Investigator / CriticValidator / SemanticEvidenceVerifier / PatchPolicy / PatchVerifier)
+│   ├── agent/                 # 智能体运行时内核 (AgentLoop / ToolRegistry / EvidenceLedger / Investigator / CriticValidator / IVerifier / SemanticEvidenceVerifier)
+│   ├── governance/            # 离线补丁治理与裁判隔离沙箱 (PatchPolicy / PatchVerifier / WorktreeSandbox)
 │   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
-│   ├── facts/                 # 统一实证事实库底座 (.casebuilder/facts.json / human_feedback.md / SHA256 防腐化)
-│   ├── memory/                # 运行期跨页实证记忆视图 (基于 VerifiedFactStore 读写 api_mapping + 只读 human_feedback.md)
+│   ├── facts/                 # 统一实证事实库与跨页记忆 (.casebuilder/facts.json / human_feedback.md / ApiMappingFact / SHA256 防腐化)
 │   ├── profile/               # Phase B 项目方言声明式配置 (.casebuilder.yml Schema / 加载器 / Phase 0 自动探测)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / js_ast / Registry)
-│   ├── knowledge/             # 全局基座浓缩器、独立 SQL 词法解析 (sql_parser)、SQL 字典发现验真 (sql_mapping) 及多源字典 SPI
+│   ├── knowledge/             # 全局基座浓缩器、单文件 API 映射 (api_mapping)、SQL 词法解析与字典/菜单/角色验真 (sql_mapping) 及多源字典 SPI
 │   ├── normalizer/            # 网关与路由路径归一化器
-│   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器
+│   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器 (GraphSlicer / models / JavaMyBatisEnricher)
 │   ├── model/                 # 原生工具与结构化输出网关、Pydantic 实体、schema_prompt 与 Prompts
 │   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储
 │   ├── tests/                 # 单元测试与自进化回归测试集

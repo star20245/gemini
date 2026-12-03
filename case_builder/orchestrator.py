@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .agent.critic import EvidenceContext
+from .agent.evidence_ledger import EvidenceLedger
 from .agent.investigator import AgenticInvestigator
 from .agent.toolkit import LocalCodeGraphToolkit
 from .analyzer import ProjectAnalyzer
@@ -16,7 +17,6 @@ from .exporter.markdown_exporter import MarkdownExporter
 from .exporter.repository import AssetRepository, DeliveryRejected
 from .facts import VerifiedFactStore
 from .knowledge import BaselineDistiller, IDictProvider
-from .memory import ProjectMemoryStore
 from .model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from .model.prompts import USER_PROMPT_TEMPLATE
 from .model.provider import IModelProvider
@@ -29,8 +29,8 @@ class PipelineOrchestrator:
     """
     核心调度微内核 (Pipeline Orchestrator)：
     组合 ProjectAnalyzer（纯静态分析内核）+ AgenticInvestigator（内循环 I）+
-    ProjectMemoryStore（实证项目记忆）+ AssetRepository（持久化与导出），
-    负责并发先锋波调度、断点续跑与运行账单统计。
+    VerifiedFactStore（统一实证事实库）+ AssetRepository（持久化与导出），
+    负责并发调度、断点续跑与运行账单统计。
     """
 
     def __init__(
@@ -59,6 +59,7 @@ class PipelineOrchestrator:
         memory_path: Optional[str] = None,
         verify_sql_dicts: bool = True,
         semantic_critic: str = "strict",
+        verifier_provider: Optional[IModelProvider] = None,
         *,
         config: Optional[PipelineConfig] = None,
     ):
@@ -124,6 +125,7 @@ class PipelineOrchestrator:
                 self.max_steps,
                 self.max_critic_retries,
                 semantic_critic=cfg.semantic_critic,
+                verifier_provider=verifier_provider,
             )
             if model_provider is not None else None
         )
@@ -133,16 +135,6 @@ class PipelineOrchestrator:
             facts_path=cfg.memory_path,
             clear=False,
             load_existing=cfg.use_memory,
-        )
-        self.memory_store = (
-            ProjectMemoryStore(
-                self.project_root,
-                self.client_root,
-                memory_path=cfg.memory_path,
-                clear=False,
-                fact_store=self.fact_store,
-            )
-            if cfg.use_memory else None
         )
         self.repository = AssetRepository(self.output_dir, self.dict_catalog)
         self.last_failed_entries: List[Dict[str, str]] = []
@@ -250,7 +242,11 @@ class PipelineOrchestrator:
         """端到端构建单个业务功能点的业务规则矩阵与测试用例"""
         if self.investigator is None:
             raise ValueError("构建业务规则与测试用例需要配置模型")
-        ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self.analyzer.extract_and_slice(entry, memory_store=self.memory_store)
+        ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self.analyzer.extract_and_slice(
+            entry,
+            fact_store=self.fact_store if self.config.use_memory else None,
+            model_provider=self.model_provider if self.config.use_memory else None,
+        )
 
         evidence_manifest_text = self.analyzer.build_evidence_manifest(
             entry,
@@ -282,7 +278,6 @@ class PipelineOrchestrator:
         )
         referenced_dict_codes = self.analyzer.collect_dict_codes(ui_rules)
         dict_context_text = self.dict_catalog.format_for_prompt(referenced_dict_codes) if referenced_dict_codes else ""
-        prefused_fields = self.analyzer.build_prefused_fields(ui_rules, self.dict_catalog)
         baseline = self._ensure_project_baseline()
         baseline_text = baseline.format_for_prompt(client_snippets_text) if not baseline.is_empty() else ""
 
@@ -310,78 +305,79 @@ class PipelineOrchestrator:
             user_prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{dict_context_text}"
 
         memory_context_text = ""
-        if self.memory_store:
-            memory_context_text = self.memory_store.format_context_for_prompt(
+        if self.config.use_memory:
+            memory_context_text = self.fact_store.format_context_for_prompt(
                 entry=entry,
                 ui_rules=ui_rules,
                 network_calls=network_calls,
-                backend_slices=backend_slices,
                 unresolved_api_imports=unresolved_api_imports,
                 max_chars=2500,
             )
             if memory_context_text:
-                user_prompt += f"\n\n【项目实证记忆与历史避坑参考 (经源码指纹与 Critic 核验)】\n{memory_context_text}"
+                user_prompt += f"\n\n【项目实证记忆与历史避坑参考 (经源码指纹与确定性校验)】\n{memory_context_text}"
 
         unresolved_dict_codes = [
             code for code in referenced_dict_codes
             if not (self.dict_catalog.get(code) and self.dict_catalog.get(code).items)
         ]
 
+        ledger = EvidenceLedger(self.project_root, self.client_root)
         toolkit = LocalCodeGraphToolkit(
             self.project_root,
             self.client_root,
             dialect_profile=self.dialect_profile,
             graph_slicer=self.slicer,
             focus_dir=os.path.dirname(entry.component_path or ""),
+            ledger=ledger,
         )
-        toolkit.register_observed_file(entry.component_path)
+        source_blocks = list(getattr(ui_rules, "source_blocks", None) or [])
+        if source_blocks:
+            sb_files = set()
+            for sb in source_blocks:
+                sb_files.add(sb.rel_path.replace("\\", "/"))
+                ledger.register_range(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
+            if entry.component_path and entry.component_path.replace("\\", "/") not in sb_files:
+                ledger.register_range(entry.component_path, origin="initial")
+            for agg_comp in ui_rules.aggregated_components:
+                if agg_comp.replace("\\", "/") not in sb_files:
+                    ledger.register_range(agg_comp, origin="initial")
+        else:
+            ledger.register_range(entry.component_path, origin="initial")
+            for agg_comp in ui_rules.aggregated_components:
+                ledger.register_range(agg_comp, origin="initial")
+
         if baseline_text:
             for bfile in baseline.source_files:
-                toolkit.register_observed_file(bfile)
-        for agg_comp in ui_rules.aggregated_components:
-            toolkit.register_observed_file(agg_comp)
+                ledger.register_range(bfile, origin="initial")
         comp_dirs = [os.path.dirname(entry.component_path)]
         for agg_comp in ui_rules.aggregated_components:
             agg_dir = os.path.dirname(agg_comp)
             if agg_dir and agg_dir not in comp_dirs:
                 comp_dirs.append(agg_dir)
+        sb_rel_set = {sb.rel_path.replace("\\", "/") for sb in source_blocks}
         for comp_dir in comp_dirs:
             for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-                extra_rel = os.path.join(comp_dir, extra)
-                if os.path.isfile(os.path.join(self.client_root, extra_rel)):
-                    toolkit.register_observed_file(extra_rel)
+                extra_rel = os.path.join(comp_dir, extra).replace("\\", "/")
+                if extra_rel not in sb_rel_set and os.path.isfile(os.path.join(self.client_root, extra_rel)):
+                    ledger.register_range(extra_rel, origin="initial")
         for call in network_calls:
             if call.api_file:
-                toolkit.register_observed_file(call.api_file)
+                ledger.register_range(call.api_file, origin="initial")
         for inc_file, inc_ranges in sorted(included_backend_ranges.items()):
             if inc_ranges is None:
-                toolkit.register_observed_file(inc_file)
+                ledger.register_range(inc_file, origin="initial")
             else:
                 for s_ln, e_ln in inc_ranges:
-                    toolkit.register_observed_file(inc_file, start_line=s_ln, end_line=e_ln)
-
-        expected_action_names = list(dict.fromkeys(
-            a.name.strip() for a in ui_rules.actions if a.name and a.name.strip()
-        ))
+                    ledger.register_range(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
 
         raw_source_corpus = "\n\n".join(filter(None, [client_snippets_text, backend_slice_text]))
+        ledger.record_corpus(raw_source_corpus)
         evidence_ctx = EvidenceContext(
             observed_files=toolkit.get_observed_files(),
             observed_ranges=toolkit.get_observed_ranges(),
             network_calls=network_calls,
             backend_slices=backend_slices,
             unresolved_dict_codes=unresolved_dict_codes,
-            field_label_to_dict={
-                f.label.strip().lower(): f.dict_code
-                for f in prefused_fields
-                if f.label and f.dict_code
-            },
-            expected_field_labels=[
-                f.label.strip()
-                for f in prefused_fields
-                if f.label and (f.required or f.dict_code)
-            ],
-            expected_action_names=expected_action_names,
             known_roles=known_roles,
             source_corpus=raw_source_corpus,
             project_root=self.project_root,
@@ -395,7 +391,6 @@ class PipelineOrchestrator:
             anomalies=anomalies,
             network_calls=network_calls,
             backend_slices=backend_slices,
-            prefused_data_dictionary=prefused_fields,
             dict_context_text=dict_context_text,
             ui_rules=ui_rules,
             unresolved_api_imports=unresolved_api_imports,
@@ -446,21 +441,8 @@ class PipelineOrchestrator:
                 for code in referenced_dict_codes
             }
 
-        if self.memory_store:
-            queried_set = set(asset.agent_metadata.get("tool_queried_files") or [])
-            mem_stats = self.memory_store.record_from_run(
-                entry=entry,
-                asset=asset,
-                critic_report=critic_report,
-                observed_files=toolkit.get_observed_files(),
-                tool_queried_files=queried_set,
-                unresolved_api_imports=unresolved_api_imports,
-                backend_slices=backend_slices,
-                registered_routes=self.registered_routes,
-                normalizer=self.normalizer,
-            )
+        if self.config.use_memory:
             asset.agent_metadata["memory_context_injected"] = bool(memory_context_text)
-            asset.agent_metadata["memory_learned"] = mem_stats
 
         return asset
 
@@ -468,43 +450,6 @@ class PipelineOrchestrator:
     def _is_sub_entry(e: ClientEntry) -> bool:
         low_all = f"{e.route_path or ''} {e.entry_title or ''}".lower()
         return any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告"))
-
-    def _split_pioneer_waves(self, pending_entries: List[ClientEntry]) -> List[List[Tuple[int, ClientEntry]]]:
-        """
-        依赖图先锋波调度：
-        - 优先按共享未解析 API 文件分组，每组挑选 1 个代表（优先主列表页）进 Wave 1 探明接口映射并沉淀记忆；
-        - 无未解析 API 文件时按路由域分组，主列表/首页进 Wave 1，详情/编辑/报告子页进 Wave 2。
-        """
-        indexed = list(enumerate(pending_entries, 1))
-        wave1: List[Tuple[int, ClientEntry]] = []
-        wave2: List[Tuple[int, ClientEntry]] = []
-        seen_api_pioneer: Set[Tuple[str, ...]] = set()
-
-        for idx, entry in indexed:
-            is_sub = self._is_sub_entry(entry)
-            unresolved_keys: Tuple[str, ...] = ()
-            try:
-                _calls, unres = self.client_adapter.extract_network_calls_with_unresolved(
-                    self.client_root, entry.component_path
-                )
-                if unres:
-                    unresolved_keys = tuple(sorted(unres.keys()))
-            except Exception:
-                pass
-
-            if unresolved_keys:
-                if unresolved_keys not in seen_api_pioneer and not is_sub:
-                    seen_api_pioneer.add(unresolved_keys)
-                    wave1.append((idx, entry))
-                else:
-                    wave2.append((idx, entry))
-            else:
-                if is_sub:
-                    wave2.append((idx, entry))
-                else:
-                    wave1.append((idx, entry))
-
-        return [w for w in (wave1, wave2) if w]
 
     def run_pipeline(
         self,
@@ -576,7 +521,7 @@ class PipelineOrchestrator:
             pending_entries.sort(key=_entry_wave_key)
 
         workers = max(1, workers)
-        mem_desc = "ON" if self.memory_store else "OFF"
+        mem_desc = "ON" if self.config.use_memory else "OFF"
         mode_desc = f"MaxSteps={self.max_steps} | Memory={mem_desc} | Workers={workers} | Resume={'ON' if resume else 'OFF'}"
         logger.info("[Orchestrator] 目标工程: %s | 客户端目录: %s", self.project_root, self.client_root)
         logger.info(
@@ -652,21 +597,17 @@ class PipelineOrchestrator:
                     except Exception as e:
                         record_failure(entry, e)
             else:
-                waves = self._split_pioneer_waves(pending_entries)
                 with ThreadPoolExecutor(max_workers=workers) as executor:
-                    for wave_idx, wave in enumerate(waves, 1):
-                        if len(waves) > 1:
-                            logger.info("[Orchestrator] 启动并发第 %s/%s 波 (%s 个入口)...", wave_idx, len(waves), len(wave))
-                        future_map = {
-                            executor.submit(process_one, idx, entry): entry
-                            for idx, entry in wave
-                        }
-                        for fut in as_completed(future_map):
-                            entry = future_map[fut]
-                            try:
-                                generated_assets.append(fut.result())
-                            except Exception as e:
-                                record_failure(entry, e)
+                    future_map = {
+                        executor.submit(process_one, idx, entry): entry
+                        for idx, entry in enumerate(pending_entries, 1)
+                    }
+                    for fut in as_completed(future_map):
+                        entry = future_map[fut]
+                        try:
+                            generated_assets.append(fut.result())
+                        except Exception as e:
+                            record_failure(entry, e)
         finally:
             self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
 

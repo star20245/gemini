@@ -1,5 +1,5 @@
 import re
-from typing import List, Optional, Dict, Any
+from typing import List, Literal, Optional, Dict, Any
 from pydantic import Field, model_validator
 
 from ..languages import CODE_FILE_PATTERN
@@ -108,15 +108,28 @@ class CodeAnchor(LLMBaseModel):
         return None
 
 
-class BusinessRuleEntity(LLMBaseModel):
-    """业务规则实体"""
+class _BaseBusinessRuleEntity(LLMBaseModel):
+    """业务规则基础字段（Stage 1 输出与内部资产共用）"""
     rule_id: Optional[str] = Field(default="BR_001", description="规则编号")
     rule_type: str = Field(description="规则类型: VALIDATION | PERMISSION | STATE_MACHINE | CALCULATION | EXCEPTION")
     tier: str = Field(description="产生层级: CLIENT_UI | BACKEND_SERVICE")
     related_action: str = Field(default="", description="关联页面操作/场景 (如 新增/编辑、删除、查询)")
     code_anchor: str = Field(default="", description="代码锚点 (如 src/api/order.js:12-25 或 【契约推演】POST /x)")
-    anchor: Optional[CodeAnchor] = Field(default=None, description="结构化源码锚点 {file, line_start, line_end, symbol}")
     description: str = Field(description="业务规则详细描述")
+
+
+class Stage1BusinessRuleEntity(_BaseBusinessRuleEntity):
+    """Stage 1 模型输出业务规则契约（仅暴露 code_anchor，由后端确定性解析 anchor）"""
+    pass
+
+
+class BusinessRuleEntity(_BaseBusinessRuleEntity):
+    """业务规则实体"""
+    anchor: Optional[CodeAnchor] = Field(default=None, description="结构化源码锚点 {file, line_start, line_end, symbol}")
+    verification_tier: Literal["ANCHOR", "SEMANTIC", "EXECUTED", "INFERRED"] = Field(
+        default="ANCHOR",
+        description="规则实证等级: ANCHOR(路径/行号锚定) | SEMANTIC(独立语义盲审通过) | EXECUTED(动态执行验证) | INFERRED(契约推演)",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -235,7 +248,36 @@ class SubUseCaseSpec(LLMBaseModel):
 
 
 # Persisted with the program's verdict. Bump when stricter rules require old pages to be rechecked.
-CRITIC_GATE_VERSION = "3"
+CRITIC_GATE_VERSION = "4"
+
+
+class Stage1SrsOutput(LLMBaseModel):
+    """Stage 1 模型输出唯一契约（仅包含由模型推理产出的业务与技术字段）"""
+    feature_name: str = Field(description="功能名称")
+    menu_path: str = Field(description="菜单或访问路径")
+    api_endpoint: str = Field(description="绑定的 API 端点")
+    summary: Optional[str] = Field(default="", description="1-2句话业务功能概述（去代码变量名）")
+    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例列表")
+    access_control: Optional[AccessControlSpec] = Field(default=None, description="角色权限与数据范围")
+    table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="后端库表与实体映射")
+    api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="接口契约明细")
+    business_rules: List[Stage1BusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")
+
+    def to_feature_asset(self, *, raw_dict: Optional[Dict[str, Any]] = None) -> "FeatureAsset":
+        asset = FeatureAsset(**self.model_dump())
+        if isinstance(raw_dict, dict):
+            raw_tcs = raw_dict.get("test_cases")
+            if isinstance(raw_tcs, list) and raw_tcs:
+                asset.test_cases = [
+                    tc if isinstance(tc, TestCaseEntity) else TestCaseEntity.model_validate(tc)
+                    for tc in raw_tcs
+                ]
+        return asset
+
+
+class UnifiedFeatureOutput(Stage1SrsOutput):
+    """Single-pass model synthesis contract combining SRS entities and E2E test cases."""
+    test_cases: List[TestCaseEntity] = Field(default_factory=list, description="覆盖 POSITIVE/NEGATIVE/BOUNDARY/SECURITY 四类的6~10条端到端测试用例")
 
 
 class FeatureAsset(LLMBaseModel):

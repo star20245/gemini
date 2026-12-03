@@ -180,3 +180,56 @@ def merge_pydantic_models(base: TModel, extra: TModel) -> TModel:
 
     merged_dict = _merge_val(base.model_dump(), extra.model_dump())
     return type(base).model_validate(merged_dict)
+
+
+def render_numbered_lines(
+    lines: Sequence[str],
+    *,
+    start_line: int = 1,
+    end_line: Optional[int] = None,
+    display_start_line: Optional[int] = None,
+    char_budget: Optional[int] = None,
+    truncation_hint: str = "... (源码已截断，可按文件补查)",
+) -> Tuple[str, int, bool]:
+    """
+    将源码行序列渲染为 `N: <line>` 文本并按原始字符预算整行截断。
+    - 字符预算按原始行文本长度 (`len(raw) + 1`) 计量，避免行号前缀提前挤占内容预算；
+    - 支持通过 `display_start_line` 将子块相对行号映射为原文件绝对行号；
+    - 若首行自身即超出预算，至少输出截断后的首行并标记 truncated=True。
+    返回 `(rendered_text, actual_end_line, was_truncated)`。
+    """
+    total = len(lines)
+    if total == 0:
+        base_disp = display_start_line if display_start_line is not None else start_line
+        return "", max(1, base_disp), False
+
+    s = max(1, int(start_line))
+    base_disp = max(1, int(display_start_line)) if display_start_line is not None else s
+    if s > total:
+        return "", base_disp, False
+    e = min(total, max(s, int(end_line))) if end_line is not None else total
+
+    out_lines: List[str] = []
+    used_raw_chars = 0
+    actual_idx = s - 1
+    truncated = False
+
+    for idx in range(s, e + 1):
+        raw_line = lines[idx - 1].rstrip("\r\n")
+        line_cost = len(raw_line) + (1 if out_lines else 0)
+        disp_ln = base_disp + (idx - s)
+        if char_budget is not None and char_budget > 0 and (used_raw_chars + line_cost) > char_budget:
+            if not out_lines:
+                out_lines.append(f"{disp_ln}: {raw_line[:char_budget]}")
+                actual_idx = idx
+            truncated = True
+            break
+        out_lines.append(f"{disp_ln}: {raw_line}")
+        used_raw_chars += line_cost
+        actual_idx = idx
+
+    text = "\n".join(out_lines)
+    if truncated and truncation_hint:
+        text += f"\n{truncation_hint}"
+    actual_end_disp = base_disp + (max(s, actual_idx) - s)
+    return text, actual_end_disp, truncated

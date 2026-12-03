@@ -38,12 +38,23 @@ class UIActionSpec(BaseModel):
     api_ref: str = ""
 
 
+class SourceBlockSpec(BaseModel):
+    """前端源码切片区间元数据，供 EvidenceLedger 精确记账"""
+    rel_path: str
+    title: str = ""
+    lang: str = ""
+    start_line: int = 1
+    end_line: int = 1
+    truncated: bool = False
+
+
 class UIRules(BaseModel):
     """从客户端代码中提取出的通用界面规则与约束"""
     validation_rules: List[str] = Field(default_factory=list, description="校验规则 (如必填、正则、大小限制、联动校验)")
     state_controls: List[str] = Field(default_factory=list, description="状态控制 (如按钮置灰 disabled、显隐控制 v-if/hidden)")
     data_mappings: List[str] = Field(default_factory=list, description="字典与展示字段映射 (如 statusMap、列定义)")
     raw_snippets: List[str] = Field(default_factory=list, description="关键约束代码原始片段")
+    source_blocks: List[SourceBlockSpec] = Field(default_factory=list, description="带真实行号区间的源码块元数据")
     # 结构化直通字段 (用于需求资产沉淀)
     fields: List[FieldSpec] = Field(default_factory=list, description="结构化字段字典")
     actions: List[UIActionSpec] = Field(default_factory=list, description="结构化按钮与操作清单")

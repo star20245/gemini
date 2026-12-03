@@ -537,15 +537,6 @@ class ProjectAnalyzer:
         if matched_route:
             return self.slicer.slice_by_route(matched_route, max_depth=4)
 
-        inherited_slice = self.slicer.match_inherited_controller_route(
-            raw_path=raw_path,
-            http_method=http_method,
-            normalizer=self.normalizer,
-            registered_routes=self.registered_routes,
-        )
-        if inherited_slice:
-            return inherited_slice
-
         if fallback_external:
             return self.slicer.create_external_slice(raw_path, http_method)
         return None
@@ -554,8 +545,11 @@ class ProjectAnalyzer:
         self,
         entry: ClientEntry,
         memory_store: Optional[Any] = None,
+        *,
+        fact_store: Optional[Any] = None,
+        model_provider: Optional[Any] = None,
     ) -> Tuple[UIRules, List[NetworkCall], List[BackendSlice], List[AnomalySignal], Dict[str, List[str]]]:
-        """确定性提取单入口 UI 规则、网络调用、后端切片与异常信号（可选融合实证项目记忆）"""
+        """确定性提取单入口 UI 规则、网络调用、后端切片与异常信号（可选融合实证事实库与单文件 API 解析）"""
         adapter = self.client_adapter
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
         if self.dict_catalog.dictionaries:
@@ -571,12 +565,14 @@ class ProjectAnalyzer:
             self.client_root, entry.component_path
         )
 
-        if memory_store is not None and unresolved_api_imports:
+        store = fact_store if fact_store is not None else memory_store
+        if store is not None and unresolved_api_imports:
+            from .facts.store import VerifiedFactStore
+            from .knowledge.api_mapping import discover_api_file_mappings
+
             seen_call_keys = {f"{c.method.upper()}:{c.path}" for c in network_calls}
             for api_rel, funcs in list(unresolved_api_imports.items()):
-                mem_calls = memory_store.lookup_api_mappings(api_rel, funcs)
-                if not mem_calls:
-                    continue
+                mem_calls = store.lookup_api_mappings(api_rel, funcs)
                 resolved_names = set()
                 for mc in mem_calls:
                     if mc.callee_name:
@@ -586,6 +582,33 @@ class ProjectAnalyzer:
                         seen_call_keys.add(ckey)
                         network_calls.append(mc)
                 remaining = [fn for fn in funcs if fn not in resolved_names]
+                if remaining and model_provider is not None and isinstance(store, VerifiedFactStore):
+                    disc = discover_api_file_mappings(
+                        self.project_root,
+                        self.client_root,
+                        api_rel,
+                        remaining,
+                        fact_store=store,
+                        model_provider=model_provider,
+                        registered_routes=self.registered_routes,
+                        normalizer=self.normalizer,
+                    )
+                    for af in disc.accepted:
+                        if af.func_name:
+                            resolved_names.add(af.func_name)
+                        ckey = f"{af.method.upper()}:{af.path}"
+                        if ckey not in seen_call_keys:
+                            seen_call_keys.add(ckey)
+                            network_calls.append(
+                                NetworkCall(
+                                    method=af.method.upper(),
+                                    path=af.path,
+                                    callee_name=af.func_name,
+                                    api_file=af.api_file,
+                                    source="memory",
+                                )
+                            )
+                    remaining = [fn for fn in funcs if fn not in resolved_names]
                 if not remaining:
                     unresolved_api_imports.pop(api_rel, None)
                 else:
@@ -763,22 +786,30 @@ class ProjectAnalyzer:
             for (fpath, sline, eline), (_depth, kind, name, code) in ordered:
                 lang = fence_language_for_path(fpath)
                 trimmed_code = code
+                kept_end = eline
                 if len(trimmed_code) > max_single_chars:
+                    cut = trimmed_code[:max_single_chars]
+                    nl_pos = cut.rfind("\n")
+                    if nl_pos > 0:
+                        cut = cut[:nl_pos]
+                    kept_lines = max(1, len(cut.splitlines()))
                     trimmed_code = (
-                        trimmed_code[:max_single_chars]
+                        cut
                         + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
                     )
+                    if sline > 0:
+                        kept_end = min(eline, sline + kept_lines - 1) if eline >= sline else sline + kept_lines - 1
                 block = f"#### `{name}` ({fpath}:{sline}-{eline})\n```{lang}\n{trimmed_code}\n```"
                 if used_chars + len(block) > max_total_chars and used_chars > 0:
                     omitted += 1
                     continue
                 parts.append(block)
-                if sline > 0 and eline >= sline:
+                if sline > 0 and kept_end >= sline:
                     cur_list = included_ranges.get(fpath)
                     if fpath not in included_ranges:
-                        included_ranges[fpath] = [(sline, eline)]
+                        included_ranges[fpath] = [(sline, kept_end)]
                     elif cur_list is not None:
-                        cur_list.append((sline, eline))
+                        cur_list.append((sline, kept_end))
                 else:
                     included_ranges[fpath] = None
                 used_chars += len(block)
@@ -910,23 +941,6 @@ class ProjectAnalyzer:
         return "\n".join(lines)
 
     @staticmethod
-    def format_client_rules(rules: UIRules) -> str:
-        parts = []
-        if rules.validation_rules:
-            parts.append("- 界面表单与操作校验规则:")
-            for r in rules.validation_rules:
-                parts.append(f"  * {r}")
-        if rules.state_controls:
-            parts.append("- 按钮与控件交互状态控制:")
-            for s in rules.state_controls:
-                parts.append(f"  * {s}")
-        if rules.data_mappings:
-            parts.append("- 字段列与数据展示映射:")
-            for d in rules.data_mappings:
-                parts.append(f"  * {d}")
-        return "\n".join(parts) if parts else "暂未提取到显性表单校验规则 (请结合脚本源码切片或使用调查工具查证)"
-
-    @staticmethod
     def format_locked_skeleton(
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
@@ -1028,65 +1042,6 @@ class ProjectAnalyzer:
                 codes.append(code)
         return codes
 
-    @staticmethod
-    def _build_field_extra_parts(f: Any, dict_catalog: Optional[DictCatalog]) -> List[str]:
-        extra_parts: List[str] = []
-        if f.constraints:
-            extra_parts.append(f.constraints)
-        if f.dict_code:
-            if dict_catalog:
-                extra_parts.append(dict_catalog.format_field_annotation(f.dict_code))
-            else:
-                extra_parts.append(f"字典:{f.dict_code}")
-        if f.options:
-            extra_parts.append(f"选项:[{', '.join(f.options)}]")
-        if f.show_if:
-            extra_parts.append(f"显隐:{f.show_if}")
-        if f.disabled:
-            extra_parts.append(f.disabled)
-        return extra_parts
-
-    @classmethod
-    def build_prefused_fields(
-        cls,
-        ui_rules: UIRules,
-        dict_catalog: Optional[DictCatalog] = None,
-    ) -> List[FieldDictionaryEntity]:
-        fields: List[FieldDictionaryEntity] = []
-        by_key: Dict[str, FieldDictionaryEntity] = {}
-        for f in ui_rules.fields:
-            if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
-                continue
-            key = (f.prop or f.label).lower()
-            extra_parts = cls._build_field_extra_parts(f, dict_catalog)
-
-            if key in by_key:
-                prev = by_key[key]
-                if f.dict_code and not prev.dict_code:
-                    prev.dict_code = f.dict_code
-                if f.required and not prev.required:
-                    prev.required = True
-                if extra_parts:
-                    merged_extra = "；".join(extra_parts)
-                    if merged_extra not in (prev.constraints_or_dict or ""):
-                        prev.constraints_or_dict = (
-                            f"{prev.constraints_or_dict}；{merged_extra}" if prev.constraints_or_dict else merged_extra
-                        )
-                continue
-
-            entity = FieldDictionaryEntity(
-                label=f.label,
-                prop=f.prop,
-                widget_type=f.widget_type,
-                required=f.required,
-                dict_code=f.dict_code,
-                constraints_or_dict="；".join(extra_parts),
-                display_scope=f.source_section,
-            )
-            by_key[key] = entity
-            fields.append(entity)
-        return fields
-
     @classmethod
     def enrich_deterministic_appendix(
         cls,
@@ -1094,7 +1049,7 @@ class ProjectAnalyzer:
         ui_rules: UIRules,
         dict_catalog: Optional[DictCatalog] = None,
     ) -> None:
-        """Critic 通过后仅装配确定性附录字段（字段字典/权限标签/表单 dict_code），不改写语义正文与接口/库表"""
+        """Critic 通过后仅装配确定性权限标签附录，不改写语义正文与接口/库表"""
         if ui_rules.permissions:
             if asset.access_control is None:
                 asset.access_control = AccessControlSpec(roles_or_permissions=list(ui_rules.permissions))
@@ -1103,42 +1058,3 @@ class ProjectAnalyzer:
                 for p in ui_rules.permissions:
                     if p not in existing_perms:
                         asset.access_control.roles_or_permissions.append(p)
-
-        if ui_rules.fields:
-            asset.data_dictionary = [
-                f for f in asset.data_dictionary
-                if not (
-                    (f.widget_type or "").lower() == "hidden"
-                    or (f.prop or "").lower() == "btns"
-                    or ((f.widget_type or "").lower() == "custom" and f.label == "操作")
-                    or (f.display_scope or "").strip() in ("后端", "后端/接口", "后端/数据权限")
-                )
-            ]
-            existing_props = {(f.prop or f.label).lower() for f in asset.data_dictionary}
-            label_to_dict_code: Dict[str, str] = {}
-            for f in ui_rules.fields:
-                if f.dict_code and f.label:
-                    label_to_dict_code[f.label.strip().lower()] = f.dict_code
-                if (f.widget_type or "").lower() == "hidden" or (f.prop or "").lower() == "btns":
-                    continue
-                key = (f.prop or f.label).lower()
-                if key not in existing_props:
-                    existing_props.add(key)
-                    extra_parts = cls._build_field_extra_parts(f, dict_catalog)
-                    asset.data_dictionary.append(FieldDictionaryEntity(
-                        label=f.label,
-                        prop=f.prop,
-                        widget_type=f.widget_type,
-                        required=f.required,
-                        dict_code=f.dict_code,
-                        constraints_or_dict="；".join(extra_parts),
-                        display_scope=f.source_section,
-                    ))
-
-            if label_to_dict_code:
-                for uc in asset.sub_use_cases:
-                    for ff in uc.form_fields:
-                        if not ff.dict_code and ff.label:
-                            matched_code = label_to_dict_code.get(ff.label.strip().lower(), "")
-                            if matched_code:
-                                ff.dict_code = matched_code

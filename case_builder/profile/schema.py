@@ -22,7 +22,6 @@ class RoutingSection(LLMBaseModel):
 
 class UIExtractionSection(LLMBaseModel):
     field_config_files: List[str] = Field(default_factory=list)
-    form_config_array_names: List[str] = Field(default_factory=list)
     dict_call_functions: List[str] = Field(default_factory=list)
     dict_code_arg_keys: List[str] = Field(default_factory=list)
     shell_component_tags: List[str] = Field(default_factory=list)

@@ -10,235 +10,129 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..utils import atomic_write_json
 from .clustering import build_clusters, compare_audit_reports
 from .models import AuditDiffReport, AuditMetrics, AuditReport, AuditRunOptions
-from .probes import (
-    analyze_post_generation_telemetry,
-    count_backend_controller_files,
-    evaluate_controller_survival,
-    scan_xml_mapper_stats,
-)
+from .probes import analyze_post_generation_telemetry, count_backend_controller_files, evaluate_controller_survival, scan_xml_mapper_stats
 
 
 def _matches_ignored_prefix(path: str, prefixes: List[str]) -> bool:
-    """判定未匹配接口路径是否属于 `.casebuilder.yml` 声明豁免的外部平台/底座前缀"""
-    norm_path = "/" + (path or "").strip().lstrip("/").lower()
-    if norm_path == "/":
+    norm = "/" + (path or "").strip().lstrip("/").lower()
+    if norm == "/":
         return False
     for raw in (prefixes or []):
-        p = (raw or "").strip().lower()
-        if not p:
-            continue
-        if not p.startswith("/"):
-            p = "/" + p
-        p_base = p.rstrip("/")
-        if not p_base:
-            continue
-        if norm_path == p_base or norm_path.startswith(p_base + "/"):
-            return True
+        if pb := ("/" + raw.strip().strip("/").lower()).rstrip("/"):
+            if pb != "/" and (norm == pb or norm.startswith(pb + "/")):
+                return True
     return False
 
 
 class AuditRunner:
-    """
-    纯离线全仓体检执行器（零 LLM 调用，绝不触发耗时 codegraph init）。
-    负责采集仓库级指标、评估 INV-01..INV-06、根因聚类与基线回归对比。
-    """
-
     @staticmethod
     def run(
-        project_root: str,
-        client_dir: Optional[str] = None,
-        framework: Optional[str] = None,
-        include_standalone: bool = False,
-        include_patterns: Optional[List[str]] = None,
-        exclude_patterns: Optional[List[str]] = None,
-        only_menu: bool = False,
-        dict_file: Optional[str] = None,
-        context_file: Optional[str] = None,
-        assets_json_path: Optional[str] = None,
-        profile_path: Optional[str] = None,
+        project_root: str, client_dir: Optional[str] = None, framework: Optional[str] = None,
+        include_standalone: bool = False, include_patterns: Optional[List[str]] = None,
+        exclude_patterns: Optional[List[str]] = None, only_menu: bool = False,
+        dict_file: Optional[str] = None, context_file: Optional[str] = None,
+        assets_json_path: Optional[str] = None, profile_path: Optional[str] = None,
     ) -> AuditReport:
         from ..analyzer import ProjectAnalyzer
 
         analyzer = ProjectAnalyzer(
-            project_root=project_root,
-            client_dir=client_dir,
-            framework=framework,
-            auto_index=False,
-            include_standalone=include_standalone,
-            dict_file=dict_file,
-            context_file=context_file,
-            include_patterns=include_patterns,
-            exclude_patterns=exclude_patterns,
-            only_menu=only_menu,
-            profile_path=profile_path,
+            project_root=project_root, client_dir=client_dir, framework=framework, auto_index=False,
+            include_standalone=include_standalone, dict_file=dict_file, context_file=context_file,
+            include_patterns=include_patterns, exclude_patterns=exclude_patterns, only_menu=only_menu, profile_path=profile_path,
         )
-        entries = analyzer.scan_entries()
-        routes = analyzer.registered_routes
-        dialect_used = analyzer.profile_source_path
-        ignored_prefixes = list(analyzer.dialect_profile.routing.ignore_unmatched_prefixes or [])
+        entries, routes = analyzer.scan_entries(), analyzer.registered_routes
+        ignored_pfxs = list(analyzer.dialect_profile.routing.ignore_unmatched_prefixes or [])
+        anomalies, matched_routes, all_tables, all_dicts = collections.Counter(), set(), set(), set()
+        zero_calls = matched_be = with_tables = max_nodes = max_chars = core_tot = core_surv = unmatched_tot = param_unmatched = 0
+        unmatched_seg1: Dict[str, set] = collections.defaultdict(set)
+        records: List[Dict[str, Any]] = []
 
-        anomalies = collections.Counter()
-        zero_calls = 0
-        matched_be_entries = 0
-        entries_with_tables = 0
-        matched_route_ids = set()
-        all_unique_tables = set()
-        all_dict_codes = set()
-        max_tree_nodes = 0
-        max_prompt_chars = 0
-        core_be_total = 0
-        core_be_survived = 0
-        unmatched_calls_total = 0
-        param_prefix_unmatched = 0
-        unmatched_seg1_entries: Dict[str, set] = collections.defaultdict(set)
+        with analyzer.slicer.db_session():
+            for e in entries:
+                ui, calls, slices, sigs, _ = analyzer.extract_and_slice(e)
+                acodes, amsgs = set(), {}
+                for s in sigs:
+                    anomalies[s.code] += 1
+                    acodes.add(s.code)
+                    amsgs[s.code] = s.message
+                if not calls:
+                    zero_calls += 1
+                all_dicts.update(f.dict_code for f in ui.fields if f.dict_code)
+                all_dicts.update(dc for dc in (getattr(ui, "referenced_dict_codes", None) or ()) if dc)
 
-        entry_records: List[Dict[str, Any]] = []
+                mslices = [s for s in slices if s.matched]
+                if mslices:
+                    matched_be += 1
+                etables, emax, ctrls = set(), 0, []
+                for s in mslices:
+                    matched_routes.add(s.route_id or s.route_name)
+                    emax = max(emax, len(s.call_tree))
+                    max_nodes = max(max_nodes, len(s.call_tree))
+                    if s.controller_file and s.controller_file not in ctrls:
+                        ctrls.append(s.controller_file)
+                    for t in s.table_schemas:
+                        tn = t.table_name if hasattr(t, "table_name") else (t.get("table_name", str(t)) if isinstance(t, dict) else str(t))
+                        if tn:
+                            etables.add(tn.lower())
+                            all_tables.add(tn.lower())
+                if etables:
+                    with_tables += 1
 
-        for e in entries:
-            ui, calls, slices, sigs, _unresolved = analyzer.extract_and_slice(e)
-            anomaly_codes = set()
-            anomaly_msgs: Dict[str, str] = {}
-            for s in sigs:
-                anomalies[s.code] += 1
-                anomaly_codes.add(s.code)
-                anomaly_msgs[s.code] = s.message
+                fmt = analyzer.format_backend_slices(slices)
+                max_chars = max(max_chars, len(fmt))
+                has_cb, surv_cb = evaluate_controller_survival(mslices, fmt)
+                if has_cb:
+                    core_tot += 1
+                    core_surv += int(surv_cb)
 
-            if not calls:
-                zero_calls += 1
+                ulist, ign_cnt = [], 0
+                for s in slices:
+                    if not s.matched:
+                        up = s.route_path or ""
+                        if _matches_ignored_prefix(up, ignored_pfxs):
+                            ign_cnt += 1
+                            continue
+                        unmatched_tot += 1
+                        if up.lstrip("/").startswith("{param}"):
+                            param_unmatched += 1
+                        elif (segs := [seg for seg in up.strip().split("/") if seg]) and segs[0] != "{param}":
+                            unmatched_seg1[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
+                        ulist.append({"method": s.route_method, "path": up})
 
-            for f in ui.fields:
-                if f.dict_code:
-                    all_dict_codes.add(f.dict_code)
-            for dc in (getattr(ui, "referenced_dict_codes", None) or []):
-                if dc:
-                    all_dict_codes.add(dc)
+                records.append({
+                    "entry_title": e.entry_title, "route_path": e.route_path, "component_path": e.component_path,
+                    "calls_count": len(calls), "matched_routes_count": len(mslices), "tables_count": len(etables),
+                    "max_tree_nodes": emax, "prompt_slice_chars": len(fmt), "has_core_be": has_cb,
+                    "core_be_survived": surv_cb, "controller_files": ctrls, "unmatched_calls": ulist,
+                    "all_calls_ignored": bool(calls) and not mslices and not ulist and ign_cnt > 0,
+                    "anomaly_codes": acodes, "anomaly_messages": amsgs,
+                })
 
-            matched_slices = [s for s in slices if s.matched]
-            if matched_slices:
-                matched_be_entries += 1
-
-            entry_tables = set()
-            entry_max_tree = 0
-            controller_files: List[str] = []
-            for s in matched_slices:
-                matched_route_ids.add(s.route_id or s.route_name)
-                tlen = len(s.call_tree)
-                entry_max_tree = max(entry_max_tree, tlen)
-                max_tree_nodes = max(max_tree_nodes, tlen)
-                if s.controller_file and s.controller_file not in controller_files:
-                    controller_files.append(s.controller_file)
-                for t in s.table_schemas:
-                    tname = (
-                        t.table_name
-                        if hasattr(t, "table_name")
-                        else (t.get("table_name", str(t)) if isinstance(t, dict) else str(t))
-                    )
-                    if tname:
-                        entry_tables.add(tname.lower())
-                        all_unique_tables.add(tname.lower())
-
-            if entry_tables:
-                entries_with_tables += 1
-
-            formatted_prompt = analyzer.format_backend_slices(slices)
-            prompt_chars = len(formatted_prompt)
-            max_prompt_chars = max(max_prompt_chars, prompt_chars)
-
-            has_core_be, survived_be = evaluate_controller_survival(matched_slices, formatted_prompt)
-            if has_core_be:
-                core_be_total += 1
-                if survived_be:
-                    core_be_survived += 1
-
-            unmatched_list = []
-            ignored_unmatched_cnt = 0
-            for s in slices:
-                if not s.matched:
-                    upath = s.route_path or ""
-                    if _matches_ignored_prefix(upath, ignored_prefixes):
-                        ignored_unmatched_cnt += 1
-                        continue
-                    unmatched_calls_total += 1
-                    if upath.lstrip("/").startswith("{param}"):
-                        param_prefix_unmatched += 1
-                    else:
-                        segs = [seg for seg in upath.strip().split("/") if seg]
-                        if segs and segs[0] != "{param}":
-                            unmatched_seg1_entries[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
-                    unmatched_list.append({"method": s.route_method, "path": upath})
-
-            entry_records.append({
-                "entry_title": e.entry_title,
-                "route_path": e.route_path,
-                "component_path": e.component_path,
-                "calls_count": len(calls),
-                "matched_routes_count": len(matched_slices),
-                "tables_count": len(entry_tables),
-                "max_tree_nodes": entry_max_tree,
-                "prompt_slice_chars": prompt_chars,
-                "has_core_be": has_core_be,
-                "core_be_survived": survived_be,
-                "controller_files": controller_files,
-                "unmatched_calls": unmatched_list,
-                "all_calls_ignored": (
-                    len(calls) > 0
-                    and len(matched_slices) == 0
-                    and len(unmatched_list) == 0
-                    and ignored_unmatched_cnt > 0
-                ),
-                "anomaly_codes": anomaly_codes,
-                "anomaly_messages": anomaly_msgs,
-            })
-
-        survival_rate = round(core_be_survived / core_be_total, 4) if core_be_total > 0 else 1.0
-        ctrl_files_cnt = count_backend_controller_files(analyzer.project_root)
-        xml_stats = scan_xml_mapper_stats(analyzer.project_root)
+        ridx = getattr(analyzer, "repo_index", None)
+        ctrl_cnt = count_backend_controller_files(analyzer.project_root, repo_index=ridx)
+        xml_stats = scan_xml_mapper_stats(analyzer.project_root, repo_index=ridx)
         telemetry = analyze_post_generation_telemetry(assets_json_path) if assets_json_path else {}
-
-        top_unmatched_prefixes = dict(
-            sorted(
-                ((pfx, len(pset)) for pfx, pset in unmatched_seg1_entries.items()),
-                key=lambda kv: (-kv[1], kv[0]),
-            )[:20]
-        )
         metrics = AuditMetrics(
-            total_entries=len(entries),
-            registered_routes=len(routes),
-            backend_controller_files=ctrl_files_cnt,
-            zero_call_entries=zero_calls,
-            matched_be_entries=matched_be_entries,
-            matched_unique_routes=len(matched_route_ids),
-            entries_with_tables=entries_with_tables,
-            total_unique_tables=len(all_unique_tables),
-            unique_dict_codes=len(all_dict_codes),
-            max_call_tree_nodes=max_tree_nodes,
-            max_prompt_slice_chars=max_prompt_chars,
-            controller_survival_rate=survival_rate,
-            unmatched_calls_total=unmatched_calls_total,
-            param_prefix_unmatched_calls=param_prefix_unmatched,
-            unmatched_prefix_counts=top_unmatched_prefixes,
+            total_entries=len(entries), registered_routes=len(routes), backend_controller_files=ctrl_cnt,
+            zero_call_entries=zero_calls, matched_be_entries=matched_be, matched_unique_routes=len(matched_routes),
+            entries_with_tables=with_tables, total_unique_tables=len(all_tables), unique_dict_codes=len(all_dicts),
+            max_call_tree_nodes=max_nodes, max_prompt_slice_chars=max_chars,
+            controller_survival_rate=round(core_surv / core_tot, 4) if core_tot > 0 else 1.0,
+            unmatched_calls_total=unmatched_tot, param_prefix_unmatched_calls=param_unmatched,
+            unmatched_prefix_counts=dict(sorted(((k, len(v)) for k, v in unmatched_seg1.items()), key=lambda kv: (-kv[1], kv[0]))[:20]),
             anomaly_counts=dict(anomalies),
         )
-
-        clusters = build_clusters(metrics, entry_records, xml_stats=xml_stats, telemetry=telemetry)
         return AuditReport(
-            project_root=analyzer.project_root,
-            client_root=analyzer.client_root,
+            project_root=analyzer.project_root, client_root=analyzer.client_root,
             generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
-            dialect_profile_used=dialect_used,
+            dialect_profile_used=analyzer.profile_source_path,
             run_options=AuditRunOptions(
-                client_dir=client_dir,
-                framework=framework,
-                include_standalone=include_standalone,
-                include_patterns=list(include_patterns or []),
-                exclude_patterns=list(exclude_patterns or []),
-                only_menu=only_menu,
-                dict_file=dict_file,
-                context_file=context_file,
-                profile_path=profile_path or dialect_used,
+                client_dir=client_dir, framework=framework, include_standalone=include_standalone,
+                include_patterns=list(include_patterns or []), exclude_patterns=list(exclude_patterns or []),
+                only_menu=only_menu, dict_file=dict_file, context_file=context_file,
+                profile_path=profile_path or analyzer.profile_source_path,
             ),
-            metrics=metrics,
-            clusters=clusters,
+            metrics=metrics, clusters=build_clusters(metrics, records, xml_stats=xml_stats, telemetry=telemetry),
             telemetry_hotspots=telemetry.get("hotspots") or [],
             generation_telemetry={k: v for k, v in telemetry.items() if k != "hotspots"},
         )
@@ -256,127 +150,67 @@ class AuditRunner:
     def format_console_summary(report: AuditReport, diff: Optional[AuditDiffReport] = None) -> str:
         m = report.metrics
         lines = [
-            f"\n==================== Code2Req 全仓离线体检报告 ====================",
-            f"工程目录: {report.project_root}",
-            f"前端目录: {report.client_root}",
-            f"方言配置: {report.dialect_profile_used or '(默认配置)'}",
-            f"-------------------------------------------------------------------",
-            f"入口总数: {m.total_entries} | 注册路由: {m.registered_routes} | 后端 Controller 文件: {m.backend_controller_files}",
-            f"去重字典: {m.unique_dict_codes} | 零接口入口: {m.zero_call_entries}",
-            f"后端命中: {m.matched_be_entries}/{m.total_entries} 页 ({m.matched_unique_routes} 去重路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 去重表)",
-            f"预算健康: 最大调用树 {m.max_call_tree_nodes} 节点 | 最大 Prompt 切片 {m.max_prompt_slice_chars} 字符 | 核心代码留存率 {m.controller_survival_rate:.0%}",
-            f"异常分布: {m.anomaly_counts or '无'}",
+            "\n==================== Code2Req 全仓离线体检报告 ====================",
+            f"工程目录: {report.project_root} | 前端: {report.client_root} | 方言: {report.dialect_profile_used or '(默认)'}",
+            f"入口: {m.total_entries} | 注册路由: {m.registered_routes} | 字典: {m.unique_dict_codes} | 零接口: {m.zero_call_entries}",
+            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
         ]
         if report.clusters:
-            lines.append("-------------------------------------------------------------------")
-            lines.append(f"根因聚类 Top-{min(5, len(report.clusters))} (按影响面排序):")
+            lines.append(f"根因聚类 Top-{min(5, len(report.clusters))}:")
             for idx, cl in enumerate(report.clusters[:5], 1):
-                lines.append(
-                    f"  {idx}. [{cl.severity}] {cl.cluster_id} (影响={cl.affected_entries}, 建议={cl.recommended_layer}): {cl.summary}"
-                )
-        else:
-            lines.append("-------------------------------------------------------------------")
-            lines.append("✓ 未检测到仓库级不变量异常。")
-
+                lines.append(f"  {idx}. [{cl.severity}] {cl.cluster_id} (影响={cl.affected_entries}): {cl.summary}")
         if diff is not None:
-            lines.append("-------------------------------------------------------------------")
             lines.append(f"基线回归对比: {diff.summary}")
-            for imp in diff.improvements:
-                lines.append(f"  + {imp}")
-            for reg in diff.regressions:
-                lines.append(f"  - [REGRESSION] {reg.reason}")
+            lines.extend(f"  + {imp}" for imp in diff.improvements)
+            lines.extend(f"  - [REGRESSION] {reg.reason}" for reg in diff.regressions)
         lines.append("===================================================================\n")
         return "\n".join(lines)
 
 
 def _materialize_fixture_db(fixture_copy_dir: str) -> None:
-    """将纯文本 fixture_graph.json 物化为 .codegraph/codegraph.db，避免仓库提交二进制 SQLite 文件"""
     graph_json = os.path.join(fixture_copy_dir, "fixture_graph.json")
     if not os.path.isfile(graph_json):
         return
     with open(graph_json, "r", encoding="utf-8") as f:
         spec = json.load(f)
-
     cg_dir = os.path.join(fixture_copy_dir, ".codegraph")
     os.makedirs(cg_dir, exist_ok=True)
-    db_path = os.path.join(cg_dir, "codegraph.db")
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-    c.execute(
-        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
-        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
+    conn = sqlite3.connect(os.path.join(cg_dir, "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [(n["id"], n["kind"], n["name"], n.get("qualified_name", n["name"]), n["file_path"], n.get("language", "java"), n.get("start_line", 1), n.get("end_line", 20)) for n in spec.get("nodes", [])],
     )
-    c.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
-    for n in spec.get("nodes", []):
-        c.execute(
-            "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                n["id"], n["kind"], n["name"], n.get("qualified_name", n["name"]),
-                n["file_path"], n.get("language", "java"), n.get("start_line", 1), n.get("end_line", 20),
-            ),
-        )
-    for e in spec.get("edges", []):
-        c.execute(
-            "INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)",
-            (e["source"], e["target"], e["kind"]),
-        )
+    conn.executemany("INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)", [(e["source"], e["target"], e["kind"]) for e in spec.get("edges", [])])
     conn.commit()
     conn.close()
 
 
 def run_golden_suite(golden_root: str) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
-    """
-    在脱敏黄金基准集上批量执行 audit 并校验零退化下限（expected_baseline.json）。
-    返回 (all_passed, details_by_fixture)。
-    """
     if not os.path.isdir(golden_root):
         return False, {"_error": {"passed": False, "summary": f"黄金基准目录不存在: {golden_root}"}}
-
-    all_passed = True
-    details: Dict[str, Dict[str, Any]] = {}
-
+    all_passed, details = True, {}
     for name in sorted(os.listdir(golden_root)):
-        fixture_src = os.path.join(golden_root, name)
-        expected_path = os.path.join(fixture_src, "expected_baseline.json")
-        if not os.path.isdir(fixture_src) or not os.path.isfile(expected_path):
+        fsrc = os.path.join(golden_root, name)
+        epath = os.path.join(fsrc, "expected_baseline.json")
+        if not os.path.isdir(fsrc) or not os.path.isfile(epath):
             continue
-
-        with open(expected_path, "r", encoding="utf-8") as f:
-            expected_raw = json.load(f)
-
-        with tempfile.TemporaryDirectory() as work_tmp:
-            copy_dir = os.path.join(work_tmp, name)
-            shutil.copytree(fixture_src, copy_dir)
-            _materialize_fixture_db(copy_dir)
-
-            report = AuditRunner.run(
-                project_root=copy_dir,
-                include_standalone=bool(expected_raw.get("include_standalone", False)),
-            )
-
-        baseline_report = AuditReport(
-            project_root=name,
-            client_root=name,
-            generated_at="expected",
-            metrics=AuditMetrics(**expected_raw.get("min_metrics", {})),
-            clusters=[],
-        )
+        with open(epath, "r", encoding="utf-8") as f:
+            exp = json.load(f)
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = os.path.join(tmp, name)
+            shutil.copytree(fsrc, cdir)
+            _materialize_fixture_db(cdir)
+            report = AuditRunner.run(project_root=cdir, include_standalone=bool(exp.get("include_standalone", False)))
         diff = compare_audit_reports(
-            baseline=baseline_report,
-            current=report,
-            max_call_tree_nodes=int(expected_raw.get("max_call_tree_nodes", 60)),
-            max_prompt_slice_chars=int(expected_raw.get("max_prompt_slice_chars", 36000)),
-            min_controller_survival=float(expected_raw.get("min_controller_survival", 0.90)),
-            max_metrics=expected_raw.get("max_metrics"),
+            AuditReport(project_root=name, client_root=name, generated_at="expected", metrics=AuditMetrics(**exp.get("min_metrics", {}))),
+            report,
+            max_call_tree_nodes=int(exp.get("max_call_tree_nodes", 60)),
+            max_prompt_slice_chars=int(exp.get("max_prompt_slice_chars", 36000)),
+            min_controller_survival=float(exp.get("min_controller_survival", 0.90)),
+            max_metrics=exp.get("max_metrics"),
         )
-        if not diff.passed:
-            all_passed = False
-        details[name] = {
-            "passed": diff.passed,
-            "summary": diff.summary,
-            "metrics": report.metrics.model_dump(),
-            "regressions": [r.model_dump() for r in diff.regressions],
-            "improvements": diff.improvements,
-        }
-
+        all_passed = all_passed and diff.passed
+        details[name] = {"passed": diff.passed, "summary": diff.summary, "metrics": report.metrics.model_dump(), "regressions": [r.model_dump() for r in diff.regressions], "improvements": diff.improvements}
     return all_passed, details

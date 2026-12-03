@@ -637,6 +637,67 @@ class TestUnifiedAgentLoop(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parser.parse_args(["heal", "--audit", "a.json"])
 
+    def test_ready_to_draft_and_effort_for_phase_transition_without_penalty(self):
+        from case_builder.agent.loop import AgentLoop, GateResult, LoopConfig, LoopPhase, READY_TO_DRAFT_TOOL
+        from case_builder.agent.tool_registry import ToolRegistry, ToolSpec
+        from pydantic import BaseModel
+
+        class _Out(BaseModel):
+            ok: bool
+
+        reg = ToolRegistry([
+            ToolSpec(name="echo", description="echo", args_model=_EchoArgs, handler=lambda a: a.text),
+        ])
+        seen_phases = []
+
+        class _ReadyToolProvider:
+            def __init__(self):
+                self.n = 0
+
+            def chat_turn(self, messages, tools=None, tool_choice=None, reasoning_effort=None, *, response_schema=None):
+                self.n += 1
+                seen_phases.append((bool(tools), response_schema is not None, reasoning_effort))
+                if self.n == 1:
+                    self.assert_ready_present(tools)
+                    return TurnResponse(
+                        tool_calls=[ToolCall(id="c1", name="echo", arguments={"text": "hi"})],
+                        raw_assistant_msg={"role": "assistant", "content": "", "tool_calls": []},
+                    )
+                if self.n == 2:
+                    return TurnResponse(
+                        tool_calls=[ToolCall(id="c2", name=READY_TO_DRAFT_TOOL, arguments={"summary": "done"})],
+                        raw_assistant_msg={"role": "assistant", "content": "", "tool_calls": []},
+                    )
+                c = json.dumps({"ok": True})
+                return TurnResponse(content=c, parsed_dict={"ok": True}, raw_assistant_msg={"role": "assistant", "content": c})
+
+            @staticmethod
+            def assert_ready_present(tools):
+                assert any(t["function"]["name"] == READY_TO_DRAFT_TOOL for t in (tools or []))
+
+        loop = AgentLoop(
+            model_provider=_ReadyToolProvider(),
+            tools=reg,
+            final_schema=_Out,
+            gate=lambda obj, _st: GateResult(passed=obj.ok),
+            config=LoopConfig(
+                max_tool_turns=3,
+                max_gate_retries=1,
+                max_total_turns=5,
+                enable_ready_tool=True,
+                effort_for_phase=lambda phase, _t: "none" if phase == "EXPLORE" else "high",
+            ),
+        )
+        res = loop.run("sys", "user")
+        self.assertTrue(res.gate_result.passed)
+        self.assertEqual(res.tool_turns, 1)  # ready_to_draft did not consume real tool_turns
+        self.assertEqual(res.gate_retries, 0)
+        self.assertEqual(seen_phases, [
+            (True, False, "none"),
+            (True, False, "none"),
+            (False, True, "high"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
+from .evidence_ledger import AdmittedSpan, EvidenceLedger, render_numbered_lines
 from .toolkit import IInvestigationToolkit, LocalCodeGraphToolkit
 from .tool_registry import ToolRegistry, ToolResult, ToolSpec
 from .loop import AgentLoop, GateResult, LoopConfig, LoopResult, LoopState
 from .anomaly_detector import AnomalySignal, AnomalyDetector
-from .critic import CriticFinding, CriticReport, CriticRule, CriticValidator, EvidenceContext, ObservedSourceIndex
+from .critic import CriticFinding, CriticReport, CriticRule, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
 from .semantic_verifier import (
     RuleEvidenceItem,
     RuleSemanticVerdict,
@@ -11,14 +12,11 @@ from .semantic_verifier import (
     SemanticVerificationResult,
 )
 from .investigator import AgenticInvestigator
-from .patch_verifier import (
-    PatchVerificationResult,
-    PatchVerifier,
-    export_pr_bundle,
-    render_audit_repair_brief,
-)
 
 __all__ = [
+    "AdmittedSpan",
+    "EvidenceLedger",
+    "render_numbered_lines",
     "IInvestigationToolkit",
     "LocalCodeGraphToolkit",
     "ToolRegistry",
@@ -36,6 +34,7 @@ __all__ = [
     "CriticRule",
     "CriticValidator",
     "EvidenceContext",
+    "IVerifier",
     "ObservedSourceIndex",
     "RuleEvidenceItem",
     "RuleSemanticVerdict",
@@ -43,9 +42,4 @@ __all__ = [
     "SemanticEvidenceVerifier",
     "SemanticVerificationResult",
     "AgenticInvestigator",
-    "WorktreeSandbox",
-    "PatchVerificationResult",
-    "PatchVerifier",
-    "export_pr_bundle",
-    "render_audit_repair_brief",
 ]
