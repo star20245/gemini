@@ -1,7 +1,7 @@
 # 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
 
-> **文档状态**：✅ 已演进落地（Phase A `audit --emit-brief` + 4 套黄金基准集、Phase B `.casebuilder.yml` + `profile`、独立确定性验收裁判 `verify-patch` (`PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`) 已落地；原内置 `OfflineHealer` / `HealerToolkit` / `heal` CLI 已在 Phase 4 下线，由外部编码智能体消费 `--emit-brief` + `verify-patch` 替代，详见 [09 演进报告](09-agentic-architecture-evolution.md)）  
-> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，将“内循环 II（`AdapterMaintainer`）”从**线上单步正则热修**升级为**全仓可观测 + 配置化降维 + 离线沙箱 SWE-Agent 自演化闭环**；并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为三速闭环提供向离线自愈编译的反馈账本）。
+> **文档状态**：✅ Phase A（`audit` + `INV-00..06` + 4 套黄金基准集）与 Phase B（`.casebuilder.yml` + `profile`）已落地；原 Phase C 内置 `OfflineHealer`（`heal`）及 `PatchPolicy`/`PatchVerifier`/`WorktreeSandbox`（`verify-patch` / `--emit-brief`）均已退役清理，Phase C 章节保留为历史演进参考。  
+> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为持续优化提供产后遥测反馈）。
 
 ---
 
@@ -61,29 +61,12 @@ flowchart TD
         Cluster --> Report
     end
 
-    subgraph L2 ["Layer 2: 离线沙箱自愈层 (Offline Worktree SWE-Agent)"]
+    subgraph L2 ["Layer 2: 黄金基准回归门禁 (Golden Benchmark Gate)"]
         direction TB
-        Healer["离线修复智能体\ncase_builder heal --audit"]:::heal
-        Worktree["隔离 git worktree 沙箱\n多轮 ReAct: 读样本 -> 写红测 -> 改代码 -> 复测"]:::heal
-        RefereeLock["只读裁判红线 (不可修改)\ncritic / anomaly_detector / audit / golden"]:::lock
-
-        subgraph ThreeGates ["三层硬验收门禁 (缺一不可)"]
-            G1["门禁 1: 新增复现单测\n修复前 FAIL -> 修复后 PASS"]:::gate
-            G2["门禁 2: 全量 unittest\n100% 零回归通过"]:::gate
-            G3["门禁 3: Golden Benchmark\n目标指标提升 & 基准仓零退化"]:::gate
-            G1 --> G2 --> G3
-        end
-
-        PRBundle["Draft PR / Patch Bundle\nDiff + 新增单测 + Before/After 指标对比表"]:::gate
-
-        Report --> Healer --> Worktree --> ThreeGates
-        RefereeLock -.->|"路径拦截 + Diff 复检"| Worktree
-        ThreeGates -->|"失败: 带日志重试 (Max N)"| Worktree
-        ThreeGates -->|"全部通过"| PRBundle
+        Golden["4 套 Golden Fixtures\ncompare_audit_reports 零退化校验"]:::gate
+        Human["人工 1 分钟 Review &amp; 引擎微调"]:::gate
+        Report --> Golden --> Human
     end
-
-    Human["人工 1 分钟 Review & Merge"]:::gate
-    PRBundle --> Human
 ```
 
 ---
@@ -101,11 +84,11 @@ python run_builder.py audit --project /path/to/repo --output audit_report.json
 # 2. 叠加已有生成结果，一并分析 InnerLoop I 热点补查与 Critic 驳回分布
 python run_builder.py audit --project /path/to/repo --assets output_cases/all_test_cases.json
 
-# 3. 与基线报告对比并开启回归门禁（用于 CI 与 Phase C 门禁 3）
+# 3. 与基线报告对比并开启回归门禁
 python run_builder.py audit --project /path/to/repo --baseline prev_audit.json --fail-on-regression
 
-# 4. 生成面向外部编码智能体 (Claude Code / Codex / Cursor) 的标准化修复任务单
-python run_builder.py audit --project /path/to/repo --output audit_report.json --emit-brief - --brief-top 3
+# 4. 批量执行 4 套黄金基准集离线回归体检
+python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 
 ### 3.2 六类仓库级守恒不变量（Corpus-level Invariants）
@@ -146,9 +129,6 @@ class AuditMetrics(BaseModel):
     total_entries: int = 0
     registered_routes: int = 0
     backend_controller_files: int = 0
-    total_fields: int = 0
-    zero_field_entries: int = 0
-    zero_field_with_hint_entries: int = 0
     zero_call_entries: int = 0
     matched_be_entries: int = 0
     matched_unique_routes: int = 0
@@ -233,6 +213,7 @@ project:
   framework: "vue"
   include_patterns: []
   exclude_patterns: ["/sys/", "/demo"]      # 过滤通用框架底座或示例页
+  ignore_path_patterns: ["**/mock/**"]      # 忽略特定路径模式（图谱切片与探索共享）
 
 routing:
   gateway_prefixes:                         # 额外网关/微服务前缀剥离
@@ -246,10 +227,6 @@ routing:
 
 ui_extraction:
   field_config_files: ["custom.js", "custom.ts", "config.js", "rules.js"]
-  form_config_array_names:                  # 视为表单字段数组的变量/属性名
-    - "formlist"
-    - "formCols"
-    - "formItems"
   dict_call_functions:                      # 动态加载字典的函数名
     - "loadDict"
     - "queryDictByCode"
@@ -266,6 +243,7 @@ backend_slicing:
   max_slice_nodes: 35
   max_prompt_slice_chars: 18000
   max_single_snippet_chars: 4000
+  explore_backend: "sqlite"                 # 图谱探索后端: sqlite | cli
 
 baseline:
   extra_guard_globs: []
@@ -296,7 +274,9 @@ python run_builder.py profile --project /path/to/new_repo --write
 
 ---
 
-## 五、 Phase C：任务单派发与独立沙箱验收裁判闭环
+## 五、 Phase C：历史补丁沙箱设计归档说明
+
+> **退役说明**：早期规划的 `case_builder/governance/`（`PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`）及 `verify-patch` / `audit --emit-brief` 已在 Phase 7 收敛重构（`a5f7249`）中移除，不再作为运行时或 CLI 子命令保留。以下内容仅作为早期架构演进参考留存。
 
 当 `audit_report.json` 中存在 `recommended_layer == "ENGINE_HEAL"` 的高影响集群（即无法靠 `.casebuilder.yml` 解决，确实是核心解析或切片逻辑缺失）时，采用 **“离线任务单派发（`audit --emit-brief`）→ 外部编码智能体修改 → 独立确定性裁判验收（`verify-patch`）”** 闭环，避免在引擎内重复造通用编码智能体。
 

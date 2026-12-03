@@ -38,7 +38,7 @@ flowchart TD
         direction LR
         ClientBaseline["IClientAdapter\ndiscover_baseline_sources()"]:::p0
         BaselineBuilder["BaselineDistiller\n确定性抽取 + 1次LLM浓缩(指纹缓存)"]:::p0
-        BaselineCache[(".codegraph/baseline_cache.json\nProjectBaseline")]:::p0
+        BaselineCache[(".casebuilder/facts.json\nkind=baseline (SHA256)")]:::p0
 
         RepoScan["StaticRepoDictProvider\n仓库 SQL / Enum / 常量扫描"]:::ext
         SnapshotLoad["SnapshotDictProvider\n--dict-file / --context-file"]:::ext
@@ -145,7 +145,7 @@ class IClientAdapter(ABC):
    - `IClientAdapter` 先确定性扫描 `state_action_index`（如各类 Store/Slice 的导出动作名 $\rightarrow$ 源码路径）与显式静态配置项（如 `pageSize`、`timeout`、白名单路由常量）。
 2. **Phase 0 一次性工程级 LLM 浓缩**：
    - 当 `discover_baseline_sources()` 找到全局守卫、拦截器或公共组件定义/说明文档时，计算源文件内容的组合哈希 `fingerprint`。
-   - 若命中 `.codegraph/baseline_cache.json` 且 `fingerprint` 一致，**直接复用缓存，零模型调用**；
+   - 若命中 `.casebuilder/facts.json`（`kind="baseline", key="global"`）且 `fingerprint` 一致，**直接复用缓存，零模型调用**（受 `--no-memory` 与 `--memory-file` 控制）；
    - 若未命中，在 Phase 0 仅发起 **1 次** 大模型调用，将公共组件默认行为与全局守卫流程浓缩为纯业务语言描述的 `ProjectBaseline`（含 `< 500` 字 `summary_for_prompt`）并写入缓存。
 3. **防 UI 噪音污染约束**：
    - 在 Phase 0 浓缩 Prompt 中显式禁止输出前端渲染态实现细节（如 `loading`、`v-model` 双向绑定语法、样式类名、内部防抖毫秒数），只保留对业务规则、前置条件、分页/校验默认值和异常处理有实质影响的行为契约。
@@ -309,7 +309,7 @@ output_cases/
 
 ### Phase 2：工程全局基座 `ProjectBaseline` — ✅ 已落地
 - `case_builder/client/base.py` 与 `vue_adapter.py`：新增 `ProjectBaseline` / `BaselineSourceBundle` 与可选钩子 `discover_baseline_sources` / `extract_project_baseline`（含确定性 `state_action_index` 提取）；
-- `case_builder/knowledge/baseline_distiller.py`：实现 Phase 0 一次性 LLM 浓缩与 `.codegraph/baseline_cache.json` SHA-256 指纹缓存；
+- `case_builder/knowledge/baseline_distiller.py`：实现 Phase 0 一次性 LLM 浓缩与 `.casebuilder/facts.json`（`kind="baseline"`）SHA-256 指纹缓存；
 - `case_builder/orchestrator.py`、`agent/toolkit.py`、`agent/critic.py`、`exporter/markdown_exporter.py`：实现 `scan` 零 LLM 懒加载、单页 Prompt 轻量化注入、基线锚点白名单放行、通用后缀清理与 `GLOBAL_BASELINE.md` 导出。
 
 ### Phase 3：先验上下文包与文档回写同步 — ✅ 已落地

@@ -353,12 +353,14 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
         }
         with patch.dict(os.environ, clean_env, clear=True):
             url, model, key = _default_llm_config()
-            self.assertEqual(url, "http://10.1.20.30:8777/v1")
+            self.assertEqual(url, "http://127.0.0.1:8000/v1")
             self.assertEqual(model, "Qoder-dsf4.1")
-            self.assertEqual(key, "sk-waliapi-46efc3707af847ffb0ea14abc6803bdd")
-        with patch.dict(os.environ, {"CODEGRAPH_LLM_MODEL": "custom-model"}, clear=False):
-            _u, m2, _k = _default_llm_config()
+            self.assertEqual(key, "")
+        with patch.dict(os.environ, {"CODEGRAPH_LLM_MODEL": "custom-model", "OPENAI_BASE_URL": "http://example.local/v1", "OPENAI_API_KEY": "test-key"}, clear=True):
+            u2, m2, k2 = _default_llm_config()
+            self.assertEqual(u2, "http://example.local/v1")
             self.assertEqual(m2, "custom-model")
+            self.assertEqual(k2, "test-key")
 
         # 2. Retired healer modules & CLI heal subcommand
         agent_dir = Path(__file__).resolve().parents[1] / "agent"

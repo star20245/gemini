@@ -23,19 +23,16 @@ class EvidenceLedger:
 
     def __init__(
         self, project_root: str, client_root: Optional[str] = None,
-        *, max_tool_chars: int = 28000, soft_tool_output_chars: int = 2500, repo_index: Optional[Any] = None,
+        *, repo_index: Optional[Any] = None,
     ):
         self.project_root = os.path.abspath(project_root)
         self.client_root = os.path.abspath(client_root) if client_root else self.project_root
-        self.max_tool_chars = max(0, int(max_tool_chars))
-        self.soft_tool_output_chars = max(200, int(soft_tool_output_chars))
         self.repo_index = repo_index
         self._lock = threading.RLock()
         self._observed_files: Set[str] = set()
         self._observed_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
         self._tool_queried_files: Set[str] = set()
         self._corpus_parts: List[str] = []
-        self._cumulative_tool_chars: int = 0
 
     @staticmethod
     def _merge_line_ranges(ranges: List[Tuple[int, int]], new_range: Tuple[int, int]) -> List[Tuple[int, int]]:
@@ -112,14 +109,6 @@ class EvidenceLedger:
         if text:
             with self._lock:
                 self._corpus_parts.append(text)
-
-    def apply_tool_budget(self, output: str) -> str:
-        with self._lock:
-            out = output
-            if self.max_tool_chars > 0 and self._cumulative_tool_chars >= self.max_tool_chars and len(out) > self.soft_tool_output_chars:
-                out = out[:self.soft_tool_output_chars] + "\n... (已达历史工具字符预算，新输出按紧凑模式截断；可用 read_code_lines 精准按行读取)"
-            self._cumulative_tool_chars += len(out)
-            return out
 
     def get_observed_files(self) -> Set[str]:
         with self._lock:

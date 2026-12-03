@@ -30,6 +30,7 @@ from .model.entities import (
 )
 from .normalizer.path_normalizer import PathNormalizer
 from .profile import load_project_profile
+from .repo_index import RepoIndex
 from .utils import DEFAULT_IGNORE_DIRS
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,7 @@ class ProjectAnalyzer:
         profile_path: Optional[str] = None,
         sql_dictionary_result: Optional[DiscoveryResult] = None,
         config: Optional[PipelineConfig] = None,
+        repo_index: Optional[RepoIndex] = None,
     ):
         if config is not None:
             project_root = config.project_root if project_root == "." else project_root
@@ -84,6 +86,11 @@ class ProjectAnalyzer:
             profile_path = profile_path if profile_path is not None else config.profile_path
         raw_abs_root = os.path.abspath(project_root)
         self.project_root = raw_abs_root if sql_dictionary_result is not None else self.resolve_project_root(raw_abs_root)
+        self.repo_index = (
+            repo_index
+            if (repo_index is not None and os.path.abspath(repo_index.root) == os.path.abspath(self.project_root))
+            else RepoIndex(self.project_root)
+        )
         self.dialect_profile, self.profile_source_path = load_project_profile(
             self.project_root, explicit_path=profile_path, raw_root=raw_abs_root
         )
@@ -94,6 +101,11 @@ class ProjectAnalyzer:
         )
         eff_client_dir = client_dir or self.dialect_profile.project.client_dir
         self.client_root = self.resolve_client_root(self.project_root, eff_client_dir)
+        self.client_index = (
+            self.repo_index
+            if os.path.abspath(self.client_root) == os.path.abspath(self.project_root)
+            else RepoIndex(self.client_root)
+        )
         self.framework = (
             framework
             or self.dialect_profile.project.framework
@@ -130,8 +142,14 @@ class ProjectAnalyzer:
             extra_prefixes=self.dialect_profile.routing.gateway_prefixes,
             extra_context_paths=self.dialect_profile.routing.context_paths,
             extra_strip_suffixes=self.dialect_profile.routing.strip_suffixes,
+            repo_index=self.repo_index,
         )
-        self.slicer = GraphSlicer(self.project_root, auto_index=auto_index, dialect_profile=self.dialect_profile)
+        self.slicer = GraphSlicer(
+            self.project_root,
+            auto_index=auto_index,
+            dialect_profile=self.dialect_profile,
+            repo_index=self.repo_index,
+        )
         self.registered_routes = self.slicer.get_all_routes()
 
         self.sql_dictionary_revision = ""
@@ -140,9 +158,9 @@ class ProjectAnalyzer:
             self.dict_catalog = dict_provider.load(self.project_root)
         else:
             if sql_dictionary_result is None:
-                sql_dictionary_result = discover_dictionary_mappings(self.project_root)
+                sql_dictionary_result = discover_dictionary_mappings(self.project_root, repo_index=self.repo_index)
             self.dict_catalog = DictCatalog()
-            static = StaticRepoDictProvider()
+            static = StaticRepoDictProvider(repo_index=self.repo_index)
             self.dict_catalog.merge_from(static.load(self.project_root))
             if sql_dictionary_result is not None and (
                 sql_dictionary_result.accepted or sql_dictionary_result.status in ("verified", "partial", "unconfirmed")
@@ -328,11 +346,12 @@ class ProjectAnalyzer:
         return "vue"
 
     def _make_client_adapter(self) -> IClientAdapter:
-        """获取客户端适配器实例；当存在项目方言配置时返回隔离实例避免污染全局单例"""
+        """获取客户端适配器实例；当存在项目方言配置或共享索引时返回隔离实例避免污染全局单例"""
         base_adapter = ClientAdapterRegistry.get(self.framework)
+        adapter = base_adapter
         if self.dialect_profile and not self.dialect_profile.is_empty():
-            return base_adapter.with_dialect_profile(self.dialect_profile)
-        return base_adapter
+            adapter = adapter.with_dialect_profile(self.dialect_profile)
+        return adapter.with_repo_index(self.client_index)
 
     def scan_entries(self) -> List[ClientEntry]:
         """扫描并返回所有业务功能入口/菜单 (支持 --include / --exclude / --only-menu / --changed-since 过滤)"""
@@ -720,6 +739,7 @@ class ProjectAnalyzer:
             registered_routes=self.registered_routes,
             dialect_profile=self.dialect_profile,
             unresolved_api_imports=unresolved_api_imports,
+            repo_index=self.client_index,
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 

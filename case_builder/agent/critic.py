@@ -152,7 +152,6 @@ class ObservedSourceIndex:
         found: Dict[Path, Set[Path]] = defaultdict(set)
         if self.repo_index is not None:
             for item in self.repo_index.all_files():
-                key = Path(item.name_lower if os.name == "nt" else os.path.basename(item.rel_path))
                 # Match case-sensitively on basename against self.basename_only
                 bkey = Path(os.path.basename(item.rel_path))
                 if bkey in self.basename_only:

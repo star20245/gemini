@@ -25,6 +25,9 @@ class GenericClientAdapter(IClientAdapter):
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index)
 
+    def with_repo_index(self, repo_index: Optional[RepoIndex]) -> "IClientAdapter":
+        return type(self)(dialect_profile=self.dialect_profile, repo_index=repo_index)
+
     def _read(self, full_path: str) -> str:
         if self._injected_index is not None:
             txt = self._injected_index.read_text(full_path)

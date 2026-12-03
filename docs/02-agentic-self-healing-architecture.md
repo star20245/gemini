@@ -65,32 +65,32 @@ flowchart TD
 
     subgraph InnerLoop1 ["3. 内循环 I: 运行期按需补全与自检 (Agent-as-Investigator)"]
         direction TB
-        Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(原生 tools)"]:::loop1
-        Tools["只读工具箱 LocalCodeGraphToolkit\n(codegraph_explore / read_lines / FTS5 search_code)"]:::loop1
-        Critic["Critic 自检裁判\n(CriticFinding + EvidenceContext 规则表)"]:::loop1
+        Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(原生 tools · EXPLORE / SYNTHESIZE)"]:::loop1
+        Tools["只读工具箱 LocalCodeGraphToolkit\n(codegraph_explore / read_lines / search / outline)"]:::loop1
+        Critic["三层实证门禁 (Critic v4)\nTier-1 8规则 · Tier-2 语义盲审 · Tier-3 IVerifier"]:::loop1
 
         Investigator <-->|"按需取证 (Max 4 轮)"| Tools
         Investigator --> Critic
-        Critic -->|"驳回并指明 stage_issues"| Investigator
+        Critic -->|"驳回并内联磁盘源码"| Investigator
     end
 
-    subgraph InnerLoop2 ["4. 工程期离线体检与外部验收 (audit --emit-brief -> verify-patch)"]
+    subgraph InnerLoop2 ["4. 离线体检与方言配置降维 (audit & profile)"]
         direction TB
-        RepairAgent["外部编码智能体\n(消费 audit --emit-brief 修复任务单)"]:::loop2
-        PatchGen["复现单测 + 引擎补丁 (PatchPolicy 审计)"]:::loop2
-        SandboxTest{"PatchVerifier 四重验收门禁\n(策略锁 + Red->Green + 单测 + 黄金基准)"}:::loop2
+        Audit["AuditRunner (0-LLM)\nINV-00..06 全仓守恒体检与聚类"]:::loop2
+        Profiler["ProjectProfiler (Phase 0)\n生成 .casebuilder.yml 并零退化自验"]:::loop2
+        Golden["4 套 Golden Fixtures\n回归门禁基线"]:::loop2
 
-        RepairAgent --> PatchGen --> SandboxTest
+        Audit --> Profiler --> Golden
     end
 
-    subgraph Delivery ["5. 资产交付层 (Asset Exporter)"]
-        Out["Markdown / JSON / CSV + run_summary.json"]:::asset
+    subgraph Delivery ["5. 交付隔离与多端资产导出 (AssetRepository)"]
+        Out["Markdown / JSON / CSV + run_summary.json\n(驳回项隔离至 drafts/)"]:::asset
     end
 
     FastPath --> SignalCheck
     SignalCheck -->|"正常 / 局部存疑"| Investigator
-    SignalCheck -.->|"离线 audit 聚类触发"| RepairAgent
-    SandboxTest -->|"通过: 导出 heal_reports/ 审阅包"| ClientSPI
+    SignalCheck -.->|"离线 audit 聚类触发"| Audit
+    Profiler -.->|"写入方言契约"| ClientSPI
     Critic -->|"通过校验"| Out
 ```
 
@@ -106,17 +106,19 @@ flowchart TD
 
 收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + Tier-2 `SemanticEvidenceVerifier` 封闭方法级源码语义盲审，驳回时直接将磁盘源码原文内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余探索预算内重新调用工具查证。
 
-Stage 1 输出菜单、子用例、接口、表结构与业务规则。`--mode full` 下，若规则通过 Critic 且尚无测试用例，Stage 2 默认直接接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，100% 命中前缀 KV-Cache；仅当历史超过 `60,000` 字符时降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`），基于完整上下文生成带 `related_rules` 的测试用例。
+`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化输出菜单、子用例、接口、表结构、业务规则与测试用例；若 Stage 1 通过 Critic 但尚未产出 `test_cases`，则 Stage 2 自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符命中前缀 KV-Cache，超限降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`）生成带 `related_rules` 的测试用例。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 
-为防止智能体瞎翻目录或产生越权副作用，内循环仅开放 3 个只读、高信噪比的工具，并维护行区间级证据账本（`observed_ranges`）：
+为防止智能体越权或无序翻目录，内循环开放 4 个只读工具 + `ready_to_draft` 状态切换工具，并通过 `EvidenceLedger` 维护行区间级证据账本（`observed_ranges`）：
 
 | 工具名 | 底层实现 | 解决的具体问题 |
 | :--- | :--- | :--- |
 | `codegraph_explore(query)` | 优先本地 SQLite FTS5 + `GraphSlicer`（可选 `cli` / 外部回调） | 追踪跨文件调用链、接口实现类、Vuex Action 到 API 的跳转，并按实际读取行区间登记 |
 | `read_code_lines(file, start, end)` | 安全路径校验 + 行号范围读取（单次限 200 行） | 精准补读被截断的 MyBatis XML 尾部 SQL、Vue `methods` 方法体，并精确合并 `observed_ranges` |
-| `search_code(keyword, scope, path_glob)` | 支持 `path_glob` 过滤、`focus_dir` 同目录优先、每文件最多 3 条（总上限 24 条） | 检索 `v-permission` 权限定义、系统字典 `dicCode`、全局拦截器白名单；仅登记命中行号，防止单行命中绕过整文件锚点核查 |
+| `search_code(keyword, scope, path_glob, regex, context_lines)` | 支持 `path_glob`、正则 `regex`、`context_lines(0~5)`、`focus_dir` 优先、每文件最多 3 条（总上限 24 条） | 检索 `v-permission` 权限定义、系统字典 `dicCode`、全局拦截器白名单；仅登记命中行及上下文区间 |
+| `outline_file(file_path)` | 优先读取 `codegraph.db` 符号起止行，降级正则大纲 | 查看大文件符号与行号分布后再定向 `read_code_lines`，不污染 `observed_ranges` |
+| `ready_to_draft(summary)` | `AgentLoop` 内置协议工具 | 在 `EXPLORE` 阶段查证完毕后显式切换至 `SYNTHESIZE` 结构化终稿输出 |
 
 ### 3.3 Critic 裁判门禁（Self-Critique Gate）
 
@@ -151,15 +153,18 @@ sequenceDiagram
     Orch->>Orch: 追加确定性附录并导出 MD / JSON / CSV
 ```
 
-**Critic 的结构化规则表与 7 条实证/召回门禁（`CriticValidator`，`CriticFinding` + `EvidenceContext`；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
-> 内部采用 `CriticFinding(code, severity, stage, message, blocks_memory)` 与只读 `EvidenceContext` 规则表分离“Stage 1 SRS / Stage 2 用例”检查与记忆准入判定（`CriticReport.memory_safe`），替代脆弱的中文子串匹配：
-1. **代码锚点真实性与行区间覆盖核查（Precision）**：检查每条 `business_rule.code_anchor` 中声明的文件名、行号区间与符号，是否在已读取的 `observed_files` / `observed_ranges`（行区间级账本，未读远端行触发 `ANCHOR_LINE_UNOBSERVED`）中真实存在。
-2. **伪用例拦截（Precision）**：检查测试用例的标题与输入步骤中，是否出现了类似“将 `width`/`show`/`loading`/`visible`/`dialogVisible` 设为 80/true/false”这类内部 UI 状态变量。
-3. **无本地源码诚实性核查（Precision）**：当所有接口均无本地后端源码切片（`matched=False`）且未通过工具读到后端源码时，禁止在 `BACKEND_SERVICE` 规则中编造 `.java/.kt:行号` 锚点。
-4. **关键写操作/认证接口覆盖与规则引用一致性（Recall & Integrity）**：对照已解析的 `network_calls` 中的关键变更/认证接口（`save`/`delete`/`update`/`dologin`/`login`），检查其在规则与用例正文中的覆盖情况，并核查测试用例 `related_rules` 与 `business_rules.rule_id` 的引用一致性。
-5. **未解析字典防幻觉告警（Precision）**：当表单字段关联未提供快照的 `dict_code` 时，若业务规则中疑似臆造具体枚举示例，输出 `warnings` 提示复核。
-6. **静态要素召回率门禁（Recall Gate）**：对照静态提取已实证的关键字段（必填或带 `dict_code`）与操作按钮，若 `sub_use_cases` 遗漏 `>= 2` 个关键字段则直接**驳回要求补齐**，遗漏单个关键字段或静态按钮则记录 `warnings`。
-7. **参与者角色反向实证核查（Precision）**：隔离纯源码 `source_corpus`（消除 Prompt 反面示例污染），逐词核查参与者角色——无角色快照时禁止编造岗位名，有快照时禁止编造超出实证集合的越权角色。
+**Critic 的结构化规则表与 8 条确定性门禁（`CriticValidator.DEFAULT_RULES`，`CriticFinding` + `EvidenceContext`；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
+> 内部采用 `CriticFinding(code, severity, stage, message, blocks_memory)` 与只读 `EvidenceContext` 规则表分离“Stage 1 SRS / Stage 2 用例”检查与记忆阻断标记（`CriticReport.memory_safe`），替代脆弱的中文子串匹配：
+1. **核心非空门禁（`check_non_empty_core`）**：校验 `business_rules` 非空，且 `require_test_cases=True` 时 `test_cases` 非空。
+2. **代码锚点真实性与行区间覆盖核查（`check_anchor_grounding`）**：检查每条 `business_rule` 声明的文件名、行号区间（`±2` 行容差）与符号，是否在已读取的 `observed_files` / `observed_ranges` 中真实存在。
+3. **伪用例拦截（`check_pseudo_ui_inputs`）**：拦截将 `width`/`show`/`loading`/`visible`/`dialogVisible` 等内部 UI 状态变量当成用户手动输入项的伪用例。
+4. **无本地源码诚实性核查（`check_external_backend_honesty`）**：当所有接口均无本地后端源码切片且未读到后端源码时，禁止在 `BACKEND_SERVICE` 规则中编造后端文件行号锚点。
+5. **关键写操作接口覆盖与规则引用一致性（`check_write_endpoints_and_rule_refs`）**：核查 `save`/`delete`/`update`/`login` 等变更/认证接口是否被规则或用例体现，并检查 `test_cases[].related_rules` 是否存在悬空引用（`WARNING`）。
+6. **未解析字典防幻觉告警（`check_unresolved_dict_hallucination`）**：当表单字段关联未提供快照的 `dict_code` 时，若业务规则疑似臆造枚举示例，输出 `WARNING` 并置 `blocks_memory=True`。
+7. **参与者角色反向实证核查（`check_actor_grounding`）**：隔离纯源码 `source_corpus`，逐词核查参与者角色——无角色快照时禁止编造岗位名，有快照时禁止越权角色（`WARNING` + `blocks_memory=True`）。
+8. **确定性接口与库表覆盖告警（`check_deterministic_contract_coverage`）**：核对已实证 `network_calls` 与 `backend_slices.table_schemas` 是否被 `api_contracts` / `table_schemas` 覆盖，缺失时输出 `MISSING_API_CONTRACT` / `MISSING_TABLE_SCHEMA`（`WARNING`）。
+
+> 随后进入 **Tier-2 `SemanticEvidenceVerifier`**（对规则锚点封闭方法体及 `srs_claims` 执行零历史独立语义盲审，检查数值边界、逻辑取反与漏判 `SEMANTIC_OMITTED`）与 **Tier-3 `IVerifier`** 扩展校验，确定 `BusinessRuleEntity.verification_tier`。
 
 ---
 
@@ -179,12 +184,12 @@ sequenceDiagram
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
-### 4.2 离线体检、外部编码智能体协同与独立裁判闭环
+### 4.2 离线体检、方言配置与黄金基准回归
 
-引擎代码在线上运行期（`build` / `all`）严格只读；当 `audit` 发现 `ENGINE_HEAL` 级解析盲区时，统一通过离线闭环演进（详见 [全仓自动体检、项目方言配置与离线沙箱验收架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)）：
-1. `python run_builder.py audit --project <repo> --emit-brief brief.md`：零 LLM 成本聚类根因并导出面向外部编码智能体的修复任务单；
-2. 外部编码智能体（Claude Code / Codex / Cursor 等）按任务单修改引擎源码并补充最小回归单测至 `case_builder/tests/test_evolved_cases.py`；
-3. `python run_builder.py verify-patch --project <repo> --audit audit_report.json --export-bundle`：由独立确定性裁判 `PatchVerifier` 在隔离 `git worktree` 内执行四重硬门禁（`PatchPolicy` 裁判锁与 AST 差集审计 + Red-to-Green + 全量单测 + 目标仓改善与黄金基准零退化）并导出人工审阅包。
+引擎代码在运行期（`build` / `all`）严格只读；早期线上热修 `AdapterMaintainer`、内置 `OfflineHealer`（`heal`）及补丁验收沙箱（`verify-patch` / `governance/`）已全部下线清理。当需要排查新仓解析盲区时，采用“离线体检 + 方言配置”闭环：
+1. `python run_builder.py audit --project <repo> --output audit_report.json`：零 LLM 成本计算 `INV-00..06` 不变量与根因聚类；
+2. `python run_builder.py profile --project <repo> --write`：自动探测并生成 `.casebuilder.yml`，通过 `audit` 零退化自验后落地；
+3. 对引擎源码本身的通用能力改进，统一在本地开发后通过 `pytest` 全量单测与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 黄金基准验证。
 
 ---
 
@@ -208,38 +213,42 @@ classDiagram
     class PipelineOrchestrator {
         +ProjectAnalyzer analyzer
         +AssetRepository repository
-        +AnomalyDetector detector
         +AgenticInvestigator investigator
         +VerifiedFactStore fact_store
         +build_feature(entry) FeatureAsset
+        +abuild_feature(entry) FeatureAsset
         +run_pipeline(...)
+        +arun_pipeline(...)
     }
 
     class ProjectAnalyzer {
+        +RepoIndex repo_index
         +scan_entries(...)
         +extract_and_slice(...)
         +filter_entries_by_git_changes(...)
-        +merge_deterministic_srs(...)
+        +enrich_deterministic_appendix(...)
     }
 
     class AgentLoop {
-        +run(messages, registry, gate_fn) LoopResult
+        +run(system_prompt, user_prompt) LoopResult
+        +arun(system_prompt, user_prompt) LoopResult
     }
 
     class ToolRegistry {
         +register(spec)
-        +execute_call(name, args) ToolResult
+        +execute(name, raw_args) ToolResult
     }
 
     class AnomalyDetector {
-        +inspect(entry, component_src, ui_rules, net_calls, slices) List~AnomalySignal~
+        +inspect(client_root, entry, ui_rules, net_calls, slices) List~AnomalySignal~
     }
 
     class AgenticInvestigator {
         +IModelProvider model_provider
         +int max_steps
         +int max_critic_retries
-        +investigate_and_build(...) Tuple
+        +investigate_bundle(...) Tuple
+        +ainvestigate_bundle(...) Tuple
     }
 
     class IInvestigationToolkit {
@@ -247,6 +256,7 @@ classDiagram
         +codegraph_explore(query) str
         +read_code_lines(file_path, start, end) str
         +search_code(keyword, scope) str
+        +outline_file(file_path) str
         +get_observed_files() Set~str~
     }
 
@@ -255,19 +265,19 @@ classDiagram
         +verify(asset, observed_files, network_calls, backend_slices, require_test_cases) CriticReport
     }
 
-    class PatchVerifier {
-        <<offline CLI: verify-patch>>
-        +verify_external_changes(...) PatchVerificationResult
+    class SemanticEvidenceVerifier {
+        +verify(asset, ctx, model_provider, mode) SemanticVerificationResult
+        +averify(asset, ctx, model_provider, mode) SemanticVerificationResult
     }
 
     PipelineOrchestrator --> ProjectAnalyzer
-    PipelineOrchestrator --> AnomalyDetector
+    ProjectAnalyzer --> AnomalyDetector
     PipelineOrchestrator --> AgenticInvestigator
     AgenticInvestigator --> AgentLoop
     AgentLoop --> ToolRegistry
     AgenticInvestigator --> IInvestigationToolkit
     AgenticInvestigator --> CriticValidator
-    PatchVerifier ..> AnomalyDetector : 离线消费 audit_report.json
+    AgenticInvestigator --> SemanticEvidenceVerifier
 ```
 
 ---
@@ -281,8 +291,8 @@ classDiagram
    * 在 `case_builder/agent/` 实现了 `AgentLoop`（`loop.py`）+ `ToolRegistry`（`tool_registry.py`）统一 ReAct 内核、`LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code`，SQLite FTS5 `nodes_fts` + 路径忽略规则）、`AgenticInvestigator`（探索 `--max-steps 5` 与修正 `--max-critic-retries 1` 双预算解耦）、`CriticValidator` 与 Tier-2 `SemanticEvidenceVerifier`（`--semantic-critic strict|warn|off`）。
 2. **Phase 2（微内核解耦、Schema 单一事实源与可观测体系）— ✅ 已落地**：
    * 将 `PipelineOrchestrator` 拆分为 `ProjectAnalyzer`（`analyzer.py`，纯静态分析与切片）、`AssetRepository`（`exporter/repository.py`，增量落盘与离线重导出）与 `PipelineOrchestrator` 调度内核；引入 `schema_prompt.py` 从 Pydantic 自动生成 Prompt 示例，`LLMBaseModel`（`utils.py`）统一 null 容错；全仓日志走标准库 `logging`，产出 `output_cases/run_summary.json`、`critic_history` 与 `critic_first_pass`。
-3. **Phase 3/4（`OfflineHealer` 与 `AdapterMaintainer` 退役）— 🗄️ 已下线**：
-   * 早期线上热修 `AdapterMaintainer` 与内置离线修复智能体 `OfflineHealer`（`healer.py` / `healer_toolkit.py` / `heal` CLI）均已退役清理；AST 与路径隔离策略统一收口至 `PatchPolicy`（`patch_policy.py`），验收门禁收口至 `PatchVerifier`（`patch_verifier.py`），现行统一走 `audit --emit-brief` + 外部编码智能体 + `verify-patch` 隔离 `git worktree` 验收闭环。
+3. **Phase 3/4（`OfflineHealer` 与 `governance/` 补丁沙箱退役）— 🗄️ 已下线**：
+   * 早期线上热修 `AdapterMaintainer`、内置离线修复智能体 `OfflineHealer`（`healer.py` / `healer_toolkit.py` / `heal` CLI）及 `PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`（`verify-patch` / `--emit-brief`）均已退役清理；现行统一通过 `audit` 全仓体检、`profile` 生成 `.casebuilder.yml` 方言配置及 4 套 Golden Fixtures 回归门禁保障演进质量。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 5. **实证项目记忆与自适应闭环 — ✅ 已落地**：
@@ -290,5 +300,5 @@ classDiagram
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；引擎修复统一通过离线 `audit --emit-brief -> 外部编码智能体 -> verify-patch` 在隔离 `git worktree` 内执行 `PatchPolicy` 策略审计 + 复现红转绿 + 全量 `unittest` + 黄金基准零退化四重硬门禁并导出待人工审阅的 `.patch`（详见 **[全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案](04-autonomous-audit-and-self-evolution-architecture.md)**）。
-3. **模型网关**。默认使用 `Qoder-dsf4.1` 与原生工具协议。网关超时或返回 HTTP 502/504 时，提供商按重试预算重发原请求。
+2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；新项目差异优先通过 `profile` 生成 `.casebuilder.yml` 配置化解决，并用 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 保障零退化。
+3. **模型网关**。默认模型占位为 `Qoder-dsf4.1`（网关 URL 默认 `http://127.0.0.1:8000/v1`、API Key 为空，通过 `CODEGRAPH_LLM_*` / `OPENAI_*` 或 CLI 参数注入）并采用原生工具协议。网关超时或返回 HTTP 429/5xx 时，提供商按重试预算重发原请求。

@@ -467,18 +467,26 @@ def extract_standard_sql_menus_and_roles(project_root: str | Path, repo_index: O
 def discover_dictionary_mappings(
     project_root: str | Path, model_provider: IModelProvider | None = None, *, refresh: bool = False,
     fact_store: VerifiedFactStore | None = None, repo_index: Optional[RepoIndex] = None,
+    use_cache: bool = True, write_cache: Optional[bool] = None,
 ) -> DiscoveryResult:
     root = Path(project_root).resolve()
     with _LOCK_GUARD:
         plock = _PROJECT_LOCKS.setdefault(root, threading.Lock())
     try:
         with plock:
-            return _discover(root, model_provider, refresh, fact_store, repo_index=repo_index)
+            return _discover(
+                root, model_provider, refresh, fact_store,
+                repo_index=repo_index, use_cache=use_cache, write_cache=write_cache,
+            )
     except (OSError, UnicodeError) as exc:
         return DiscoveryResult(status="error", note=f"无法读取或保存项目证据：{exc}")
 
 
-def _discover(root: Path, provider: IModelProvider | None, refresh: bool, fact_store: VerifiedFactStore | None, repo_index: Optional[RepoIndex] = None) -> DiscoveryResult:
+def _discover(
+    root: Path, provider: IModelProvider | None, refresh: bool,
+    fact_store: VerifiedFactStore | None, repo_index: Optional[RepoIndex] = None,
+    use_cache: bool = True, write_cache: Optional[bool] = None,
+) -> DiscoveryResult:
     fp, sql_hashes, tables, table_cols, mutated, incomplete, pending = _scan_sql_tables(root, repo_index=repo_index)
     cands = [
         t for t in sorted(tables)
@@ -498,9 +506,9 @@ def _discover(root: Path, provider: IModelProvider | None, refresh: bool, fact_s
             res.note = "未检测到包含 INSERT 样本的 SQL 字典候选表"
         return res
 
-    store = fact_store or VerifiedFactStore(str(root), load_existing=True)
+    store = (fact_store or VerifiedFactStore(str(root), load_existing=True)) if use_cache else None
     cached_prop, cached_rej = None, {}
-    if not refresh and (fact := store.get_fresh(_FACT_KIND, _FACT_KEY, verifier_version=str(_SCHEMA_VERSION))) and fact.payload.get("fingerprint") == fp:
+    if store is not None and not refresh and (fact := store.get_fresh(_FACT_KIND, _FACT_KEY, verifier_version=str(_SCHEMA_VERSION))) and fact.payload.get("fingerprint") == fp:
         try:
             cached_prop = MappingProposal(
                 metadata_mapping=fact.payload.get("metadata_mapping", {}), menu_tables=fact.payload.get("menu_tables", {}),
@@ -547,23 +555,25 @@ def _discover(root: Path, provider: IModelProvider | None, refresh: bool, fact_s
     res.accepted, res.catalog = _verify(root, tables, table_cols, mutated, incomplete, prop.metadata_mapping, rejected, repo_index=repo_index)
     am, ar, arm = _verify_and_build_menus_roles(tables, table_cols, pending, prop.menu_tables, prop.role_tables, prop.role_menu_tables, res.catalog, rejected)
     res.rejected = rejected
+    can_write = use_cache if write_cache is None else write_cache
     if res.accepted or am or ar:
         res.status = "partial" if rejected else "verified"
-        try:
-            store.put(VerifiedFact(
-                kind=_FACT_KIND, key=_FACT_KEY,
-                payload={
-                    "version": _SCHEMA_VERSION, "fingerprint": fp,
-                    "metadata_mapping": {t: v.columns.model_dump() for t, v in res.accepted.items()},
-                    "menu_tables": {t: v.model_dump() for t, v in am.items()},
-                    "role_tables": {t: v.model_dump() for t, v in ar.items()},
-                    "role_menu_tables": {t: v.model_dump() for t, v in arm.items()},
-                    "evidence": {t: v.evidence for t, v in res.accepted.items()}, "rejected": rejected,
-                },
-                evidence_hashes=sql_hashes, verifier_version=str(_SCHEMA_VERSION),
-            ), require_evidence=True, persist=True)
-        except OSError as exc:
-            res.status, res.note = "error", f"已验真，但无法保存映射缓存：{exc}"
+        if store is not None and can_write:
+            try:
+                store.put(VerifiedFact(
+                    kind=_FACT_KIND, key=_FACT_KEY,
+                    payload={
+                        "version": _SCHEMA_VERSION, "fingerprint": fp,
+                        "metadata_mapping": {t: v.columns.model_dump() for t, v in res.accepted.items()},
+                        "menu_tables": {t: v.model_dump() for t, v in am.items()},
+                        "role_tables": {t: v.model_dump() for t, v in ar.items()},
+                        "role_menu_tables": {t: v.model_dump() for t, v in arm.items()},
+                        "evidence": {t: v.evidence for t, v in res.accepted.items()}, "rejected": rejected,
+                    },
+                    evidence_hashes=sql_hashes, verifier_version=str(_SCHEMA_VERSION),
+                ), require_evidence=True, persist=True)
+            except OSError as exc:
+                res.status, res.note = "error", f"已验真，但无法保存映射缓存：{exc}"
     else:
         res.status = "unconfirmed"
     return res

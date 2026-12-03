@@ -81,6 +81,10 @@ class GraphSlicer:
             self._repo_index = RepoIndex(self.project_root)
         return self._repo_index
 
+    @property
+    def repo_index(self) -> RepoIndex:
+        return self._index()
+
     def is_indexed(self) -> bool:
         return os.path.isfile(self.db_path)
 

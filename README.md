@@ -12,18 +12,18 @@
 
 1. **[系统总体架构设计书](docs/01-system-architecture-guide.md)**  
    阐述微内核 + SPI 插件化分层架构、**五层数据支撑体系架构**（静态代码与图谱 / 初始化数据 SPI：字典·菜单·角色·流程·运行开关 / 方言基座 / 体检遥测）、客户端抽象接口（`IClientAdapter` 与菜单优先/子组件聚合）、网络路径归一化器（`PathNormalizer`）、CodeGraph 递归 CTE 后端切片与库表提取引擎、统一大模型网关及领域资产实体模型（`SubUseCaseSpec` / `FeatureAsset` / `BusinessRuleEntity` / `TestCaseEntity`）。
-2. **[智能体自愈架构设计方案](docs/02-agentic-self-healing-architecture.md)**  
+2. **[智能体运行期自检与自愈演进方案](docs/02-agentic-self-healing-architecture.md)**  
    阐述从“开环流水线”向“确定性快路径 + 运行期自检内循环”的演进：
-   * **内循环 I（`Agent-as-Investigator`）**：基于统一 ReAct 执行引擎 `AgentLoop` + `ToolRegistry`，使用原生 OpenAI `tools` 补查和 JSON Schema 终稿，按需执行源码与 SQLite FTS5 图谱补查（`codegraph_explore` / `read_code_lines` / `search_code`）+ 单模型双模态切换 + `CriticValidator` 结构化 `CriticFinding` / `EvidenceContext` 实证门禁。
-   * **引擎自演化升级**：早期线上热修（`--self-heal` / `AdapterMaintainer`）及内置 `OfflineHealer`（`heal`）已退役，统一由下文 `docs/04` 的离线全仓体检、任务单派发与隔离沙箱独立验收闭环（`audit --emit-brief -> 外部编码智能体 -> verify-patch`）替代。
+   * **内循环 I（`Agent-as-Investigator`）**：基于统一 ReAct 执行引擎 `AgentLoop` + `ToolRegistry`，使用原生 OpenAI `tools` 补查和 JSON Schema 终稿，按需执行源码与 SQLite FTS5 图谱补查（`codegraph_explore` / `read_code_lines` / `search_code` / `outline_file` + `ready_to_draft`）+ 单模型双模态切换 + `CriticValidator`（8 条确定性规则）与 Tier-2 语义盲审实证门禁。
+   * **引擎演进方式**：早期线上热修（`--self-heal` / `AdapterMaintainer`）、内置 `OfflineHealer`（`heal`）及早期补丁沙箱（`verify-patch` / `governance/`）已统一清理退役；跨项目方言差异优先通过 `profile` 生成 `.casebuilder.yml` 配置化降维，结合 `audit`（`INV-00..06` + 4 套黄金基准集）执行零退化门禁。
 3. **[工程全局基座与外部先验字典 SPI 扩展设计方案](docs/03-global-baseline-and-dict-spi.md)**  
-   阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 指纹缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
-4. **[全仓自动体检、项目方言配置与离线沙箱验收架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)**  
-   阐述“全仓守恒体检（`audit --emit-brief` + 4 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）+ 独立确定性验收裁判（`verify-patch` + `PatchPolicy`/`PatchVerifier` + `WorktreeSandbox` 四重门禁）”落地架构。
+   阐述 Phase 0 工程全局基座（`ProjectBaseline` + `BaselineDistiller` 统一事实库缓存，输出 `GLOBAL_BASELINE.md`）与多源字典插件（`IDictProvider`：仓库静态扫描 + SQL 字典发现验真 + `--dict-file` / `--context-file` 快照，输出 `DATA_DICTIONARY.md` 与未解析字典清单）。
+4. **[全仓自动体检与项目方言配置架构设计方案](docs/04-autonomous-audit-and-self-evolution-architecture.md)**  
+   阐述“全仓守恒体检（`audit` + 4 套黄金基准集）+ 声明式项目方言配置（`.casebuilder.yml` + `profile`）”落地架构（原 Phase C 补丁自愈沙箱设计已归档为历史演进参考）。
 5. **[实证项目记忆、自适应调查与三速学习闭环设计方案](docs/05-verified-memory-and-adaptive-agent.md)**  
-   阐述运行期实证项目记忆、解耦双预算自适应 `InnerLoop I` 与反馈账本的三速学习闭环。
+   阐述运行期实证项目记忆（`.casebuilder/facts.json` + 只读 `.casebuilder/human_feedback.md`）、解耦双预算自适应 `InnerLoop I` 与产后遥测反馈闭环。
 6. **[智能体架构全面演进与实测报告（Phase 1–7）](docs/09-agentic-architecture-evolution.md)**  
-   阐述协议严格互斥（`tools` XOR `response_format`）、KV-Cache Append-Only 前缀保护、Tier-2 语义盲审（`SemanticEvidenceVerifier`）、统一实证事实库（`.casebuilder/facts.json`）、瘦身前端正则与 `EvidenceManifest`、下线内置 `OfflineHealer`、框架无关 SQL 字典验真与反向词元匹配，以及 Phase 6–7 会话前缀复用、行区间 `EvidenceLedger`、`Stage1BusinessRuleEntity`/`UnifiedFeatureOutput` 契约收敛与治理隔离。
+   阐述协议严格互斥（`tools` XOR `response_format`）、KV-Cache Append-Only 前缀保护、Tier-2 语义盲审（`SemanticEvidenceVerifier`）、统一实证事实库（`.casebuilder/facts.json`）、CodeGraph 跨层边消费（`tier='client→server'`）、单轮一体化 `UnifiedFeatureOutput`、异步 `arun_pipeline` 与最新 P0/P1/P2 工程加固。
 
 ---
 
@@ -31,25 +31,14 @@
 
 ## 二、 核心能力与架构概览
 
-```
-[前端/客户端工程 (Vue / Generic SPI)]
-         │  路由发现 · 子组件聚合 · 源码切片 · API 导入追踪 · 反向字典匹配
-         ▼
-[网关路径归一化器 (PathNormalizer)]
-         │  抹平 /api、ContextPath、.do 扩展名及路径参数差异
-         ▼
-[CodeGraph 拓扑切片器 (GraphSlicer)]
-         │  SQLite 递归 CTE · 同语言域隔离 · Spring 继承型 Controller · MyBatis XML 保留
-         ▼
-[智能体运行与验收引擎]
-         ├─ 内循环 I: 两阶段 AgentLoop (EXPLORE/SYNTHESIZE + ready_to_draft + arun 异步) + UnifiedFeatureOutput / Stage 2 共享前缀 KV-Cache + 统一证据账本 (EvidenceLedger)
-         ├─ 多层实证门禁: Tier-1 行区间账本 Critic + Tier-2 语义盲审 (SemanticEvidenceVerifier) + 可插拔 IVerifier (verification_tier)
-         ├─ 统一事实库: .casebuilder/facts.json (api_mapping/sql_dict/baseline) + 只读 human_feedback.md (SHA256 绑定 + 内容寻址 --resume)
-         └─ 离线自演化 (governance/): audit --emit-brief 生成外部编码智能体任务单 -> verify-patch 隔离沙箱四重门禁验收
-         ▼
-[多端资产交付层 (Exporters)]
-         └─ Markdown 规格书 · 结构化 JSON · Excel/CSV 矩阵 · 运行账单
-```
+![系统全景架构图](docs/assets/system-architecture.svg)
+
+![数据架构全景图](docs/assets/data-architecture.svg)
+
+- **双通道跨层对齐**：通道 A 通过 `PathNormalizer` 抹平 `/api`、ContextPath、`.do` 后缀及路径参数差异并执行 SQLite 递归 CTE 切片；通道 B 直接消费 CodeGraph 合成的跨层调用边（`tier='client→server'`），支持 HTTP / Tauri IPC / Event / RPC。
+- **单轮一体化 + 共享前缀回退**：`--mode full` 默认基于 `UnifiedFeatureOutput` 单轮产出 SRS 与测试用例；若未产齐用例则自动接续 Stage 1 会话前缀（`<= 60K` 字符复用 KV-Cache）进入 Stage 2 补全。
+- **同步 / 异步双通道内核**：同时支持 `PipelineOrchestrator.run_pipeline`（线程并发）与 `arun_pipeline`（`asyncio` + `httpx.AsyncClient`）。
+- **三层实证门禁与交付隔离**：Tier-1 `CriticValidator`（v4，8 条规则 + 行区间账本）+ Tier-2 `SemanticEvidenceVerifier`（零历史封闭方法盲审）+ Tier-3 `IVerifier` SPI；未通过门禁的资产隔离落盘 `drafts/<sha256>.json`，绝不污染正式汇总。
 
 ---
 
@@ -58,38 +47,40 @@
 ```
 code_to_requirements/
 ├── docs/
+│   ├── assets/
+│   │   ├── system-architecture.svg                            # 最新系统全景架构图
+│   │   └── data-architecture.svg                              # 最新数据架构与流转全景图
 │   ├── 01-system-architecture-guide.md                        # 总体架构与领域模型设计书
 │   ├── 02-agentic-self-healing-architecture.md                # 智能体运行期自检与自愈演进方案
 │   ├── 03-global-baseline-and-dict-spi.md                     # 工程全局基座与外部先验字典 SPI 设计方案
-│   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检、方言配置与离线自演化方案
+│   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检与项目方言配置方案
 │   ├── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
-│   ├── 06-entknowledgebase-scan-findings.md                   # 全仓瘦身与过度兼容排查清单
-│   ├── 07-verified-sql-dictionary-trial.md                    # SQL 字典映射试点与对账记录
-│   ├── 08-exploration-confirmation-roadmap.md                 # 探索与确认的实现进度路线图
-│   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告（Phase 1–7）
+│   ├── 06-entknowledgebase-scan-findings.md                   # 全仓瘦身与过度兼容排查清单 (历史)
+│   ├── 07-verified-sql-dictionary-trial.md                    # SQL 字典映射试点与对账记录 (历史)
+│   ├── 08-exploration-confirmation-roadmap.md                 # 探索与确认的实现进度路线图 (历史)
+│   └── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告
 ├── skills/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
 ├── case_builder/
 │   ├── agent/                 # 智能体运行时内核 (AgentLoop / ToolRegistry / EvidenceLedger / Investigator / CriticValidator / IVerifier / SemanticEvidenceVerifier)
-│   ├── governance/            # 离线补丁治理与裁判隔离沙箱 (PatchPolicy / PatchVerifier / WorktreeSandbox)
-│   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-01..06 探针 / 根因聚类 / 黄金基准门禁)
+│   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-00..06 探针 / 根因聚类 / 黄金基准门禁)
 │   ├── facts/                 # 统一实证事实库与跨页记忆 (.casebuilder/facts.json / human_feedback.md / ApiMappingFact / SHA256 防腐化)
 │   ├── profile/               # Phase B 项目方言声明式配置 (.casebuilder.yml Schema / 加载器 / Phase 0 自动探测)
 │   ├── client/                # 客户端 SPI 插件体系 (VueAdapter / GenericClientAdapter / js_ast / Registry)
 │   ├── knowledge/             # 全局基座浓缩器、单文件 API 映射 (api_mapping)、SQL 词法解析与字典/菜单/角色验真 (sql_mapping) 及多源字典 SPI
 │   ├── normalizer/            # 网关与路由路径归一化器
-│   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器 (GraphSlicer / models / JavaMyBatisEnricher)
+│   ├── graph/                 # CodeGraph SQLite 拓扑图谱切片器 (GraphSlicer / models)
 │   ├── model/                 # 原生工具与结构化输出网关、Pydantic 实体、schema_prompt 与 Prompts
-│   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储
-│   ├── tests/                 # 单元测试与自进化回归测试集
+│   ├── exporter/              # Markdown / JSON / CSV 导出器与 AssetRepository 持久化仓储 (含 drafts/ 隔离)
+│   ├── tests/                 # 单元测试与黄金基准回归测试集
 │   ├── config.py              # 统一配置与证据包契约 (PipelineConfig / EntryEvidenceBundle)
 │   ├── languages.py           # 统一多语言扩展名、后缀与源码行锚点正则定义
 │   ├── repo_index.py          # 全仓单次遍历线程安全文件与 SHA256[:12] 缓存索引 (RepoIndex)
 │   ├── analyzer.py            # 纯静态扫描、切片、EvidenceManifest 构建与反向字典匹配引擎 (ProjectAnalyzer)
-│   ├── orchestrator.py        # 生命周期与并发调度微内核 (PipelineOrchestrator)
+│   ├── orchestrator.py        # 生命周期与并发/异步调度微内核 (PipelineOrchestrator)
 │   ├── utils.py               # 公共底座模型 (LLMBaseModel)、安全路径解析与原子写盘工具
-│   └── cli.py                 # CLI 命令行入口 (discover-dicts / scan / build / all / export / audit / profile / verify-patch)
+│   └── cli.py                 # CLI 命令行入口 (discover-dicts / scan / build / all / export / audit / profile)
 ├── run_builder.py             # 顶层快捷启动脚本
 ├── pyproject.toml             # Python 打包配置 (注册 code2req / case-builder 命令)
 └── requirements.txt           # 运行依赖清单
@@ -154,19 +145,16 @@ python run_builder.py build --project /path/to/your_project --entry 项目工程
 # 3. 批量分析全系统 (4 线程并发 + 断点续跑)
 python run_builder.py all --project /path/to/your_project --workers 4 --resume --mode full
 
-# 4. 纯离线全仓体检 (10秒级零LLM成本，支持 --baseline 零退化对比、--golden-dir 黄金基准回归与 --emit-brief 生成外部智能体修复任务单)
-python run_builder.py audit --project /path/to/your_project --output audit_report.json --emit-brief -
+# 4. 纯离线全仓体检 (10秒级零LLM成本，支持 --baseline 零退化对比与 --golden-dir 黄金基准回归)
+python run_builder.py audit --project /path/to/your_project --output audit_report.json
 
 # 5. Phase 0 项目方言探测 (自动生成 .casebuilder.yml 并执行 audit 闭环自验，--offline 纯本地启发式)
 python run_builder.py profile --project /path/to/your_project --offline --write
 
-# 6. 独立确定性验收裁判 (对外部编码智能体修改的工作区或 .patch 执行裁判锁 + Red->Green + 全量单测 + 黄金基准零退化校验)
-python run_builder.py verify-patch --project /path/to/your_project --audit audit_report.json --export-bundle --output heal_reports
-
-# 7. 指定自定义 OpenAI 兼容大模型网关
+# 6. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \
   --project /path/to/your_project \
-  --base-url http://10.1.20.30:8777/v1 \
+  --base-url http://127.0.0.1:8000/v1 \
   --model Qoder-dsf4.1 \
   --api-key your_api_key \
   --entry 部门管理
@@ -189,18 +177,17 @@ python run_builder.py discover-dicts --project /path/to/project --refresh
 
 ### 6. CLI 关键参数说明
 
-> CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit`/`verify-patch` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
+> CLI 参数按子命令职责分组隔离（例如 `scan`/`export`/`audit` 不暴露 `--model`/`--workers`/`--resume`/`--max-steps` 等无关参数；根级共享参数兼容写在子命令前或后）。内部模块过程与告警日志统一走标准库 `logging`（`stderr`，并发时自动携带 `[模块名]` 线程标识）。
 
 | 参数 | 适用范围 / 说明 | 默认值 |
 | :--- | :--- | :--- |
 | `--project` | 全部子命令：待分析的目标全栈工程根目录（可用 `CODEGRAPH_PROJECT` 覆盖） | `.` |
 | `--framework` / `--client-dir` / `--profile` | `scan`/`build`/`all`/`export`/`audit`/`profile`：客户端适配器（`vue`/`generic`）、前端子目录与 `.casebuilder.yml` 路径 | `vue` / 自动探测 |
 | `-v` / `--verbose`、`-q` / `--quiet` | 全部子命令：日志级别控制（`DEBUG` 详细日志 / `WARNING` 静默模式，仅输出告警与最终汇总） | `False` |
-| `--model` / `--base-url` / `--api-key` | `build`/`all`/`profile`/`discover-dicts`：OpenAI 兼容大模型网关配置（支持 `CODEGRAPH_LLM_*` / `OPENAI_*`） | `Qoder-dsf4.1` |
+| `--model` / `--base-url` / `--api-key` | `build`/`all`/`profile`/`discover-dicts`：OpenAI 兼容大模型网关配置（优先读 `CODEGRAPH_LLM_*`，回退 `OPENAI_*`） | `127.0.0.1:8000/v1` / `Qoder-dsf4.1` / `""` |
 | `--semantic-critic` | `build`/`all`：Tier-2 锚点源码语义盲审模式 `strict` / `warn` / `off` | `strict` |
 | `--no-sql-dicts` | `build`/`all`：禁用默认开启的 SQL 字典自动发现与验真 | `False` |
-| `--emit-brief` / `--brief-top` | `audit`：输出面向外部编码智能体的 Markdown 修复任务单（`-` 打印到终端或写文件） | `None` / `3` |
-| `--patch` / `--export-bundle` / `--allow-no-improvement` | `verify-patch`：校验指定 `.patch` 或工作区改动；导出现有审阅包；纯重构零退化放行 | `None` / `False` |
+| `--baseline` / `--golden-dir` / `--fail-on-regression` | `audit`：与历史报告对比零退化、跑 4 套黄金基准集，或在退化时返回非零退出码 | `None` / `False` |
 | `--mode` | `build`/`all`：生成模式 `full`（SRS + 测试用例）或 `srs`（仅需求规格） | `full` |
 | `--include-standalone` | `scan`/`build`/`all`/`audit`/`profile`：包含未被路由引用的独立顶层视图 | `False` |
 | `--include` / `--exclude` / `--only-menu` | 入口关键字过滤（逗号分隔）；`--only-menu` 仅保留菜单树节点（不含 `profile`） | `None` / `False` |
@@ -227,6 +214,7 @@ output_cases/
 ├── all_test_cases.json       # 全量强类型结构化 JSON 资产（含 agent_metadata 完整溯源与 critic_history）
 ├── test_cases_matrix.csv     # 兼容 Excel 的测试用例矩阵（UTF-8 BOM 编码）
 ├── run_summary.json          # 本次运行轻量账单（总耗时、Token/重试/修复统计、Critic 首过率、失败明细与 Top-5 最慢模块）
+├── drafts/                   # 未通过 Critic 门禁的驳回隔离草稿 (<sha256(key)>.json，供 --resume 重试与 INV-06 遥测)
 └── features/                 # 按功能拆分的专属规格书与 JSON 文件
     ├── 配置管理_-_项目工程类型.md
     ├── 配置管理_-_项目工程类型.json

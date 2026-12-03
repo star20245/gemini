@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import logging
 import os
@@ -20,6 +21,7 @@ from .knowledge import BaselineDistiller, IDictProvider
 from .model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from .model.prompts import USER_PROMPT_TEMPLATE
 from .model.provider import IModelProvider
+from .repo_index import RepoIndex
 from .utils import atomic_write_json
 
 logger = logging.getLogger(__name__)
@@ -92,23 +94,33 @@ class PipelineOrchestrator:
         self.config = cfg
 
         resolved_root = ProjectAnalyzer.resolve_project_root(os.path.abspath(cfg.project_root))
-        if cfg.clear_memory and cfg.use_memory:
-            target_facts = os.path.abspath(cfg.memory_path or os.path.join(resolved_root, VerifiedFactStore.DEFAULT_REL_PATH))
-            if os.path.isfile(target_facts):
-                try:
-                    os.remove(target_facts)
-                except OSError:
-                    pass
+        shared_repo_index = RepoIndex(resolved_root)
+        self.fact_store = VerifiedFactStore(
+            resolved_root,
+            resolved_root,
+            facts_path=cfg.memory_path,
+            clear=(cfg.clear_memory and cfg.use_memory),
+            load_existing=cfg.use_memory,
+        )
 
         sql_result = None
         if dict_provider is None and cfg.verify_sql_dicts is not False:
-            sql_result = discover_dictionary_mappings(resolved_root, model_provider)
+            sql_result = discover_dictionary_mappings(
+                resolved_root,
+                model_provider,
+                fact_store=self.fact_store if cfg.use_memory else None,
+                repo_index=shared_repo_index,
+                use_cache=True,
+                write_cache=cfg.use_memory,
+            )
         self.analyzer = ProjectAnalyzer(
             config=cfg,
             project_root=resolved_root if sql_result is not None else cfg.project_root,
             dict_provider=dict_provider,
             sql_dictionary_result=sql_result,
+            repo_index=shared_repo_index,
         )
+        self.fact_store.client_root = os.path.abspath(self.client_root)
 
         self.model_provider = model_provider
         self.output_dir = cfg.output_dir or os.path.join(self.project_root, "output_cases")
@@ -128,13 +140,6 @@ class PipelineOrchestrator:
                 verifier_provider=verifier_provider,
             )
             if model_provider is not None else None
-        )
-        self.fact_store = VerifiedFactStore(
-            self.project_root,
-            self.client_root,
-            facts_path=cfg.memory_path,
-            clear=False,
-            load_existing=cfg.use_memory,
         )
         self.repository = AssetRepository(self.output_dir, self.dict_catalog)
         self.last_failed_entries: List[Dict[str, str]] = []
@@ -235,13 +240,14 @@ class PipelineOrchestrator:
                     model_provider=self.model_provider,
                     use_llm=True,
                     dialect_profile=self.dialect_profile,
+                    repo_index=self.analyzer.repo_index,
+                    fact_store=self.fact_store if self.config.use_memory else None,
+                    use_cache=self.config.use_memory,
                 )
         return self.project_baseline
 
-    def build_feature(self, entry: ClientEntry) -> FeatureAsset:
-        """端到端构建单个业务功能点的业务规则矩阵与测试用例"""
-        if self.investigator is None:
-            raise ValueError("构建业务规则与测试用例需要配置模型")
+    def _prepare_feature_bundle(self, entry: ClientEntry) -> Dict[str, Any]:
+        """构建单入口证据包、证据账本与只读工具箱（供同步/异步复用）"""
         ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self.analyzer.extract_and_slice(
             entry,
             fact_store=self.fact_store if self.config.use_memory else None,
@@ -321,7 +327,11 @@ class PipelineOrchestrator:
             if not (self.dict_catalog.get(code) and self.dict_catalog.get(code).items)
         ]
 
-        ledger = EvidenceLedger(self.project_root, self.client_root)
+        ledger = EvidenceLedger(
+            self.project_root,
+            self.client_root,
+            repo_index=self.analyzer.repo_index,
+        )
         toolkit = LocalCodeGraphToolkit(
             self.project_root,
             self.client_root,
@@ -329,6 +339,7 @@ class PipelineOrchestrator:
             graph_slicer=self.slicer,
             focus_dir=os.path.dirname(entry.component_path or ""),
             ledger=ledger,
+            repo_index=self.analyzer.repo_index,
         )
         source_blocks = list(getattr(ui_rules, "source_blocks", None) or [])
         if source_blocks:
@@ -382,6 +393,7 @@ class PipelineOrchestrator:
             source_corpus=raw_source_corpus,
             project_root=self.project_root,
             client_root=self.client_root,
+            repo_index=self.analyzer.repo_index,
         )
 
         bundle = EntryEvidenceBundle(
@@ -396,11 +408,36 @@ class PipelineOrchestrator:
             unresolved_api_imports=unresolved_api_imports,
             memory_context_text=memory_context_text,
         )
-        asset, critic_report = self.investigator.investigate_bundle(
-            bundle,
-            toolkit,
-            mode=self.mode,
-        )
+        return {
+            "bundle": bundle,
+            "toolkit": toolkit,
+            "ui_rules": ui_rules,
+            "network_calls": network_calls,
+            "net_summary": net_summary,
+            "menu_code": menu_code,
+            "menu_breadcrumb": menu_breadcrumb,
+            "referenced_dict_codes": referenced_dict_codes,
+            "baseline": baseline,
+            "memory_context_text": memory_context_text,
+        }
+
+    def _finalize_feature_asset(
+        self,
+        entry: ClientEntry,
+        asset: FeatureAsset,
+        critic_report: Any,
+        prep: Dict[str, Any],
+    ) -> FeatureAsset:
+        ui_rules = prep["ui_rules"]
+        toolkit = prep["toolkit"]
+        network_calls = prep["network_calls"]
+        net_summary = prep["net_summary"]
+        menu_code = prep["menu_code"]
+        menu_breadcrumb = prep["menu_breadcrumb"]
+        referenced_dict_codes = prep["referenced_dict_codes"]
+        baseline = prep["baseline"]
+        memory_context_text = prep["memory_context_text"]
+
         if critic_report.passed:
             self.analyzer.enrich_deterministic_appendix(asset, ui_rules, dict_catalog=self.dict_catalog)
         steps = asset.agent_metadata.get("steps_taken", 1)
@@ -446,19 +483,42 @@ class PipelineOrchestrator:
 
         return asset
 
+    def build_feature(self, entry: ClientEntry) -> FeatureAsset:
+        """端到端构建单个业务功能点的业务规则矩阵与测试用例"""
+        if self.investigator is None:
+            raise ValueError("构建业务规则与测试用例需要配置模型")
+        prep = self._prepare_feature_bundle(entry)
+        asset, critic_report = self.investigator.investigate_bundle(
+            prep["bundle"],
+            prep["toolkit"],
+            mode=self.mode,
+        )
+        return self._finalize_feature_asset(entry, asset, critic_report, prep)
+
+    async def abuild_feature(self, entry: ClientEntry) -> FeatureAsset:
+        """异步端到端构建单个业务功能点的业务规则矩阵与测试用例"""
+        if self.investigator is None:
+            raise ValueError("构建业务规则与测试用例需要配置模型")
+        prep = await asyncio.to_thread(self._prepare_feature_bundle, entry)
+        asset, critic_report = await self.investigator.ainvestigate_bundle(
+            prep["bundle"],
+            prep["toolkit"],
+            mode=self.mode,
+        )
+        return self._finalize_feature_asset(entry, asset, critic_report, prep)
+
     @staticmethod
     def _is_sub_entry(e: ClientEntry) -> bool:
         low_all = f"{e.route_path or ''} {e.entry_title or ''}".lower()
         return any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告"))
 
-    def run_pipeline(
+    def _plan_pipeline_run(
         self,
         target_entry_id: Optional[str] = None,
         max_entries: Optional[int] = None,
         resume: bool = False,
         workers: int = 1,
-    ) -> List[FeatureAsset]:
-        """执行端到端处理流水线并导出交付资产 (支持断点续跑与先锋波并发)"""
+    ) -> Optional[Dict[str, Any]]:
         run_t0 = time.monotonic()
         self.last_failed_entries = []
         usage_before = self._model_usage()
@@ -466,7 +526,7 @@ class PipelineOrchestrator:
         entries = self.scan_entries()
         if not entries:
             logger.warning("[Orchestrator] 未发现任何业务入口，请检查客户端路径与适配器配置。")
-            return []
+            return None
 
         if target_entry_id:
             entries = [
@@ -477,7 +537,7 @@ class PipelineOrchestrator:
             ]
             if not entries:
                 logger.warning("[Orchestrator] 未找到指定的入口: %s", target_entry_id)
-                return []
+                return None
         elif max_entries:
             entries = entries[:max_entries]
 
@@ -548,68 +608,37 @@ class PipelineOrchestrator:
                 model_provider=None,
                 use_llm=False,
                 dialect_profile=self.dialect_profile,
+                repo_index=self.analyzer.repo_index,
+                fact_store=self.fact_store if self.config.use_memory else None,
+                use_cache=self.config.use_memory,
             )
             logger.info("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
         if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, self.repository.global_baseline_path)
-        if not pending_entries:
-            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
-            return list(cumulative_dict.values())
+        return {
+            "run_t0": run_t0,
+            "usage_before": usage_before,
+            "entries": entries,
+            "skipped_cnt": skipped_cnt,
+            "pending_entries": pending_entries,
+            "cumulative_dict": cumulative_dict,
+            "baseline": baseline,
+            "workers": workers,
+        }
 
-        generated_assets: List[FeatureAsset] = []
-        rejected_assets: List[FeatureAsset] = []
+    def _finish_pipeline_run(
+        self,
+        plan: Dict[str, Any],
+        generated_assets: List[FeatureAsset],
+        rejected_assets: List[FeatureAsset],
+    ) -> List[FeatureAsset]:
+        run_t0 = plan["run_t0"]
+        usage_before = plan["usage_before"]
+        entries = plan["entries"]
+        skipped_cnt = plan["skipped_cnt"]
+        cumulative_dict = plan["cumulative_dict"]
+        workers = plan["workers"]
         failed_entries = self.last_failed_entries
-
-        def record_failure(entry: ClientEntry, exc: Exception) -> None:
-            record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
-            if isinstance(exc, DeliveryRejected):
-                rejected_assets.append(exc.asset)
-                record["draft_file"] = exc.draft_file
-            failed_entries.append(record)
-            logger.error("✗ [%s] 处理失败: %s", entry.entry_title, exc)
-
-        def process_one(idx: int, entry: ClientEntry):
-            cur_thread = threading.current_thread()
-            orig_tname = cur_thread.name
-            cur_thread.name = (entry.entry_title or entry.route_path or f"entry-{idx}")[:24]
-            entry_t0 = time.monotonic()
-            try:
-                logger.info("[%s/%s] 正在分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
-                asset = self.build_feature(entry)
-                asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
-                self.repository.persist_incremental(entry, asset, cumulative_dict)
-                logger.info(
-                    "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
-                    entry.entry_title,
-                    len(asset.business_rules),
-                    len(asset.test_cases),
-                    asset.agent_metadata["duration_ms"],
-                )
-                return asset
-            finally:
-                cur_thread.name = orig_tname
-
-        try:
-            if workers == 1 or len(pending_entries) == 1:
-                for idx, entry in enumerate(pending_entries, 1):
-                    try:
-                        generated_assets.append(process_one(idx, entry))
-                    except Exception as e:
-                        record_failure(entry, e)
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    future_map = {
-                        executor.submit(process_one, idx, entry): entry
-                        for idx, entry in enumerate(pending_entries, 1)
-                    }
-                    for fut in as_completed(future_map):
-                        entry = future_map[fut]
-                        try:
-                            generated_assets.append(fut.result())
-                        except Exception as e:
-                            record_failure(entry, e)
-        finally:
-            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
 
         elapsed_s = round(time.monotonic() - run_t0, 2)
         usage_after = self._model_usage()
@@ -694,3 +723,145 @@ class PipelineOrchestrator:
         print(f"==========================================")
 
         return generated_assets
+
+    def run_pipeline(
+        self,
+        target_entry_id: Optional[str] = None,
+        max_entries: Optional[int] = None,
+        resume: bool = False,
+        workers: int = 1,
+    ) -> List[FeatureAsset]:
+        """执行端到端处理流水线并导出交付资产 (支持断点续跑与先锋波并发)"""
+        plan = self._plan_pipeline_run(
+            target_entry_id=target_entry_id,
+            max_entries=max_entries,
+            resume=resume,
+            workers=workers,
+        )
+        if plan is None:
+            return []
+        pending_entries = plan["pending_entries"]
+        cumulative_dict = plan["cumulative_dict"]
+        baseline = plan["baseline"]
+        eff_workers = plan["workers"]
+        if not pending_entries:
+            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
+            return list(cumulative_dict.values())
+
+        generated_assets: List[FeatureAsset] = []
+        rejected_assets: List[FeatureAsset] = []
+
+        def record_failure(entry: ClientEntry, exc: Exception) -> None:
+            record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
+            if isinstance(exc, DeliveryRejected):
+                rejected_assets.append(exc.asset)
+                record["draft_file"] = exc.draft_file
+            self.last_failed_entries.append(record)
+            logger.error("✗ [%s] 处理失败: %s", entry.entry_title, exc)
+
+        def process_one(idx: int, entry: ClientEntry):
+            cur_thread = threading.current_thread()
+            orig_tname = cur_thread.name
+            cur_thread.name = (entry.entry_title or entry.route_path or f"entry-{idx}")[:24]
+            entry_t0 = time.monotonic()
+            try:
+                logger.info("[%s/%s] 正在分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
+                asset = self.build_feature(entry)
+                asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
+                self.repository.persist_incremental(entry, asset, cumulative_dict)
+                logger.info(
+                    "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
+                    entry.entry_title,
+                    len(asset.business_rules),
+                    len(asset.test_cases),
+                    asset.agent_metadata["duration_ms"],
+                )
+                return asset
+            finally:
+                cur_thread.name = orig_tname
+
+        try:
+            if eff_workers == 1 or len(pending_entries) == 1:
+                for idx, entry in enumerate(pending_entries, 1):
+                    try:
+                        generated_assets.append(process_one(idx, entry))
+                    except Exception as e:
+                        record_failure(entry, e)
+            else:
+                with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                    future_map = {
+                        executor.submit(process_one, idx, entry): entry
+                        for idx, entry in enumerate(pending_entries, 1)
+                    }
+                    for fut in as_completed(future_map):
+                        entry = future_map[fut]
+                        try:
+                            generated_assets.append(fut.result())
+                        except Exception as e:
+                            record_failure(entry, e)
+        finally:
+            self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
+
+        return self._finish_pipeline_run(plan, generated_assets, rejected_assets)
+
+    async def arun_pipeline(
+        self,
+        target_entry_id: Optional[str] = None,
+        max_entries: Optional[int] = None,
+        resume: bool = False,
+        workers: int = 1,
+    ) -> List[FeatureAsset]:
+        """异步端到端处理流水线：使用 asyncio 并发调度 abuild_feature 与原子汇总导出"""
+        plan = await asyncio.to_thread(
+            self._plan_pipeline_run,
+            target_entry_id=target_entry_id,
+            max_entries=max_entries,
+            resume=resume,
+            workers=workers,
+        )
+        if plan is None:
+            return []
+        pending_entries = plan["pending_entries"]
+        cumulative_dict = plan["cumulative_dict"]
+        baseline = plan["baseline"]
+        eff_workers = plan["workers"]
+        if not pending_entries:
+            await asyncio.to_thread(self.repository.export_summary_bundle, cumulative_dict, project_baseline=baseline)
+            return list(cumulative_dict.values())
+
+        generated_assets: List[FeatureAsset] = []
+        rejected_assets: List[FeatureAsset] = []
+        sem = asyncio.Semaphore(eff_workers)
+
+        async def _aprocess_one(idx: int, entry: ClientEntry) -> Optional[FeatureAsset]:
+            async with sem:
+                entry_t0 = time.monotonic()
+                try:
+                    logger.info("[%s/%s] 正在异步分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
+                    asset = await self.abuild_feature(entry)
+                    asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
+                    await asyncio.to_thread(self.repository.persist_incremental, entry, asset, cumulative_dict)
+                    logger.info(
+                        "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
+                        entry.entry_title,
+                        len(asset.business_rules),
+                        len(asset.test_cases),
+                        asset.agent_metadata["duration_ms"],
+                    )
+                    return asset
+                except Exception as exc:
+                    record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
+                    if isinstance(exc, DeliveryRejected):
+                        rejected_assets.append(exc.asset)
+                        record["draft_file"] = exc.draft_file
+                    self.last_failed_entries.append(record)
+                    logger.error("✗ [%s] 异步处理失败: %s", entry.entry_title, exc)
+                    return None
+
+        try:
+            results = await asyncio.gather(*[_aprocess_one(idx, entry) for idx, entry in enumerate(pending_entries, 1)])
+            generated_assets.extend(a for a in results if a is not None)
+        finally:
+            await asyncio.to_thread(self.repository.export_summary_bundle, cumulative_dict, project_baseline=baseline)
+
+        return self._finish_pipeline_run(plan, generated_assets, rejected_assets)

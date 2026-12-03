@@ -34,6 +34,9 @@ class VueAdapter(IClientAdapter):
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index)
 
+    def with_repo_index(self, repo_index: Optional[RepoIndex]) -> "IClientAdapter":
+        return type(self)(dialect_profile=self.dialect_profile, repo_index=repo_index)
+
     def _index_for(self, client_root: str) -> RepoIndex:
         if self._injected_index is not None and os.path.abspath(self._injected_index.root) == os.path.abspath(client_root):
             return self._injected_index

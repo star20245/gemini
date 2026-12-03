@@ -3,6 +3,7 @@ from typing import Dict, List, Optional
 from ..model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from ..client.base import ProjectBaseline
 from ..knowledge.base import DictCatalog
+from ..utils import atomic_write_text
 
 
 class MarkdownExporter:
@@ -20,10 +21,8 @@ class MarkdownExporter:
         output_path: str,
         dict_catalog: Optional[DictCatalog] = None
     ):
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         content = MarkdownExporter.render_feature_markdown(asset, dict_catalog=dict_catalog)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        atomic_write_text(output_path, content)
 
     @classmethod
     def render_feature_markdown(
@@ -380,9 +379,7 @@ class MarkdownExporter:
                 md.append(f"| `{cls._escape_cell(code)}` | {cls._escape_cell('、'.join(flist))} | `待补录字典` |")
             md.append("")
 
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(md))
+        atomic_write_text(output_path, "\n".join(md))
         return True
 
     @classmethod
@@ -480,9 +477,7 @@ class MarkdownExporter:
                 )
             md.append("")
 
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(md))
+        atomic_write_text(output_path, "\n".join(md))
         return True
 
     @staticmethod
@@ -691,5 +686,4 @@ class MarkdownExporter:
                 f"详见 [DATA_DICTIONARY.md](DATA_DICTIONARY.md)。\n"
             )
 
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(md))
+        atomic_write_text(output_path, "\n".join(md))

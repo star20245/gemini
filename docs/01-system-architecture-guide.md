@@ -17,131 +17,17 @@
 
 ### 1.1 系统计算与插件分层全景 (Microkernel & SPI)
 
-系统采用典型的**微内核 + 插件化（Microkernel & SPI）架构**，分为：客户端适配层、拓扑切片层、大模型网关层、资产交付层。
+系统采用**微内核 + 插件化（Microkernel & SPI）架构**，分为客户端适配层、静态分析内核（含双通道跨层对齐）、智能体运行与三层门禁层、统一大模型网关层及交付隔离导出层：
 
-```mermaid
-flowchart TD
-    classDef client fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0369a1;
-    classDef core fill:#eff6ff,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a;
-    classDef be fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#92400e;
-    classDef llm fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#6b21a8;
-    classDef asset fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#15803d;
-
-    subgraph ClientLayer ["1. 客户端多技术栈适配层 (Client SPI)"]
-        direction TB
-        AdapterIF["标准接口: IClientAdapter"]:::client
-        ReactPlugin["React / Web 插件"]:::client -.实现.-> AdapterIF
-        VuePlugin["Vue / Web 插件"]:::client -.实现.-> AdapterIF
-        MobilePlugin["移动端 / 小程序 插件"]:::client -.实现.-> AdapterIF
-        CustomPlugin["自研 / 遗留系统 插件"]:::client -.实现.-> AdapterIF
-    end
-
-    subgraph Orchestrator ["2. 核心调度与静态分析核 (Orchestrator + ProjectAnalyzer)"]
-        direction TB
-        Phase0["Phase 0: 全局基座 (ProjectBaseline) + 字典 SPI (IDictProvider)"]:::core --> Scanner["入口与菜单发现器 (ProjectAnalyzer)"]:::core
-        Scanner --> Normalizer["网络路径与网关归一化器"]:::core
-        Normalizer --> Bridge["前后端端点跨层对齐与确定性直通"]:::core
-    end
-
-    subgraph GraphLayer ["3. 代码关系图谱与切片层 (CodeGraph Engine)"]
-        direction TB
-        GraphDB[(".codegraph/codegraph.db (SQLite 拓扑图)")]:::be
-        Slicer["深度链路切片器 (Graph Slicer)"]:::be --> GraphDB
-        GraphDB --> SliceOutput["端到端垂直代码切片 (Context Slice)"]:::be
-    end
-
-    subgraph ModelGateway ["4. 统一大模型网关 (LLM Gateway SPI)"]
-        direction TB
-        ModelIF["标准接口: IModelProvider"]:::llm
-        Router["策略路由 (轻量总结 / 深度逻辑推理)"]:::llm --> ModelIF
-        CloudModel["商业公有云模型"]:::llm -.-> ModelIF
-        PrivateModel["内网私有化 / Ollama / vLLM"]:::llm -.-> ModelIF
-        ModelIF --> Validator["Pydantic / JSON Schema 契约校验"]:::llm
-    end
-
-    subgraph AssetLayer ["5. 业务资产交付层 (Asset Exporter)"]
-        direction TB
-        Rules["核心业务规则矩阵"]:::asset
-        Cases["功能与测试用例库"]:::asset
-        ExportIF["导出适配: Markdown / Excel / Jira / 禅道"]:::asset
-    end
-
-    AdapterIF --> Scanner
-    Bridge ==> Slicer
-    SliceOutput ==> Router
-    Validator ==> Rules & Cases
-    Rules & Cases --> ExportIF
-```
+![系统全景架构图](assets/system-architecture.svg)
 
 ### 1.2 数据支撑体系架构 (Data Support Architecture)
 
-除计算与插件分层外，系统运行高度依赖四类基础数据的采集、清洗、物化与闭环回流：**代码静态与图谱数据**、**系统初始化先验数据（字典 / 菜单 / 角色 / 流程 / 运行开关）**、**工程全局基座与方言契约**、以及**全仓体检与产后遥测数据**。
+除计算与插件分层外，系统运行高度依赖多源基础数据的采集、脱敏、验真、物化与闭环回流：**代码静态与图谱数据**、**系统初始化先验数据（字典 / 菜单 / 角色 / 流程 / 运行开关）**、**工程全局基座与方言契约**、以及**全仓体检与产后遥测数据**。
 
 #### 1.2.1 全局数据支撑五层主干图
 
-```mermaid
-flowchart TD
-    classDef raw fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e;
-    classDef ext fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f;
-    classDef proc fill:#eff6ff,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a;
-    classDef store fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#4c1d95;
-    classDef loop fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#88123e;
-    classDef asset fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;
-
-    subgraph L1 ["1. 多源原始输入数据层 (Raw Data Sources)"]
-        S_Code["静态代码与配置源\n前端路由/.vue/custom.js/API/Store/守卫\n后端 Controller/DAO/MyBatis XML/yml"]:::raw
-        S_Init["系统初始化与先验数据 (--dict-file / --context-file)\n数据字典 · 系统菜单树 · 角色权限\n流程与工作流数据 (SPI扩展) · 运行开关"]:::ext
-        S_Gov["方言契约与黄金基准输入\n.casebuilder.yml 项目方言配置\ngolden_fixtures 4套基准 (含防误报上限)"]:::raw
-    end
-
-    subgraph L2 ["2. 确定性解析、脱敏与汇聚层 (Deterministic Ingestion)"]
-        P_Code["CodeGraph Indexer + VueAdapter\nTree-sitter 多语言建图\njs_ast / 多组件库 / 动态薄壳穿透"]:::proc
-        P_Meta["CompositeDictProvider + BaselineDistiller\nSQL/Enum 扫描与快照合并\n密钥脱敏 + 哈希指纹缓存"]:::proc
-        P_Audit["AuditRunner + ProjectProfiler\n全仓 INV-01..06 守恒体检\n方言启发式探测与闭环自验"]:::proc
-    end
-
-    subgraph L3 ["3. 核心数据底座与中间缓存 (Data Foundation & Cache)"]
-        D_Graph[(".codegraph/codegraph.db\nNodes / Edges / FTS5 拓扑图库")]:::store
-        D_Meta[("DictCatalog & facts.json(baseline)\n字典 / MenuNode / RoleBinding\nProjectBaseline / state_action_index")]:::store
-        D_Gov[(".casebuilder.yml & audit_report\nProjectDialectProfile 方言契约\n全仓指标快照 / 根因聚类")]:::store
-        D_Mem[(".casebuilder/facts.json\n& human_feedback.md\n统一实证事实库(SHA256) / 反馈账本")]:::store
-    end
-
-    subgraph L4 ["4. 消费引擎与自治闭环 (Consumption & Evolution)"]
-        E_Fast["确定性快路径\nProjectAnalyzer + PathNormalizer\nGraphSlicer 递归 CTE 切片与抽表"]:::proc
-        E_Loop["运行期智能体闭环 (InnerLoop I)\nAgentLoop + ToolRegistry (tools XOR schema)\nTier-1 Critic + Tier-2 语义盲审"]:::loop
-        E_Heal["外部编码智能体 + 独立验收裁判\naudit --emit-brief 修复任务单\nverify-patch (PatchVerifier 四重门禁)"]:::loop
-    end
-
-    subgraph L5 ["5. 交付资产与产后遥测 (Output Assets & Telemetry)"]
-        A_Srs["核心需求与用例文档\nREADME.md (菜单树导航 & 章节编排)\nfeatures/*.md & *.json"]:::asset
-        A_Base["全局基座与字典手册\nGLOBAL_BASELINE.md (全局守卫)\nDATA_DICTIONARY.md (含未解析清单)"]:::asset
-        A_Tel["测试矩阵、运行账单与自愈包\nall_test_cases.json & .csv · run_summary.json\nheal_reports/ (供下轮 INV-06 遥测复用)"]:::asset
-    end
-
-    S_Code --> P_Code
-    S_Code --> P_Meta
-    S_Init --> P_Meta
-    S_Gov --> P_Audit
-
-    P_Code --> D_Graph
-    P_Meta --> D_Meta
-    P_Code --> P_Audit
-    P_Audit --> D_Gov
-
-    D_Graph --> E_Fast
-    D_Meta --> E_Loop
-    D_Gov --> E_Fast
-    D_Gov --> E_Heal
-    D_Mem --> E_Fast
-    D_Mem --> E_Loop
-
-    E_Fast --> A_Srs
-    E_Loop --> A_Srs
-    E_Loop --> A_Base
-    E_Loop --> A_Tel
-    E_Heal --> A_Tel
-```
+![数据架构全景图](assets/data-architecture.svg)
 
 #### 1.2.2 初始化数据与运行时元数据支撑详图 (Init & Runtime Metadata Detail)
 
@@ -209,16 +95,16 @@ flowchart TD
 
 | 数据域 | 原始来源 / CLI 入口 | 汇聚组件与内存/落盘模型 | 主要消费方 | 当前状态 |
 | :--- | :--- | :--- | :--- | :---: |
-| **代码拓扑图谱数据** | 仓库多语言源码（`codegraph init`） | `CodeGraph` → `.codegraph/codegraph.db`（Nodes/Edges/FTS5） | `GraphSlicer`、`LocalCodeGraphToolkit`、`AuditRunner` | ✅ 已落地 |
-| **前端结构化 UI/API 数据** | 路由/`.vue`/`custom.js`/`src/api`/Store | `VueAdapter` + `js_ast` → `ClientEntry` / `UIRules` / `NetworkCall` | `PathNormalizer`、`PipelineOrchestrator`、`AuditRunner` | ✅ 已落地 |
-| **数据字典** | 仓库 `.sql`/Enum/JS 常量、`--dict-file`、`--context-file` | `CompositeDictProvider` → `DictCatalog.dictionaries`（`DictDefinition`） | Prompt 上下文、`DATA_DICTIONARY.md`、`CriticValidator` | ✅ 已落地 |
+| **代码拓扑与跨层图谱** | 仓库多语言源码（`codegraph init`） | `CodeGraph` → `.codegraph/codegraph.db`（Nodes / Edges / `tier='client→server'` / FTS5） | `GraphSlicer`（路由 CTE + 跨层符号切片）、`LocalCodeGraphToolkit`、`AuditRunner` | ✅ 已落地 |
+| **前端结构化 UI/API 数据** | 路由/`.vue`/`custom.js`/`src/api`/Store | `VueAdapter` / `GenericClientAdapter` + `js_ast` + `RepoIndex` → `ClientEntry` / `UIRules` / `NetworkCall` | `PathNormalizer`、`PipelineOrchestrator`、`AuditRunner` | ✅ 已落地 |
+| **数据字典** | 仓库 `.sql`/Enum/JS 常量、`--dict-file`、`--context-file` | `CompositeDictProvider` + `sql_mapping` → `DictCatalog.dictionaries`（`DictDefinition`） | Prompt 上下文、`DATA_DICTIONARY.md`、`CriticValidator` | ✅ 已落地 |
 | **系统菜单树** | 初始化 SQL（`INSERT`/`UPDATE`）或 `--context-file` | `CompositeDictProvider` → `DictCatalog.menus`（`MenuNode`） | `--only-menu` 过滤、`README.md` 层级导航与章节号编排 | ✅ 已落地 |
 | **角色与权限绑定** | 初始化 SQL（角色/角色-菜单关联）或 `--context-file` | `CompositeDictProvider` → `DictCatalog.roles`（`RoleBinding`） | 参与者实证约束（无快照时防编造岗位名） | ✅ 已落地 |
-| **流程与工作流数据** | 外部流程定义快照 / BPMN / 工作流配置（可通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
+| **流程与工作流数据** | 外部流程定义快照 / 工作流配置（通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
 | **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
 | **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.casebuilder/facts.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
-| **体检、黄金基准与运行账单** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json` | `AuditReport`（`INV-01..06` + `max_metrics`）、`run_summary.json`、`heal_reports/` | `ProjectProfiler`、`PatchVerifier`（`verify-patch`）四重门禁与 CI 回归对比 | ✅ 已落地 |
-| **实证项目记忆与人工反馈** | 运行期 Critic PASS 事实、`.casebuilder/human_feedback.md` | `VerifiedFactStore`（`case_builder/facts/`，`.casebuilder/facts.json`，`SHA256[:12]` 防腐化） | `PipelineOrchestrator` API 快路径、`AgenticInvestigator` 精准上下文（详见 [05 文档](05-verified-memory-and-adaptive-agent.md)） | ✅ 已落地 |
+| **体检、黄金基准与交付遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json`、`drafts/` | `AuditReport`（`INV-00..06` + `max_metrics`）、`run_summary.json`、`drafts/<sha256>.json` | `ProjectProfiler` 零退化自验、CI 回归对比与 `INV-06` 产后遥测 | ✅ 已落地 |
+| **实证项目记忆与人工反馈** | 单文件 API 映射验真、SQL 字典、基线、`.casebuilder/human_feedback.md` | `VerifiedFactStore`（`case_builder/facts/`，`.casebuilder/facts.json`，`SHA256[:12]` 防腐化） | `ProjectAnalyzer` API 快路径、`AgenticInvestigator` 精准上下文（受 `--no-memory`/`--memory-file` 控制） | ✅ 已落地 |
 
 ---
 
@@ -286,6 +172,14 @@ class IClientAdapter(ABC):
         """可选：定位工程级路由守卫、全局状态、公共组件及配置文件 (详见 03 文档)"""
         return BaselineSourceBundle()
 
+    def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
+        """可选：返回绑定项目方言配置的隔离适配器实例"""
+        return self
+
+    def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
+        """可选：返回绑定共享 RepoIndex 缓存的隔离适配器实例"""
+        return self
+
     def extract_project_baseline(self, client_root: str) -> ProjectBaseline:
         """可选：确定性提取全局基线与 state_action_index 索引"""
         ...
@@ -311,7 +205,7 @@ class ClientAdapterRegistry:
         return adapter
 ```
 
-> **扩展说明与粒度收敛策略**：当项目是 React 时加载 `ReactAdapter`，当是 Vue 时加载 `VueAdapter`，当是原生 App 时加载 `MobileAdapter`。调度微内核只面对 `IClientAdapter` 编程，彻底解耦。`VueAdapter` 默认采用**菜单优先 + 子组件 Import 聚合**策略：主菜单自动吸收其引用的表单/弹窗子组件（记录于 `consumed_components`），避免弹窗碎片化；未被路由引用的 `demo*`/`test*` 默认过滤，真孤立视图标记 `is_standalone=True` 并由 `--include-standalone` 控制是否导出。
+> **扩展说明与粒度收敛策略**：系统内置 `VueAdapter`（`vue`/`vue2`/`vue3`）与 `GenericClientAdapter`（`generic`），调度微内核只面对 `IClientAdapter` 编程。`VueAdapter` 默认采用**菜单优先 + 子组件 Import 聚合**策略：主菜单自动吸收其引用的表单/弹窗子组件（记录于 `consumed_components`），避免弹窗碎片化；未被路由引用的 `demo*`/`test*` 默认过滤，真孤立视图标记 `is_standalone=True` 并由 `--include-standalone` 控制是否导出；`ProjectAnalyzer` 通过 `with_dialect_profile()` 与 `with_repo_index()` 构造隔离实例，避免污染全局单例。
 
 ---
 
@@ -357,11 +251,15 @@ class PathNormalizer:
 
 ---
 
-## 四、 基于 CodeGraph 的后端图谱切片引擎
+## 四、 基于 CodeGraph 的双通道后端图谱切片引擎
 
-后端依托 CodeGraph 的拓扑图数据库（`.codegraph/codegraph.db`），无论后端是 Java、Go、Python 还是 C#，均依托其统一的图模型：
+后端依托 CodeGraph 的拓扑图数据库（`.codegraph/codegraph.db`），无论后端是 Java、Go、Python、Rust 还是 C#，均依托其统一的图模型：
 * **节点（Nodes）**：`route`, `class`, `method`, `interface`, `constant` 等。
-* **关系（Edges）**：`calls`, `references`, `implements`, `contains`。
+* **关系（Edges）**：`calls`, `references`, `implements`, `contains`（含合成跨层边 `metadata.tier = 'client→server'`）。
+
+在 `ProjectAnalyzer.extract_and_slice()` 中，切片引擎并行融合两条通道：
+- **通道 A（HTTP 路由归一化 + 递归 CTE，`slice_by_route`）**：由 `PathNormalizer` 对前端接口执行前缀剥离、`context-path` 补齐、`.do`/`.action` 归一化及安全尾段匹配，命中 `route` 节点后沿 `calls`/`references` 递归向下追溯（`depth < 4`），按同语言域过滤并展开接口 `implements` 实现类，同时自动挂载关联的 MyBatis XML 与 `@Table`/`@TableName` 实体。
+- **通道 B（CodeGraph 跨层边直连，`discover_cross_tier_targets` + `slice_by_symbol`）**：当图库包含 `tier='client→server'` 跨层边时，从入口及子组件沿前端调用链向下追踪（`max_fe_depth=4`），直接命中后端 `route` 或目标 `symbol`（覆盖 HTTP、Tauri IPC `command`、Event、RPC），并精准消解 `unresolved_api_imports`。
 
 ```mermaid
 sequenceDiagram
@@ -422,9 +320,9 @@ ORDER BY ct.depth ASC;
 
 > **极简可观测与日志边界**：全部内部模块统一使用标准库 `logging.getLogger(__name__)` 输出至 `stderr`（由 `cli.py` 配置 `"case_builder"` 命名空间，并发时自动带 `[模块名]` 线程标识，支持 `-v`/`-q`）；`stdout` 仅用于用户表格与结束横幅。运行结束原子落盘 `<output>/run_summary.json`（总耗时、Token/重试/截断/修复增量、Critic 首过率/终过率/平均轮次、失败明细与 Top-5 最慢模块）。
 
-### 5.2 网关配置
+### 5.2 网关配置与同步/异步双通道
 
-`UniversalOpenAICompatibleProvider` 连接 `{base_url}/chat/completions`。可用环境变量 `CODEGRAPH_LLM_BASE_URL`、`CODEGRAPH_LLM_MODEL` 和 `CODEGRAPH_LLM_API_KEY`，也可在 CLI 指定对应参数。智能体通过原生 `tools` 请求工具并按调用 ID 回传结果。
+`UniversalOpenAICompatibleProvider` 连接 `{base_url}/chat/completions`，同时提供同步 `chat_turn`（线程级 `requests.Session` 连接池）与异步 `achat_turn`（按事件循环 `WeakKeyDictionary` 隔离的 `httpx.AsyncClient`，支持 `async with` 自动回收）。优先读取环境变量 `CODEGRAPH_LLM_BASE_URL` / `CODEGRAPH_LLM_MODEL` / `CODEGRAPH_LLM_API_KEY`，其次回退 `OPENAI_*`（未设置时默认占位为 `http://127.0.0.1:8000/v1`、`Qoder-dsf4.1`、`""`），也可在 CLI 指定 `--base-url` / `--model` / `--api-key`。智能体通过原生 `tools` 请求工具并按调用 ID 回传结果。
 
 ---
 
@@ -442,7 +340,7 @@ ORDER BY ct.depth ASC;
 > * **工具协议**。模型通过原生 `tools` 声明工具调用，单轮 `tools` XOR `response_format` 互斥；探索轮纯文本收尾时平滑切入结构化终稿轮，终稿 JSON 经过分阶段 Schema 校验。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
-3. **两阶段生成策略（`--mode full | srs`）**：Stage 1 专注高保真 SRS 需求规格生成，通过 Tier-1 Critic（含行区间证据账本 `observed_ranges`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级语义盲审）实证门禁后，再由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加确定性静态接口/表附录；`--mode full` 下 Stage 2 默认直接接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，命中前缀 KV-Cache，超长上下文自动降级 `TESTCASE_SYSTEM_PROMPT` 独立摘要）生成可追溯测试用例，`--mode srs` 则跳过 Stage 2 以加速纯需求文档沉淀。
+3. **单轮一体化合成与两阶段回退（`--mode full | srs`）**：`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化产出 SRS 与测试用例，通过 Tier-1 Critic（`CRITIC_GATE_VERSION="4"`，8 条规则 + 行区间证据账本 `observed_ranges`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级语义盲审）实证门禁后，由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加静态提取的前端权限标签（`ui_rules.permissions`）；若 `--mode full` 下 Stage 1 通过 Critic 但尚未产出 `test_cases`，才自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符复用 KV-Cache，超长降级 `TESTCASE_SYSTEM_PROMPT`）进入 Stage 2 补全测试用例；`--mode srs` 仅产出 SRS 资产。未通过门禁的资产由 `AssetRepository` 隔离写入 `drafts/<sha256(key)>.json` 墓碑文件并撤回旧版导出。
 
 ```mermaid
 classDiagram

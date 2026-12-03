@@ -1,6 +1,6 @@
 # 实证项目记忆、自适应调查与三速学习闭环设计方案
 
-> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/`、`AgenticInvestigator` 双预算与 `audit --emit-brief` + `verify-patch` 慢环；原 `.codegraph/project_memory.json` 与 `case_builder/memory/` 已统一收敛至 `case_builder/facts/` 与 `.casebuilder/facts.json`，内置 `OfflineHealer` 已在 Phase 4 下线）  
+> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/`、`knowledge/api_mapping.py` 前置单文件 API 提炼验真、`AgenticInvestigator` 双预算与 `audit` 产后遥测；原 `.codegraph/project_memory.json` 与 `case_builder/memory/` 已统一收敛至 `case_builder/facts/` 与 `.casebuilder/facts.json`，内置 `OfflineHealer` 与 `governance/` 补丁沙箱已下线）  
 > **关联文档**：承接 [总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构](02-agentic-self-healing-architecture.md) 与 [全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md)，补齐运行期跨页经验复用与反馈沉淀层，完成从“单页失忆流水线”向“三速学习自主智能体”的演进。
 
 ---
@@ -31,28 +31,28 @@ flowchart TD
         HumanFb["人工审阅强制约束\n.casebuilder/human_feedback.md\nHUMAN_OVERRIDE (只读)"]:::fb
     end
 
-    subgraph L2 ["2. 自适应调查与确定性配对 (Adaptive InnerLoop I)"]
+    subgraph L2 ["2. 确定性 API 提炼验真与自适应调查 (Pre-Loop + InnerLoop I)"]
+        Discover["前置单文件 API 提炼验真\nknowledge/api_mapping.py\nAST函数体字面校验 + 路由匹配 -> facts.json"]:::ai
         Investigator["AgenticInvestigator\nexplore_budget (可早停直出)\n+ 独立 critic_retry_budget"]:::ai
-        Discover["确定性 API/路由配对\nunresolved_api_imports + api_contracts\n+ js_ast 函数体源码核验"]:::ai
     end
 
-    subgraph L3 ["3. 实证准入门禁与防污染写盘 (Verification Gates)"]
-        Critic["CriticValidator 结构化门禁\nCriticFinding(blocks_memory) + 锚点/角色/覆盖核验"]:::gate
-        WriteGate["实证写入闸门\n磁盘实存 + SHA256[:12] 指纹绑定\nmemory_safe 才写事实 · 源码改动自动淘汰"]:::gate
+    subgraph L3 ["3. 三层实证门禁与交付隔离 (Verification & Delivery Gates)"]
+        Critic["CriticValidator + Tier-2 语义盲审\nCriticFinding + memory_safe + 锚点/角色校验"]:::gate
+        Delivery["AssetRepository 交付闸门\nPASS -> features/* | FAIL -> drafts/"]:::gate
     end
 
-    subgraph L4 ["4. 三速反馈输出与离线代码编译 (Three-Speed Outputs)"]
+    subgraph L4 ["4. 三速反馈输出与离线体检 (Three-Speed Outputs)"]
         FastOut["快环 (秒级)\n同仓后续页面直通匹配后端路由与物理表"]:::mem
         MedOut["中环 (分钟级)\n运行账单 run_summary.json 与真实补查热点 (INV-06)"]:::fb
-        SlowOut["慢环 (离线编译)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> audit --emit-brief + verify-patch 验收"]:::gate
+        SlowOut["慢环 (离线体检)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> profile .casebuilder.yml / 引擎演进"]:::gate
     end
 
-    Static --> Investigator
+    Static --> Discover --> Investigator
     MemStore --> Static
     MemStore --> Investigator
     HumanFb --> Investigator
-    Investigator --> Discover --> Critic --> WriteGate
-    WriteGate --> FastOut
+    Investigator --> Critic --> Delivery
+    Discover --> FastOut
     Critic --> MedOut --> SlowOut
 ```
 
@@ -62,7 +62,7 @@ flowchart TD
 
 | 防线原则 | 核心约束 | 工程实现（`case_builder/facts/store.py`） |
 | :--- | :--- | :--- |
-| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未通过 Critic 或触发 `blocks_memory` 阻断告警的事实绝不入库；API 映射必须经过磁盘存在性、`js_ast` 函数体源码字面核验与路由校验。 | `record_from_run` 检查 `critic_report.passed` 与 `critic_report.memory_safe`（结构化 `CriticFinding` 判定）；任一不满足时直接返回，绝不写入 `ApiMappingFact`。 |
+| **1. 实证准入**<br>(`Evidence-Gated Write`) | 未经核验的猜测绝不入库；API 映射必须经过磁盘存在性、`js_ast` 函数体源码字面核验与路由校验；Critic 阻断级告警标记 `memory_safe=False` 并拦截正式交付。 | `discover_api_file_mappings()` 仅在函数体字面量与路由双校验通过后写入 `ApiMappingFact`；`CriticReport.memory_safe` 记录于 `agent_metadata["critic_memory_safe"]`。 |
 | **2. 指纹自动淘汰**<br>(`SHA256 Anti-Rot`) | 目标代码一旦修改或删除，旧记忆必须立刻失效，避免过期规则误导。 | 每条事实绑定目标文件 `sha256[:12]`；加载、快路径检索（纯只读 `lookup_api_mappings`）与 Prompt 召回前自动校验指纹，哈希变化即毫秒级剔除。 |
 | **3. 精准检索 + 硬预算**<br>(`Scoped <= 2500 chars`) | 避免 Context Rot 与注意力稀释，仅注入与当前页面相关的记忆。 | 按当前组件、API 文件与路由域前缀精准过滤，按 `HUMAN_OVERRIDE > ApiMapping` 优先级裁剪至 `<= 2500` 字符，且**不混入 `source_corpus`**。 |
 | **4. 运动员与裁判隔离**<br>(`Referee Isolation`) | 记忆只帮“运动员”提速与避坑，绝不能跳过或放宽“裁判”门禁。 | 每次产出仍须完整通过 `CriticValidator` 校验；离线静态 `AuditRunner` 默认 `use_memory=False`，保证体检与黄金基准可重现。 |
@@ -78,7 +78,7 @@ flowchart TD
 
 ### 4.2 自适应 `AgenticInvestigator`（`case_builder/agent/investigator.py`）
 - **解耦双预算**：将探索步数 `explore_budget = max_steps - 1`（默认 `max_steps=5`，支持 `--max-steps 1` 单轮快速直出）与 Critic 修正步数 `critic_retry_budget = max_critic_retries`（默认 `1`）分离。简单页或命中记忆页可在 Turn 1 直接收口；复杂页耗尽探索轮次后，仍保留独立的 Critic 驳回修正机会。
-- **单轮 4 并发工具 + 确定性配对回流 + 逐轮 Critic 轨迹**：每轮最多并发执行 4 个工具请求；主模型专注产出纯净 `FeatureAsset`，由 `record_from_run` 在 Critic 通过后做确定性 API/路由配对回流；每轮 Critic 校验结果独立追加至 `agent_metadata.critic_history` 并产出 `critic_first_pass` 与 `duration_ms`，配合运行结束的 `output_cases/run_summary.json` 支撑 Cold vs Warm 指标对照。
+- **单轮 4 并发工具 + 前置单文件 API 提炼 + 逐轮 Critic 轨迹**：每轮最多并发执行 4 个工具请求；`extract_and_slice()` 在静态导入未解析时由 `discover_api_file_mappings()` 前置提炼验真并落库；每轮 Critic 校验结果独立追加至 `agent_metadata.critic_history` 并产出 `critic_first_pass` 与 `duration_ms`，配合运行结束的 `output_cases/run_summary.json` 支撑 Cold vs Warm 指标对照。 `--no-memory` 与 `--memory-file` 统一贯通 `api_mapping`、`sql_dict` 与 `baseline` 三类事实。
 
 ### 4.3 闭合“反馈账本 → 离线自愈”断点
 - **`ANOMALY_PARTIAL_API_LOSS`**（[vue_adapter.py](../case_builder/client/vue_adapter.py)、[anomaly_detector.py](../case_builder/agent/anomaly_detector.py)、[clustering.py](../case_builder/audit/clustering.py)）：当页面/子组件从有效 HTTP API 模块导入函数但未解析出 URL 时抛出高危异常并路由至 `ENGINE_HEAL`，避免被 `/common/` 等外部豁免调用掩盖。

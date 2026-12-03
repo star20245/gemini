@@ -16,7 +16,7 @@ from ..model.prompts import STAGE2_FOLLOWUP_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PRO
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from .anomaly_detector import AnomalySignal
-from .critic import CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
+from .critic import CriticFinding, CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
 from .loop import AgentLoop, GateResult, LoopConfig, LoopResult, LoopState
 from .semantic_verifier import SemanticEvidenceVerifier, SemanticVerificationResult
 from .tool_registry import ToolRegistry, ToolSpec

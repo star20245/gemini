@@ -70,7 +70,7 @@ class NetworkCall(BaseModel):
     callee_name: str = Field(default="", description="调用的 API 函数或方法名")
     api_file: Optional[str] = Field(default="", description="定义的 API 文件路径")
     params: List[str] = Field(default_factory=list, description="传递的关键参数列表")
-    source: str = Field(default="static", description="来源标识: static | memory")
+    source: str = Field(default="static", description="来源标识: static | memory | codegraph")
 
 
 class GuardRuleSpec(BaseModel):
@@ -196,6 +196,10 @@ class IClientAdapter(ABC):
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         """返回绑定项目方言配置的适配器实例（默认不持有状态，直接返回自身）。"""
+        return self
+
+    def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
+        """返回绑定共享 RepoIndex 缓存的适配器实例（默认不持有状态，直接返回自身）。"""
         return self
 
     def extract_project_baseline(self, client_root: str) -> ProjectBaseline:

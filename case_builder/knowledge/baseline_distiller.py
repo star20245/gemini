@@ -149,6 +149,7 @@ class BaselineDistiller:
     def build_or_load(
         cls, project_root: str, client_root: str, adapter: IClientAdapter, model_provider: Optional[IModelProvider] = None,
         use_llm: bool = True, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None,
+        fact_store: Optional[VerifiedFactStore] = None, use_cache: bool = True,
     ) -> ProjectBaseline:
         base_d = getattr(dialect_profile, "baseline", None) if dialect_profile else None
         extra_guards = list(getattr(base_d, "extra_guard_globs", None) or [])
@@ -173,15 +174,16 @@ class BaselineDistiller:
             fp = hashlib.sha256((fp + "|" + ",".join(sorted(extra_redact))).encode("utf-8")).hexdigest()
         det.fingerprint, det.source_files = fp, all_files
 
-        store = VerifiedFactStore(project_root, client_root)
-        try:
-            fact = store.get_fresh("baseline", "global", verifier_version=cls.PROMPT_VERSION)
-            if fact and (cached := ProjectBaseline.model_validate(fact.payload)).fingerprint == fp:
-                if det.state_action_index and not cached.state_action_index:
-                    cached.state_action_index = dict(det.state_action_index)
-                return cached
-        except Exception:
-            pass
+        store = (fact_store or VerifiedFactStore(project_root, client_root)) if use_cache else None
+        if store is not None:
+            try:
+                fact = store.get_fresh("baseline", "global", verifier_version=cls.PROMPT_VERSION)
+                if fact and (cached := ProjectBaseline.model_validate(fact.payload)).fingerprint == fp:
+                    if det.state_action_index and not cached.state_action_index:
+                        cached.state_action_index = dict(det.state_action_index)
+                    return cached
+            except Exception:
+                pass
 
         if not use_llm or model_provider is None or not all_files:
             return det
@@ -197,7 +199,7 @@ class BaselineDistiller:
                     raise ValueError(f"基线结论引用了未展示的源码位置 {claim.source_anchor!r}")
             distilled.fingerprint, distilled.source_files = fp, shown
             distilled.state_action_index = dict(bundle.state_action_index or det.state_action_index)
-            if ev_h := store.compute_file_hashes(distilled.source_files):
+            if store is not None and (ev_h := store.compute_file_hashes(distilled.source_files)):
                 store.put(VerifiedFact(kind="baseline", key="global", payload=distilled.model_dump(), evidence_hashes=ev_h, verifier_version=cls.PROMPT_VERSION), require_evidence=True, persist=True)
             return distilled
         except Exception as e:

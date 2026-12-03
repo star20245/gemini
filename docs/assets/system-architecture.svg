@@ -1,0 +1,307 @@
+<svg viewBox="0 0 1080 972" width="1080" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <style>
+      text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
+    </marker>
+    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ef4444"/>
+    </marker>
+  </defs>
+
+  <!-- 1. Canvas Background & Dashed Containers -->
+  <rect x="0" y="0" width="1080" height="972" fill="#ffffff"/>
+
+  <!-- Title & Subtitle -->
+  <text x="540" y="40" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">Code-to-Requirements 系统全景架构图（以最新源码为准）</text>
+  <text x="540" y="58" font-size="10" fill="#64748b" text-anchor="middle">微内核并发编排 · 双通道跨层拓扑切片 · 两阶段 KV-Cache 智能体 · 三层实证门禁 · 交付隔离闸门</text>
+
+  <!-- Left Main Column Containers (x=25..785, w=760) -->
+  <!-- Layer 1 Container: x=25, y=74, w=760, h=92 (bottom=166) -->
+  <rect x="25" y="74" width="760" height="92" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="89" font-size="11" font-weight="bold" fill="#64748b">1. CLI 入口与生命周期编排微内核</text>
+
+  <!-- Layer 2 Container: x=25, y=192, w=760, h=168 (bottom=360) -->
+  <rect x="25" y="192" width="760" height="168" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="207" font-size="11" font-weight="bold" fill="#64748b">2. 确定性静态分析内核与双通道跨层对齐 (0-LLM 共享核)</text>
+
+  <!-- Layer 3 Container: x=25, y=386, w=760, h=198 (bottom=584) -->
+  <rect x="25" y="386" width="760" height="198" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="401" font-size="11" font-weight="bold" fill="#64748b">3. 智能体运行引擎与三层实证门禁 (Inner Loop I)</text>
+
+  <!-- Layer 4 Container: x=25, y=610, w=760, h=88 (bottom=698) -->
+  <rect x="25" y="610" width="760" height="88" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="625" font-size="11" font-weight="bold" fill="#64748b">4. 统一大模型网关与强类型契约 (Model Gateway SPI)</text>
+
+  <!-- Layer 5 Container: x=25, y=724, w=760, h=104 (bottom=828) -->
+  <rect x="25" y="724" width="760" height="104" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="739" font-size="11" font-weight="bold" fill="#64748b">5. 交付隔离闸门与多端资产导出层 (Exporters)</text>
+
+  <!-- Right Side Planes (x=815..1055, w=240) -->
+  <!-- Side Plane A: x=815, y=74, w=240, h=408 (bottom=482) -->
+  <rect x="815" y="74" width="240" height="408" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="827" y="89" font-size="11" font-weight="bold" fill="#64748b">先验知识、方言与统一事实库</text>
+
+  <!-- Side Plane B: x=815, y=510, w=240, h=318 (bottom=828) -->
+  <rect x="815" y="510" width="240" height="318" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="827" y="525" font-size="11" font-weight="bold" fill="#64748b">离线质量护栏与方言自验</text>
+
+  <!-- Bottom Shared Infra Bar: x=25, y=854, w=1030, h=68 (bottom=922) -->
+  <rect x="25" y="854" width="1030" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="869" font-size="11" font-weight="bold" fill="#64748b">公共基础设施层 (Shared Infrastructure)</text>
+
+  <!-- 2. Connectors (Middle Layer) -->
+  <!-- Layer 1 intra-layer -->
+  <path d="M275,126 L285,126" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M555,126 L545,126" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+  <!-- Layer 1 -> Layer 2 -->
+  <path d="M415,157 L415,207" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- Layer 2 Row 1 intra-layer -->
+  <path d="M275,244 L285,244" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M539,244 L549,244" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+
+  <!-- Layer 2 Row 1 -> Row 2 -->
+  <path d="M664,275 C664,284 216,282 216,285" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M415,275 C415,286 593,280 593,285" fill="none" stroke="#a855f7" stroke-width="1.4" marker-end="url(#arrow-purple)"/>
+
+  <!-- Layer 2 -> Layer 3 -->
+  <path d="M216,349 C216,374 147,378 147,403" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <path d="M593,349 C593,376 400,376 400,403" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+
+  <!-- Layer 3 Row 1 intra-layer -->
+  <path d="M257,443 L267,443" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <path d="M527,435 L537,435" fill="none" stroke="#a855f7" stroke-width="1.4" marker-end="url(#arrow-purple)"/>
+  <path d="M543,451 L533,451" fill="none" stroke="#a855f7" stroke-width="1.4" marker-end="url(#arrow-purple)"/>
+
+  <!-- Layer 3 Row 1 -> Row 2 & Reject Loop -->
+  <path d="M350,477 C350,488 155,482 155,491" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <path d="M415,497 L415,483" fill="none" stroke="#ec4899" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
+  <path d="M273,536 L283,536" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <path d="M545,536 L535,536" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3 <-> Layer 4 -->
+  <path d="M385,575 L385,627" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M435,633 L435,581" fill="none" stroke="#a855f7" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-purple)"/>
+  <path d="M283,662 L293,662" fill="none" stroke="#a855f7" stroke-width="1.4" marker-end="url(#arrow-purple)"/>
+  <path d="M555,662 L545,662" fill="none" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3 -> Layer 5 (around Layer 4 or clean left channel? Let's route cleanly at x=156? Wait: 4A is x=42..278, so let's route from Layer 3 Tier-1/2 bottom -> Layer 5 5A via Layer 4? Better: route from Layer 3 Tier-2 -> Layer 5 5A? No, Layer 4 sits between them; instead, connect Layer 3 bottom-left or route cleanly along x=14? No, keep inside x=25. Let's leave a clean vertical path or connect Layer 4 -> Layer 5! Actually in code, AgenticInvestigator calls ModelProvider (Layer 4) and returns FeatureAsset to Orchestrator -> AssetRepository (Layer 5). So Layer 4 -> Layer 5 is semantically accurate as validated JSON return!) -->
+  <path d="M156,691 L156,743" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <path d="M275,785 L285,785" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <path d="M539,785 L549,785" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+
+  <!-- Side Plane A internal connectors -->
+  <path d="M935,367 L935,377" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+  <path d="M935,383 L935,373" fill="none" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-orange)"/>
+
+  <!-- Side Plane B internal connectors -->
+  <path d="M935,635 L935,625" fill="none" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#arrow-orange)"/>
+  <path d="M935,733 L935,625" fill="none" stroke="none"/>
+  <path d="M935,620 L935,620" fill="none"/>
+  <!-- Side Plane B: R7 -> R5 via left side or R6 -> R5 & R7 -> R6? R7 is golden fixtures tested by AuditRunner, so R6->R5 (y=635->625) and R7->R5? Wait R6 is between R5 and R7; let's connect R5<->R6 and R6<->R7 cleanly in the 26px gaps! -->
+  <path d="M935,733 L935,723" fill="none" stroke="#22c55e" stroke-width="1.4" marker-end="url(#arrow-green)"/>
+
+  <!-- Side Plane B -> Side Plane A (.casebuilder.yml writeback) -->
+  <path d="M935,505 L935,493" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+
+  <!-- Cross-column Connectors (Main Column x=785 <-> Side Planes x=815, 30px channel) -->
+  <path d="M790,265 L804,265" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <path d="M810,320 L796,320" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <path d="M810,445 L796,445" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M790,775 L804,775" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+
+  <!-- 3. Module Boxes & Centered Text (Top Layer) -->
+
+  <!-- Layer 1 Boxes (y=100, h=52) -->
+  <rect x="42" y="100" width="228" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="156" y="116" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">CLI 7 子命令 (cli.py)</text>
+  <text x="156" y="131" font-size="9.5" fill="#1e3a8a" text-anchor="middle">scan · build · all · export</text>
+  <text x="156" y="145" font-size="9.5" fill="#1e3a8a" text-anchor="middle">audit · profile · discover-dicts</text>
+
+  <rect x="296" y="100" width="238" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="415" y="116" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">PipelineOrchestrator</text>
+  <text x="415" y="131" font-size="9.5" fill="#1e3a8a" text-anchor="middle">先锋波并发 / arun · 6条件续跑</text>
+  <text x="415" y="145" font-size="9.5" fill="#1e3a8a" text-anchor="middle">run_summary.json 账单统计</text>
+
+  <rect x="560" y="100" width="208" height="52" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="664" y="116" font-size="12" font-weight="bold" fill="#1e293b" text-anchor="middle">PipelineConfig &amp; Bundle</text>
+  <text x="664" y="131" font-size="9.5" fill="#475569" text-anchor="middle">强类型配置与单入口证据包</text>
+  <text x="664" y="145" font-size="9.5" fill="#475569" text-anchor="middle">(config.py)</text>
+
+  <!-- Layer 2 Row 1 Boxes (y=218, h=52) -->
+  <rect x="42" y="218" width="228" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="156" y="234" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">Client SPI + Tree-sitter</text>
+  <text x="156" y="249" font-size="9.5" fill="#1e3a8a" text-anchor="middle">VueAdapter / GenericAdapter</text>
+  <text x="156" y="263" font-size="9.5" fill="#1e3a8a" text-anchor="middle">js_ast · 壳穿透 · 行号切片</text>
+
+  <rect x="296" y="218" width="238" height="52" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="415" y="234" font-size="12" font-weight="bold" fill="#b45309" text-anchor="middle">ProjectAnalyzer 静态核</text>
+  <text x="415" y="249" font-size="9.5" fill="#78350f" text-anchor="middle">入口过滤 · Git增量 · 证据地图</text>
+  <text x="415" y="263" font-size="9.5" fill="#78350f" text-anchor="middle">主键骨架 · 反向字典匹配</text>
+
+  <rect x="560" y="218" width="208" height="52" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="664" y="234" font-size="12" font-weight="bold" fill="#b45309" text-anchor="middle">PathNormalizer 路由对齐</text>
+  <text x="664" y="249" font-size="9.5" fill="#78350f" text-anchor="middle">前缀 / ContextPath / .do 归一</text>
+  <text x="664" y="263" font-size="9.5" fill="#78350f" text-anchor="middle">{param} 与安全后缀匹配</text>
+
+  <!-- Layer 2 Row 2 Boxes (y=296, h=48) -->
+  <rect x="42" y="296" width="348" height="48" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="216" y="314" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">GraphSlicer 通道 A：路由递归 CTE 切片 (≤4跳)</text>
+  <text x="216" y="331" font-size="9.5" fill="#78350f" text-anchor="middle">同语言域 · implements 展开 · MyBatis XML / Entity 抽表</text>
+
+  <rect x="418" y="296" width="350" height="48" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="593" y="314" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">GraphSlicer 通道 B：CodeGraph 跨层边 (client→server)</text>
+  <text x="593" y="331" font-size="9.5" fill="#581c87" text-anchor="middle">直连 HTTP / Tauri IPC / EVENT / RPC · slice_by_symbol</text>
+
+  <!-- Layer 3 Row 1 Boxes (y=414, h=58) -->
+  <rect x="42" y="414" width="210" height="58" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="147" y="431" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">AnomalyDetector (5信号)</text>
+  <text x="147" y="446" font-size="9.5" fill="#831843" text-anchor="middle">ZERO / PARTIAL_API · SHELL</text>
+  <text x="147" y="460" font-size="9.5" fill="#831843" text-anchor="middle">ORPHAN_BACKEND · TRUNCATED</text>
+
+  <rect x="278" y="414" width="244" height="58" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="400" y="431" font-size="12" font-weight="bold" fill="#6b21a8" text-anchor="middle">AgenticInvestigator + Loop</text>
+  <text x="400" y="446" font-size="9.5" fill="#581c87" text-anchor="middle">EXPLORE (4工具 + ready_to_draft)</text>
+  <text x="400" y="460" font-size="9.5" fill="#581c87" text-anchor="middle">SYNTHESIZE (tools XOR schema)</text>
+
+  <rect x="548" y="414" width="220" height="58" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="658" y="431" font-size="12" font-weight="bold" fill="#6b21a8" text-anchor="middle">LocalCodeGraphToolkit</text>
+  <text x="658" y="446" font-size="9.5" fill="#581c87" text-anchor="middle">codegraph_explore (FTS5/BM25)</text>
+  <text x="658" y="460" font-size="9.5" fill="#581c87" text-anchor="middle">read_lines · search · outline</text>
+
+  <!-- Layer 3 Row 2 Boxes (y=502, h=68) -->
+  <rect x="42" y="502" width="226" height="68" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="155" y="521" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">Tier-1 CriticValidator (v4)</text>
+  <text x="155" y="537" font-size="9.5" fill="#831843" text-anchor="middle">8条确定性规则 · 行区间(±2)</text>
+  <text x="155" y="552" font-size="9.5" fill="#831843" text-anchor="middle">伪用例拦截 · 角色/字典防幻觉</text>
+
+  <rect x="294" y="502" width="230" height="68" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="409" y="521" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">Tier-2 SemanticVerifier</text>
+  <text x="409" y="537" font-size="9.5" fill="#831843" text-anchor="middle">零历史 temp=0 · 封闭方法+@</text>
+  <text x="409" y="552" font-size="9.5" fill="#831843" text-anchor="middle">rules + SRS_BODY · 实证等级</text>
+
+  <rect x="550" y="502" width="218" height="68" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="659" y="521" font-size="12" font-weight="bold" fill="#1e293b" text-anchor="middle">EvidenceLedger &amp; IVerifier</text>
+  <text x="659" y="537" font-size="9.5" fill="#475569" text-anchor="middle">初始+工具行区间 · 纯源码语料</text>
+  <text x="659" y="552" font-size="9.5" fill="#475569" text-anchor="middle">Tier-3 可插拔校验 SPI</text>
+
+  <!-- Label for reject loop -->
+  <text x="454" y="491" font-size="9.5" font-weight="bold" fill="#9d174d" text-anchor="middle">驳回重修</text>
+
+  <!-- Layer 4 Boxes (y=638, h=48) -->
+  <rect x="42" y="638" width="236" height="48" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="160" y="656" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">UniversalOpenAICompatible</text>
+  <text x="160" y="673" font-size="9.5" fill="#581c87" text-anchor="middle">requests同步池+httpx异步 · 重试</text>
+
+  <rect x="304" y="638" width="230" height="48" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="419" y="656" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">单轮一体化 / Stage 2 回退</text>
+  <text x="419" y="673" font-size="9.5" fill="#581c87" text-anchor="middle">UnifiedFeatureOutput · 60K前缀</text>
+
+  <rect x="560" y="638" width="208" height="48" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="664" y="656" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">Schema 单一事实源</text>
+  <text x="664" y="673" font-size="9.5" fill="#475569" text-anchor="middle">schema_prompt · LLMBaseModel</text>
+
+  <!-- Layer 5 Boxes (y=754, h=62) -->
+  <rect x="42" y="754" width="228" height="62" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="156" y="772" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">AssetRepository 交付闸门</text>
+  <text x="156" y="788" font-size="9.5" fill="#831843" text-anchor="middle">仅 critic_passed=True 入正式库</text>
+  <text x="156" y="803" font-size="9.5" fill="#831843" text-anchor="middle">驳回隔离 drafts/&lt;sha256&gt;.json</text>
+
+  <rect x="296" y="754" width="238" height="62" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="415" y="772" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">MarkdownExporter (4场景SRS)</text>
+  <text x="415" y="788" font-size="9.5" fill="#14532d" text-anchor="middle">features/*.md · README导航树</text>
+  <text x="415" y="803" font-size="9.5" fill="#14532d" text-anchor="middle">GLOBAL_BASELINE · DATA_DICT</text>
+
+  <rect x="560" y="754" width="208" height="62" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="664" y="772" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">结构化 &amp; 遥测交付</text>
+  <text x="664" y="788" font-size="9.5" fill="#14532d" text-anchor="middle">all_test_cases.json (原子写)</text>
+  <text x="664" y="803" font-size="9.5" fill="#14532d" text-anchor="middle">matrix.csv (BOM) · run_summary</text>
+
+  <!-- Right Side Plane A Boxes -->
+  <rect x="831" y="102" width="208" height="66" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="935" y="119" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">CodeGraph SQLite 图库</text>
+  <text x="935" y="135" font-size="9.5" fill="#14532d" text-anchor="middle">.codegraph/codegraph.db</text>
+  <text x="935" y="150" font-size="9.5" fill="#14532d" text-anchor="middle">nodes · edges(tier) · nodes_fts</text>
+
+  <rect x="831" y="194" width="208" height="68" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="935" y="212" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">DictCatalog (三源合并)</text>
+  <text x="935" y="228" font-size="9.5" fill="#14532d" text-anchor="middle">Static &lt; VerifiedSQL &lt; Snapshot</text>
+  <text x="935" y="243" font-size="9.5" fill="#14532d" text-anchor="middle">字典 · 菜单 · 角色 · 流程 · 开关</text>
+
+  <rect x="831" y="288" width="208" height="74" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="935" y="305" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">VerifiedFactStore (v2.0)</text>
+  <text x="935" y="321" font-size="9.5" fill="#14532d" text-anchor="middle">.casebuilder/facts.json</text>
+  <text x="935" y="336" font-size="9.5" fill="#14532d" text-anchor="middle">baseline · sql_dict · api_mapping</text>
+  <text x="935" y="351" font-size="9.5" fill="#14532d" text-anchor="middle">SHA256[:12] 防腐化自动淘汰</text>
+
+  <rect x="831" y="388" width="208" height="76" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="935" y="405" font-size="12" font-weight="bold" fill="#b45309" text-anchor="middle">方言、基线与人工规则</text>
+  <text x="935" y="421" font-size="9.5" fill="#78350f" text-anchor="middle">.casebuilder.yml · human_feedback</text>
+  <text x="935" y="436" font-size="9.5" fill="#78350f" text-anchor="middle">BaselineDistiller · api_mapping</text>
+  <text x="935" y="451" font-size="9.5" fill="#78350f" text-anchor="middle">sql_mapping (LLM+全量回放验真)</text>
+
+  <!-- Right Side Plane B Boxes -->
+  <rect x="831" y="540" width="208" height="74" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="935" y="557" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">AuditRunner (0-LLM 体检)</text>
+  <text x="935" y="573" font-size="9.5" fill="#831843" text-anchor="middle">INV-00..06 全仓守恒探针</text>
+  <text x="935" y="588" font-size="9.5" fill="#831843" text-anchor="middle">RootCauseCluster 影响分聚类</text>
+  <text x="935" y="603" font-size="9.5" fill="#831843" text-anchor="middle">消费 all_json + drafts/ 遥测</text>
+
+  <rect x="831" y="640" width="208" height="72" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="935" y="658" font-size="12" font-weight="bold" fill="#b45309" text-anchor="middle">ProjectProfiler (Phase 0)</text>
+  <text x="935" y="674" font-size="9.5" fill="#78350f" text-anchor="middle">启发式 + 可选 1-Shot LLM</text>
+  <text x="935" y="690" font-size="9.5" fill="#78350f" text-anchor="middle">Audit 前后零退化自验写入</text>
+
+  <rect x="831" y="738" width="208" height="72" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="935" y="756" font-size="12" font-weight="bold" fill="#166534" text-anchor="middle">Golden Fixtures (4套基准)</text>
+  <text x="935" y="772" font-size="9.5" fill="#14532d" text-anchor="middle">compare_audit_reports 门禁</text>
+  <text x="935" y="788" font-size="9.5" fill="#14532d" text-anchor="middle">max_metrics 防过度提取膨胀</text>
+
+  <!-- Bottom Shared Infra Boxes (y=878, h=34) -->
+  <rect x="42" y="878" width="314" height="34" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="199" y="899" font-size="10.5" fill="#1e293b" text-anchor="middle">RepoIndex · 单次遍历 mtime+SHA256[:12] 缓存</text>
+
+  <rect x="383" y="878" width="314" height="34" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="540" y="899" font-size="10.5" fill="#1e293b" text-anchor="middle">languages.py · 40+ 扩展名与同语言域族事实源</text>
+
+  <rect x="724" y="878" width="314" height="34" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="881" y="899" font-size="10.5" fill="#1e293b" text-anchor="middle">utils.py · 原子写盘 / 路径沙箱 / 行号预算渲染</text>
+
+  <!-- 5. Legend Strip (y=938..958) -->
+  <rect x="130" y="940" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="150" y="950" font-size="10" fill="#475569">入口/前端适配</text>
+
+  <rect x="255" y="940" width="14" height="12" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="275" y="950" font-size="10" fill="#475569">确定性切片/方言</text>
+
+  <rect x="395" y="940" width="14" height="12" rx="3" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="415" y="950" font-size="10" fill="#475569">智能体/大模型/跨层边</text>
+
+  <rect x="555" y="940" width="14" height="12" rx="3" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="575" y="950" font-size="10" fill="#475569">实证门禁/体检/隔离</text>
+
+  <rect x="705" y="940" width="14" height="12" rx="3" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="725" y="950" font-size="10" fill="#475569">持久化底座/交付资产</text>
+
+  <rect x="855" y="940" width="14" height="12" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
+  <text x="875" y="950" font-size="10" fill="#475569">公共底座/契约</text>
+</svg>

@@ -10,6 +10,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, TypeVar, Union
+from weakref import WeakKeyDictionary
 
 import httpx
 import json_repair
@@ -182,7 +183,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         self.max_retries = max(1, max_retries)
         self._local = threading.local()
         self._usage_lock = threading.Lock()
-        self._async_clients: Dict[int, httpx.AsyncClient] = {}
+        self._async_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
         self.total_calls = 0
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
@@ -213,21 +214,34 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         return sess
 
     def _get_async_client(self) -> httpx.AsyncClient:
-        loop_id = id(asyncio.get_running_loop())
-        client = self._async_clients.get(loop_id)
-        if client is None or client.is_closed:
-            client = httpx.AsyncClient(
-                timeout=self.timeout,
-                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
-            )
-            self._async_clients[loop_id] = client
-        return client
+        loop = asyncio.get_running_loop()
+        with self._usage_lock:
+            for lp in list(self._async_clients.keys()):
+                cl = self._async_clients.get(lp)
+                if lp.is_closed() or cl is None or cl.is_closed:
+                    self._async_clients.pop(lp, None)
+            client = self._async_clients.get(loop)
+            if client is None or client.is_closed:
+                client = httpx.AsyncClient(
+                    timeout=self.timeout,
+                    limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+                )
+                self._async_clients[loop] = client
+            return client
 
     async def aclose(self) -> None:
-        for client in list(self._async_clients.values()):
+        with self._usage_lock:
+            clients = list(self._async_clients.values())
+            self._async_clients.clear()
+        for client in clients:
             if not client.is_closed:
                 await client.aclose()
-        self._async_clients.clear()
+
+    async def __aenter__(self) -> "UniversalOpenAICompatibleProvider":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.aclose()
 
     def _record_response(self, data: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
         usage = data.get("usage")

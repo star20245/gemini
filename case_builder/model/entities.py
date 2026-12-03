@@ -161,6 +161,7 @@ class BusinessRuleEntity(_BaseBusinessRuleEntity):
 
 class TestCaseEntity(LLMBaseModel):
     """功能与测试用例实体"""
+    __test__ = False
     case_id: str = Field(description="用例编号 (如 TC_001)")
     type: str = Field(description="用例类型: POSITIVE | NEGATIVE | BOUNDARY | SECURITY")
     title: str = Field(description="用例标题")
