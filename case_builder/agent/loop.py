@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Set,
 
 from pydantic import BaseModel
 
-from ..model.provider import GatewayRequestError, IModelProvider, ToolCall, TurnResponse
+from ..model.provider import GatewayRequestError, IModelProvider, ToolCall, TurnResponse, llm_call_stage
 from .tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ class GateResult:
     feedback: str = ""
     record: Optional[Dict[str, Any]] = None
     payload: Any = None
-    allow_tools: bool = False
+    allow_tools: Optional[bool] = None
 
 
 @dataclass
@@ -33,6 +33,7 @@ class LoopState:
     tool_history: List[str]
     protocol: str
     raw_final_dict: Optional[Dict[str, Any]] = None
+    messages_snapshot: List[Dict[str, Any]] = field(default_factory=list)
 
 
 LoopPhase = Literal["EXPLORE", "SYNTHESIZE"]
@@ -56,10 +57,14 @@ class LoopConfig:
     dedup_tool_calls: bool = False
     allow_tools_after_reject: bool = True
     max_parse_errors: int = 1
+    max_format_retries: int = 1
     raise_on_final_parse_error: bool = False
-    max_history_tool_chars: int = 28000
-    soft_tool_output_chars: int = 2500
+    max_history_tool_chars: int = 14000
+    soft_tool_output_chars: int = 1800
     enable_ready_tool: bool = False
+    require_initial_tool_turn: bool = False
+    initial_phase: Optional[LoopPhase] = None
+    stage_prefix: str = ""
     effort_for_turn: Optional[Callable[[int], Optional[str]]] = None
     effort_for_phase: Optional[Callable[[LoopPhase, int], Optional[str]]] = None
     initial_tool_hint: Optional[str] = None
@@ -95,12 +100,19 @@ class AgentLoop:
     def __init__(
         self, model_provider: IModelProvider, tools: ToolRegistry, final_schema: Type[BaseModel],
         gate: Callable[[Any, LoopState], GateResult], config: Optional[LoopConfig] = None,
+        *,
+        patch_schema: Optional[Type[BaseModel]] = None,
+        patch_merger: Optional[Callable[[Any, Any, LoopState], Any]] = None,
+        can_use_patch: Optional[Callable[[Any, GateResult], bool]] = None,
     ):
         self.model_provider = model_provider
         self.tools = tools
         self.final_schema = final_schema
         self.gate = gate
         self.config = config or LoopConfig()
+        self.patch_schema = patch_schema
+        self.patch_merger = patch_merger
+        self.can_use_patch = can_use_patch
 
     def _init_run(self, system_prompt: str, initial_user_prompt: str, initial_messages: Optional[List[Dict[str, Any]]]):
         cfg = self.config
@@ -111,7 +123,12 @@ class AgentLoop:
         result = LoopResult(messages=messages)
         tools_payload = self.tools.to_openai_tools() if len(self.tools) > 0 else None
         explore_tools = ([*tools_payload, _READY_TO_DRAFT_SCHEMA] if (tools_payload and cfg.enable_ready_tool) else tools_payload)
-        phase: LoopPhase = "EXPLORE" if (tools_payload and cfg.max_tool_turns > 0) else "SYNTHESIZE"
+        if not tools_payload or cfg.max_tool_turns <= 0:
+            phase: LoopPhase = "SYNTHESIZE"
+        elif cfg.initial_phase in ("EXPLORE", "SYNTHESIZE"):
+            phase = cfg.initial_phase
+        else:
+            phase = "EXPLORE"
         return result, messages, explore_tools, phase
 
     def _turn_request(self, result: LoopResult, messages: List[Dict[str, Any]], explore_tools: Optional[List[Dict[str, Any]]], phase: LoopPhase, turn_no: int):
@@ -124,9 +141,12 @@ class AgentLoop:
         req_msgs = list(messages)
         if turn_no == 1 and can_tools and cfg.initial_tool_hint:
             req_msgs.append({"role": "user", "content": cfg.initial_tool_hint})
-        elif not can_tools and cfg.max_tool_turns > 0 and cfg.final_turn_hint and (not messages or messages[-1].get("content") != cfg.final_turn_hint):
+        elif not can_tools and result.tool_turns > 0 and cfg.max_tool_turns > 0 and cfg.final_turn_hint and (not messages or messages[-1].get("content") != cfg.final_turn_hint):
             req_msgs.append({"role": "user", "content": cfg.final_turn_hint})
-        return phase, can_tools, is_hard_final, effort, req_msgs
+        turn_tools = explore_tools
+        if can_tools and turn_tools and cfg.require_initial_tool_turn and result.tool_turns == 0:
+            turn_tools = [t for t in turn_tools if (t.get("function") or {}).get("name") != READY_TO_DRAFT_TOOL]
+        return phase, can_tools, is_hard_final, effort, req_msgs, turn_tools
 
     def _on_call_error(self, exc: Exception, result: LoopResult, messages: List[Dict[str, Any]], turn_no: int, parse_errs: int) -> Tuple[str, int]:
         cfg = self.config
@@ -211,50 +231,75 @@ class AgentLoop:
             messages.append({"role": "user", "content": "本轮调用均已跳过，请依据已有证据输出结果。"})
         return phase, cum_chars
 
-    def _validate_draft(self, turn: TurnResponse, result: LoopResult, messages: List[Dict[str, Any]], can_tools: bool, is_hard_final: bool, turn_no: int):
+    @staticmethod
+    def _is_full_replacement_dict(parsed: Dict[str, Any]) -> bool:
+        has_patch_keys = any(k.startswith(("upsert_", "remove_")) for k in parsed)
+        return ("feature_name" in parsed and "business_rules" in parsed) and not has_patch_keys
+
+    def _validate_draft(
+        self, turn: TurnResponse, result: LoopResult, messages: List[Dict[str, Any]],
+        can_tools: bool, is_hard_final: bool, turn_no: int, *, patch_active: bool = False, format_retries: int = 0,
+    ):
         cfg = self.config
         if turn.raw_assistant_msg:
             messages.append(turn.raw_assistant_msg)
         if turn.truncated:
-            if is_hard_final:
+            format_retries += 1
+            if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
                 result.error_message = "最终响应因长度限制截断"
                 if cfg.raise_on_final_parse_error:
                     raise ValueError(result.error_message)
-                return None, "break", "SYNTHESIZE"
-            result.gate_retries += 1
+                return None, "break", "SYNTHESIZE", format_retries
             result.gate_history.append({"turn": turn_no, "stage": "LENGTH_TRUNCATED", "passed": False, "grounding_score": 0.0, "issues": ["模型响应达到 max_tokens 长度上限被截断，拒绝采信残缺 JSON"], "warnings": []})
-            messages.append({"role": "user", "content": "### [输出因达到最大长度上限被截断 - 拒绝残缺 JSON]\n上一轮输出未完整闭合（finish_reason=length）。请精简各字段冗长描述、避免重复示例，重新输出完整、合法且无截断的最终结果 JSON。"})
-            return None, "continue", "SYNTHESIZE"
+            messages.append({"role": "user", "content": "### [输出因达到最大长度上限被截断 - 拒绝残缺 JSON]\n上一轮输出未完整闭合（已触及最大输出长度）。请精简各字段冗长描述、避免重复示例，重新输出完整、合法且无截断的最终结果 JSON。"})
+            return None, "continue", "SYNTHESIZE", format_retries
 
         if turn.parsed_dict is None:
+            if can_tools and cfg.require_initial_tool_turn and result.tool_turns == 0 and turn_no < cfg.max_total_turns:
+                messages.append({"role": "user", "content": "检测到高优先级源码盲区，请先调用至少一个只读工具（如 `search_code` / `read_code_lines` / `codegraph_explore`）查证真实源码，不要跳过探索。"})
+                return None, "continue", "EXPLORE", format_retries
             if can_tools and not is_hard_final:
                 messages.append({"role": "user", "content": "探索阶段已结束，请直接按要求的 JSON Schema 输出完整最终结果。"})
-                return None, "continue", "SYNTHESIZE"
-            if is_hard_final:
+                return None, "continue", "SYNTHESIZE", format_retries
+            format_retries += 1
+            if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
                 result.error_message = "最终输出不是合法 JSON: 响应正文未包含合法 JSON 对象"
                 if cfg.raise_on_final_parse_error:
                     raise ValueError(result.error_message)
-                return None, "break", "SYNTHESIZE"
-            result.gate_retries += 1
+                return None, "break", "SYNTHESIZE", format_retries
             result.gate_history.append({"turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0, "issues": ["响应正文未包含合法 JSON 对象"], "warnings": []})
-            messages.append({"role": "user", "content": "### [JSON 解析失败 - 请输出完整合法 JSON]\n响应正文未包含合法 JSON 对象"})
-            return None, "continue", "SYNTHESIZE"
+            messages.append({"role": "user", "content": "### [JSON 解析失败 - 请直接输出完整合法 JSON]\n响应正文未包含合法 JSON 对象。注意：当前阶段已禁用工具调用，严禁输出工具调用指令、思考说明或 Markdown 寒暄，必须直接输出单个以 `{` 开头、以 `}` 结尾的合法 JSON 对象。"})
+            return None, "continue", "SYNTHESIZE", format_retries
 
+        state = LoopState(
+            turn=turn_no,
+            tool_turns=result.tool_turns,
+            gate_retries=result.gate_retries,
+            tool_history=list(result.tool_history),
+            protocol=result.protocol,
+            raw_final_dict=turn.parsed_dict,
+            messages_snapshot=list(messages),
+        )
         try:
+            if patch_active and self.patch_schema is not None and self.patch_merger is not None and result.output is not None and not self._is_full_replacement_dict(turn.parsed_dict):
+                patch_obj = self.patch_schema.model_validate(turn.parsed_dict)
+                final_obj = self.patch_merger(result.output, patch_obj, state)
+                merged_dict = final_obj.model_dump() if isinstance(final_obj, BaseModel) else turn.parsed_dict
+                state.raw_final_dict = merged_dict
+                return (final_obj, state, merged_dict), "gate", "SYNTHESIZE", format_retries
             final_obj = self.final_schema.model_validate(turn.parsed_dict)
         except Exception as exc:
-            if is_hard_final:
+            format_retries += 1
+            if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
                 result.error_message = f"最终输出 Schema 校验失败: {exc}"
                 if cfg.raise_on_final_parse_error:
                     raise
-                return None, "break", "SYNTHESIZE"
-            result.gate_retries += 1
+                return None, "break", "SYNTHESIZE", format_retries
             result.gate_history.append({"turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0, "issues": [str(exc)[:300]], "warnings": []})
             messages.append({"role": "user", "content": f"### [JSON Schema 校验失败 - 请基于上一轮草稿修正字段类型与结构]\n{str(exc)[:1000]}"})
-            return None, "continue", "SYNTHESIZE"
+            return None, "continue", "SYNTHESIZE", format_retries
 
-        state = LoopState(turn=turn_no, tool_turns=result.tool_turns, gate_retries=result.gate_retries, tool_history=list(result.tool_history), protocol=result.protocol, raw_final_dict=turn.parsed_dict)
-        return (final_obj, state, turn.parsed_dict), "gate", "SYNTHESIZE"
+        return (final_obj, state, turn.parsed_dict), "gate", "SYNTHESIZE", format_retries
 
     def _apply_gate(self, final_obj: Any, parsed_dict: Dict[str, Any], gate_res: GateResult, result: LoopResult, messages: List[Dict[str, Any]], explore_tools: Optional[List[Dict[str, Any]]], turn_no: int) -> Tuple[bool, LoopPhase]:
         cfg = self.config
@@ -264,24 +309,42 @@ class AgentLoop:
         if gate_res.passed or result.gate_retries >= cfg.max_gate_retries or turn_no >= cfg.max_total_turns:
             return True, "SYNTHESIZE"
         result.gate_retries += 1
-        can_re = bool(explore_tools is not None and result.tool_turns < cfg.max_tool_turns and (cfg.allow_tools_after_reject or gate_res.allow_tools))
+        allow_re = cfg.allow_tools_after_reject if gate_res.allow_tools is None else gate_res.allow_tools
+        can_re = bool(explore_tools is not None and result.tool_turns < cfg.max_tool_turns and allow_re)
         logger.warning("[%s 门禁驳回 修正 %s/%s] %s", cfg.log_prefix, result.gate_retries, cfg.max_gate_retries, (gate_res.feedback or "").splitlines()[0][:120])
         messages.append({"role": "user", "content": gate_res.feedback or "验收门禁未通过，请基于上一轮草稿修正后重新提交。"})
         return False, ("EXPLORE" if can_re else "SYNTHESIZE")
 
+    def _stage_and_schema(self, can_tools: bool, patch_active: bool) -> Tuple[str, Optional[Type[BaseModel]]]:
+        if can_tools:
+            return (self.config.stage_prefix or "EXPLORE"), None
+        active_schema = self.patch_schema if (patch_active and self.patch_schema is not None) else self.final_schema
+        stage_label = self.config.stage_prefix or ("PATCH" if (patch_active and self.patch_schema is not None) else "SYNTHESIZE")
+        return stage_label, active_schema
+
+    def _next_patch_active(self, result: LoopResult, gate_res: GateResult) -> bool:
+        return bool(
+            self.patch_schema is not None
+            and self.patch_merger is not None
+            and result.output is not None
+            and (self.can_use_patch is None or self.can_use_patch(result.output, gate_res))
+        )
+
     def run(self, system_prompt: str, initial_user_prompt: str, *, initial_messages: Optional[List[Dict[str, Any]]] = None) -> LoopResult:
         cfg = self.config
         result, messages, explore_tools, phase = self._init_run(system_prompt, initial_user_prompt, initial_messages)
-        seen_calls, cum_chars, parse_errs = set(), 0, 0
+        seen_calls, cum_chars, parse_errs, patch_active, format_retries = set(), 0, 0, False, 0
 
         for turn_no in range(1, max(1, cfg.max_total_turns) + 1):
             result.steps_taken = turn_no
-            phase, can_tools, is_hard_final, effort, req_msgs = self._turn_request(result, messages, explore_tools, phase, turn_no)
+            phase, can_tools, is_hard_final, effort, req_msgs, turn_tools = self._turn_request(result, messages, explore_tools, phase, turn_no)
+            stage_label, active_schema = self._stage_and_schema(can_tools, patch_active)
             try:
-                turn = self.model_provider.chat_turn(
-                    messages=req_msgs, tools=explore_tools if can_tools else None, tool_choice="auto" if can_tools else None,
-                    reasoning_effort=effort, response_schema=None if can_tools else self.final_schema,
-                )
+                with llm_call_stage(stage_label):
+                    turn = self.model_provider.chat_turn(
+                        messages=req_msgs, tools=turn_tools if can_tools else None, tool_choice="auto" if can_tools else None,
+                        reasoning_effort=effort, response_schema=active_schema,
+                    )
                 result.protocol, parse_errs = turn.protocol, 0
             except Exception as exc:
                 act, parse_errs = self._on_call_error(exc, result, messages, turn_no, parse_errs)
@@ -302,15 +365,21 @@ class AgentLoop:
                 phase, cum_chars = self._finish_tool_batch(turn, result, messages, phase, turn_no, has_ready, dup_flags, pre, cum_chars)
                 continue
 
-            draft, status, phase = self._validate_draft(turn, result, messages, can_tools, is_hard_final, turn_no)
+            draft, status, phase, format_retries = self._validate_draft(
+                turn, result, messages, can_tools, is_hard_final, turn_no,
+                patch_active=patch_active, format_retries=format_retries,
+            )
             if status == "break":
                 break
             if status == "continue" or draft is None:
                 continue
+            format_retries = 0
             final_obj, state, parsed_dict = draft
-            stop, phase = self._apply_gate(final_obj, parsed_dict, self.gate(final_obj, state), result, messages, explore_tools, turn_no)
+            gate_res = self.gate(final_obj, state)
+            stop, phase = self._apply_gate(final_obj, parsed_dict, gate_res, result, messages, explore_tools, turn_no)
             if stop:
                 return result
+            patch_active = self._next_patch_active(result, gate_res)
 
         if result.output is None:
             result.error_message = result.error_message or f"达到最大步数 ({cfg.max_total_turns}) 仍未产出合法终稿 JSON"
@@ -324,16 +393,18 @@ class AgentLoop:
     ) -> LoopResult:
         cfg = self.config
         result, messages, explore_tools, phase = self._init_run(system_prompt, initial_user_prompt, initial_messages)
-        seen_calls, cum_chars, parse_errs = set(), 0, 0
+        seen_calls, cum_chars, parse_errs, patch_active, format_retries = set(), 0, 0, False, 0
 
         for turn_no in range(1, max(1, cfg.max_total_turns) + 1):
             result.steps_taken = turn_no
-            phase, can_tools, is_hard_final, effort, req_msgs = self._turn_request(result, messages, explore_tools, phase, turn_no)
+            phase, can_tools, is_hard_final, effort, req_msgs, turn_tools = self._turn_request(result, messages, explore_tools, phase, turn_no)
+            stage_label, active_schema = self._stage_and_schema(can_tools, patch_active)
             try:
-                turn = await self.model_provider.achat_turn(
-                    messages=req_msgs, tools=explore_tools if can_tools else None, tool_choice="auto" if can_tools else None,
-                    reasoning_effort=effort, response_schema=None if can_tools else self.final_schema,
-                )
+                with llm_call_stage(stage_label):
+                    turn = await self.model_provider.achat_turn(
+                        messages=req_msgs, tools=turn_tools if can_tools else None, tool_choice="auto" if can_tools else None,
+                        reasoning_effort=effort, response_schema=active_schema,
+                    )
                 result.protocol, parse_errs = turn.protocol, 0
             except Exception as exc:
                 act, parse_errs = self._on_call_error(exc, result, messages, turn_no, parse_errs)
@@ -356,16 +427,21 @@ class AgentLoop:
                 phase, cum_chars = self._finish_tool_batch(turn, result, messages, phase, turn_no, has_ready, dup_flags, pre, cum_chars)
                 continue
 
-            draft, status, phase = self._validate_draft(turn, result, messages, can_tools, is_hard_final, turn_no)
+            draft, status, phase, format_retries = self._validate_draft(
+                turn, result, messages, can_tools, is_hard_final, turn_no,
+                patch_active=patch_active, format_retries=format_retries,
+            )
             if status == "break":
                 break
             if status == "continue" or draft is None:
                 continue
+            format_retries = 0
             final_obj, state, parsed_dict = draft
             gate_res = await agate(final_obj, state) if agate is not None else self.gate(final_obj, state)
             stop, phase = self._apply_gate(final_obj, parsed_dict, gate_res, result, messages, explore_tools, turn_no)
             if stop:
                 return result
+            patch_active = self._next_patch_active(result, gate_res)
 
         if result.output is None:
             result.error_message = result.error_message or f"达到最大步数 ({cfg.max_total_turns}) 仍未产出合法终稿 JSON"

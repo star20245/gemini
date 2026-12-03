@@ -144,7 +144,7 @@ class TestP0P1ArchitectureFixes(unittest.TestCase):
 
             children = analyzer.client_adapter._collect_child_vue_components(tmp, "src/views/item/index.vue", max_depth=2)
             self.assertEqual(children, ["src/components/ChildBox.vue"])
-            self.assertIn((tmp, "src/views/item/index.vue", 2), analyzer.client_adapter._child_comp_cache)
+            self.assertIn((os.path.abspath(tmp), "src/views/item/index.vue", 2, False, False), analyzer.client_adapter._child_comp_cache)
 
     def test_no_memory_and_custom_memory_file_propagate_to_sql_dicts_and_baseline(self):
         class _StaticMockProvider:

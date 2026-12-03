@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
+import os
 import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, TypeVar, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -21,14 +24,85 @@ from requests.adapters import HTTPAdapter
 Schema = TypeVar("Schema", bound=BaseModel)
 logger = logging.getLogger(__name__)
 _SCHEMA_CACHE: Dict[type[BaseModel], Dict[str, Any]] = {}
+_TIMING_LOCK = threading.Lock()
+_LLM_TIMING_SINK: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("_LLM_TIMING_SINK", default=None)
+_LLM_CALL_STAGE: contextvars.ContextVar[str] = contextvars.ContextVar("_LLM_CALL_STAGE", default="UNSPECIFIED")
+
+
+@contextmanager
+def record_llm_timings(sink: List[Dict[str, Any]]) -> Iterator[List[Dict[str, Any]]]:
+    """Capture per-call LLM timing & token records within the active context."""
+    tok = _LLM_TIMING_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _LLM_TIMING_SINK.reset(tok)
+
+
+@contextmanager
+def llm_call_stage(stage: str) -> Iterator[str]:
+    """Tag downstream LLM calls with a logical pipeline stage name."""
+    norm = (stage or "UNSPECIFIED").strip().upper() or "UNSPECIFIED"
+    tok = _LLM_CALL_STAGE.set(norm)
+    try:
+        yield norm
+    finally:
+        _LLM_CALL_STAGE.reset(tok)
+
+
+def summarize_llm_timings(timings: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
+    """Aggregate per-call LLM timing & token records grouped by stage."""
+    summary: Dict[str, Dict[str, int]] = {}
+    for item in timings or []:
+        if not isinstance(item, dict):
+            continue
+        stage = str(item.get("stage") or "UNSPECIFIED")
+        bucket = summary.setdefault(
+            stage,
+            {
+                "calls": 0,
+                "elapsed_ms": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "cached_tokens": 0,
+            },
+        )
+        bucket["calls"] += 1
+        for k in ("elapsed_ms", "prompt_tokens", "completion_tokens", "reasoning_tokens", "cached_tokens"):
+            bucket[k] += int(item.get(k) or 0)
+    return summary
+
+
+def _strip_schema_titles(node: Any, *, in_properties_map: bool = False) -> Any:
+    """Drop redundant JSON Schema 'title' annotations without touching actual model property names."""
+    if isinstance(node, list):
+        return [_strip_schema_titles(x, in_properties_map=False) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out: Dict[str, Any] = {}
+    for k, v in node.items():
+        if k == "title" and not in_properties_map and isinstance(v, str):
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _strip_schema_titles(pv, in_properties_map=False) for pk, pv in v.items()}
+        elif k in ("$defs", "definitions") and isinstance(v, dict):
+            out[k] = {dk: _strip_schema_titles(dv, in_properties_map=False) for dk, dv in v.items()}
+        else:
+            out[k] = _strip_schema_titles(v, in_properties_map=False)
+    return out
 
 
 def _cached_json_schema(schema_model: type[BaseModel]) -> Dict[str, Any]:
     cached = _SCHEMA_CACHE.get(schema_model)
     if cached is None:
-        cached = schema_model.model_json_schema()
+        cached = _strip_schema_titles(schema_model.model_json_schema())
         _SCHEMA_CACHE[schema_model] = cached
     return cached
+
+
+class _TransientEmptyChoicesError(ValueError):
+    """Raised when an OpenAI-compatible gateway returns an empty choices list."""
 
 
 class GatewayRequestError(RuntimeError):
@@ -175,12 +249,24 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
 
     RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 
-    def __init__(self, base_url: str, api_key: str, model_name: str, timeout: int = 360, max_retries: int = 3):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        timeout: int = 360,
+        max_retries: int = 3,
+        max_concurrency: Optional[int] = None,
+    ):
         self.endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self.api_key = api_key
         self.model_name = model_name
         self.timeout = timeout
         self.max_retries = max(1, max_retries)
+        env_conc = os.environ.get("CODEGRAPH_LLM_MAX_CONCURRENCY", "8")
+        self.max_concurrency = max(1, int(max_concurrency if max_concurrency is not None else env_conc))
+        self._sync_sem = threading.BoundedSemaphore(self.max_concurrency)
+        self._async_sems: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
         self._local = threading.local()
         self._usage_lock = threading.Lock()
         self._async_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
@@ -190,6 +276,14 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         self.total_retries = 0
         self.total_length_truncations = 0
         self.total_json_repairs = 0
+
+    def _get_async_sem(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._async_sems.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(self.max_concurrency)
+            self._async_sems[loop] = sem
+        return sem
 
     def get_usage_stats(self) -> Dict[str, int]:
         with self._usage_lock:
@@ -243,20 +337,43 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.aclose()
 
-    def _record_response(self, data: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+    def _record_response_with_usage(self, data: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         usage = data.get("usage")
-        choice = data["choices"][0]
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise _TransientEmptyChoicesError(f"模型网关返回空 choices 响应: {str(data)[:240]}")
+        choice = choices[0] or {}
         truncated = choice.get("finish_reason") == "length"
+        p_tok = c_tok = r_tok = cached_tok = 0
+        if isinstance(usage, dict):
+            p_tok = int(usage.get("prompt_tokens") or 0)
+            c_tok = int(usage.get("completion_tokens") or 0)
+            c_det = usage.get("completion_tokens_details")
+            if isinstance(c_det, dict):
+                r_tok = int(c_det.get("reasoning_tokens") or 0)
+            if not r_tok:
+                r_tok = int(usage.get("reasoning_tokens") or 0)
+            p_det = usage.get("prompt_tokens_details")
+            if isinstance(p_det, dict):
+                cached_tok = int(p_det.get("cached_tokens") or 0)
         with self._usage_lock:
             self.total_calls += 1
-            if isinstance(usage, dict):
-                self.total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
-                self.total_completion_tokens += int(usage.get("completion_tokens") or 0)
+            self.total_prompt_tokens += p_tok
+            self.total_completion_tokens += c_tok
             if truncated:
                 self.total_length_truncations += 1
         if truncated:
             logger.warning("[ModelProvider] 模型响应因达到 max_tokens=%s 被截断。", max_tokens)
-        return choice.get("message") or {}, truncated
+        return choice.get("message") or {}, truncated, {
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "reasoning_tokens": r_tok,
+            "cached_tokens": cached_tok,
+        }
+
+    def _record_response(self, data: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+        msg, truncated, _usage = self._record_response_with_usage(data, max_tokens)
+        return msg, truncated
 
     def _build_payload(
         self,
@@ -289,21 +406,33 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             }
         return headers, payload
 
-    def _post_and_collect_message(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
-        resp = self._get_session().post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
-        resp.raise_for_status()
-        return self._record_response(resp.json(), max_tokens)
+    def _post_and_collect_message_with_usage(
+        self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
+    ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
+        with self._sync_sem:
+            resp = self._get_session().post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
+            resp.raise_for_status()
+            data = resp.json()
+        return self._record_response_with_usage(data, max_tokens)
 
-    def _request_with_retries(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+    def _post_and_collect_message(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+        msg, truncated, _usage = self._post_and_collect_message_with_usage(headers, payload, max_tokens)
+        return msg, truncated
+
+    def _request_with_retries_with_usage(
+        self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
+    ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         for attempt in range(1, self.max_retries + 1):
             try:
-                return self._post_and_collect_message(headers, payload, max_tokens)
+                return self._post_and_collect_message_with_usage(headers, payload, max_tokens)
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response is not None else 0
+                body = (e.response.text or "").strip()[:300] if e.response is not None else ""
                 if status not in self.RETRYABLE_HTTP_STATUS or attempt == self.max_retries:
-                    raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}") from e
+                    detail = f" - {body}" if body else ""
+                    raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}{detail}") from e
                 reason = f"HTTP {status}"
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, _TransientEmptyChoicesError) as e:
                 if attempt == self.max_retries:
                     raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
                 reason = type(e).__name__
@@ -313,19 +442,30 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             time.sleep(backoff)
         raise GatewayRequestError("调用大模型网关失败")
 
-    async def _arequest_with_retries(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+    def _request_with_retries(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+        msg, truncated, _usage = self._request_with_retries_with_usage(headers, payload, max_tokens)
+        return msg, truncated
+
+    async def _arequest_with_retries_with_usage(
+        self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
+    ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         client = self._get_async_client()
+        sem = self._get_async_sem()
         for attempt in range(1, self.max_retries + 1):
             try:
-                resp = await client.post(self.endpoint, headers=headers, json=payload)
-                resp.raise_for_status()
-                return self._record_response(resp.json(), max_tokens)
+                async with sem:
+                    resp = await client.post(self.endpoint, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                return self._record_response_with_usage(data, max_tokens)
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code
+                body = (e.response.text or "").strip()[:300]
                 if status not in self.RETRYABLE_HTTP_STATUS or attempt == self.max_retries:
-                    raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}") from e
+                    detail = f" - {body}" if body else ""
+                    raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}{detail}") from e
                 reason = f"HTTP {status}"
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as e:
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, _TransientEmptyChoicesError) as e:
                 if attempt == self.max_retries:
                     raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
                 reason = type(e).__name__
@@ -334,6 +474,46 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             self._record_retry()
             await asyncio.sleep(backoff)
         raise GatewayRequestError("调用大模型网关失败")
+
+    async def _arequest_with_retries(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
+        msg, truncated, _usage = await self._arequest_with_retries_with_usage(headers, payload, max_tokens)
+        return msg, truncated
+
+    @staticmethod
+    def _emit_llm_timing(
+        elapsed_ms: int,
+        usage: Dict[str, int],
+        *,
+        has_tools: bool,
+        has_schema: bool,
+        truncated: bool,
+        at_token_limit: bool = False,
+    ) -> None:
+        stage = _LLM_CALL_STAGE.get()
+        p_tok = int(usage.get("prompt_tokens") or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        r_tok = int(usage.get("reasoning_tokens") or 0)
+        cached_tok = int(usage.get("cached_tokens") or 0)
+        logger.info(
+            "[LLM] stage=%s | %sms | in=%s(cached=%s) out=%s(think=%s) | tools=%s schema=%s",
+            stage, elapsed_ms, p_tok, cached_tok, c_tok, r_tok, has_tools, has_schema,
+        )
+        sink = _LLM_TIMING_SINK.get()
+        if sink is not None:
+            record = {
+                "stage": stage,
+                "elapsed_ms": elapsed_ms,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "reasoning_tokens": r_tok,
+                "cached_tokens": cached_tok,
+                "has_tools": has_tools,
+                "has_schema": has_schema,
+                "truncated": truncated,
+                "at_token_limit": bool(at_token_limit),
+            }
+            with _TIMING_LOCK:
+                sink.append(record)
 
     def _record_retry(self) -> None:
         with self._usage_lock:
@@ -351,8 +531,19 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         response_schema: Optional[type[BaseModel]] = None,
     ) -> TurnResponse:
         headers, payload = self._build_payload(messages, tools, tool_choice, temperature, max_tokens, reasoning_effort, response_schema)
-        msg, truncated = self._request_with_retries(headers, payload, max_tokens)
-        return self._message_to_native_turn(msg, truncated)
+        t0 = time.monotonic()
+        msg, truncated, usage = self._request_with_retries_with_usage(headers, payload, max_tokens)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        turn = self._message_to_native_turn(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
+        self._emit_llm_timing(
+            int((time.monotonic() - t0) * 1000),
+            usage,
+            has_tools="tools" in payload,
+            has_schema="response_format" in payload,
+            truncated=turn.truncated,
+            at_token_limit=bool(max_tokens > 0 and c_tok >= max_tokens),
+        )
+        return turn
 
     async def achat_turn(
         self,
@@ -366,10 +557,28 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         response_schema: Optional[type[BaseModel]] = None,
     ) -> TurnResponse:
         headers, payload = self._build_payload(messages, tools, tool_choice, temperature, max_tokens, reasoning_effort, response_schema)
-        msg, truncated = await self._arequest_with_retries(headers, payload, max_tokens)
-        return self._message_to_native_turn(msg, truncated)
+        t0 = time.monotonic()
+        msg, truncated, usage = await self._arequest_with_retries_with_usage(headers, payload, max_tokens)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        turn = self._message_to_native_turn(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
+        self._emit_llm_timing(
+            int((time.monotonic() - t0) * 1000),
+            usage,
+            has_tools="tools" in payload,
+            has_schema="response_format" in payload,
+            truncated=turn.truncated,
+            at_token_limit=bool(max_tokens > 0 and c_tok >= max_tokens),
+        )
+        return turn
 
-    def _message_to_native_turn(self, msg: Dict[str, Any], truncated: bool) -> TurnResponse:
+    def _message_to_native_turn(
+        self,
+        msg: Dict[str, Any],
+        truncated: bool,
+        *,
+        completion_tokens: int = 0,
+        max_tokens: int = 0,
+    ) -> TurnResponse:
         content = msg.get("content") or ""
         raw_tcs = msg.get("tool_calls") or []
         if raw_tcs:
@@ -405,6 +614,14 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             parsed, repaired = self._parse_dict_with_meta(content)
         except ValueError:
             parsed, repaired = None, False
+        if max_tokens > 0 and completion_tokens >= max_tokens and (repaired or parsed is None or not content.strip()):
+            with self._usage_lock:
+                self.total_length_truncations += 1
+            logger.warning(
+                "[ModelProvider] 模型输出触及 max_tokens=%s 且 JSON 残缺，强制判定为截断 (忽略网关 stop)。",
+                max_tokens,
+            )
+            return TurnResponse(content=content, parsed_dict=None, raw_assistant_msg=raw_msg, truncated=True)
         if parsed is not None and (
             "tool_calls" in parsed
             or str(parsed.get("status", "")).strip().upper() == "NEED_CONTEXT"

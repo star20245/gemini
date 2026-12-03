@@ -1068,8 +1068,11 @@ class ProjectAnalyzer:
         asset: FeatureAsset,
         ui_rules: UIRules,
         dict_catalog: Optional[DictCatalog] = None,
+        *,
+        network_calls: Optional[List[NetworkCall]] = None,
+        backend_slices: Optional[List[BackendSlice]] = None,
     ) -> None:
-        """Critic 通过后仅装配确定性权限标签附录，不改写语义正文与接口/库表"""
+        """Critic 通过后装配确定性权限标签、接口主键与库表骨架，不覆盖模型已生成的语义说明"""
         if ui_rules.permissions:
             if asset.access_control is None:
                 asset.access_control = AccessControlSpec(roles_or_permissions=list(ui_rules.permissions))
@@ -1078,3 +1081,65 @@ class ProjectAnalyzer:
                 for p in ui_rules.permissions:
                     if p not in existing_perms:
                         asset.access_control.roles_or_permissions.append(p)
+
+        if network_calls:
+            def _ep_key(ep: str) -> str:
+                return " ".join((ep or "").split()).upper()
+
+            matched_map = {
+                f"{s.route_method.upper()} {s.route_path}".upper(): s.matched
+                for s in (backend_slices or [])
+            }
+            by_ep: Dict[str, ApiContractEntity] = {}
+            for c in asset.api_contracts:
+                ek = _ep_key(c.endpoint)
+                if ek and ek not in by_ep:
+                    by_ep[ek] = c
+            for nc in network_calls:
+                ep = f"{(nc.method or 'POST').upper()} {nc.path}".strip()
+                ek = _ep_key(ep)
+                if not ek:
+                    continue
+                is_matched = matched_map.get(
+                    ek,
+                    any(s.matched and nc.path and nc.path in s.route_path for s in (backend_slices or [])),
+                )
+                gtype = "源码实证" if is_matched else "契约推演"
+                if ek in by_ep:
+                    if not (by_ep[ek].grounding_type or "").strip():
+                        by_ep[ek].grounding_type = gtype
+                else:
+                    purpose = f"前端调用 {nc.callee_name}" if nc.callee_name else "关联业务接口"
+                    new_ac = ApiContractEntity(endpoint=ep, purpose=purpose, grounding_type=gtype)
+                    by_ep[ek] = new_ac
+                    asset.api_contracts.append(new_ac)
+
+        if backend_slices:
+            def _tbl_key(name: str) -> str:
+                return re.split(r"[（(\s]", (name or "").strip(), 1)[0].strip().lower()
+
+            by_tbl: Dict[str, TableSchemaEntity] = {}
+            for ts in asset.table_schemas:
+                tk = _tbl_key(ts.table_name)
+                if tk and tk not in by_tbl:
+                    by_tbl[tk] = ts
+            for bs in backend_slices:
+                for raw_ts in (bs.table_schemas or []):
+                    det_ts = raw_ts if isinstance(raw_ts, TableSchemaEntity) else TableSchemaEntity.model_validate(raw_ts)
+                    tk = _tbl_key(det_ts.table_name)
+                    if not tk:
+                        continue
+                    if tk in by_tbl:
+                        cur = by_tbl[tk]
+                        if not cur.entity_name and det_ts.entity_name:
+                            cur.entity_name = det_ts.entity_name
+                        if not cur.primary_key and det_ts.primary_key:
+                            cur.primary_key = det_ts.primary_key
+                        if not cur.key_columns and det_ts.key_columns:
+                            cur.key_columns = list(det_ts.key_columns)
+                        if not cur.source_anchor and det_ts.source_anchor:
+                            cur.source_anchor = det_ts.source_anchor
+                    else:
+                        new_ts = det_ts.model_copy(deep=True)
+                        by_tbl[tk] = new_ts
+                        asset.table_schemas.append(new_ts)

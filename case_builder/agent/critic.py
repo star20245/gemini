@@ -55,6 +55,7 @@ class EvidenceContext:
     project_root: Optional[str] = None
     client_root: Optional[str] = None
     repo_index: Optional[Any] = None
+    has_high_anomalies: bool = False
 
     def with_updates(self, **kwargs) -> "EvidenceContext":
         data = {
@@ -69,6 +70,7 @@ class EvidenceContext:
             "project_root": self.project_root,
             "client_root": self.client_root,
             "repo_index": self.repo_index,
+            "has_high_anomalies": self.has_high_anomalies,
         }
         data.update(kwargs)
         return EvidenceContext(**data)
@@ -191,6 +193,17 @@ class ObservedSourceIndex:
                     return None
         return self._lines_cache[source]
 
+    @staticmethod
+    def _is_trivial_bridge_line(line: str) -> bool:
+        s = (line or "").strip()
+        if not s:
+            return True
+        if s.startswith(("//", "/*", "*", "*/", "#", "--", "<!--", "-->", "@")):
+            return True
+        if re.match(r"^</?(?:template|script|style)(?:\s[^>]*)?>$", s, re.I):
+            return True
+        return False
+
     def is_range_observed(self, source: Path, start: int, end: int, tolerance: int = 2) -> Tuple[bool, Optional[List[Tuple[int, int]]]]:
         if source not in self.observed_ranges or self.observed_ranges[source] is None:
             return True, None
@@ -198,9 +211,17 @@ class ObservedSourceIndex:
         if not raw:
             return False, []
         gap = max(1, int(tolerance))
+        disk_lines: Optional[List[str]] = None
         merged: List[Tuple[int, int]] = [raw[0]]
         for rs, re_ln in raw[1:]:
-            if rs <= merged[-1][1] + gap:
+            can_bridge = rs <= merged[-1][1] + gap
+            if not can_bridge and self.on_disk and 0 < (rs - merged[-1][1] - 1) <= 12:
+                if disk_lines is None:
+                    disk_lines = self.read_lines(source) or []
+                if disk_lines and rs - 1 <= len(disk_lines):
+                    between = disk_lines[merged[-1][1]:rs - 1]
+                    can_bridge = all(self._is_trivial_bridge_line(ln) for ln in between)
+            if can_bridge:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], re_ln))
             else:
                 merged.append((rs, re_ln))
@@ -249,19 +270,30 @@ class ObservedSourceIndex:
             if start < 1 or start > total:
                 return None
             if expand_enclosing and (enc := self._find_enclosing_node(source, start)) is not None:
-                ns, ne = max(1, enc[0]), min(total, enc[1])
+                # 只向外扩展上下文，绝不将引用区间 [start, e_base] 反向截短
+                ns, ne = min(max(1, enc[0]), start), max(min(total, enc[1]), e_base)
                 steps = 0
                 while ns > 1 and steps < 6 and lines[ns - 2].strip().startswith("@"):
                     ns -= 1
                     steps += 1
                 if ne - ns + 1 <= max_lines:
                     return "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(ns, ne + 1))
-                he = min(ne, ns + 11)
-                ws, we = max(he + 1, start - max(0, radius)), min(ne, e_base + max(0, radius))
-                we = min(ne, we, ws + max(1, max_lines - (he - ns + 1)) - 1)
-                parts = [f"{ln}: {lines[ln - 1]}" for ln in range(ns, he + 1)]
+                cite_len = e_base - start + 1
+                if cite_len >= max_lines:
+                    we = min(total, start + max(1, max_lines) - 1)
+                    return "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(start, we + 1))
+                head_budget = max(0, max_lines - cite_len - 2)
+                he = min(start - 1, ns + min(11, head_budget) - 1) if (start > ns and head_budget > 0) else (ns - 1)
+                pad = max(0, (max_lines - (max(0, he - ns + 1) + cite_len)) // 2)
+                ws = max(he + 1, start - min(max(0, radius), pad))
+                rem = max(1, max_lines - (max(0, he - ns + 1) if he >= ns else 0))
+                we = min(ne, max(e_base, min(ne, e_base + min(max(0, radius), pad))), ws + rem - 1)
+                if we < e_base:
+                    we = min(ne, e_base)
+                    ws = max(he + 1, we - rem + 1)
+                parts = [f"{ln}: {lines[ln - 1]}" for ln in range(ns, he + 1)] if he >= ns else []
                 if ws <= we:
-                    if ws > he + 1:
+                    if he >= ns and ws > he + 1:
                         parts.append("... (方法体中间省略)")
                     parts.extend(f"{ln}: {lines[ln - 1]}" for ln in range(ws, we + 1))
                 return "\n".join(parts)
@@ -287,13 +319,14 @@ def check_non_empty_core(asset: FeatureAsset, ctx: EvidenceContext) -> List[Crit
     return out
 
 
-def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tuple[List[CriticFinding], int, int]:
+def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tuple[List[CriticFinding], int, int, int]:
     findings: List[CriticFinding] = []
-    sources, total_anchors, grounded_anchors = ObservedSourceIndex(ctx), 0, 0
+    sources, total_anchors, grounded_anchors, source_rule_count = ObservedSourceIndex(ctx), 0, 0, 0
     reject = lambda code, msg: findings.append(CriticFinding(code=code, severity="ISSUE", stage="STAGE1_SRS", message=msg, blocks_memory=True))
 
     for i, rule in enumerate(asset.business_rules, 1):
         rid, structured = rule.rule_id or f"BR_{i:03d}", rule.anchor
+        is_inferred = ("契约推演" in (rule.code_anchor or "")) or bool(structured and structured.grounding == "inferred")
         if structured and structured.file and rule.code_anchor == structured.format_str():
             refs = [structured]
         else:
@@ -303,6 +336,7 @@ def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tup
         if not refs and not (structured and structured.grounding == "inferred"):
             total_anchors += 1
             reject("MISSING_SOURCE_ANCHOR", f"规则 {rid} 缺少可核验的源码位置，请补查并引用实际文件。")
+        rule_has_source = False
         for ref in refs:
             total_anchors += 1
             if (source := sources.match(ref.file)) is None:
@@ -329,7 +363,11 @@ def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tup
                         reject("ANCHOR_SYMBOL_NOT_FOUND", f"规则 {rid} 的符号 '{sym}' 未出现在 '{ref.file}' 的引用范围内。")
                         continue
             grounded_anchors += 1
-    return findings, total_anchors, grounded_anchors
+            if not is_inferred and ref.grounding != "inferred":
+                rule_has_source = True
+        if rule_has_source:
+            source_rule_count += 1
+    return findings, total_anchors, grounded_anchors, source_rule_count
 
 
 def check_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> List[CriticFinding]:
@@ -461,14 +499,25 @@ class CriticValidator:
 
     @classmethod
     def verify_with_context(cls, asset: FeatureAsset, context: EvidenceContext, rules: Optional[Sequence[CriticRule]] = None) -> CriticReport:
-        findings, tot, ok = [], 0, 0
+        findings, tot, ok, src_rule_cnt = [], 0, 0, None
         for rule_fn in (tuple(rules) if rules is not None else cls.DEFAULT_RULES):
             if rule_fn is check_anchor_grounding:
-                rf, t_cnt, o_cnt = _evaluate_anchor_grounding(asset, context)
-                tot, ok = tot + t_cnt, ok + o_cnt
+                rf, t_cnt, o_cnt, sr_cnt = _evaluate_anchor_grounding(asset, context)
+                tot, ok, src_rule_cnt = tot + t_cnt, ok + o_cnt, sr_cnt
                 findings.extend(rf)
             else:
                 findings.extend(rule_fn(asset, context))
+        if src_rule_cnt is not None and asset.business_rules and src_rule_cnt == 0:
+            if context.has_high_anomalies:
+                findings.append(CriticFinding(
+                    code="HIGH_ANOMALY_ALL_INFERRED", severity="ISSUE", stage="STAGE1_SRS", blocks_memory=True,
+                    message="页面存在高优先级静态盲区，但全部业务规则均为【契约推演】且缺乏真实业务源码锚点，请先使用工具定位并精读真实组件/接口源码后再输出。",
+                ))
+            else:
+                findings.append(CriticFinding(
+                    code="ALL_RULES_INFERRED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
+                    message="全部业务规则均为【契约推演】，缺乏源码实证锚点，暂不写入实证记忆。",
+                ))
         issues = [f.message for f in findings if f.severity == "ISSUE"]
         warnings = [f.message for f in findings if f.severity == "WARNING"]
         score = round(ok / tot, 2) if tot > 0 else 0.0

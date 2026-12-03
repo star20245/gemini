@@ -24,18 +24,42 @@ _UI_LIB_PREFIXES = ("x-", "el-", "a-", "n-", "t-", "van-", "vxe-", "router-", "k
 class VueAdapter(IClientAdapter):
     """Unified Vue 2/3 adapter powered by Tree-sitter AST and shared RepoIndex caching."""
 
-    def __init__(self, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None):
+    def __init__(
+        self,
+        dialect_profile: Optional[Any] = None,
+        repo_index: Optional[RepoIndex] = None,
+        routed_components_by_root: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
+    ):
         self._global_comp_cache: Dict[str, Dict[str, str]] = {}
-        self._child_comp_cache: Dict[Tuple[str, str, int], List[str]] = {}
+        self._child_comp_cache: Dict[Tuple[str, str, int, bool, bool], Tuple[List[str], List[Dict[str, str]]]] = {}
+        self._routed_components_by_root: Dict[str, Dict[str, Tuple[str, str]]] = dict(routed_components_by_root or {})
         self._cache_lock = threading.Lock()
         self.dialect_profile = dialect_profile
         self._injected_index = repo_index
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
-        return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index)
+        return type(self)(
+            dialect_profile=dialect_profile,
+            repo_index=self._injected_index,
+            routed_components_by_root=self._routed_components_by_root,
+        )
 
-    def with_repo_index(self, repo_index: Optional[RepoIndex]) -> "IClientAdapter":
-        return type(self)(dialect_profile=self.dialect_profile, repo_index=repo_index)
+    def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
+        return type(self)(
+            dialect_profile=self.dialect_profile,
+            repo_index=repo_index,
+            routed_components_by_root=self._routed_components_by_root,
+        )
+
+    def with_routed_components(self, routed_components: Optional[Dict[str, Tuple[str, str]]]) -> "IClientAdapter":
+        merged = dict(self._routed_components_by_root)
+        if routed_components is not None:
+            merged["*"] = dict(routed_components)
+        return type(self)(
+            dialect_profile=self.dialect_profile,
+            repo_index=self._injected_index,
+            routed_components_by_root=merged,
+        )
 
     def _index_for(self, client_root: str) -> RepoIndex:
         if self._injected_index is not None and os.path.abspath(self._injected_index.root) == os.path.abspath(client_root):
@@ -186,20 +210,47 @@ class VueAdapter(IClientAdapter):
             self._global_comp_cache[client_root] = index
         return index
 
+    def _get_routed_map(self, client_root: str) -> Dict[str, Tuple[str, str]]:
+        abs_root = os.path.abspath(client_root)
+        with self._cache_lock:
+            return dict(self._routed_components_by_root.get(abs_root) or self._routed_components_by_root.get("*") or {})
+
     def _collect_child_vue_components(self, client_root: str, comp_rel: str, max_depth: int = 2) -> List[str]:
+        children, _refs = self._collect_child_vue_components_scoped(
+            client_root, comp_rel, max_depth=max_depth, stop_at_routed=False,
+        )
+        return children
+
+    def _collect_child_vue_components_scoped(
+        self,
+        client_root: str,
+        comp_rel: str,
+        max_depth: int = 2,
+        *,
+        stop_at_routed: bool = False,
+    ) -> Tuple[List[str], List[Dict[str, str]]]:
+        routed_map = self._get_routed_map(client_root) if stop_at_routed else {}
+        norm_root_comp = (comp_rel or "").replace("\\", "/")
+        cache_key = (os.path.abspath(client_root), norm_root_comp, max_depth, bool(stop_at_routed), bool(routed_map))
         if self._injected_index is not None:
             with self._cache_lock:
-                cached = self._child_comp_cache.get((client_root, comp_rel, max_depth))
+                cached = self._child_comp_cache.get(cache_key)
             if cached is not None:
-                return list(cached)
+                return list(cached[0]), [dict(x) for x in cached[1]]
 
-        visited: Set[str] = {comp_rel}
+        visited: Set[str] = {norm_root_comp}
         result: List[str] = []
-        queue: List[Tuple[str, int]] = [(comp_rel, 0)]
+        child_entry_refs: List[Dict[str, str]] = []
+        seen_ref_paths: Set[str] = set()
+        queue: List[Tuple[str, int]] = [(norm_root_comp, 0)]
         ui_d = self._get_ui_dialect()
         extra_shells = [re.escape(t.strip()) for t in (getattr(ui_d, "shell_component_tags", None) or [])
                         if t and re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", t.strip())]
         shell_alt = "|".join(["component"] + extra_shells)
+
+        def _is_shared_widget(rel_path: str) -> bool:
+            low_p = f"/{rel_path.strip('/').lower()}/"
+            return any(seg in low_p for seg in ("/common/", "/components/", "/shared/", "/widgets/"))
 
         while queue:
             cur_rel, depth = queue.pop(0)
@@ -214,17 +265,14 @@ class VueAdapter(IClientAdapter):
             ast_imp = js_ast.extract_es_imports_ast(script_src)
             specs = [m for _, m in ast_imp["default_or_ns"]] + [m for m, _ in ast_imp["named"]] + ast_imp["dynamic"]
 
+            raw_candidates: List[str] = []
             for spec in specs:
                 s = (spec or "").strip()
                 if not s.startswith((".", "@/")) or "components/layouts" in s or "/mixins/" in s or s.startswith("@/mixins/"):
                     continue
                 resolved = self._resolve_vue_module_path(client_root, cur_dir, s)
                 if resolved:
-                    child_rel = os.path.relpath(resolved, client_root).replace("\\", "/")
-                    if child_rel not in visited:
-                        visited.add(child_rel)
-                        result.append(child_rel)
-                        queue.append((child_rel, depth + 1))
+                    raw_candidates.append(os.path.relpath(resolved, client_root).replace("\\", "/"))
 
             dyn_names: List[str] = []
             for pat in (
@@ -247,12 +295,10 @@ class VueAdapter(IClientAdapter):
             gidx = self._get_global_component_index(client_root) if (dyn_names or len(content) < 1800) else {}
             for dname in dyn_names:
                 t_rel = gidx.get(dname.lower())
-                if t_rel and t_rel not in visited:
-                    visited.add(t_rel)
-                    result.append(t_rel)
-                    queue.append((t_rel, depth + 1))
+                if t_rel:
+                    raw_candidates.append(t_rel)
 
-            if len(content) < 1800 and len(visited) == 1:
+            if len(content) < 1800 and len(visited) == 1 and not raw_candidates:
                 tpl_m = re.search(r"<template[^>]*>([\s\S]*)</template>", content, re.IGNORECASE)
                 tpl_src = tpl_m.group(1) if tpl_m else ""
                 for tm in re.finditer(r"<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?=\s|/|>)", tpl_src):
@@ -260,15 +306,33 @@ class VueAdapter(IClientAdapter):
                     if tag_name.startswith(_UI_LIB_PREFIXES):
                         continue
                     t_rel = gidx.get(tag_name) or gidx.get(tag_name.replace("-", ""))
-                    if t_rel and t_rel not in visited:
-                        visited.add(t_rel)
-                        result.append(t_rel)
-                        queue.append((t_rel, depth + 1))
+                    if t_rel:
+                        raw_candidates.append(t_rel)
+
+            dedup_cands = list(dict.fromkeys(c.replace("\\", "/") for c in raw_candidates if c))
+            is_tiny_wrapper = (depth == 0 and len(content) < 600 and len(dedup_cands) <= 1)
+
+            for child_rel in dedup_cands:
+                if child_rel in visited:
+                    continue
+                if stop_at_routed and routed_map and child_rel != norm_root_comp and child_rel in routed_map and not _is_shared_widget(child_rel) and not is_tiny_wrapper:
+                    if child_rel not in seen_ref_paths:
+                        seen_ref_paths.add(child_rel)
+                        etitle, eroute = routed_map[child_rel]
+                        child_entry_refs.append({
+                            "entry_title": etitle,
+                            "route_path": eroute,
+                            "component_path": child_rel,
+                        })
+                    continue
+                visited.add(child_rel)
+                result.append(child_rel)
+                queue.append((child_rel, depth + 1))
 
         if self._injected_index is not None:
             with self._cache_lock:
-                self._child_comp_cache[(client_root, comp_rel, max_depth)] = list(result)
-        return result
+                self._child_comp_cache[cache_key] = (list(result), [dict(x) for x in child_entry_refs])
+        return result, child_entry_refs
 
     def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
         entries: List[ClientEntry] = []
@@ -351,6 +415,28 @@ class VueAdapter(IClientAdapter):
             e.consumed_components = children
             consumed.update(children)
 
+        if not include_standalone and consumed:
+            shared_segs = ("/common/", "/components/", "/shared/", "/widgets/")
+            entries = [
+                e for e in entries
+                if not (
+                    e.component_path in consumed
+                    and any(
+                        seg in f"/{(e.route_path or '').strip('/').lower()}/"
+                        or seg in f"/{(e.component_path or '').strip('/').lower()}/"
+                        for seg in shared_segs
+                    )
+                )
+            ]
+
+        routed_map = {
+            e.component_path.replace("\\", "/"): (e.entry_title, e.route_path)
+            for e in entries
+            if e.component_path and not e.is_standalone
+        }
+        with self._cache_lock:
+            self._routed_components_by_root[os.path.abspath(client_root)] = routed_map
+
         if include_standalone:
             for item in idx.all_files(subdir="src/views", exts=(".vue",)):
                 rel = item.rel_path
@@ -399,8 +485,11 @@ class VueAdapter(IClientAdapter):
         if not os.path.isfile(full_comp):
             return rules
 
-        child_rels = self._collect_child_vue_components(client_root, component_path, max_depth=2)
+        child_rels, child_entry_refs = self._collect_child_vue_components_scoped(
+            client_root, component_path, max_depth=2, stop_at_routed=True,
+        )
         rules.aggregated_components = child_rels
+        rules.child_entry_refs = child_entry_refs
         entry_raw = self._read_text(client_root, full_comp)[:2048]
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
         rem_tpl = 4000
@@ -481,16 +570,43 @@ class VueAdapter(IClientAdapter):
         unresolved: Dict[str, List[str]] = {}
         rd = getattr(self.dialect_profile, "routing", None) if self.dialect_profile else None
         ignored_pfxs = ["/" + p.strip().strip("/").lower() for p in (getattr(rd, "ignore_unmatched_prefixes", None) or []) if p and p.strip()]
-        child_rels = self._collect_child_vue_components(client_root, component_path, max_depth=2)
+        child_rels, _refs = self._collect_child_vue_components_scoped(
+            client_root, component_path, max_depth=2, stop_at_routed=True,
+        )
 
         def _scan_api_imports(src_text: str, cur_dir: str) -> None:
             script_src = self._extract_script_block(src_text)
+            script_body = re.sub(r"^\s*import\b[^;\n]*;?", "", script_src, flags=re.M)
+            script_body = re.sub(r"//[^\n]*|/\*.*?\*/", "", script_body, flags=re.S)
+            tpl_blocks = self._extract_tag_blocks_with_lines(src_text, "template")
+            template_src = "\n".join(ln for _, lines in tpl_blocks for ln in lines) if tpl_blocks else ""
+            usage_corpus = f"{script_body}\n{template_src}"
+            clean_body = re.sub(
+                r"\b(?:methods|watch|props|components)\s*:\s*\{\s*\}|data\s*\(\)\s*\{\s*return\s*\{\s*\}\s*;?\s*\}|(?:created|mounted)\s*\(\)\s*\{\s*\}",
+                "",
+                script_body,
+            )
+            has_real_body = bool(
+                re.search(r"[A-Za-z_$][\w$]*\s*\(", clean_body)
+                or re.search(r"@[\w.-]+\s*=", template_src)
+            )
             imp = js_ast.extract_es_imports_ast(script_src)
             targets: List[Tuple[str, List[str]]] = []
             for mod, specs in imp["named"]:
                 ml = mod.lower()
                 if any(k in ml for k in ("/api", "/service", "/services", "/request", "/requests", "/http")) or any(k in os.path.basename(ml) for k in ("api", "service", "request", "http")) or mod.startswith("."):
-                    fns = [orig for orig, _ in specs if orig]
+                    used_fns = [
+                        orig for orig, local in specs
+                        if orig and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(local or orig)}(?![A-Za-z0-9_$])", usage_corpus)
+                    ]
+                    base_mod = os.path.basename(ml).split(".")[0]
+                    is_shared_helper_mod = base_mod in ("common", "workflow", "base")
+                    if used_fns:
+                        fns = used_fns
+                    elif has_real_body and is_shared_helper_mod:
+                        fns = []
+                    else:
+                        fns = [orig for orig, _ in specs if orig]
                     if fns:
                         targets.append((mod, fns))
             for alias, mod in imp["default_or_ns"]:

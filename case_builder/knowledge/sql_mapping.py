@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..facts.models import VerifiedFact
 from ..facts.store import VerifiedFactStore
-from ..model.provider import IModelProvider
+from ..model.provider import IModelProvider, llm_call_stage
 from ..repo_index import RepoIndex
 from . import sql_parser
 from .base import DictCatalog, DictDefinition, DictItem, MenuNode, RoleBinding
@@ -538,16 +538,17 @@ def _discover(
     }
     try:
         res.model_calls = 1
-        prop = MappingProposal.model_validate(
-            provider.generate_structured_json(
-                system_prompt=_SYSTEM_PROMPT,
-                user_prompt=json.dumps({"tables": samples}, ensure_ascii=False),
-                schema_model=MappingProposal,
-                temperature=0.0,
-                reasoning_effort="none",
-                max_attempts=1,
+        with llm_call_stage("SQL_DICT"):
+            prop = MappingProposal.model_validate(
+                provider.generate_structured_json(
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=json.dumps({"tables": samples}, ensure_ascii=False),
+                    schema_model=MappingProposal,
+                    temperature=0.0,
+                    reasoning_effort="none",
+                    max_attempts=1,
+                )
             )
-        )
     except Exception as exc:
         res.status, res.note = "error", f"候选映射生成失败（{type(exc).__name__}）"
         return res

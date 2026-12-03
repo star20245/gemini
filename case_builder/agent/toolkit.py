@@ -111,6 +111,8 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         total = len(lines)
         s = max(1, int(start))
         e = min(total, max(s, int(end)), s + 199)
+        if self.ledger.is_tool_range_covered(rel, s, e):
+            return f"[read_code_lines] {rel} L{s}-L{e} 已在本轮工具历史中完整读取过，请直接复用前文源码或读取其他未读行区间。"
         self.register_observed_file(rel, start_line=s, end_line=e, origin="tool")
         if file_path and file_path != rel:
             self.register_observed_file(file_path, start_line=s, end_line=e, origin="tool")
@@ -118,7 +120,7 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         self.ledger.record_corpus(block)
         return block
 
-    def _try_cli_explore(self, query: str, max_chars: int = 8000) -> Optional[str]:
+    def _try_cli_explore(self, query: str, max_chars: int = 6000) -> Optional[str]:
         cli_bin = shutil.which("codegraph")
         if not cli_bin:
             return None
@@ -133,7 +135,7 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         except Exception:
             return None
 
-    def codegraph_explore(self, query: str, max_chars: int = 8000) -> str:
+    def codegraph_explore(self, query: str, max_chars: int = 6000) -> str:
         q = (query or "").strip()
         if not q:
             return "[codegraph_explore] 请提供有效的符号或路径关键字。"
@@ -226,10 +228,10 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
             if not hits:
                 continue
             total_hits += len(hits)
-            if shown >= 24:
+            if shown >= 16:
                 continue
             for file_shown, lineno in enumerate(hits):
-                if shown >= 24 or file_shown >= 3:
+                if shown >= 16 or file_shown >= 3:
                     break
                 shown += 1
                 cs, ce = (lineno, lineno) if ctx_n == 0 else (max(1, lineno - ctx_n), min(len(lines), lineno + ctx_n))
@@ -251,13 +253,14 @@ class LocalCodeGraphToolkit(IInvestigationToolkit):
         if not abs_path:
             return f"[outline_file] 未找到工程内文件或路径受限: {file_path}"
         rel = os.path.relpath(abs_path, self.project_root).replace("\\", "/")
+        hint = "\n> 提示：以上大纲仅用于定位符号起止行，写入 code_anchor 前请先用 read_code_lines 核实对应区段源码。"
         if self.graph_slicer.is_indexed() and (syms := self.graph_slicer.get_file_symbols(rel, limit=40)):
             lines = [f"- [{s.get('kind', 'symbol')}] {s['name']} (L{s['start_line']}-L{s['end_line']})" for s in syms]
-            return f"=== 大纲 {rel} ({len(lines)} 个符号) ===\n" + "\n".join(lines)
+            return f"=== 大纲 {rel} ({len(lines)} 个符号) ===\n" + "\n".join(lines) + hint
         raw_lines = self.repo_index.read_lines(abs_path)
         if raw_lines is None:
             return f"[outline_file] 读取失败: {file_path}"
         entries = [f"- L{i}: {ln.strip()[:100]}" for i, ln in enumerate(raw_lines, 1) if self._OUTLINE_RE.search(ln)][:40]
         if not entries:
             return f"=== 大纲 {rel} (共 {len(raw_lines)} 行，未识别出顶层符号，可直接 read_code_lines) ==="
-        return f"=== 大纲 {rel} (共 {len(raw_lines)} 行，前 {len(entries)} 个定义) ===\n" + "\n".join(entries)
+        return f"=== 大纲 {rel} (共 {len(raw_lines)} 行，前 {len(entries)} 个定义) ===\n" + "\n".join(entries) + hint

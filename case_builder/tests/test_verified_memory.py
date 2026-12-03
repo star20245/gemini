@@ -304,7 +304,7 @@ class TestVerifiedProjectMemoryAndAdaptiveAgent(unittest.TestCase):
                 bad_ready,
                 good_ready,
             ])
-            inv_decoupled = AgenticInvestigator(mock_decoupled, max_steps=2, max_critic_retries=1)
+            inv_decoupled = AgenticInvestigator(mock_decoupled, max_steps=2, max_critic_retries=1, adaptive_explore=False)
             asset_d, crit_d = inv_decoupled.investigate_and_build("base", entry, tk, [], [], [], mode="full", source_corpus="")
             self.assertTrue(crit_d.passed)
             self.assertEqual(asset_d.agent_metadata["explore_steps"], 1)

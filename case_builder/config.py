@@ -38,6 +38,8 @@ class PipelineConfig(BaseModel):
     memory_path: Optional[str] = None
     verify_sql_dicts: bool = True
     semantic_critic: str = "strict"
+    adaptive_explore: bool = True
+    split_stage2_parallel: bool = True
 
     def analyzer_kwargs(self) -> Dict[str, Any]:
         return {

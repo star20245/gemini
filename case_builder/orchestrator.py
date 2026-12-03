@@ -20,7 +20,7 @@ from .facts import VerifiedFactStore
 from .knowledge import BaselineDistiller, IDictProvider
 from .model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from .model.prompts import USER_PROMPT_TEMPLATE
-from .model.provider import IModelProvider
+from .model.provider import IModelProvider, record_llm_timings, summarize_llm_timings
 from .repo_index import RepoIndex
 from .utils import atomic_write_json
 
@@ -138,6 +138,8 @@ class PipelineOrchestrator:
                 self.max_critic_retries,
                 semantic_critic=cfg.semantic_critic,
                 verifier_provider=verifier_provider,
+                adaptive_explore=cfg.adaptive_explore,
+                split_stage2_parallel=cfg.split_stage2_parallel,
             )
             if model_provider is not None else None
         )
@@ -299,6 +301,16 @@ class PipelineOrchestrator:
         locked_skeleton_text = self.analyzer.format_locked_skeleton(network_calls, backend_slices)
         if locked_skeleton_text:
             user_prompt += f"\n\n【已锁定的确定性主键骨架 (禁止改名或加括号注释，仅补齐语义字段)】\n{locked_skeleton_text}"
+        child_entry_refs = list(getattr(ui_rules, "child_entry_refs", None) or [])
+        if child_entry_refs:
+            nav_lines = [
+                f"- `{ref.get('entry_title', '')}` (`{ref.get('route_path', '')}`) -> `{ref.get('component_path', '')}`"
+                for ref in child_entry_refs[:15]
+            ]
+            user_prompt += (
+                "\n\n【嵌套独立子页面导航 (已独立建档，勿重复展开其内部细节；本页仅描述容器页签编排与跨页联动)】\n"
+                + "\n".join(nav_lines)
+            )
         if menu_breadcrumb:
             user_prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{menu_breadcrumb}`"
         if roles_context_text:
@@ -394,6 +406,7 @@ class PipelineOrchestrator:
             project_root=self.project_root,
             client_root=self.client_root,
             repo_index=self.analyzer.repo_index,
+            has_high_anomalies=any(a.severity == "HIGH" for a in anomalies),
         )
 
         bundle = EntryEvidenceBundle(
@@ -413,6 +426,7 @@ class PipelineOrchestrator:
             "toolkit": toolkit,
             "ui_rules": ui_rules,
             "network_calls": network_calls,
+            "backend_slices": backend_slices,
             "net_summary": net_summary,
             "menu_code": menu_code,
             "menu_breadcrumb": menu_breadcrumb,
@@ -427,6 +441,7 @@ class PipelineOrchestrator:
         asset: FeatureAsset,
         critic_report: Any,
         prep: Dict[str, Any],
+        llm_timings: Optional[List[Dict[str, Any]]] = None,
     ) -> FeatureAsset:
         ui_rules = prep["ui_rules"]
         toolkit = prep["toolkit"]
@@ -439,7 +454,13 @@ class PipelineOrchestrator:
         memory_context_text = prep["memory_context_text"]
 
         if critic_report.passed:
-            self.analyzer.enrich_deterministic_appendix(asset, ui_rules, dict_catalog=self.dict_catalog)
+            self.analyzer.enrich_deterministic_appendix(
+                asset,
+                ui_rules,
+                dict_catalog=self.dict_catalog,
+                network_calls=network_calls,
+                backend_slices=prep["backend_slices"],
+            )
         steps = asset.agent_metadata.get("steps_taken", 1)
         tools_used = len(asset.agent_metadata.get("tool_calls", []))
         logger.info(
@@ -480,6 +501,9 @@ class PipelineOrchestrator:
 
         if self.config.use_memory:
             asset.agent_metadata["memory_context_injected"] = bool(memory_context_text)
+        if llm_timings:
+            asset.agent_metadata["llm_timings"] = list(llm_timings)
+            asset.agent_metadata["llm_stage_summary"] = summarize_llm_timings(llm_timings)
 
         return asset
 
@@ -487,25 +511,29 @@ class PipelineOrchestrator:
         """端到端构建单个业务功能点的业务规则矩阵与测试用例"""
         if self.investigator is None:
             raise ValueError("构建业务规则与测试用例需要配置模型")
-        prep = self._prepare_feature_bundle(entry)
-        asset, critic_report = self.investigator.investigate_bundle(
-            prep["bundle"],
-            prep["toolkit"],
-            mode=self.mode,
-        )
-        return self._finalize_feature_asset(entry, asset, critic_report, prep)
+        llm_timings: List[Dict[str, Any]] = []
+        with record_llm_timings(llm_timings):
+            prep = self._prepare_feature_bundle(entry)
+            asset, critic_report = self.investigator.investigate_bundle(
+                prep["bundle"],
+                prep["toolkit"],
+                mode=self.mode,
+            )
+        return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
 
     async def abuild_feature(self, entry: ClientEntry) -> FeatureAsset:
         """异步端到端构建单个业务功能点的业务规则矩阵与测试用例"""
         if self.investigator is None:
             raise ValueError("构建业务规则与测试用例需要配置模型")
-        prep = await asyncio.to_thread(self._prepare_feature_bundle, entry)
-        asset, critic_report = await self.investigator.ainvestigate_bundle(
-            prep["bundle"],
-            prep["toolkit"],
-            mode=self.mode,
-        )
-        return self._finalize_feature_asset(entry, asset, critic_report, prep)
+        llm_timings: List[Dict[str, Any]] = []
+        with record_llm_timings(llm_timings):
+            prep = await asyncio.to_thread(self._prepare_feature_bundle, entry)
+            asset, critic_report = await self.investigator.ainvestigate_bundle(
+                prep["bundle"],
+                prep["toolkit"],
+                mode=self.mode,
+            )
+        return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
 
     @staticmethod
     def _is_sub_entry(e: ClientEntry) -> bool:
@@ -690,6 +718,15 @@ class PipelineOrchestrator:
             "failed_entries": failed_entries,
             "top_slow_entries": top_slow,
         }
+        all_timings = [
+            t
+            for a in evaluated
+            for t in ((a.agent_metadata or {}).get("llm_timings") or [])
+            if isinstance(t, dict)
+        ]
+        stage_breakdown = summarize_llm_timings(all_timings)
+        if stage_breakdown:
+            summary_payload["llm_stage_breakdown"] = stage_breakdown
         if self.analyzer.sql_dictionary_report is not None:
             summary_payload["sql_dictionary_discovery"] = self.analyzer.sql_dictionary_report
         try:
@@ -705,6 +742,12 @@ class PipelineOrchestrator:
                 f"Tokens={usage_delta['total_tokens']} (in={usage_delta['prompt_tokens']}, out={usage_delta['completion_tokens']}) | "
                 f"重试={usage_delta['retries']} | 截断={usage_delta['length_truncations']} | JSON修复={usage_delta['json_repairs']}"
             )
+        if stage_breakdown:
+            stage_desc = " | ".join(
+                f"{st}:{info['calls']}次/{info['elapsed_ms'] / 1000:.1f}s"
+                for st, info in stage_breakdown.items()
+            )
+            print(f"  - 分阶段耗时: {stage_desc}")
         if evaluated:
             print(f"  - 质量概览: Critic 首过 {first_pass_cnt}/{len(evaluated)} | 终过 {final_pass_cnt}/{len(evaluated)} | 平均轮次 {avg_steps}")
         print(f"  - 总览文档: {self.repository.catalog_path}")

@@ -1,5 +1,5 @@
 import re
-from typing import List, Literal, Optional, Dict, Any
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from pydantic import Field, model_validator
 
 from ..languages import CODE_FILE_PATTERN
@@ -276,9 +276,149 @@ class Stage1SrsOutput(LLMBaseModel):
         return asset
 
 
+    @classmethod
+    def from_feature_asset(cls, asset: "FeatureAsset") -> "Stage1SrsOutput":
+        return cls.model_validate(asset.model_dump())
+
+
 class UnifiedFeatureOutput(Stage1SrsOutput):
     """Single-pass model synthesis contract combining SRS entities and E2E test cases."""
     test_cases: List[TestCaseEntity] = Field(default_factory=list, description="覆盖 POSITIVE/NEGATIVE/BOUNDARY/SECURITY 四类的6~10条端到端测试用例")
+
+
+class FeaturePatchOutput(LLMBaseModel):
+    """Incremental patch contract returned on Critic or Tier-2 rejection."""
+    summary: Optional[str] = Field(default=None, description="仅当需要修正功能概述时填写")
+    access_control: Optional[AccessControlSpec] = Field(default=None, description="仅当需要修正鉴权/角色约束时填写")
+    upsert_business_rules: List[Stage1BusinessRuleEntity] = Field(default_factory=list, description="按 rule_id 覆盖或新增的业务规则（未修改条目切勿重复输出）")
+    remove_rule_ids: List[str] = Field(default_factory=list, description="需删除的无效/臆造规则 rule_id 列表")
+    upsert_sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅当正文存在矛盾时填写）")
+    remove_use_case_names: List[str] = Field(default_factory=list, description="需删除或重命名替换的旧子用例名称列表")
+    upsert_api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="按 endpoint 覆盖或新增的接口契约")
+    upsert_table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="按 table_name 覆盖或新增的表结构")
+    upsert_test_cases: List[TestCaseEntity] = Field(default_factory=list, description="按 case_id 覆盖或新增的测试用例")
+    remove_case_ids: List[str] = Field(default_factory=list, description="需删除的无效测试用例 case_id 列表")
+
+
+def apply_feature_patch(base_asset: "FeatureAsset", patch: FeaturePatchOutput) -> Tuple["FeatureAsset", Set[str], bool]:
+    """Merge an incremental FeaturePatchOutput onto base_asset, returning (merged_asset, changed_rule_ids, body_changed)."""
+    merged = base_asset.model_copy(deep=True)
+    if patch.summary and patch.summary.strip():
+        merged.summary = patch.summary.strip()
+    if patch.access_control is not None:
+        merged.access_control = patch.access_control.model_copy(deep=True)
+
+    changed_rule_ids: Set[str] = set()
+    rm_rules = {rid.strip().upper() for rid in (patch.remove_rule_ids or []) if rid and rid.strip()}
+    if rm_rules:
+        merged.business_rules = [
+            r for r in merged.business_rules
+            if (r.rule_id or "").strip().upper() not in rm_rules
+        ]
+        changed_rule_ids.update(rm_rules)
+
+    if patch.upsert_business_rules:
+        rule_idx = {
+            (r.rule_id or "").strip().upper(): i
+            for i, r in enumerate(merged.business_rules)
+            if (r.rule_id or "").strip()
+        }
+        for raw_r in patch.upsert_business_rules:
+            new_r = BusinessRuleEntity.model_validate(raw_r.model_dump())
+            rkey = (new_r.rule_id or "").strip().upper()
+            if rkey:
+                changed_rule_ids.add(rkey)
+            if rkey and rkey in rule_idx:
+                merged.business_rules[rule_idx[rkey]] = new_r
+            else:
+                if rkey:
+                    rule_idx[rkey] = len(merged.business_rules)
+                merged.business_rules.append(new_r)
+
+    rm_ucs = {n.strip() for n in (patch.remove_use_case_names or []) if n and n.strip()}
+    if rm_ucs:
+        merged.sub_use_cases = [
+            u for u in merged.sub_use_cases
+            if (u.use_case_name or "").strip() not in rm_ucs
+        ]
+
+    body_changed = bool(
+        patch.upsert_sub_use_cases
+        or patch.remove_use_case_names
+        or (patch.summary and patch.summary.strip())
+        or patch.access_control is not None
+    )
+    if patch.upsert_sub_use_cases:
+        uc_idx = {
+            (u.use_case_name or "").strip(): i
+            for i, u in enumerate(merged.sub_use_cases)
+            if (u.use_case_name or "").strip()
+        }
+        for uc in patch.upsert_sub_use_cases:
+            uc_copy = uc.model_copy(deep=True)
+            ukey = (uc_copy.use_case_name or "").strip()
+            if ukey and ukey in uc_idx:
+                merged.sub_use_cases[uc_idx[ukey]] = uc_copy
+            else:
+                if ukey:
+                    uc_idx[ukey] = len(merged.sub_use_cases)
+                merged.sub_use_cases.append(uc_copy)
+
+    if patch.upsert_api_contracts:
+        def _ep_key(ep: str) -> str:
+            return " ".join((ep or "").split()).upper()
+
+        api_idx = {_ep_key(c.endpoint): i for i, c in enumerate(merged.api_contracts) if _ep_key(c.endpoint)}
+        for ac in patch.upsert_api_contracts:
+            ac_copy = ac.model_copy(deep=True)
+            akey = _ep_key(ac_copy.endpoint)
+            if akey and akey in api_idx:
+                merged.api_contracts[api_idx[akey]] = ac_copy
+            else:
+                if akey:
+                    api_idx[akey] = len(merged.api_contracts)
+                merged.api_contracts.append(ac_copy)
+
+    if patch.upsert_table_schemas:
+        tbl_idx = {
+            (t.table_name or "").strip().lower(): i
+            for i, t in enumerate(merged.table_schemas)
+            if (t.table_name or "").strip()
+        }
+        for ts in patch.upsert_table_schemas:
+            ts_copy = ts.model_copy(deep=True)
+            tkey = (ts_copy.table_name or "").strip().lower()
+            if tkey and tkey in tbl_idx:
+                merged.table_schemas[tbl_idx[tkey]] = ts_copy
+            else:
+                if tkey:
+                    tbl_idx[tkey] = len(merged.table_schemas)
+                merged.table_schemas.append(ts_copy)
+
+    rm_cases = {cid.strip().upper() for cid in (patch.remove_case_ids or []) if cid and cid.strip()}
+    if rm_cases:
+        merged.test_cases = [
+            tc for tc in merged.test_cases
+            if (tc.case_id or "").strip().upper() not in rm_cases
+        ]
+
+    if patch.upsert_test_cases:
+        tc_idx = {
+            (tc.case_id or "").strip().upper(): i
+            for i, tc in enumerate(merged.test_cases)
+            if (tc.case_id or "").strip()
+        }
+        for tc in patch.upsert_test_cases:
+            tc_copy = tc.model_copy(deep=True)
+            ckey = (tc_copy.case_id or "").strip().upper()
+            if ckey and ckey in tc_idx:
+                merged.test_cases[tc_idx[ckey]] = tc_copy
+            else:
+                if ckey:
+                    tc_idx[ckey] = len(merged.test_cases)
+                merged.test_cases.append(tc_copy)
+
+    return merged, changed_rule_ids, body_changed
 
 
 class FeatureAsset(LLMBaseModel):

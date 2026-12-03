@@ -31,6 +31,7 @@ class EvidenceLedger:
         self._lock = threading.RLock()
         self._observed_files: Set[str] = set()
         self._observed_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
+        self._tool_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
         self._tool_queried_files: Set[str] = set()
         self._corpus_parts: List[str] = []
 
@@ -63,6 +64,8 @@ class EvidenceLedger:
                 self._tool_queried_files.add(canon_rel)
             if start_line is None:
                 self._observed_ranges[canon_rel] = None
+                if origin == "tool":
+                    self._tool_ranges[canon_rel] = None
             else:
                 s = max(1, int(start_line))
                 e = max(s, int(end_line) if end_line is not None else s)
@@ -71,7 +74,31 @@ class EvidenceLedger:
                     self._observed_ranges[canon_rel] = [(s, e)]
                 elif existing is not None:
                     self._observed_ranges[canon_rel] = self._merge_line_ranges(existing, (s, e))
+                if origin == "tool":
+                    texisting = self._tool_ranges.get(canon_rel)
+                    if canon_rel not in self._tool_ranges:
+                        self._tool_ranges[canon_rel] = [(s, e)]
+                    elif texisting is not None:
+                        self._tool_ranges[canon_rel] = self._merge_line_ranges(texisting, (s, e))
         return canon_rel
+
+    def is_tool_range_covered(self, path: str, start_line: int, end_line: int) -> bool:
+        """判断指定文件行区间是否已被本轮工具调用完整读取过，避免重复消耗工具轮次。"""
+        if not path:
+            return False
+        resolved_abs = self.safe_resolve(path)
+        canon_rel = (
+            os.path.relpath(resolved_abs, self.project_root).replace("\\", "/")
+            if resolved_abs
+            else path.replace("\\", "/").lstrip("/")
+        )
+        with self._lock:
+            if canon_rel not in self._tool_ranges:
+                return False
+            spans = self._tool_ranges.get(canon_rel)
+            if spans is None:
+                return True
+            return any(rs <= start_line and end_line <= re_ln for rs, re_ln in spans)
 
     def admit_lines(
         self, raw_path: str, lines: Sequence[str], *, start_line: int = 1, end_line: Optional[int] = None,

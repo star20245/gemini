@@ -195,7 +195,7 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertFalse(asset.agent_metadata["critic_history"][0]["passed"])
         self.assertIn("NotExistFile.java", asset.agent_metadata["critic_history"][0]["issues"][0])
         self.assertTrue(asset.agent_metadata["critic_history"][1]["passed"])
-        self.assertEqual(mock.recorded_efforts[0], "none")
+        self.assertIsNone(mock.recorded_efforts[0])
         self.assertIsNone(mock.recorded_efforts[1])
         self.assertIn("src/store/user.js", mock.recorded_prompts[1])
         self.assertIn("NotExistFile.java", mock.recorded_prompts[2])

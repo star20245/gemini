@@ -8,7 +8,7 @@ from typing import Any, List, Optional
 from ..client.base import BaselineSourceBundle, IClientAdapter, ProjectBaseline
 from ..facts import VerifiedFact, VerifiedFactStore
 from ..languages import BACKEND_CODE_EXTS
-from ..model.provider import IModelProvider
+from ..model.provider import IModelProvider, llm_call_stage
 from ..repo_index import RepoIndex
 
 logger = logging.getLogger(__name__)
@@ -191,7 +191,8 @@ class BaselineDistiller:
         if not user_prompt.strip():
             return det
         try:
-            distilled = model_provider.generate_structured_json(BASELINE_DISTILL_SYSTEM_PROMPT, user_prompt, ProjectBaseline)
+            with llm_call_stage("BASELINE"):
+                distilled = model_provider.generate_structured_json(BASELINE_DISTILL_SYSTEM_PROMPT, user_prompt, ProjectBaseline)
             observed = {p.replace("\\", "/").removeprefix("./") for p in shown}
             for claim in [*distilled.global_auth_and_guards, *distilled.shared_widget_defaults]:
                 p = re.sub(r":\d+(?:-\d+)?$", "", claim.source_anchor.strip()).replace("\\", "/").removeprefix("./")

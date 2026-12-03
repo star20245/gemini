@@ -1,6 +1,9 @@
-"""Agent-as-Investigator engine with single-pass full synthesis and sync/async execution."""
+"""Agent-as-Investigator engine with adaptive explore, schema-enforced patching, and speculative parallel Stage 2."""
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import json
 import logging
 import threading
@@ -11,7 +14,7 @@ from pydantic import AliasChoices, BaseModel, Field
 from ..client.base import ClientEntry, NetworkCall
 from ..config import EntryEvidenceBundle
 from ..graph.graph_slicer import BackendSlice
-from ..model.entities import FeatureAsset, Stage1SrsOutput, Stage2TestCasesOutput, UnifiedFeatureOutput
+from ..model.entities import FeatureAsset, FeaturePatchOutput, Stage1SrsOutput, Stage2TestCasesOutput, UnifiedFeatureOutput, apply_feature_patch
 from ..model.prompts import STAGE2_FOLLOWUP_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
@@ -24,6 +27,16 @@ from .toolkit import IInvestigationToolkit
 
 logger = logging.getLogger(__name__)
 InvestigatorStage1Output = Stage1SrsOutput
+
+_CODE_DISCOVERY_CODES = frozenset({
+    "UNOBSERVED_ANCHOR",
+    "ANCHOR_LINE_UNOBSERVED",
+    "ANCHOR_LINE_OUT_OF_RANGE",
+    "MISSING_SOURCE_ANCHOR",
+    "ANCHOR_SYMBOL_NOT_FOUND",
+    "HIGH_ANOMALY_ALL_INFERRED",
+    "EMPTY_RULES",
+})
 
 
 class CodeGraphExploreArgs(BaseModel):
@@ -94,10 +107,14 @@ _SHARED_FIELD_EXAMPLES = {
     "business_rules[].rule_id": "BR_001",
     "business_rules[].code_anchor": "真实相对路径:起始行-结束行；无本地源码的外部接口写【契约推演】",
 }
-_STAGE1_SCHEMA_TEMPLATE = render_pydantic_prompt_template(InvestigatorStage1Output, exclude_fields=("anchor", "dict_code", "verification_tier"), field_examples=_SHARED_FIELD_EXAMPLES)
+_STAGE1_SCHEMA_TEMPLATE = render_pydantic_prompt_template(
+    InvestigatorStage1Output, exclude_fields=("anchor", "dict_code", "verification_tier"),
+    field_examples=_SHARED_FIELD_EXAMPLES, indent=None, compact=False,
+)
 _FULL_SCHEMA_TEMPLATE = render_pydantic_prompt_template(
     UnifiedFeatureOutput, exclude_fields=("anchor", "dict_code", "verification_tier"),
     field_examples={**_SHARED_FIELD_EXAMPLES, "test_cases[].case_id": "TC_001", "test_cases[].type": "POSITIVE | NEGATIVE | BOUNDARY | SECURITY", "test_cases[].related_rules": ["BR_001"]},
+    indent=None, compact=False,
 )
 
 _PROMPT_BODY = """你是一个具备自主源码调查能力的产品需求分析师与全栈架构专家（Agent-as-Investigator）。
@@ -119,12 +136,12 @@ _PROMPT_BODY = """你是一个具备自主源码调查能力的产品需求分�
 {schema_tpl}
 
 【严格实证与面向对象规范】
-- **确定性主键锁定**：若上下文提供了【已锁定的确定性主键骨架】，`api_contracts` 与 `table_schemas` 必须直接复用其中精确 `endpoint` 与物理 `table_name`。
+- **确定性主键锁定与精简填充**：系统已在后处理中自动补全已锁定的静态 `api_contracts` 与 `table_schemas` 主键骨架；你只需聚焦最核心的业务接口与物理表语义（用途/参数/异常/业务约束），无需机械抄录全量样板端点。
 - **去技术黑话**：`summary` 与 `sub_use_cases` 全文面向需求人员阅读，禁止出现代码变量/包装类名；源码细节放进 `business_rules.code_anchor`、`table_schemas` 和 `api_contracts`。
 - **界面字段与技术字段分离**：`form_fields` / `list_columns` / `filters` 只保留用户在界面可见或可输入的业务字段；隐藏主键/审计字段归入 `table_schemas`。
 - **严禁伪造代码锚点**：`code_anchor` 中文件路径与行号必须真实存在于本轮已展示或工具读取过的文件中；无本地源码外部接口写“【契约推演】”。
 - **严禁把内部 UI/Loading 状态变量（如 width==80、show、loading）当成用户输入项**。
-- `business_rules` 提炼 5~10 条最核心规则用于附录溯源。
+- **精简表达、禁止冗余重复**：`sub_use_cases`、`business_rules` 与 `test_cases` 保持凝练业务描述，严禁照抄大段源码或在不同字段间重复拷贝同一规则；`business_rules` 严格提炼 5~10 条最核心规则用于附录溯源。
 {extra_rules}"""
 
 AGENTIC_SYSTEM_PROMPT = _PROMPT_BODY.format(schema_tpl=_STAGE1_SCHEMA_TEMPLATE, extra_rules="")
@@ -163,15 +180,16 @@ def _merge_findings(rep: CriticReport, new_findings: List[CriticFinding]) -> Non
 
 
 class AgenticInvestigator:
-    """Autonomous multi-turn investigator with single-pass full synthesis and sync/async paths."""
+    """Autonomous multi-turn investigator with adaptive explore, schema-enforced patching, and parallel Stage 2."""
 
-    MAX_TOOL_OUTPUT_CHARS = 8000
-    STAGE2_SHARED_PREFIX_MAX_CHARS = 60000
+    MAX_TOOL_OUTPUT_CHARS = 6000
+    STAGE2_SHARED_PREFIX_MAX_CHARS = 140000
 
     def __init__(
         self, model_provider: IModelProvider, max_steps: int = 5, max_critic_retries: int = 1,
         semantic_critic: str = "strict", verifier_provider: Optional[IModelProvider] = None,
-        extra_verifiers: Optional[Sequence[IVerifier]] = None,
+        extra_verifiers: Optional[Sequence[IVerifier]] = None, adaptive_explore: bool = True,
+        split_stage2_parallel: bool = True,
     ):
         self.model_provider = model_provider
         self.verifier_provider = verifier_provider or model_provider
@@ -180,6 +198,8 @@ class AgenticInvestigator:
         ns = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = ns if ns in ("strict", "warn", "off") else "strict"
         self.extra_verifiers: List[IVerifier] = list(extra_verifiers or [])
+        self.adaptive_explore = bool(adaptive_explore)
+        self.split_stage2_parallel = bool(split_stage2_parallel)
 
     def investigate_bundle(self, bundle: EntryEvidenceBundle, toolkit: IInvestigationToolkit, *, mode: str = "full") -> Tuple[FeatureAsset, CriticReport]:
         return self._run_investigation(base_user_prompt=bundle.base_user_prompt, toolkit=toolkit, anomalies=bundle.anomalies,
@@ -200,6 +220,7 @@ class AgenticInvestigator:
             network_calls=list(network_calls), backend_slices=list(backend_slices), unresolved_dict_codes=list(unresolved_dict_codes or []),
             known_roles=list(known_roles or []), source_corpus=source_corpus or "",
             project_root=getattr(toolkit, "project_root", None), client_root=getattr(toolkit, "client_root", None),
+            has_high_anomalies=any(a.severity == "HIGH" for a in anomalies),
         )
         return self.investigate_bundle(
             EntryEvidenceBundle(entry=entry, base_user_prompt=base_user_prompt, evidence_context=ctx, anomalies=list(anomalies),
@@ -213,19 +234,61 @@ class AgenticInvestigator:
         tool_queried_files: set = set()
         lock = threading.Lock()
         initial_prompt = base_user_prompt
-        if anomalies:
-            initial_prompt += "\n\n### [系统异常探测器提示]\n" + "\n".join(f"- [{a.code}] ({a.severity}) {a.message}" for a in anomalies) + "\n建议优先使用 `codegraph_explore` / `search_code` / `read_code_lines` 补全缺失链路。"
-
-        explore_budget = 0 if self.max_steps == 1 else (self.max_steps - 1)
+        raw_explore = 0 if self.max_steps == 1 else (self.max_steps - 1)
         critic_budget = 0 if self.max_steps == 1 else self.max_critic_retries
         has_high = any(a.severity == "HIGH" for a in anomalies)
+        has_medium = any(a.severity == "MEDIUM" for a in anomalies)
+        has_low = any(a.severity == "LOW" for a in anomalies)
+
+        trunc_hits = base_corpus.count("已截断") + base_corpus.count("已省略")
+        heavy_low = has_low and (trunc_hits >= 2 or len(evidence_context.backend_slices) >= 4)
+
+        require_init_tool = False
+        if not self.adaptive_explore or raw_explore == 0:
+            explore_budget = raw_explore
+            initial_phase = None
+        elif has_high:
+            explore_budget = raw_explore
+            initial_phase = "EXPLORE"
+            require_init_tool = True
+        elif has_medium or heavy_low:
+            explore_budget = min(raw_explore, 2)
+            initial_phase = "EXPLORE"
+        else:
+            explore_budget = min(raw_explore, 1)
+            initial_phase = "SYNTHESIZE"
+
+        if anomalies:
+            if has_high or has_medium:
+                initial_prompt += "\n\n### [系统异常探测器提示]\n" + "\n".join(f"- [{a.code}] ({a.severity}) {a.message}" for a in anomalies) + "\n请先使用 `codegraph_explore` / `search_code` / `read_code_lines` 定位并补全缺失链路，再输出 JSON。"
+            elif heavy_low:
+                initial_prompt += "\n\n### [切片截断说明]\n" + "\n".join(f"- [{a.code}] ({a.severity}) {a.message}" for a in anomalies) + "\n当前页面存在多处代码/调用链截断，请按需调用 `codegraph_explore` 或 `read_code_lines` 补全关键校验后再输出 JSON。"
+            else:
+                initial_prompt += "\n\n### [切片截断说明]\n" + "\n".join(f"- [{a.code}] ({a.severity}) {a.message}" for a in anomalies) + "\n已提供的源码片段通常已覆盖核心逻辑，请直接输出完整结构化 JSON。"
+
+        if initial_phase == "SYNTHESIZE":
+            initial_prompt += "\n\n【直接输出模式】本轮工具调用已关闭，请直接依据上述真实源码输出完整结构化 JSON（必须以 `{` 开头，严禁输出工具调用文本或解释性正文）。"
+
         registry = ToolRegistry(_investigator_tool_specs(toolkit, observed_corpus_parts, tool_queried_files, self.MAX_TOOL_OUTPUT_CHARS, lock))
         loop_cfg = LoopConfig(
-            max_tool_turns=explore_budget, max_gate_retries=critic_budget, max_total_turns=max(1, explore_budget + critic_budget + 3),
-            max_calls_per_turn=4, dedup_tool_calls=True, allow_tools_after_reject=True, max_parse_errors=1, raise_on_final_parse_error=True,
-            enable_ready_tool=True, effort_for_phase=lambda ph, t: "none" if (ph == "EXPLORE" and t == 1 and explore_budget > 0 and has_high) else None,
-            initial_tool_hint="【快速调查提示】检测到静态提取存在高优先级盲区，请优先调用只读工具补全接口或规则。" if (explore_budget > 0 and has_high) else None,
-            final_turn_hint="【重要指令】探索轮次配额已用尽，本轮禁止再调用工具，必须直接输出完整的业务规则与需求规格 JSON。", log_prefix="AgenticLoop",
+            max_tool_turns=explore_budget,
+            max_gate_retries=critic_budget,
+            max_total_turns=max(1, explore_budget + critic_budget + 4),
+            max_calls_per_turn=4,
+            dedup_tool_calls=True,
+            allow_tools_after_reject=True,
+            max_parse_errors=1,
+            max_format_retries=1,
+            raise_on_final_parse_error=True,
+            max_history_tool_chars=14000,
+            soft_tool_output_chars=1800,
+            enable_ready_tool=(explore_budget >= 2),
+            require_initial_tool_turn=require_init_tool,
+            initial_phase=initial_phase,
+            effort_for_phase=None,
+            initial_tool_hint="【强制调查提示】检测到静态提取存在高优先级盲区，请先调用只读工具定位并核实真实源码，不要跳过探索。" if (explore_budget > 0 and has_high) else None,
+            final_turn_hint="【重要指令】探索轮次配额已用尽，本轮禁止再调用工具，必须直接输出完整的业务规则与需求规格 JSON。",
+            log_prefix="AgenticLoop",
         )
 
         def make_live_ctx(req_cases: bool) -> EvidenceContext:
@@ -234,9 +297,49 @@ class AgenticInvestigator:
             else:
                 with lock:
                     corpus = "\n".join(p for p in observed_corpus_parts if p)
-            return evidence_context.with_updates(observed_files=toolkit.get_observed_files(), observed_ranges=toolkit.get_observed_ranges(), require_test_cases=req_cases, source_corpus=corpus)
+            return evidence_context.with_updates(
+                observed_files=toolkit.get_observed_files(),
+                observed_ranges=toolkit.get_observed_ranges(),
+                require_test_cases=req_cases,
+                source_corpus=corpus,
+            )
 
-        state: Dict[str, Any] = {"sem": None, "asset": None}
+        state: Dict[str, Any] = {
+            "sem": None,
+            "asset": None,
+            "patch_applied_count": 0,
+            "last_patch_changed_rules": None,
+            "last_patch_body_changed": True,
+            "speculative_s2_res": None,
+            "speculative_s2_shared": None,
+            "speculative_s2_parallel": False,
+            "post_speculative_patched": False,
+            "explore_plan": {
+                "adaptive": self.adaptive_explore,
+                "initial_phase": initial_phase or "EXPLORE",
+                "explore_budget": explore_budget,
+                "require_initial_tool_turn": require_init_tool,
+            },
+        }
+
+        use_split_s1 = (mode == "full" and self.split_stage2_parallel)
+
+        def patch_merger(prev_out: Stage1SrsOutput, patch_obj: FeaturePatchOutput, _loop_state: LoopState) -> Stage1SrsOutput:
+            base_asset = state["asset"] if state["asset"] is not None else prev_out.to_feature_asset()
+            merged_asset, changed_rules, body_changed = apply_feature_patch(base_asset, patch_obj)
+            state["patch_applied_count"] += 1
+            state["last_patch_changed_rules"] = changed_rules
+            state["last_patch_body_changed"] = body_changed
+            if state["speculative_s2_res"] is not None:
+                state["post_speculative_patched"] = True
+            out_cls = InvestigatorStage1Output if use_split_s1 else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
+            # 若已附带推测式 test_cases 且为 split 模式，需保留 test_cases 供后续透传
+            out_obj = out_cls.from_feature_asset(merged_asset)
+            state["asset"] = merged_asset
+            return out_obj
+
+        def can_use_patch(_prev_out: Stage1SrsOutput, _gate_res: GateResult) -> bool:
+            return bool(state["asset"] is not None and state["asset"].business_rules)
 
         def build_gate_res(stage1_asset: FeatureAsset, live_ctx: EvidenceContext, rep: CriticReport, sem_res: Optional[SemanticVerificationResult], loop_state: LoopState) -> GateResult:
             _apply_verification_tiers(stage1_asset, sem_res)
@@ -248,7 +351,15 @@ class AgenticInvestigator:
                       "grounding_score": rep.grounding_score, "semantic_verified_ratio": sem_res.verified_ratio if sem_res else None,
                       "issues": list(rep.issues), "warnings": list(rep.warnings)}
             fb = ""
+            allow_tools_next = False
             if not rep.passed:
+                has_code_gap = any(f.severity == "ISSUE" and f.code in _CODE_DISCOVERY_CODES for f in rep.findings)
+                has_unexcerpted_sem = (
+                    any(f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION") for f in rep.findings)
+                    and not bool(sem_res and sem_res.contradicted_excerpts)
+                )
+                allow_tools_next = bool((has_code_gap or has_unexcerpted_sem) and loop_state.tool_turns < explore_budget)
+
                 fb = "### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]\n" + "\n".join(f"- {iss}" for iss in rep.issues)
                 if sem_res and sem_res.contradicted_excerpts:
                     exs, used = [], 0
@@ -259,21 +370,35 @@ class AgenticInvestigator:
                         used += len(ex)
                     if exs:
                         fb += "\n\n#### [盲审器核对到的磁盘源码原文（可直接据此修正，无需重复读取）]\n" + "\n".join(exs)
-            return GateResult(passed=rep.passed, feedback=fb, record=record, payload=rep, allow_tools=not rep.passed and loop_state.tool_turns < explore_budget)
+                if stage1_asset.business_rules:
+                    if allow_tools_next:
+                        fb += "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码，随后仅返回需要修改或删除的局部补丁 JSON（FeaturePatchOutput）。"
+                    else:
+                        fb += "\n\n【增量修正模式】请只返回需要修改或删除的局部补丁 JSON（如 upsert_business_rules / remove_rule_ids / upsert_sub_use_cases / remove_use_case_names / upsert_test_cases），不要重复输出未改动的条目。"
+            return GateResult(passed=rep.passed, feedback=fb, record=record, payload=rep, allow_tools=allow_tools_next)
 
-        return initial_prompt, registry, loop_cfg, make_live_ctx, state, build_gate_res, tool_queried_files
+        return initial_prompt, registry, loop_cfg, make_live_ctx, state, build_gate_res, tool_queried_files, patch_merger, can_use_patch
 
-    def _prepare_stage2(self, asset: FeatureAsset, loop_res: LoopResult, make_live_ctx, dict_context_text: str):
+    def _prepare_stage2_from_messages(
+        self,
+        asset: FeatureAsset,
+        messages_snapshot: List[Dict[str, Any]],
+        steps_taken: int,
+        raw_final_dict: Optional[Dict[str, Any]],
+        make_live_ctx,
+        dict_context_text: str,
+    ):
         live_s2_ctx = make_live_ctx(True)
-        prefix_msgs = list(loop_res.messages)
+        prefix_msgs = list(messages_snapshot)
         if prefix_msgs and prefix_msgs[-1].get("role") != "assistant":
-            prefix_msgs.append({"role": "assistant", "content": json.dumps(loop_res.raw_final_dict or asset.model_dump(), ensure_ascii=False)})
+            prefix_msgs.append({"role": "assistant", "content": json.dumps(raw_final_dict or asset.model_dump(), ensure_ascii=False)})
         p_chars = sum(len(str(m.get("content") or "")) for m in prefix_msgs)
+        s2_asset = asset.model_copy(deep=True)
 
         def s2_gate(s2_out: Stage2TestCasesOutput, state: LoopState) -> GateResult:
-            asset.test_cases = list(s2_out.test_cases)
-            rep = CriticValidator.verify_with_context(asset, live_s2_ctx)
-            rec = {"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": state.turn, "passed": rep.passed, "memory_safe": rep.memory_safe,
+            s2_asset.test_cases = list(s2_out.test_cases)
+            rep = CriticValidator.verify_with_context(s2_asset, live_s2_ctx)
+            rec = {"turn": steps_taken, "stage": "STAGE2_CASES", "attempt": state.turn, "passed": rep.passed, "memory_safe": rep.memory_safe,
                    "grounding_score": rep.grounding_score, "issues": list(rep.issues), "warnings": list(rep.warnings)}
             if not (s2_iss := rep.stage_issues("STAGE2_CASES")):
                 return GateResult(passed=True, record=rec, payload=rep)
@@ -282,7 +407,7 @@ class AgenticInvestigator:
 
         s2_loop = AgentLoop(
             self.model_provider, ToolRegistry(), Stage2TestCasesOutput, s2_gate,
-            LoopConfig(max_tool_turns=0, max_gate_retries=1, max_total_turns=2, max_calls_per_turn=0, max_parse_errors=2, raise_on_final_parse_error=False, final_turn_hint="", log_prefix="Stage2Loop"),
+            LoopConfig(max_tool_turns=0, max_gate_retries=1, max_total_turns=2, max_calls_per_turn=0, max_parse_errors=2, max_format_retries=1, raise_on_final_parse_error=False, stage_prefix="STAGE2", final_turn_hint="", log_prefix="Stage2Loop"),
         )
         shared = bool(prefix_msgs and p_chars <= self.STAGE2_SHARED_PREFIX_MAX_CHARS)
         if shared:
@@ -290,10 +415,44 @@ class AgenticInvestigator:
             prompt = STAGE2_FOLLOWUP_PROMPT_TEMPLATE
             if dict_context_text and dict_context_text not in htxt:
                 prompt += f"\n\n【系统字典枚举参考】\n{dict_context_text}"
-            if ex := self._extract_stage2_excerpts(asset, live_s2_ctx, history_text=htxt):
+            if ex := self._extract_stage2_excerpts(s2_asset, live_s2_ctx, history_text=htxt):
                 prompt += f"\n\n【规则关联原始源码片段 (用于精准设计边界与异常用例)】\n{ex}"
             return s2_loop, shared, "", prompt, prefix_msgs
-        return s2_loop, shared, TESTCASE_SYSTEM_PROMPT, self._build_stage2_fallback_prompt(asset, dict_context_text, live_s2_ctx), None
+        return s2_loop, shared, TESTCASE_SYSTEM_PROMPT, self._build_stage2_fallback_prompt(s2_asset, dict_context_text, live_s2_ctx), None
+
+    def _prepare_stage2(self, asset: FeatureAsset, loop_res: LoopResult, make_live_ctx, dict_context_text: str):
+        return self._prepare_stage2_from_messages(
+            asset,
+            loop_res.messages,
+            loop_res.steps_taken,
+            loop_res.raw_final_dict,
+            make_live_ctx,
+            dict_context_text,
+        )
+
+    def _run_speculative_stage2_sync(
+        self, asset: FeatureAsset, loop_state: LoopState, make_live_ctx, dict_context_text: str,
+    ) -> Tuple[Optional[LoopResult], Optional[bool]]:
+        try:
+            s2_loop, s2_shared, sp, fp, pm = self._prepare_stage2_from_messages(
+                asset, loop_state.messages_snapshot, loop_state.turn, loop_state.raw_final_dict, make_live_ctx, dict_context_text,
+            )
+            return s2_loop.run(sp, fp, initial_messages=pm), s2_shared
+        except Exception as exc:
+            logger.warning("[SpeculativeStage2] 并行用例生成异常，将由主链路兜底: %s", exc)
+            return None, None
+
+    async def _arun_speculative_stage2(
+        self, asset: FeatureAsset, loop_state: LoopState, make_live_ctx, dict_context_text: str,
+    ) -> Tuple[Optional[LoopResult], Optional[bool]]:
+        try:
+            s2_loop, s2_shared, sp, fp, pm = self._prepare_stage2_from_messages(
+                asset, loop_state.messages_snapshot, loop_state.turn, loop_state.raw_final_dict, make_live_ctx, dict_context_text,
+            )
+            return await s2_loop.arun(sp, fp, initial_messages=pm), s2_shared
+        except Exception as exc:
+            logger.warning("[SpeculativeStage2] 异步并行用例生成异常，将由主链路兜底: %s", exc)
+            return None, None
 
     def _finalize(
         self, loop_res: LoopResult, state: Dict[str, Any], anomalies: List[AnomalySignal], toolkit: IInvestigationToolkit,
@@ -305,18 +464,32 @@ class AgenticInvestigator:
         stage2_error = ""
         if s2_res is not None:
             history.extend(s2_res.gate_history)
+            if s2_res.output is not None and getattr(s2_res.output, "test_cases", None) and not asset.test_cases:
+                asset.test_cases = list(s2_res.output.test_cases)
             if s2_res.error_message or s2_res.output is None:
                 stage2_error = s2_res.error_message or "Stage 2 未产出合法测试用例 JSON"
                 err_issue = f"Stage 2 测试用例生成异常: {stage2_error}"
                 critic = CriticReport(passed=False, issues=list(critic.issues) + [err_issue], warnings=list(critic.warnings), grounding_score=round(max(0.0, critic.grounding_score - 0.15), 2))
                 history.append({"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": s2_res.steps_taken or 1, "passed": False, "grounding_score": critic.grounding_score, "issues": [err_issue], "warnings": []})
-            elif s2_res.gate_result and isinstance(s2_res.gate_result.payload, CriticReport):
-                critic = s2_res.gate_result.payload
+            elif not state.get("post_speculative_patched") and critic.passed and s2_res.gate_result and isinstance(s2_res.gate_result.payload, CriticReport):
+                s2_rep = s2_res.gate_result.payload
+                if not s2_rep.passed:
+                    critic = s2_rep
+                elif s2_rep.warnings:
+                    existing_w = set(critic.warnings)
+                    for f in s2_rep.findings:
+                        if f.severity == "WARNING" and f.message not in existing_w:
+                            critic.findings.append(f)
+                            critic.warnings.append(f.message)
+                            existing_w.add(f.message)
 
         sem: Optional[SemanticVerificationResult] = state["sem"]
         meta: Dict[str, Any] = {
             "mode": mode, "tool_protocol": loop_res.protocol, "steps_taken": loop_res.steps_taken, "explore_steps": loop_res.tool_turns,
-            "critic_retries": loop_res.gate_retries, "tool_calls": loop_res.tool_history, "tool_calls_count": len(loop_res.tool_history),
+            "critic_retries": loop_res.gate_retries, "patch_retries": state.get("patch_applied_count", 0),
+            "adaptive_explore_plan": state.get("explore_plan"),
+            "speculative_stage2_parallel": bool(state.get("speculative_s2_parallel")),
+            "tool_calls": loop_res.tool_history, "tool_calls_count": len(loop_res.tool_history),
             "tool_queried_files": sorted(toolkit.get_tool_queried_files() if hasattr(toolkit, "ledger") else tool_queried_files),
             "observed_files": sorted(toolkit.get_observed_files()), "anomalies_detected": [a.model_dump() for a in anomalies],
             "critic_passed": critic.passed, "critic_gate_version": critic.gate_version, "critic_memory_safe": critic.memory_safe,
@@ -334,29 +507,74 @@ class AgenticInvestigator:
         return asset, critic
 
     def _run_investigation(self, *, base_user_prompt: str, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal], mode: str = "full", dict_context_text: str = "", evidence_context: EvidenceContext) -> Tuple[FeatureAsset, CriticReport]:
-        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
-        schema = UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output
-        sys_prompt = AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT
+        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
+        use_split = (mode == "full" and self.split_stage2_parallel)
+        schema = InvestigatorStage1Output if use_split else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
+        sys_prompt = AGENTIC_SYSTEM_PROMPT if use_split else (AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT)
 
         def gate(s1_obj: Stage1SrsOutput, loop_state: LoopState) -> GateResult:
+            prev_asset: Optional[FeatureAsset] = st["asset"]
             asset = s1_obj.to_feature_asset(raw_dict=loop_state.raw_final_dict)
+            if not asset.test_cases and prev_asset is not None and prev_asset.test_cases:
+                asset.test_cases = list(prev_asset.test_cases)
             live_ctx = make_ctx(mode == "full" and len(asset.test_cases) > 0)
             rep = CriticValidator.verify_with_context(asset, live_ctx)
             sem = None
-            if rep.passed and self.semantic_critic != "off":
-                sem = SemanticEvidenceVerifier.verify(asset, live_ctx, self.verifier_provider, mode=self.semantic_critic)
+            need_sem = rep.passed and self.semantic_critic != "off"
+            need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and st["speculative_s2_res"] is None)
+
+            if need_sem and need_spec_s2:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_sem = pool.submit(
+                        contextvars.copy_context().run,
+                        SemanticEvidenceVerifier.verify,
+                        asset, live_ctx, self.verifier_provider,
+                        mode=self.semantic_critic,
+                        previous_result=st["sem"],
+                        changed_rule_ids=st["last_patch_changed_rules"],
+                        recheck_body=bool(st["last_patch_body_changed"]),
+                    )
+                    fut_s2 = pool.submit(
+                        contextvars.copy_context().run,
+                        self._run_speculative_stage2_sync,
+                        asset, loop_state, make_ctx, dict_context_text,
+                    )
+                    sem = fut_sem.result()
+                    s2_res, s2_shared = fut_s2.result()
                 st["sem"] = sem
+                st["last_patch_changed_rules"] = None
+                st["last_patch_body_changed"] = True
+                _merge_findings(rep, sem.findings)
+                if s2_res is not None:
+                    st["speculative_s2_res"] = s2_res
+                    st["speculative_s2_shared"] = s2_shared
+                    st["speculative_s2_parallel"] = True
+                    if s2_res.output is not None and s2_res.output.test_cases:
+                        asset.test_cases = list(s2_res.output.test_cases)
+            elif need_sem:
+                sem = SemanticEvidenceVerifier.verify(
+                    asset, live_ctx, self.verifier_provider, mode=self.semantic_critic,
+                    previous_result=st["sem"],
+                    changed_rule_ids=st["last_patch_changed_rules"],
+                    recheck_body=bool(st["last_patch_body_changed"]),
+                )
+                st["sem"] = sem
+                st["last_patch_changed_rules"] = None
+                st["last_patch_body_changed"] = True
                 _merge_findings(rep, sem.findings)
             return build_gate(asset, live_ctx, rep, sem, loop_state)
 
-        loop_res = AgentLoop(self.model_provider, reg, schema, gate, loop_cfg).run(sys_prompt, init_prompt)
+        loop_res = AgentLoop(
+            self.model_provider, reg, schema, gate, loop_cfg,
+            patch_schema=FeaturePatchOutput, patch_merger=patch_merger, can_use_patch=can_use_patch,
+        ).run(sys_prompt, init_prompt)
         if loop_res.output is None:
             raise RuntimeError(loop_res.error_message or "AgenticLoop 未产出 FeatureAsset")
         asset = st["asset"] if st["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
         critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False)
 
-        s2_res, s2_shared, s2_skip = None, None, ""
-        if mode == "full" and not asset.test_cases:
+        s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
+        if mode == "full" and not asset.test_cases and s2_res is None:
             if not critic.passed:
                 s2_skip = "stage1_critic_failed"
                 logger.warning("[Stage 2 已跳过] Stage 1 SRS 未通过 Critic 门禁 (%s 个问题)。", len(critic.issues))
@@ -366,29 +584,66 @@ class AgenticInvestigator:
         return self._finalize(loop_res, st, anomalies, toolkit, tq_files, mode, s2_res, s2_shared, s2_skip)
 
     async def _arun_investigation(self, *, base_user_prompt: str, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal], mode: str = "full", dict_context_text: str = "", evidence_context: EvidenceContext) -> Tuple[FeatureAsset, CriticReport]:
-        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
-        schema = UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output
-        sys_prompt = AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT
+        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
+        use_split = (mode == "full" and self.split_stage2_parallel)
+        schema = InvestigatorStage1Output if use_split else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
+        sys_prompt = AGENTIC_SYSTEM_PROMPT if use_split else (AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT)
 
         async def agate(s1_obj: Stage1SrsOutput, loop_state: LoopState) -> GateResult:
+            prev_asset: Optional[FeatureAsset] = st["asset"]
             asset = s1_obj.to_feature_asset(raw_dict=loop_state.raw_final_dict)
+            if not asset.test_cases and prev_asset is not None and prev_asset.test_cases:
+                asset.test_cases = list(prev_asset.test_cases)
             live_ctx = make_ctx(mode == "full" and len(asset.test_cases) > 0)
             rep = CriticValidator.verify_with_context(asset, live_ctx)
             sem = None
-            if rep.passed and self.semantic_critic != "off":
-                sem = await SemanticEvidenceVerifier.averify(asset, live_ctx, self.verifier_provider, mode=self.semantic_critic)
+            need_sem = rep.passed and self.semantic_critic != "off"
+            need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and st["speculative_s2_res"] is None)
+
+            if need_sem and need_spec_s2:
+                sem, (s2_res, s2_shared) = await asyncio.gather(
+                    SemanticEvidenceVerifier.averify(
+                        asset, live_ctx, self.verifier_provider, mode=self.semantic_critic,
+                        previous_result=st["sem"],
+                        changed_rule_ids=st["last_patch_changed_rules"],
+                        recheck_body=bool(st["last_patch_body_changed"]),
+                    ),
+                    self._arun_speculative_stage2(asset, loop_state, make_ctx, dict_context_text),
+                )
                 st["sem"] = sem
+                st["last_patch_changed_rules"] = None
+                st["last_patch_body_changed"] = True
+                _merge_findings(rep, sem.findings)
+                if s2_res is not None:
+                    st["speculative_s2_res"] = s2_res
+                    st["speculative_s2_shared"] = s2_shared
+                    st["speculative_s2_parallel"] = True
+                    if s2_res.output is not None and s2_res.output.test_cases:
+                        asset.test_cases = list(s2_res.output.test_cases)
+            elif need_sem:
+                sem = await SemanticEvidenceVerifier.averify(
+                    asset, live_ctx, self.verifier_provider, mode=self.semantic_critic,
+                    previous_result=st["sem"],
+                    changed_rule_ids=st["last_patch_changed_rules"],
+                    recheck_body=bool(st["last_patch_body_changed"]),
+                )
+                st["sem"] = sem
+                st["last_patch_changed_rules"] = None
+                st["last_patch_body_changed"] = True
                 _merge_findings(rep, sem.findings)
             return build_gate(asset, live_ctx, rep, sem, loop_state)
 
-        loop_res = await AgentLoop(self.model_provider, reg, schema, lambda o, s: GateResult(passed=False), loop_cfg).arun(sys_prompt, init_prompt, agate=agate)
+        loop_res = await AgentLoop(
+            self.model_provider, reg, schema, lambda o, s: GateResult(passed=False), loop_cfg,
+            patch_schema=FeaturePatchOutput, patch_merger=patch_merger, can_use_patch=can_use_patch,
+        ).arun(sys_prompt, init_prompt, agate=agate)
         if loop_res.output is None:
             raise RuntimeError(loop_res.error_message or "AgenticLoop 未产出 FeatureAsset")
         asset = st["asset"] if st["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
         critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False)
 
-        s2_res, s2_shared, s2_skip = None, None, ""
-        if mode == "full" and not asset.test_cases:
+        s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
+        if mode == "full" and not asset.test_cases and s2_res is None:
             if not critic.passed:
                 s2_skip = "stage1_critic_failed"
                 logger.warning("[Stage 2 已跳过] Stage 1 SRS 未通过 Critic 门禁 (%s 个问题)。", len(critic.issues))

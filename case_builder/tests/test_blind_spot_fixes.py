@@ -270,7 +270,7 @@ class TestBatch1CriticalFixes(unittest.TestCase):
                     ],
                 },
             ])
-            inv = AgenticInvestigator(mock, max_steps=4)
+            inv = AgenticInvestigator(mock, max_steps=4, adaptive_explore=False)
             asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs", source_corpus="")
             self.assertTrue(rep.passed)
             self.assertEqual(asset.agent_metadata["steps_taken"], 3)

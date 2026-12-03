@@ -96,7 +96,7 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
 
             sess = MagicMock()
             sess.post.side_effect = _fake_post
-            inv = AgenticInvestigator(provider, max_steps=2, max_critic_retries=1, semantic_critic="strict")
+            inv = AgenticInvestigator(provider, max_steps=2, max_critic_retries=1, semantic_critic="strict", adaptive_explore=False)
             with patch.object(provider, "_get_session", return_value=sess):
                 asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
 
@@ -126,8 +126,9 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
             entry = ClientEntry(entry_id="1", entry_title="保存MCP", route_path="/mcp/save", component_path="SaveMcp.java")
 
             seen_tool_choices: List[Any] = []
+            seen_schemas: List[Optional[str]] = []
 
-            class _RejectThenReadProvider(ScriptedProvider):
+            class _RejectRouteProvider(ScriptedProvider):
                 def __init__(self):
                     self.step = 0
 
@@ -140,19 +141,25 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
                             out = {"verdicts": [{"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "> 200 表示上限 200", "evidence_quote": "mcpName.length() > 200"}]}
                         else:
                             out = {"verdicts": [{"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "mcpName.length() > 200"}]}
-                        return super().chat_turn(messages, tools=tools, tool_choice=tool_choice, response_schema=response_schema) if False else self._json_turn(out)
+                        return self._json_turn(out)
                     seen_tool_choices.append((bool(tools), tool_choice))
+                    seen_schemas.append(response_schema.__name__ if response_schema else None)
                     self.step += 1
                     if self.step == 1:
+                        # 1) Turn 1: 未读文件直接引用 -> UNOBSERVED_ANCHOR 触发 allow_tools=True 回 EXPLORE
                         return self._json_turn({
                             "feature_name": "保存MCP", "menu_path": "/mcp/save", "api_endpoint": "POST /mcp/save",
-                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 201"}],
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Ghost.java:1", "description": "假文件"}],
                         })
                     if self.step == 2:
                         return tool_turn([("read_code_lines", {"file_path": "SaveMcp.java", "start": 38, "end": 43})])
+                    if self.step == 3:
+                        # 2) Turn 3: 已读文件但存在语义边界错误 201 -> Tier-2 内联原文驳回，直进 PATCH (tools=None, schema=FeaturePatchOutput)
+                        return self._json_turn({
+                            "upsert_business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 201"}],
+                        })
                     return self._json_turn({
-                        "feature_name": "保存MCP", "menu_path": "/mcp/save", "api_endpoint": "POST /mcp/save",
-                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 200"}],
+                        "upsert_business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "SaveMcp.java:41", "description": "名称长度上限为 200"}],
                     })
 
                 @staticmethod
@@ -161,13 +168,15 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
                     c = json.dumps(obj, ensure_ascii=False)
                     return TurnResponse(content=c, parsed_dict=obj, raw_assistant_msg={"role": "assistant", "content": c})
 
-            inv = AgenticInvestigator(_RejectThenReadProvider(), max_steps=5, max_critic_retries=1, semantic_critic="strict")
+            inv = AgenticInvestigator(_RejectRouteProvider(), max_steps=5, max_critic_retries=2, semantic_critic="strict")
             asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
             self.assertTrue(rep.passed)
             self.assertEqual(asset.agent_metadata["explore_steps"], 1)
-            self.assertEqual(asset.agent_metadata["critic_retries"], 1)
-            # After semantic rejection on turn 1, turn 2 still had tools enabled!
+            self.assertEqual(asset.agent_metadata["patch_retries"], 2)
+            # 缺源码驳回 -> 开放工具探索；内联原文语义驳回 -> 直进 schema-enforced PATCH
             self.assertEqual(seen_tool_choices[1], (True, "auto"))
+            self.assertEqual(seen_tool_choices[3], (False, None))
+            self.assertEqual(seen_schemas[3], "FeaturePatchOutput")
 
     def test_savemcp_tier2_semantic_verifier_strict_warn_off_and_error(self):
         with tempfile.TemporaryDirectory() as tmp:

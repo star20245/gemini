@@ -60,6 +60,7 @@ class UIRules(BaseModel):
     actions: List[UIActionSpec] = Field(default_factory=list, description="结构化按钮与操作清单")
     permissions: List[str] = Field(default_factory=list, description="前端权限标识列表")
     aggregated_components: List[str] = Field(default_factory=list, description="合并提取的子组件相对路径")
+    child_entry_refs: List[Dict[str, str]] = Field(default_factory=list, description="嵌套的独立路由子页面引用（停止向下展开源码，仅做导航关联）")
     referenced_dict_codes: List[str] = Field(default_factory=list, description="前端脚本/动态调用中直接引用的字典编码列表")
 
 
@@ -200,6 +201,10 @@ class IClientAdapter(ABC):
 
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
         """返回绑定共享 RepoIndex 缓存的适配器实例（默认不持有状态，直接返回自身）。"""
+        return self
+
+    def with_routed_components(self, routed_components: Optional[Dict[str, Tuple[str, str]]]) -> "IClientAdapter":
+        """可选：注入已注册路由组件映射，供子组件展开时执行路由边界隔离。"""
         return self
 
     def extract_project_baseline(self, client_root: str) -> ProjectBaseline:

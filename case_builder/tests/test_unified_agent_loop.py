@@ -178,7 +178,7 @@ class TestUnifiedAgentLoop(unittest.TestCase):
             sess = MagicMock()
             sess.post.side_effect = _fake_post
 
-            inv = AgenticInvestigator(provider, max_steps=4, max_critic_retries=1, semantic_critic="off")
+            inv = AgenticInvestigator(provider, max_steps=4, max_critic_retries=1, semantic_critic="off", adaptive_explore=False)
             with patch.object(provider, "_get_session", return_value=sess):
                 asset, critic = inv.investigate_and_build("BASE_STATIC_SLICE", entry, tk, [], [], [])
 

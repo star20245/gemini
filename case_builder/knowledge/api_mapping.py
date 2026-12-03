@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..client import js_ast
 from ..facts.models import ApiMappingFact
 from ..facts.store import VerifiedFactStore
-from ..model.provider import IModelProvider
+from ..model.provider import IModelProvider, llm_call_stage
 from ..utils import LLMBaseModel
 
 _LOCK_GUARD = threading.Lock()
@@ -100,9 +100,10 @@ def discover_api_file_mappings(
         fhash = fact_store.file_sha12(abs_af)
         user_prompt = json.dumps({"api_file": norm_af, "unresolved_functions": wanted, "source": api_text[:12000]}, ensure_ascii=False)
         try:
-            proposal = ApiMappingProposal.model_validate(
-                model_provider.generate_structured_json(system_prompt=_API_SYSTEM_PROMPT, user_prompt=user_prompt, schema_model=ApiMappingProposal, temperature=0.0, reasoning_effort="none", max_attempts=1)
-            )
+            with llm_call_stage("API_MAP"):
+                proposal = ApiMappingProposal.model_validate(
+                    model_provider.generate_structured_json(system_prompt=_API_SYSTEM_PROMPT, user_prompt=user_prompt, schema_model=ApiMappingProposal, temperature=0.0, reasoning_effort="none", max_attempts=1)
+                )
         except Exception as exc:
             return ApiDiscoveryResult(api_file=norm_af, rejected={"_model": f"提炼失败 ({type(exc).__name__})"}, model_calls=1)
 

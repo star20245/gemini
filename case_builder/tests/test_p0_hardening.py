@@ -119,7 +119,7 @@ class TestP0Hardening(unittest.TestCase):
             res = loop.run("sys", "usr")
 
         self.assertEqual(res.steps_taken, 2)
-        self.assertEqual(res.gate_retries, 1)
+        self.assertEqual(res.gate_retries, 0)
         self.assertEqual(res.gate_history[0]["stage"], "LENGTH_TRUNCATED")
         self.assertEqual(res.output.feature_name, "完整资产")
         self.assertEqual(res.output.items, ["a", "b", "c"])
