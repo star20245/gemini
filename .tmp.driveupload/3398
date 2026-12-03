@@ -1,8 +1,0 @@
-{
-  "case_builder/tests/test_agentic_loops.py": true,
-  "case_builder/tests/test_unified_agent_loop.py": true,
-  "case_builder/tests/test_p2_critic_and_schema.py": true,
-  "case_builder/tests/test_toolkit_fts_and_ignore.py": true,
-  "case_builder/tests/test_phase1_phase2_evolution.py": true,
-  "case_builder/tests/test_blind_spot_fixes.py": true
-}

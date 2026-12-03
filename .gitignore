@@ -12,3 +12,5 @@ output_cases/
 .codegraph/
 .DS_Store
 Thumbs.db
+.tmp.driveupload/
+.tmp.drivedownload/
