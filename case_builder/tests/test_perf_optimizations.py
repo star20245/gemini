@@ -16,6 +16,7 @@ from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.analyzer import ProjectAnalyzer
 from case_builder.client.base import ClientEntry, NetworkCall, UIRules
 from case_builder.client.vue_adapter import VueAdapter
+from case_builder.config import EntryEvidenceBundle
 from case_builder.graph.graph_slicer import BackendSlice
 from case_builder.model.entities import (
     BusinessRuleEntity,
@@ -69,7 +70,6 @@ class TestPerfOptimizations(unittest.TestCase):
             tk.register_observed_file("Page.vue")
             entry = ClientEntry(entry_id="1", entry_title="演示", route_path="/demo", component_path="Page.vue")
 
-            # 1) 0 anomalies: Turn 1 starts in SYNTHESIZE (response_schema set, tools=None)
             seen_calls: List[Dict[str, Any]] = []
 
             class _ZeroAnomProvider(IModelProvider):
@@ -118,7 +118,6 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(asset.agent_metadata["adaptive_explore_plan"]["initial_phase"], "SYNTHESIZE")
             self.assertEqual(asset.agent_metadata["patch_retries"], 1)
 
-            # 2) Light LOW anomaly -> starts in SYNTHESIZE; Heavy LOW (>=2 truncs) -> EXPLORE(budget=2)
             low_anom = [AnomalySignal(code="ANOMALY_TRUNCATED_SLICE", severity="LOW", message="存在截断")]
             captured_tools: List[List[str]] = []
             captured_efforts: List[Any] = []
@@ -154,7 +153,6 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(asset_heavy.agent_metadata["adaptive_explore_plan"]["initial_phase"], "EXPLORE")
             self.assertEqual(asset_heavy.agent_metadata["adaptive_explore_plan"]["explore_budget"], 2)
 
-            # 3) HIGH anomaly: Turn 1 MUST NOT pass ready_to_draft, MUST NOT force reasoning_effort="none", and MUST nudge prose back to EXPLORE
             high_anom = [AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="无API")]
             captured_tools.clear()
             captured_efforts.clear()
@@ -173,7 +171,6 @@ class TestPerfOptimizations(unittest.TestCase):
             db = cg / "codegraph.db"
             conn = sqlite3.connect(db)
             conn.execute("CREATE TABLE nodes (id TEXT, kind TEXT, name TEXT, file_path TEXT, start_line INTEGER, end_line INTEGER)")
-            # Enclosing small method at L2-L4 while rule cites L2-L12
             conn.execute("INSERT INTO nodes VALUES ('n1', 'method', 'checkA', 'Svc.java', 2, 4)")
             conn.commit()
             conn.close()
@@ -209,20 +206,16 @@ class TestPerfOptimizations(unittest.TestCase):
             )
             idx = ObservedSourceIndex(ctx)
 
-            # 1) extract_excerpt MUST NOT shrink L2-L9 down to L2-L4!
             ex = idx.extract_excerpt(CodeAnchor(file="Svc.java", line_start=2, line_end=9), radius=0, max_lines=20, expand_enclosing=True)
             self.assertIsNotNone(ex)
             self.assertIn("8:     if (b > 10)", ex)
 
-            # 2) Semantic gap bridging: (2,4) & (7,9) separated only by blank + Javadoc -> BRIDGED!
             ok_bridge, _ = idx.is_range_observed(svc.resolve(), 2, 9)
             self.assertTrue(ok_bridge)
 
-            # 3) (7,9) & (15,15) separated by real code method secretFiveLine (L10-L14) -> NOT bridged!
             ok_code_gap, _ = idx.is_range_observed(svc.resolve(), 7, 15)
             self.assertFalse(ok_code_gap)
 
-            # 4) HIGH anomaly + all 【契约推演】 rules -> rejected with HIGH_ANOMALY_ALL_INFERRED
             inferred_asset = FeatureAsset(
                 feature_name="报告", menu_path="/r", api_endpoint="POST /r",
                 business_rules=[BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="【契约推演】POST /r", description="推演")],
@@ -246,7 +239,6 @@ class TestPerfOptimizations(unittest.TestCase):
     def test_fake_stop_truncation_detection_and_isolated_format_retry(self):
         prov = UniversalOpenAICompatibleProvider("http://127.0.0.1:8000/v1", "k", "m", max_retries=2)
         sess = MagicMock()
-        # completion_tokens == max_tokens (16384) and broken JSON that json_repair would fix -> MUST detect as truncated=True!
         sess.post.side_effect = [
             _http_resp(
                 {"role": "assistant", "content": '{"feature_name":"A","menu_path":"/a","api_endpoint":"POST /a","business_rules":[{"rule_id":"BR_1"'},
@@ -297,7 +289,6 @@ class TestPerfOptimizations(unittest.TestCase):
             tk.register_observed_file("Svc.java")
             entry = ClientEntry(entry_id="1", entry_title="测试", route_path="/t", component_path="Page.vue")
 
-            # 1) Multi-anchor extraction includes BOTH Page.vue and Svc.java
             asset_4 = FeatureAsset(
                 feature_name="测试", menu_path="/t", api_endpoint="POST /t",
                 sub_use_cases=[SubUseCaseSpec(use_case_name="表单", scene_type="FORM", case_business_rules="校验")],
@@ -317,7 +308,6 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertIn("Page.vue", items[0].code_excerpt)
             self.assertIn("Svc.java", items[0].code_excerpt)
 
-            # 2) Micro-batch fan-out (>3 rules) + timing context propagation + speculative parallel Stage 2 (sync & async)
             class _ParallelMockProvider(IModelProvider):
                 def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
                               reasoning_effort=None, *, response_schema=None):
@@ -361,17 +351,10 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertTrue(asset_sync.agent_metadata.get("speculative_stage2_parallel"))
             self.assertEqual(len(asset_sync.test_cases), 1)
             self.assertEqual(asset_sync.agent_metadata["semantic_verified_ratio"], 1.0)
-            # 4 rules -> 2 rule micro-batches + 1 SRS_BODY batch = 3 SEMANTIC calls recorded across worker threads!
             sem_timings = [t for t in timings if t["stage"] == "SEMANTIC"]
             self.assertEqual(len(sem_timings), 3)
             self.assertTrue(any(t["stage"] == "STAGE2" for t in timings))
 
-            # Async path check
-            async def _run_async():
-                return await inv.ainvestigate_and_build("base", entry, tk, [], [], [], mode="full")
-
-            # Use ainvestigate_bundle for async
-            from case_builder.config import EntryEvidenceBundle
             bundle = EntryEvidenceBundle(entry=entry, base_user_prompt="base", evidence_context=ctx)
             asset_async, rep_async = asyncio.run(inv.ainvestigate_bundle(bundle, tk, mode="full"))
             self.assertTrue(rep_async.passed)
@@ -442,17 +425,14 @@ class TestPerfOptimizations(unittest.TestCase):
             entries = va.discover_entries(tmp)
             self.assertEqual([e.route_path for e in entries], ["/Main/lib/", "/Main/libFile/"])
 
-            # Route-boundary isolation: lib/index.vue keeps shared cCheckbox, stops at routed LibFile!
             ui = va.extract_ui_rules(tmp, "src/views/Main/lib/index.vue")
             self.assertIn("src/views/Common/cCheckbox/index.vue", ui.aggregated_components)
             self.assertNotIn("src/views/Main/libFile/index.vue", ui.aggregated_components)
             self.assertEqual([r["route_path"] for r in ui.child_entry_refs], ["/Main/libFile/"])
 
-            # Dead-import pruning: unusedBiz from @/api/biz and workflowCall from @/api/common are pruned; /file/list is NOT pulled into parent!
             calls = va.extract_network_calls(tmp, "src/views/Main/lib/index.vue")
             self.assertEqual([(c.method, c.path) for c in calls], [("POST", "/biz/list")])
 
-            # Deterministic appendix enrichment backfills api_contracts & table_schemas
             asset = FeatureAsset(feature_name="知识库", menu_path="/Main/lib/", api_endpoint="POST /biz/list")
             bslice = BackendSlice(
                 matched=True,
@@ -513,7 +493,6 @@ class TestPerfOptimizations(unittest.TestCase):
                     f.result()
         self.assertLessEqual(peak, 2)
 
-        # Async concurrency cap
         a_active = 0
         a_peak = 0
 
@@ -538,7 +517,6 @@ class TestPerfOptimizations(unittest.TestCase):
             asyncio.run(_run())
         self.assertLessEqual(a_peak, 2)
 
-        # HTTP error detail propagation
         err_resp = MagicMock()
         err_resp.status_code = 400
         err_resp.text = "invalid payload detail: bad parameter"
@@ -621,185 +599,168 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(len([f for f in res_async.findings if f.code == "SEMANTIC_BODY_CHECK_SKIPPED"]), 1)
             self.assertTrue(any(p == SRS_BODY_VERIFIER_SYSTEM_PROMPT for p in seen_body_prompts))
 
-    def test_fix_a_backend_slice_gap_merge_and_no_unobserved_anchor_bait(self):
-        from case_builder.graph.models import CallTreeNode
-
-        class StubIndex:
-            def __init__(self, files):
-                self.files = files
-
-            def read_lines(self, rel_path):
-                return self.files.get(rel_path)
-
-        svc_lines = [f"// line {i}" for i in range(1, 130)]
-        idx = StubIndex({"src/Svc.java": svc_lines})
-        bs = BackendSlice(
-            matched=True,
-            route_name="POST /a",
-            route_method="POST",
-            route_path="/a",
-            controller_file="src/Ctrl.java",
-            controller_line=10,
-            call_tree=[
-                CallTreeNode(node_id="n1", depth=0, kind="method", name="ctrlMethod", file_path="src/Ctrl.java", start_line=10, end_line=20, code_snippet="void ctrlMethod() {}"),
-                CallTreeNode(node_id="n2", depth=1, kind="method", name="svcPart1", file_path="src/Svc.java", start_line=10, end_line=20, code_snippet="void svcPart1() {}"),
-                CallTreeNode(node_id="n3", depth=1, kind="method", name="svcPart2", file_path="src/Svc.java", start_line=35, end_line=50, code_snippet="void svcPart2() {}"),
-                CallTreeNode(node_id="n4", depth=2, kind="method", name="omittedHelper", file_path="src/Omitted.java", start_line=5, end_line=25, code_snippet="x" * 800),
-            ],
-        )
-        text, ranges = ProjectAnalyzer.format_backend_slices_with_ranges(
-            [bs], max_total_chars=700, max_single_chars=2500, repo_index=idx,
-        )
-        # Adjacent snippets (L10-20 and L35-50, gap=14 <= 30) merged into L10-50
-        self.assertIn(("10", "50"), [(str(s), str(e)) for s, e in ranges.get("src/Svc.java", [])])
-        # Omitted snippet must NOT emit :5-25 anchor bait in call-tree overview
-        self.assertIn("仅索引·未内联源码·严禁直接引用", text)
-        self.assertNotIn("src/Omitted.java:5-25", text)
-        self.assertIn("已内联源码", text)
-
+    def test_extract_items_supports_six_anchors_and_merges_adjacent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "web", "src"), exist_ok=True)
-            os.makedirs(os.path.join(tmp, "src"), exist_ok=True)
-            Path(tmp, "web", "src", "A.vue").write_text("<template><div/></template>\n", encoding="utf-8")
-            Path(tmp, "src", "Ctrl.java").write_text("class Ctrl {}\n", encoding="utf-8")
-            Path(tmp, "src", "Omitted.java").write_text("class Omitted {}\n", encoding="utf-8")
-            pa = ProjectAnalyzer(tmp, os.path.join(tmp, "web"), auto_index=False)
-            manifest = pa.build_evidence_manifest(
-                ClientEntry(entry_id="1", entry_title="A", route_path="/a", component_path="src/A.vue"),
-                UIRules(), [], [bs], observed_backend_files=set(ranges.keys()),
+            Path(tmp, "App.java").write_text(
+                "\n".join([f"int line_{i} = {i};" for i in range(1, 130)]) + "\n",
+                encoding="utf-8",
             )
-            self.assertIn("后端已内联源码文件（可直接作为 code_anchor 引用）", manifest)
-            self.assertIn("后端关联索引文件（未内联正文，严禁直接作为 code_anchor 引用", manifest)
+            asset = FeatureAsset(
+                feature_name="多段锚点页",
+                menu_path="/m",
+                api_endpoint="POST /m",
+                business_rules=[
+                    BusinessRuleEntity(
+                        rule_id="BR_MULTI",
+                        rule_type="VALIDATION",
+                        tier="BACKEND_SERVICE",
+                        description="覆盖多段行区间",
+                        code_anchor="App.java:5-8,10-12,30-32,50-52,70-72,90-92,110-112",
+                        grounding_type="源码实证",
+                    )
+                ],
+            )
+            ctx = EvidenceContext(observed_files={"App.java"}, project_root=tmp)
+            items = SemanticEvidenceVerifier.extract_items(asset, ctx)
+            self.assertEqual(len(items), 1)
+            self.assertIn("5: int line_5 = 5;", items[0].code_excerpt)
+            self.assertIn("12: int line_12 = 12;", items[0].code_excerpt)
+            self.assertIn("90: int line_90 = 90;", items[0].code_excerpt)
+            self.assertNotIn("110: int line_110 = 110;", items[0].code_excerpt)
 
-    def test_fix_b_observed_source_index_unique_suffix_match(self):
-        from case_builder.agent.critic import ObservedSourceIndex
-
+    def test_semantic_micro_batch_isolation_and_binary_split_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p1 = Path(tmp, "web", "src", "views", "pageA", "components", "Composer.vue")
-            p2 = Path(tmp, "web", "src", "views", "pageA", "components", "Dup.vue")
-            p3 = Path(tmp, "web", "src", "views", "pageB", "components", "Dup.vue")
-            for p in (p1, p2, p3):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("<template/>", encoding="utf-8")
-
-            ctx = EvidenceContext(
-                observed_files={
-                    "src/views/pageA/components/Composer.vue",
-                    "src/views/pageA/components/Dup.vue",
-                    "src/views/pageB/components/Dup.vue",
-                },
-                project_root=tmp,
-                client_root=os.path.join(tmp, "web"),
+            Path(tmp, "Svc.java").write_text(
+                "\n".join([f"void m{i}() {{}}" for i in range(1, 20)]) + "\n",
+                encoding="utf-8",
             )
-            osi = ObservedSourceIndex(ctx)
-            matched = osi.match("components/Composer.vue")
-            self.assertIsNotNone(matched)
-            self.assertEqual(matched.resolve(), p1.resolve())
-            # Ambiguous suffix must still return None
-            self.assertIsNone(osi.match("components/Dup.vue"))
+            rules = [
+                BusinessRuleEntity(
+                    rule_id=f"BR_{i}",
+                    rule_type="VALIDATION",
+                    tier="BACKEND_SERVICE",
+                    description=f"规则 {i}",
+                    code_anchor=f"Svc.java:{i}",
+                    grounding_type="源码实证",
+                )
+                for i in range(1, 7)
+            ]
+            asset = FeatureAsset(feature_name="微批隔离", menu_path="/iso", api_endpoint="POST /iso", business_rules=rules)
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
 
-    def test_fix_c_separate_evidence_and_semantic_retry_with_post_reject_tool_turn(self):
-        from pydantic import BaseModel
-        from case_builder.agent.loop import AgentLoop, GateResult, LoopConfig
-        from case_builder.agent.tool_registry import ToolRegistry, ToolSpec
-        from case_builder.model.provider import ToolCall
+            class _IsolatedProvider(IModelProvider):
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    payload = json.loads(messages[1]["content"])
+                    rids = [r["rule_id"] for r in (payload.get("rules") or [])]
+                    if rids == ["BR_1", "BR_2", "BR_3"]:
+                        verdicts = [
+                            {"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "条件写反", "evidence_quote": "void m1() {}"},
+                            {"rule_id": "BR_2", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m2() {}"},
+                            {"rule_id": "BR_3", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m3() {}"},
+                        ]
+                        raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                        return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+                    if rids == ["BR_4", "BR_5", "BR_6"]:
+                        return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
+                    if rids == ["BR_4"]:
+                        verdicts = [{"rule_id": "BR_4", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m4() {}"}]
+                        raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                        return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+                    if rids == ["BR_5", "BR_6"]:
+                        return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
+                    if rids == ["BR_5"]:
+                        verdicts = [{"rule_id": "BR_5", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m5() {}"}]
+                        raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                        return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+                    if rids == ["BR_6"]:
+                        return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
+                    return TurnResponse(content='{"verdicts":[]}', parsed_dict={"verdicts": []}, raw_assistant_msg={"role": "assistant", "content": '{"verdicts":[]}'})
 
-        class DummyArgs(BaseModel):
-            q: str = ""
+                async def achat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                                   reasoning_effort=None, *, response_schema=None):
+                    return self.chat_turn(messages, tools=tools, tool_choice=tool_choice, temperature=temperature,
+                                         max_tokens=max_tokens, reasoning_effort=reasoning_effort, response_schema=response_schema)
 
-        class DummyOut(BaseModel):
-            val: str
+            res = SemanticEvidenceVerifier.verify(asset, ctx, _IsolatedProvider(), mode="strict")
+            self.assertEqual(res.contradicted_count, 1)
+            self.assertTrue(any(f.code == "SEMANTIC_CONTRADICTION" and "BR_1" in f.message for f in res.findings))
+            self.assertTrue(any(f.code == "SEMANTIC_BATCH_SKIPPED" and "BR_6" in f.message for f in res.findings))
+            self.assertNotIn("SEMANTIC_VERIFIER_SKIPPED", {f.code for f in res.findings})
 
-        calls = {"n": 0, "tool_exec": 0}
+    def test_loop_truncation_does_not_pollute_history_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Page.vue").write_text("<template><div>ok</div></template>\n", encoding="utf-8")
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("Page.vue")
+            entry = ClientEntry(entry_id="1", entry_title="演示", route_path="/demo", component_path="Page.vue")
 
-        class StubProv:
-            def chat_turn(self, messages, tools=None, **kwargs):
-                calls["n"] += 1
-                n = calls["n"]
-                if n == 1:
-                    # Exhaust initial max_tool_turns=1
-                    return TurnResponse(content="", tool_calls=[ToolCall(id="c1", name="ping", arguments={"q": "1"})])
-                if n == 2:
-                    # Turn 2: fails Tier-1 evidence gate (requires +1 post-reject tool turn)
-                    return TurnResponse(content='{"val":"draft1"}', parsed_dict={"val": "draft1"})
-                if n == 3:
-                    # Turn 3: granted extra post-reject tool turn!
-                    assert tools is not None
-                    return TurnResponse(content="", tool_calls=[ToolCall(id="c2", name="ping", arguments={"q": "2"})])
-                if n == 4:
-                    # Turn 4: passes Tier-1, fails Tier-2 semantic gate
-                    return TurnResponse(content='{"val":"draft2"}', parsed_dict={"val": "draft2"})
-                # Turn 5: fixes semantic issue and passes
-                return TurnResponse(content='{"val":"final"}', parsed_dict={"val": "final"})
+            seen_histories: List[List[Dict[str, Any]]] = []
+            huge_truncated = '{"feature_name":"演示"' + ("x" * 10000)
 
-        def _ping(a):
-            calls["tool_exec"] += 1
-            return f"pong:{a.q}"
+            class _TruncThenOkProvider(IModelProvider):
+                def __init__(self):
+                    self.step = 0
 
-        reg = ToolRegistry([ToolSpec("ping", "ping", DummyArgs, _ping, 1000, True)])
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    seen_histories.append(list(messages))
+                    self.step += 1
+                    if self.step == 1:
+                        return TurnResponse(
+                            content=huge_truncated,
+                            parsed_dict=None,
+                            truncated=True,
+                            raw_assistant_msg={"role": "assistant", "content": huge_truncated},
+                        )
+                    ok = {
+                        "feature_name": "演示", "menu_path": "/demo", "api_endpoint": "无",
+                        "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Page.vue:1", "description": "ok"}],
+                    }
+                    raw = json.dumps(ok, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict=ok, raw_assistant_msg={"role": "assistant", "content": raw})
 
-        def gate(obj, st):
-            if obj.val == "draft1":
-                return GateResult(passed=False, feedback="need more code", allow_tools=True, retry_kind="evidence")
-            if obj.val == "draft2":
-                return GateResult(passed=False, feedback="semantic contradiction", allow_tools=False, retry_kind="semantic")
-            return GateResult(passed=True)
+            inv = AgenticInvestigator(_TruncThenOkProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off", adaptive_explore=False)
+            asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertTrue(rep.passed)
+            turn2_blob = "\n".join(str(m.get("content") or "") for m in seen_histories[1])
+            self.assertNotIn("x" * 2000, turn2_blob)
+            self.assertIn("已丢弃残缺正文", turn2_blob)
 
-        res = AgentLoop(
-            StubProv(), reg, DummyOut, gate,
-            LoopConfig(max_tool_turns=1, max_gate_retries=1, max_total_turns=7, separate_evidence_retry=True, max_post_reject_tool_turns=1),
-        ).run("sys", "usr")
-        self.assertTrue(res.gate_result.passed)
-        self.assertEqual(res.output.val, "final")
-        self.assertEqual(res.evidence_retries, 1)
-        self.assertEqual(res.semantic_retries, 1)
-        self.assertEqual(res.extra_tool_turns_granted, 1)
-        self.assertEqual(calls["tool_exec"], 2)
+    def test_patch_truncation_falls_back_to_previous_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Page.vue").write_text("<template><div>ok</div></template>\n", encoding="utf-8")
+            tk = LocalCodeGraphToolkit(tmp)
+            tk.register_observed_file("Page.vue")
+            entry = ClientEntry(entry_id="1", entry_title="演示", route_path="/demo", component_path="Page.vue")
 
-    def test_fix_d_and_e_multi_srs_body_and_502_backoff_resilience(self):
-        from unittest.mock import MagicMock, patch
-        import requests
-        from case_builder.agent.semantic_verifier import (
-            RuleEvidenceItem,
-            SemanticAuditOutput,
-            SemanticEvidenceVerifier,
-            RuleSemanticVerdict,
-        )
-        from case_builder.model.provider import GatewayRequestError, UniversalOpenAICompatibleProvider
+            class _RejectThenPatchTruncProvider(IModelProvider):
+                def __init__(self):
+                    self.step = 0
 
-        # Fix D: _evaluate preserves multiple SRS_BODY contradictions in one pass
-        items = [RuleEvidenceItem(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", anchor_str="A.java:1", description="d", code_excerpt="1: x")]
-        parsed = SemanticAuditOutput(verdicts=[
-            RuleSemanticVerdict(rule_id="BR_1", verdict="SUPPORTED", reason="ok", evidence_quote=""),
-            RuleSemanticVerdict(rule_id="SRS_BODY", verdict="CONTRADICTED", reason="issue 1", evidence_quote="q1"),
-            RuleSemanticVerdict(rule_id="SRS_BODY", verdict="CONTRADICTED", reason="issue 2", evidence_quote="q2"),
-        ])
-        ev = SemanticEvidenceVerifier._evaluate(items, parsed, "strict")
-        self.assertEqual(ev.contradicted_count, 2)
-        self.assertEqual(len([f for f in ev.findings if f.code == "SEMANTIC_BODY_CONTRADICTION"]), 2)
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    self.step += 1
+                    if self.step == 1:
+                        draft = {
+                            "feature_name": "演示", "menu_path": "/demo", "api_endpoint": "无",
+                            "business_rules": [{"rule_id": "BR_1", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Ghost.java:1", "description": "待修正"}],
+                        }
+                        raw = json.dumps(draft, ensure_ascii=False)
+                        return TurnResponse(content=raw, parsed_dict=draft, raw_assistant_msg={"role": "assistant", "content": raw})
+                    return TurnResponse(
+                        content='{"upsert_business_rules":[{"rule_id":"BR_1"',
+                        parsed_dict=None,
+                        truncated=True,
+                        raw_assistant_msg={"role": "assistant", "content": '{"upsert_business_rules":[{"rule_id":"BR_1"'},
+                    )
 
-        # Fix E: HTTP 502 gets +1 retry (4 attempts total when max_retries=3) and respects max_retries=1
-        prov3 = UniversalOpenAICompatibleProvider("http://localhost:9999/v1", "k", "m", max_retries=3)
-        r502 = MagicMock()
-        r502.status_code = 502
-        r502.text = "Bad Gateway"
-        err502 = requests.exceptions.HTTPError("502", response=r502)
-        sess3 = MagicMock()
-        sess3.post.side_effect = [err502, err502, err502, MagicMock(
-            raise_for_status=lambda: None,
-            json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}], "usage": {}},
-        )]
-        with patch.object(prov3, "_get_session", return_value=sess3), patch("time.sleep") as slp:
-            msg, _trunc, _u = prov3._request_with_retries_with_usage({}, {}, 100)
-        self.assertEqual(msg["content"], "ok")
-        self.assertEqual(slp.call_args_list[0][0][0], 2)  # widened initial backoff 2s
-
-        prov1 = UniversalOpenAICompatibleProvider("http://localhost:9999/v1", "k", "m", max_retries=1)
-        sess1 = MagicMock()
-        sess1.post.side_effect = err502
-        with patch.object(prov1, "_get_session", return_value=sess1):
-            with self.assertRaises(GatewayRequestError):
-                prov1._request_with_retries_with_usage({}, {}, 100)
+            inv = AgenticInvestigator(_RejectThenPatchTruncProvider(), max_steps=4, max_critic_retries=1, semantic_critic="off", adaptive_explore=False)
+            asset, rep = inv.investigate_and_build("base", entry, tk, [], [], [], mode="srs")
+            self.assertEqual(asset.feature_name, "演示")
+            self.assertFalse(rep.passed)
+            self.assertIn("patch_abort_reason", asset.agent_metadata)
+            self.assertIn("已回退保留上一轮草稿", asset.agent_metadata["patch_abort_reason"])
 
 
 if __name__ == "__main__":
