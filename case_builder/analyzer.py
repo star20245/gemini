@@ -749,22 +749,23 @@ class ProjectAnalyzer:
         noise_symbols: Optional[frozenset] = None,
         max_total_chars: int = DEFAULT_MAX_BACKEND_SLICE_CHARS,
         max_single_chars: int = DEFAULT_MAX_SINGLE_SNIPPET_CHARS,
+        repo_index: Optional[Any] = None,
     ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
         if not slices:
             return "未关联或未检测到后端调用切片。", {}
 
         noise_set = noise_symbols if noise_symbols is not None else ProjectAnalyzer.NOISE_BACKEND_SYMBOLS
-        summary_lines = []
-        unique_snippets = {}
+        summary_entries: List[Tuple[str, Any]] = []
+        unique_snippets: Dict[Tuple[str, int, int], Tuple[int, str, str, str]] = {}
         included_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
 
         for s in slices:
             if not s.matched:
-                summary_lines.append(s.markdown_context.strip())
+                summary_entries.append(("raw", s.markdown_context.strip()))
                 continue
-            summary_lines.append(f"- 接口端点: `{s.route_name}` (入口: `{s.controller_file}:{s.controller_line}`)")
+            summary_entries.append(("raw", f"- 接口端点: `{s.route_name}` (入口: `{s.controller_file}:{s.controller_line}`)"))
             if s.notes:
-                summary_lines.append(f"  * {s.notes}")
+                summary_entries.append(("raw", f"  * {s.notes}"))
             if s.controller_file and not s.call_tree:
                 included_ranges[s.controller_file] = None
             for item in s.call_tree:
@@ -777,22 +778,49 @@ class ProjectAnalyzer:
                     or (len(item.name) > 3 and item.name.startswith(("get", "set")) and item.name[3].isupper())
                 ):
                     continue
-                indent = "  " * (item.depth + 1)
-                summary_lines.append(
-                    f"{indent}* [深度 {item.depth}] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)"
-                )
+                summary_entries.append(("item", item))
                 key = (item.file_path, item.start_line, item.end_line)
                 if item.code_snippet and key not in unique_snippets:
                     unique_snippets[key] = (item.depth, item.kind, item.name, item.code_snippet)
 
-        parts = ["### 3.1 后端接口与调用树概览", "\n".join(summary_lines[:80])]
-        if len(summary_lines) > 80:
-            parts.append(f"... (调用树概览共 {len(summary_lines)} 项，其余已省略)")
+        snippet_blocks: List[str] = []
+        inlined_keys: Set[Tuple[str, int, int]] = set()
         if unique_snippets:
-            parts.append("\n### 3.2 后端源码切片 (已去重并按深度受控裁剪)")
+            # 合并同文件间距 <= 30 行的相邻片段，消除切片之间的行号黑洞
+            merged_candidates: Dict[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]] = {}
+            by_file: Dict[str, List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str]]]] = {}
+            for k, v in sorted(unique_snippets.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+                by_file.setdefault(k[0], []).append((k, v))
+
+            file_lines_cache: Dict[str, Optional[List[str]]] = {}
+            for fpath, flist in by_file.items():
+                for k, (depth, kind, name, code) in flist:
+                    sline, eline = k[1], k[2]
+                    merged = False
+                    if repo_index is not None and sline > 0 and eline >= sline:
+                        prev_match = None
+                        for mk in merged_candidates:
+                            if mk[0] == fpath and mk[1] > 0 and 0 < sline - mk[2] - 1 <= 30:
+                                prev_match = mk
+                        if prev_match is not None:
+                            if fpath not in file_lines_cache:
+                                file_lines_cache[fpath] = repo_index.read_lines(fpath)
+                            flines = file_lines_cache[fpath]
+                            if flines and eline <= len(flines):
+                                new_end = max(prev_match[2], eline)
+                                mcode = "\n".join(flines[prev_match[1] - 1:new_end]).strip()
+                                if len(mcode) <= max_single_chars:
+                                    p_depth, p_kind, p_name, _p_code, p_orig = merged_candidates.pop(prev_match)
+                                    m_name = p_name if name in p_name else f"{p_name}, {name}"
+                                    merged_candidates[(fpath, prev_match[1], new_end)] = (
+                                        min(p_depth, depth), p_kind, m_name, mcode, p_orig | {k}
+                                    )
+                                    merged = True
+                    if not merged:
+                        merged_candidates[k] = (depth, kind, name, code, {k})
 
             def _snippet_priority(kv):
-                (fpath, _sl, _el), (depth, kind, _name, _code) = kv
+                (fpath, _sl, _el), (depth, kind, _name, _code, _orig) = kv
                 is_xml = fpath.endswith(".xml") or kind == "xml_mapper"
                 if not is_xml and depth <= 1:
                     return (depth, 0, fpath)
@@ -800,10 +828,10 @@ class ProjectAnalyzer:
                     return (2, 0, fpath)
                 return (3, depth, fpath)
 
-            ordered = sorted(unique_snippets.items(), key=_snippet_priority)
+            ordered = sorted(merged_candidates.items(), key=_snippet_priority)
             used_chars = 0
             omitted = 0
-            for (fpath, sline, eline), (_depth, kind, name, code) in ordered:
+            for (fpath, sline, eline), (_depth, kind, name, code, orig_keys) in ordered:
                 lang = fence_language_for_path(fpath)
                 trimmed_code = code
                 kept_end = eline
@@ -823,7 +851,8 @@ class ProjectAnalyzer:
                 if used_chars + len(block) > max_total_chars and used_chars > 0:
                     omitted += 1
                     continue
-                parts.append(block)
+                snippet_blocks.append(block)
+                inlined_keys.update(orig_keys)
                 if sline > 0 and kept_end >= sline:
                     cur_list = included_ranges.get(fpath)
                     if fpath not in included_ranges:
@@ -834,7 +863,31 @@ class ProjectAnalyzer:
                     included_ranges[fpath] = None
                 used_chars += len(block)
             if omitted > 0:
-                parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
+                snippet_blocks.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
+
+        summary_lines: List[str] = []
+        for etype, payload in summary_entries:
+            if etype == "raw":
+                summary_lines.append(payload)
+            else:
+                item = payload
+                indent = "  " * (item.depth + 1)
+                ikey = (item.file_path, item.start_line, item.end_line)
+                if ikey in inlined_keys:
+                    summary_lines.append(
+                        f"{indent}* [深度 {item.depth} | 已内联源码] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)"
+                    )
+                else:
+                    summary_lines.append(
+                        f"{indent}* [深度 {item.depth} | 仅索引·未内联源码·严禁直接引用] `{item.kind}` **{item.name}** (`{item.file_path}`，需先调 `read_code_lines` 查证)"
+                    )
+
+        parts = ["### 3.1 后端接口与调用树概览", "\n".join(summary_lines[:80])]
+        if len(summary_lines) > 80:
+            parts.append(f"... (调用树概览共 {len(summary_lines)} 项，其余已省略)")
+        if snippet_blocks:
+            parts.append("\n### 3.2 后端源码切片 (已去重并按深度受控裁剪)")
+            parts.extend(snippet_blocks)
 
         return "\n".join(parts), included_ranges
 
@@ -869,6 +922,7 @@ class ProjectAnalyzer:
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
         unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
+        observed_backend_files: Optional[Set[str]] = None,
     ) -> str:
         """构建紧凑的证据地图（文件清单、行数、关键符号与权限标识），替代冗长的正则规则摘要。"""
         def _line_cnt(base_dir: str, rel_path: str) -> Optional[int]:
@@ -945,12 +999,30 @@ class ProjectAnalyzer:
                 if item.name and item.name not in be_files[fp]:
                     be_files[fp].append(item.name)
         if be_files:
-            lines.append("- 后端切片文件:")
-            for fp, syms in be_files.items():
-                lc = _line_cnt(self.project_root, fp)
-                lc_str = f"{lc} 行" if lc is not None else "未知行数"
-                sym_str = f" | 符号: {', '.join(syms[:6])}" if syms else ""
-                lines.append(f"  * `{fp}` ({lc_str}{sym_str})")
+            if observed_backend_files is not None:
+                inlined_be = {fp: syms for fp, syms in be_files.items() if fp in observed_backend_files}
+                index_only_be = {fp: syms for fp, syms in be_files.items() if fp not in observed_backend_files}
+                if inlined_be:
+                    lines.append("- 后端已内联源码文件（可直接作为 code_anchor 引用）:")
+                    for fp, syms in inlined_be.items():
+                        lc = _line_cnt(self.project_root, fp)
+                        lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                        sym_str = f" | 符号: {', '.join(syms[:6])}" if syms else ""
+                        lines.append(f"  * `{fp}` ({lc_str}{sym_str})")
+                if index_only_be:
+                    lines.append("- 后端关联索引文件（未内联正文，严禁直接作为 code_anchor 引用；如需引用规则请先调 read_code_lines/codegraph_explore 查证）:")
+                    for fp, syms in index_only_be.items():
+                        lc = _line_cnt(self.project_root, fp)
+                        lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                        sym_str = f" | 符号: {', '.join(syms[:6])}" if syms else ""
+                        lines.append(f"  * `{fp}` ({lc_str}{sym_str})")
+            else:
+                lines.append("- 后端切片文件:")
+                for fp, syms in be_files.items():
+                    lc = _line_cnt(self.project_root, fp)
+                    lc_str = f"{lc} 行" if lc is not None else "未知行数"
+                    sym_str = f" | 符号: {', '.join(syms[:6])}" if syms else ""
+                    lines.append(f"  * `{fp}` ({lc_str}{sym_str})")
 
         if ui_rules.permissions:
             lines.append(f"- 权限标识: {', '.join(f'`{p}`' for p in ui_rules.permissions[:15])}")

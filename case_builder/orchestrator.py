@@ -256,18 +256,20 @@ class PipelineOrchestrator:
             model_provider=self.model_provider if self.config.use_memory else None,
         )
 
+        client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
+        backend_slice_text, included_backend_ranges = self.analyzer.format_backend_slices_with_ranges(
+            backend_slices, noise_symbols=self.analyzer.noise_backend_symbols,
+            max_total_chars=self.analyzer.max_backend_slice_chars,
+            max_single_chars=self.analyzer.max_single_snippet_chars,
+            repo_index=self.analyzer.repo_index,
+        )
         evidence_manifest_text = self.analyzer.build_evidence_manifest(
             entry,
             ui_rules,
             network_calls,
             backend_slices,
             unresolved_api_imports=unresolved_api_imports,
-        )
-        client_snippets_text = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_slice_text, included_backend_ranges = self.analyzer.format_backend_slices_with_ranges(
-            backend_slices, noise_symbols=self.analyzer.noise_backend_symbols,
-            max_total_chars=self.analyzer.max_backend_slice_chars,
-            max_single_chars=self.analyzer.max_single_snippet_chars,
+            observed_backend_files=set(included_backend_ranges.keys()),
         )
         net_summary = "; ".join([f"{c.method} {c.path}" for c in network_calls]) or "无显式网络调用"
 

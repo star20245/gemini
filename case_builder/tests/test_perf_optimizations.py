@@ -621,6 +621,186 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(len([f for f in res_async.findings if f.code == "SEMANTIC_BODY_CHECK_SKIPPED"]), 1)
             self.assertTrue(any(p == SRS_BODY_VERIFIER_SYSTEM_PROMPT for p in seen_body_prompts))
 
+    def test_fix_a_backend_slice_gap_merge_and_no_unobserved_anchor_bait(self):
+        from case_builder.graph.models import CallTreeNode
+
+        class StubIndex:
+            def __init__(self, files):
+                self.files = files
+
+            def read_lines(self, rel_path):
+                return self.files.get(rel_path)
+
+        svc_lines = [f"// line {i}" for i in range(1, 130)]
+        idx = StubIndex({"src/Svc.java": svc_lines})
+        bs = BackendSlice(
+            matched=True,
+            route_name="POST /a",
+            route_method="POST",
+            route_path="/a",
+            controller_file="src/Ctrl.java",
+            controller_line=10,
+            call_tree=[
+                CallTreeNode(node_id="n1", depth=0, kind="method", name="ctrlMethod", file_path="src/Ctrl.java", start_line=10, end_line=20, code_snippet="void ctrlMethod() {}"),
+                CallTreeNode(node_id="n2", depth=1, kind="method", name="svcPart1", file_path="src/Svc.java", start_line=10, end_line=20, code_snippet="void svcPart1() {}"),
+                CallTreeNode(node_id="n3", depth=1, kind="method", name="svcPart2", file_path="src/Svc.java", start_line=35, end_line=50, code_snippet="void svcPart2() {}"),
+                CallTreeNode(node_id="n4", depth=2, kind="method", name="omittedHelper", file_path="src/Omitted.java", start_line=5, end_line=25, code_snippet="x" * 800),
+            ],
+        )
+        text, ranges = ProjectAnalyzer.format_backend_slices_with_ranges(
+            [bs], max_total_chars=700, max_single_chars=2500, repo_index=idx,
+        )
+        # Adjacent snippets (L10-20 and L35-50, gap=14 <= 30) merged into L10-50
+        self.assertIn(("10", "50"), [(str(s), str(e)) for s, e in ranges.get("src/Svc.java", [])])
+        # Omitted snippet must NOT emit :5-25 anchor bait in call-tree overview
+        self.assertIn("仅索引·未内联源码·严禁直接引用", text)
+        self.assertNotIn("src/Omitted.java:5-25", text)
+        self.assertIn("已内联源码", text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "web", "src"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "src"), exist_ok=True)
+            Path(tmp, "web", "src", "A.vue").write_text("<template><div/></template>\n", encoding="utf-8")
+            Path(tmp, "src", "Ctrl.java").write_text("class Ctrl {}\n", encoding="utf-8")
+            Path(tmp, "src", "Omitted.java").write_text("class Omitted {}\n", encoding="utf-8")
+            pa = ProjectAnalyzer(tmp, os.path.join(tmp, "web"), auto_index=False)
+            manifest = pa.build_evidence_manifest(
+                ClientEntry(entry_id="1", entry_title="A", route_path="/a", component_path="src/A.vue"),
+                UIRules(), [], [bs], observed_backend_files=set(ranges.keys()),
+            )
+            self.assertIn("后端已内联源码文件（可直接作为 code_anchor 引用）", manifest)
+            self.assertIn("后端关联索引文件（未内联正文，严禁直接作为 code_anchor 引用", manifest)
+
+    def test_fix_b_observed_source_index_unique_suffix_match(self):
+        from case_builder.agent.critic import ObservedSourceIndex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp, "web", "src", "views", "pageA", "components", "Composer.vue")
+            p2 = Path(tmp, "web", "src", "views", "pageA", "components", "Dup.vue")
+            p3 = Path(tmp, "web", "src", "views", "pageB", "components", "Dup.vue")
+            for p in (p1, p2, p3):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("<template/>", encoding="utf-8")
+
+            ctx = EvidenceContext(
+                observed_files={
+                    "src/views/pageA/components/Composer.vue",
+                    "src/views/pageA/components/Dup.vue",
+                    "src/views/pageB/components/Dup.vue",
+                },
+                project_root=tmp,
+                client_root=os.path.join(tmp, "web"),
+            )
+            osi = ObservedSourceIndex(ctx)
+            matched = osi.match("components/Composer.vue")
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched.resolve(), p1.resolve())
+            # Ambiguous suffix must still return None
+            self.assertIsNone(osi.match("components/Dup.vue"))
+
+    def test_fix_c_separate_evidence_and_semantic_retry_with_post_reject_tool_turn(self):
+        from pydantic import BaseModel
+        from case_builder.agent.loop import AgentLoop, GateResult, LoopConfig
+        from case_builder.agent.tool_registry import ToolRegistry, ToolSpec
+        from case_builder.model.provider import ToolCall
+
+        class DummyArgs(BaseModel):
+            q: str = ""
+
+        class DummyOut(BaseModel):
+            val: str
+
+        calls = {"n": 0, "tool_exec": 0}
+
+        class StubProv:
+            def chat_turn(self, messages, tools=None, **kwargs):
+                calls["n"] += 1
+                n = calls["n"]
+                if n == 1:
+                    # Exhaust initial max_tool_turns=1
+                    return TurnResponse(content="", tool_calls=[ToolCall(id="c1", name="ping", arguments={"q": "1"})])
+                if n == 2:
+                    # Turn 2: fails Tier-1 evidence gate (requires +1 post-reject tool turn)
+                    return TurnResponse(content='{"val":"draft1"}', parsed_dict={"val": "draft1"})
+                if n == 3:
+                    # Turn 3: granted extra post-reject tool turn!
+                    assert tools is not None
+                    return TurnResponse(content="", tool_calls=[ToolCall(id="c2", name="ping", arguments={"q": "2"})])
+                if n == 4:
+                    # Turn 4: passes Tier-1, fails Tier-2 semantic gate
+                    return TurnResponse(content='{"val":"draft2"}', parsed_dict={"val": "draft2"})
+                # Turn 5: fixes semantic issue and passes
+                return TurnResponse(content='{"val":"final"}', parsed_dict={"val": "final"})
+
+        def _ping(a):
+            calls["tool_exec"] += 1
+            return f"pong:{a.q}"
+
+        reg = ToolRegistry([ToolSpec("ping", "ping", DummyArgs, _ping, 1000, True)])
+
+        def gate(obj, st):
+            if obj.val == "draft1":
+                return GateResult(passed=False, feedback="need more code", allow_tools=True, retry_kind="evidence")
+            if obj.val == "draft2":
+                return GateResult(passed=False, feedback="semantic contradiction", allow_tools=False, retry_kind="semantic")
+            return GateResult(passed=True)
+
+        res = AgentLoop(
+            StubProv(), reg, DummyOut, gate,
+            LoopConfig(max_tool_turns=1, max_gate_retries=1, max_total_turns=7, separate_evidence_retry=True, max_post_reject_tool_turns=1),
+        ).run("sys", "usr")
+        self.assertTrue(res.gate_result.passed)
+        self.assertEqual(res.output.val, "final")
+        self.assertEqual(res.evidence_retries, 1)
+        self.assertEqual(res.semantic_retries, 1)
+        self.assertEqual(res.extra_tool_turns_granted, 1)
+        self.assertEqual(calls["tool_exec"], 2)
+
+    def test_fix_d_and_e_multi_srs_body_and_502_backoff_resilience(self):
+        from unittest.mock import MagicMock, patch
+        import requests
+        from case_builder.agent.semantic_verifier import (
+            RuleEvidenceItem,
+            SemanticAuditOutput,
+            SemanticEvidenceVerifier,
+            RuleSemanticVerdict,
+        )
+        from case_builder.model.provider import GatewayRequestError, UniversalOpenAICompatibleProvider
+
+        # Fix D: _evaluate preserves multiple SRS_BODY contradictions in one pass
+        items = [RuleEvidenceItem(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", anchor_str="A.java:1", description="d", code_excerpt="1: x")]
+        parsed = SemanticAuditOutput(verdicts=[
+            RuleSemanticVerdict(rule_id="BR_1", verdict="SUPPORTED", reason="ok", evidence_quote=""),
+            RuleSemanticVerdict(rule_id="SRS_BODY", verdict="CONTRADICTED", reason="issue 1", evidence_quote="q1"),
+            RuleSemanticVerdict(rule_id="SRS_BODY", verdict="CONTRADICTED", reason="issue 2", evidence_quote="q2"),
+        ])
+        ev = SemanticEvidenceVerifier._evaluate(items, parsed, "strict")
+        self.assertEqual(ev.contradicted_count, 2)
+        self.assertEqual(len([f for f in ev.findings if f.code == "SEMANTIC_BODY_CONTRADICTION"]), 2)
+
+        # Fix E: HTTP 502 gets +1 retry (4 attempts total when max_retries=3) and respects max_retries=1
+        prov3 = UniversalOpenAICompatibleProvider("http://localhost:9999/v1", "k", "m", max_retries=3)
+        r502 = MagicMock()
+        r502.status_code = 502
+        r502.text = "Bad Gateway"
+        err502 = requests.exceptions.HTTPError("502", response=r502)
+        sess3 = MagicMock()
+        sess3.post.side_effect = [err502, err502, err502, MagicMock(
+            raise_for_status=lambda: None,
+            json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}], "usage": {}},
+        )]
+        with patch.object(prov3, "_get_session", return_value=sess3), patch("time.sleep") as slp:
+            msg, _trunc, _u = prov3._request_with_retries_with_usage({}, {}, 100)
+        self.assertEqual(msg["content"], "ok")
+        self.assertEqual(slp.call_args_list[0][0][0], 2)  # widened initial backoff 2s
+
+        prov1 = UniversalOpenAICompatibleProvider("http://localhost:9999/v1", "k", "m", max_retries=1)
+        sess1 = MagicMock()
+        sess1.post.side_effect = err502
+        with patch.object(prov1, "_get_session", return_value=sess1):
+            with self.assertRaises(GatewayRequestError):
+                prov1._request_with_retries_with_usage({}, {}, 100)
+
 
 if __name__ == "__main__":
     unittest.main()

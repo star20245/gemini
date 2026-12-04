@@ -180,6 +180,16 @@ class ObservedSourceIndex:
         cands = self.by_name.get(name, set()) if path.parent == Path(".") else (self._files(path) if self.on_disk else {path})
         if len(cands) == 1 and (cand := next(iter(cands))) in self.observed:
             return cand
+        if path.parent != Path("."):
+            ref_parts = tuple(p.lower() for p in path.parts)
+            if len(ref_parts) >= 2:
+                suffix_matches = [
+                    obs for obs in self.by_name.get(name, set())
+                    if len(obs.parts) >= len(ref_parts)
+                    and tuple(p.lower() for p in obs.parts[-len(ref_parts):]) == ref_parts
+                ]
+                if len(suffix_matches) == 1:
+                    return suffix_matches[0]
         return None
 
     def read_lines(self, source: Path) -> Optional[List[str]]:

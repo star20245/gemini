@@ -273,10 +273,12 @@ class AgenticInvestigator:
         loop_cfg = LoopConfig(
             max_tool_turns=explore_budget,
             max_gate_retries=critic_budget,
-            max_total_turns=max(1, explore_budget + critic_budget + 4),
+            max_total_turns=max(1, explore_budget + (critic_budget * 2 if critic_budget >= 1 else 0) + 5),
             max_calls_per_turn=4,
             dedup_tool_calls=True,
             allow_tools_after_reject=True,
+            separate_evidence_retry=(critic_budget >= 1),
+            max_post_reject_tool_turns=(1 if critic_budget >= 1 else 0),
             max_parse_errors=1,
             max_format_retries=1,
             raise_on_final_parse_error=True,
@@ -352,13 +354,14 @@ class AgenticInvestigator:
                       "issues": list(rep.issues), "warnings": list(rep.warnings)}
             fb = ""
             allow_tools_next = False
+            retry_kind = "default"
             if not rep.passed:
                 has_code_gap = any(f.severity == "ISSUE" and f.code in _CODE_DISCOVERY_CODES for f in rep.findings)
-                has_unexcerpted_sem = (
-                    any(f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION") for f in rep.findings)
-                    and not bool(sem_res and sem_res.contradicted_excerpts)
-                )
-                allow_tools_next = bool((has_code_gap or has_unexcerpted_sem) and loop_state.tool_turns < explore_budget)
+                has_sem_issue = any(f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION") for f in rep.findings)
+                has_unexcerpted_sem = has_sem_issue and not bool(sem_res and sem_res.contradicted_excerpts)
+                retry_kind = "semantic" if has_sem_issue else "evidence"
+                allow_tools_next = bool(has_code_gap or has_unexcerpted_sem)
+                can_tools_next = bool(allow_tools_next and loop_state.tool_turns < (explore_budget + (1 if critic_budget >= 1 else 0)))
 
                 fb = "### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]\n" + "\n".join(f"- {iss}" for iss in rep.issues)
                 if sem_res and sem_res.contradicted_excerpts:
@@ -371,11 +374,11 @@ class AgenticInvestigator:
                     if exs:
                         fb += "\n\n#### [盲审器核对到的磁盘源码原文（可直接据此修正，无需重复读取）]\n" + "\n".join(exs)
                 if stage1_asset.business_rules:
-                    if allow_tools_next:
-                        fb += "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码，随后仅返回需要修改或删除的局部补丁 JSON（FeaturePatchOutput）。"
+                    if can_tools_next:
+                        fb += "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码；补读完毕后请核对并同步修正受影响的规则描述与正文，再仅返回需要修改或删除的局部补丁 JSON（FeaturePatchOutput）。"
                     else:
                         fb += "\n\n【增量修正模式】请只返回需要修改或删除的局部补丁 JSON（如 upsert_business_rules / remove_rule_ids / upsert_sub_use_cases / remove_use_case_names / upsert_test_cases），不要重复输出未改动的条目。"
-            return GateResult(passed=rep.passed, feedback=fb, record=record, payload=rep, allow_tools=allow_tools_next)
+            return GateResult(passed=rep.passed, feedback=fb, record=record, payload=rep, allow_tools=allow_tools_next, retry_kind=retry_kind)
 
         return initial_prompt, registry, loop_cfg, make_live_ctx, state, build_gate_res, tool_queried_files, patch_merger, can_use_patch
 

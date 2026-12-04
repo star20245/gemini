@@ -422,22 +422,29 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     def _request_with_retries_with_usage(
         self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
     ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
-        for attempt in range(1, self.max_retries + 1):
+        effective_retries = self.max_retries
+        attempt = 0
+        while attempt < effective_retries:
+            attempt += 1
+            http_status = 0
             try:
                 return self._post_and_collect_message_with_usage(headers, payload, max_tokens)
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response is not None else 0
+                http_status = status
+                if status in (429, 502, 503, 504) and self.max_retries >= 3:
+                    effective_retries = max(effective_retries, self.max_retries + 1)
                 body = (e.response.text or "").strip()[:300] if e.response is not None else ""
-                if status not in self.RETRYABLE_HTTP_STATUS or attempt == self.max_retries:
+                if status not in self.RETRYABLE_HTTP_STATUS or attempt >= effective_retries:
                     detail = f" - {body}" if body else ""
                     raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}{detail}") from e
                 reason = f"HTTP {status}"
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, _TransientEmptyChoicesError) as e:
-                if attempt == self.max_retries:
+                if attempt >= effective_retries:
                     raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
                 reason = type(e).__name__
-            backoff = min(2 ** (attempt - 1), 8)
-            logger.info("[ModelProvider] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, self.max_retries)
+            backoff = min(2 ** attempt, 16) if http_status in (429, 502, 503, 504) else min(2 ** (attempt - 1), 8)
+            logger.info("[ModelProvider] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, effective_retries)
             self._record_retry()
             time.sleep(backoff)
         raise GatewayRequestError("调用大模型网关失败")
@@ -451,7 +458,11 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         client = self._get_async_client()
         sem = self._get_async_sem()
-        for attempt in range(1, self.max_retries + 1):
+        effective_retries = self.max_retries
+        attempt = 0
+        while attempt < effective_retries:
+            attempt += 1
+            http_status = 0
             try:
                 async with sem:
                     resp = await client.post(self.endpoint, headers=headers, json=payload)
@@ -460,17 +471,20 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                 return self._record_response_with_usage(data, max_tokens)
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code
+                http_status = status
+                if status in (429, 502, 503, 504) and self.max_retries >= 3:
+                    effective_retries = max(effective_retries, self.max_retries + 1)
                 body = (e.response.text or "").strip()[:300]
-                if status not in self.RETRYABLE_HTTP_STATUS or attempt == self.max_retries:
+                if status not in self.RETRYABLE_HTTP_STATUS or attempt >= effective_retries:
                     detail = f" - {body}" if body else ""
                     raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}{detail}") from e
                 reason = f"HTTP {status}"
             except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, _TransientEmptyChoicesError) as e:
-                if attempt == self.max_retries:
+                if attempt >= effective_retries:
                     raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
                 reason = type(e).__name__
-            backoff = min(2 ** (attempt - 1), 8)
-            logger.info("[ModelProvider] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, self.max_retries)
+            backoff = min(2 ** attempt, 16) if http_status in (429, 502, 503, 504) else min(2 ** (attempt - 1), 8)
+            logger.info("[ModelProvider] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, effective_retries)
             self._record_retry()
             await asyncio.sleep(backoff)
         raise GatewayRequestError("调用大模型网关失败")

@@ -23,6 +23,7 @@ class GateResult:
     record: Optional[Dict[str, Any]] = None
     payload: Any = None
     allow_tools: Optional[bool] = None
+    retry_kind: Literal["evidence", "semantic", "default"] = "default"
 
 
 @dataclass
@@ -56,6 +57,8 @@ class LoopConfig:
     max_calls_per_turn: int = 4
     dedup_tool_calls: bool = False
     allow_tools_after_reject: bool = True
+    separate_evidence_retry: bool = False
+    max_post_reject_tool_turns: int = 0
     max_parse_errors: int = 1
     max_format_retries: int = 1
     raise_on_final_parse_error: bool = False
@@ -81,6 +84,9 @@ class LoopResult:
     steps_taken: int = 0
     tool_turns: int = 0
     gate_retries: int = 0
+    evidence_retries: int = 0
+    semantic_retries: int = 0
+    extra_tool_turns_granted: int = 0
     tool_history: List[str] = field(default_factory=list)
     protocol: str = "native"
     error_message: str = ""
@@ -131,12 +137,21 @@ class AgentLoop:
             phase = "EXPLORE"
         return result, messages, explore_tools, phase
 
+    def _effective_max_tool_turns(self, result: LoopResult) -> int:
+        return self.config.max_tool_turns + result.extra_tool_turns_granted
+
+    def _retries_exhausted(self, result: LoopResult) -> bool:
+        cfg = self.config
+        if cfg.separate_evidence_retry:
+            return result.evidence_retries >= cfg.max_gate_retries and result.semantic_retries >= cfg.max_gate_retries
+        return result.gate_retries >= cfg.max_gate_retries
+
     def _turn_request(self, result: LoopResult, messages: List[Dict[str, Any]], explore_tools: Optional[List[Dict[str, Any]]], phase: LoopPhase, turn_no: int):
         cfg = self.config
-        if result.tool_turns >= cfg.max_tool_turns:
+        if result.tool_turns >= self._effective_max_tool_turns(result):
             phase = "SYNTHESIZE"
         can_tools = (phase == "EXPLORE" and explore_tools is not None)
-        is_hard_final = (not can_tools and result.gate_retries >= cfg.max_gate_retries) or turn_no >= cfg.max_total_turns
+        is_hard_final = (not can_tools and self._retries_exhausted(result)) or turn_no >= cfg.max_total_turns
         effort = cfg.effort_for_phase(phase, turn_no) if cfg.effort_for_phase else (cfg.effort_for_turn(turn_no) if cfg.effort_for_turn else None)
         req_msgs = list(messages)
         if turn_no == 1 and can_tools and cfg.initial_tool_hint:
@@ -225,7 +240,7 @@ class AgentLoop:
                     out = out[:cfg.soft_tool_output_chars] + "\n... (已达历史工具字符预算，新输出按紧凑模式截断；可用 read_code_lines 精准按行读取)"
                 cum_chars += len(out)
             messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out})
-        if has_ready or result.tool_turns >= cfg.max_tool_turns:
+        if has_ready or result.tool_turns >= self._effective_max_tool_turns(result):
             phase = "SYNTHESIZE"
         if not executed:
             messages.append({"role": "user", "content": "本轮调用均已跳过，请依据已有证据输出结果。"})
@@ -306,11 +321,23 @@ class AgentLoop:
         if gate_res.record is not None:
             result.gate_history.append(gate_res.record)
         result.output, result.raw_final_dict, result.gate_result = final_obj, parsed_dict, gate_res
-        if gate_res.passed or result.gate_retries >= cfg.max_gate_retries or turn_no >= cfg.max_total_turns:
+        if gate_res.passed or turn_no >= cfg.max_total_turns:
+            return True, "SYNTHESIZE"
+        if cfg.separate_evidence_retry and gate_res.retry_kind == "evidence":
+            if result.evidence_retries >= cfg.max_gate_retries:
+                return True, "SYNTHESIZE"
+            result.evidence_retries += 1
+        elif cfg.separate_evidence_retry and gate_res.retry_kind == "semantic":
+            if result.semantic_retries >= cfg.max_gate_retries:
+                return True, "SYNTHESIZE"
+            result.semantic_retries += 1
+        elif result.gate_retries >= cfg.max_gate_retries:
             return True, "SYNTHESIZE"
         result.gate_retries += 1
         allow_re = cfg.allow_tools_after_reject if gate_res.allow_tools is None else gate_res.allow_tools
-        can_re = bool(explore_tools is not None and result.tool_turns < cfg.max_tool_turns and allow_re)
+        if allow_re and explore_tools is not None and result.tool_turns >= self._effective_max_tool_turns(result) and result.extra_tool_turns_granted < cfg.max_post_reject_tool_turns:
+            result.extra_tool_turns_granted += 1
+        can_re = bool(explore_tools is not None and result.tool_turns < self._effective_max_tool_turns(result) and allow_re)
         logger.warning("[%s 门禁驳回 修正 %s/%s] %s", cfg.log_prefix, result.gate_retries, cfg.max_gate_retries, (gate_res.feedback or "").splitlines()[0][:120])
         messages.append({"role": "user", "content": gate_res.feedback or "验收门禁未通过，请基于上一轮草稿修正后重新提交。"})
         return False, ("EXPLORE" if can_re else "SYNTHESIZE")
