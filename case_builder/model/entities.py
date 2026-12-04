@@ -54,6 +54,10 @@ class ApiContractEntity(LLMBaseModel):
 
 
 _STR_ANCHOR_RE = re.compile(CODE_FILE_PATTERN + r"(?::(-?\d+)(?:\s*[-~]\s*(-?\d+))?)?(?:\s*\(([\w$][\w$.#]*)\))?")
+_COMMA_ANCHOR_RANGE_RE = re.compile(
+    r"\s*[,，]\s*(-?\d+)(?:\s*[-~]\s*(-?\d+))?(?![\w./\\~-])"
+    r"(?:\s*\(([\w$][\w$.#]*)\))?"
+)
 
 
 class CodeAnchor(LLMBaseModel):
@@ -88,13 +92,28 @@ class CodeAnchor(LLMBaseModel):
         for m in _STR_ANCHOR_RE.finditer(text):
             lstart = int(m.group(2)) if m.group(2) else None
             lend = int(m.group(3)) if m.group(3) else lstart
-            anchors.append(cls(
+            anchor = cls(
                 file=m.group(1).replace("\\", "/"),
                 line_start=lstart,
                 line_end=lend,
                 symbol=m.group(4) or "",
                 grounding="inferred" if "契约推演" in text else "source",
-            ))
+            )
+            anchors.append(anchor)
+            if lstart is None:
+                continue
+
+            position = m.end()
+            while continuation := _COMMA_ANCHOR_RANGE_RE.match(text, position):
+                first, last, symbol = continuation.groups()
+                anchors.append(cls(
+                    file=anchor.file,
+                    line_start=int(first),
+                    line_end=int(last or first),
+                    symbol=symbol or "",
+                    grounding=anchor.grounding,
+                ))
+                position = continuation.end()
         return anchors
 
     @classmethod
