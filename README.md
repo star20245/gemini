@@ -27,6 +27,8 @@
 
 ---
 
+第一波截断治理见[设计方案](docs/10-unverifiable-governance-and-truncation-isolation.md)和[EntKnowledgeBase 全量实测报告](docs/11-entknowledgebase-wave1-benchmark.md)。
+
 原有六项瘦身建议及逐项进展见[瘦身方案](docs/06-entknowledgebase-scan-findings.md)和[探索与确认的实现进度](docs/08-exploration-confirmation-roadmap.md)。SQL 字典试点对账见[项目对账](docs/07-verified-sql-dictionary-trial.md)。
 
 ## 二、 核心能力与架构概览

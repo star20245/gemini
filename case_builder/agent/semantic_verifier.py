@@ -406,7 +406,8 @@ class SemanticEvidenceVerifier:
                 msg = f"规则 {orig_id} 与源码语义矛盾: {nv.reason or '存在逻辑或边界冲突'}".strip()
                 if nv.evidence_quote:
                     msg += f" | 源码依据: {nv.evidence_quote}"
-                    ex_map[orig_id] = nv.evidence_quote
+                if it := imap.get(rid_u):
+                    ex_map[orig_id] = f"### [{orig_id}] {it.anchor_str}\n```\n{it.code_excerpt}\n```"
                 findings.append(CriticFinding(code="SEMANTIC_CONTRADICTION", severity=sev, stage="STAGE1_SRS", blocks_memory=True, message=msg))
             else:
                 unv += 1
@@ -444,7 +445,7 @@ class SemanticEvidenceVerifier:
         return SemanticVerificationResult(
             checked_count=len(items), omitted_count=len(items),
             omitted_rule_ids=[it.rule_id for it in items],
-            findings=[CriticFinding(code="SEMANTIC_VERIFIER_SKIPPED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=False,
+            findings=[CriticFinding(code="SEMANTIC_VERIFIER_SKIPPED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
                                    message=f"Tier-2 语义盲审调用失败，已跳过 ({type(exc).__name__}): {str(exc)[:160]}")],
         )
 
@@ -643,8 +644,6 @@ class SemanticEvidenceVerifier:
                     if key not in existing:
                         res.findings.append(f)
                         existing.add(key)
-                if any(f.blocks_memory for f in extra_findings):
-                    res.memory_safe = False if hasattr(res, "memory_safe") else False
             return res
         except Exception as exc:
             return cls._skip_result(items, exc)

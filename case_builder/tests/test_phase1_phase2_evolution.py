@@ -231,8 +231,11 @@ class TestPhase1Phase2Evolution(unittest.TestCase):
                     raise RuntimeError("gateway timeout")
 
             res_err = SemanticEvidenceVerifier.verify(asset_200, ctx, _FailingProvider(), mode="strict")
-            self.assertEqual(res_err.findings[0].code, "SEMANTIC_CHECK_SKIPPED")
+            self.assertEqual(res_err.findings[0].code, "SEMANTIC_BATCH_SKIPPED")
             self.assertTrue(res_err.findings[0].blocks_memory)
+            self.assertEqual(res_err.omitted_rule_ids, ["BR_1"])
+            self.assertEqual(res_err.verdicts[0].verdict, "UNVERIFIABLE")
+            self.assertNotIn("SEMANTIC_VERIFIER_SKIPPED", {f.code for f in res_err.findings})
 
     def test_stage2_prompt_includes_anchored_source_excerpts(self):
         with tempfile.TemporaryDirectory() as tmp:

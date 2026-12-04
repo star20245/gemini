@@ -615,7 +615,7 @@ class TestPerfOptimizations(unittest.TestCase):
                         rule_type="VALIDATION",
                         tier="BACKEND_SERVICE",
                         description="覆盖多段行区间",
-                        code_anchor="App.java:5-8,10-12,30-32,50-52,70-72,90-92,110-112",
+                        code_anchor="App.java:5-8,10-12,30-32,50-52,70-72,90-92,110-112,125-127",
                         grounding_type="源码实证",
                     )
                 ],
@@ -626,7 +626,8 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertIn("5: int line_5 = 5;", items[0].code_excerpt)
             self.assertIn("12: int line_12 = 12;", items[0].code_excerpt)
             self.assertIn("90: int line_90 = 90;", items[0].code_excerpt)
-            self.assertNotIn("110: int line_110 = 110;", items[0].code_excerpt)
+            self.assertIn("110: int line_110 = 110;", items[0].code_excerpt)
+            self.assertNotIn("125: int line_125 = 125;", items[0].code_excerpt)
 
     def test_semantic_micro_batch_isolation_and_binary_split_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
