@@ -25,35 +25,7 @@
 
 核心思想：将所有**技术栈惯例、项目方言与产后长错规则**统一收口为可继承的声明式 YAML 规则包（`presets/*.yml` + `.casebuilder.yml`），核心引擎只按当前页特征（`when`）按需消费契约。
 
-```mermaid
-flowchart LR
-    subgraph Shared["跨项目复用层 (内置 presets/ + 用户共享目录)"]
-        P1["presets/vue.yml"]
-        P2["presets/java_spring.yml"]
-        P3["presets/react_tauri.yml"]
-    end
-
-    subgraph Project["单项目私有层 (.casebuilder.yml)"]
-        CFG["extends: [vue, java_spring]\n+ 前置静态探测方言 (profile)\n+ 本项目长错规则 (chronic_lessons)\n+ 待审裁判护栏 (pending_guardrails)"]
-    end
-
-    subgraph Runtime["栈无关核心引擎 (按 when 零噪音按需注入)"]
-        AD["Adapter / Analyzer\n只消费 profile 参数"]
-        INV["AgenticInvestigator\n注入命中 chronic_lessons"]
-        VER["SemanticEvidenceVerifier\n执行 context_extractors + judge_guardrails"]
-    end
-
-    subgraph Feedback["产后日志挖矿闭环 (code2req learn)"]
-        LOG["all_test_cases.json + drafts/*.json\n首轮驳回→二轮修过轨迹 + 终败记录"]
-        MINE["确定性聚类 (>=3页长错簇)\n1 次轻量归纳 + 自动衰减淘汰"]
-    end
-
-    Shared -- "extends 继承合并" --> CFG
-    CFG --> Runtime
-    Runtime --> LOG --> MINE
-    MINE -- "自动写回 chronic_lessons\n疑似误杀挂入 pending_guardrails" --> CFG
-    MINE -. "便携校验通过后 --promote" .-> Shared
-```
+![双层记忆与长错规则蒸馏数据流全景图](assets/portable-profile-dataflow.svg)
 
 ### 四条架构红线
 1. **内核零栈特化**：`semantic_verifier.py`、`investigator.py`、`critic.py` 中不保留任何具体框架标签、注解名或项目目录名硬编码。
