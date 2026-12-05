@@ -1,293 +1,197 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1460 820" width="1460" height="820" role="img" aria-labelledby="title desc">
-  <title id="title">双层记忆与长错规则蒸馏数据流架构</title>
-  <desc id="desc">展示阶段0配置与预设装载、阶段1单页静态取证、阶段2按需匹配与双盲校验、阶段3产后日志蒸馏与人工审批闸门的完整数据流与防作弊边界。</desc>
-
+<svg viewBox="0 0 1080 842" width="1080" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="12" cy="12" r="1" fill="#E4E1DA" />
-    </pattern>
-
-    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569" />
-    </marker>
-    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB" />
-    </marker>
-    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1E293B" />
-    </marker>
-    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#DC2626" />
-    </marker>
-    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706" />
-    </marker>
-
     <style>
-      .sans { font-family: 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
-      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; }
-      .title { font-size: 25px; font-weight: 700; fill: #0F172A; letter-spacing: 0.3px; }
-      .subtitle { font-size: 13px; font-weight: 400; fill: #64748B; }
-      .lane-box { fill: #FFFFFF; fill-opacity: 0.72; stroke: #CBD5E1; stroke-width: 1.4; stroke-dasharray: 5 4; }
-      .lane-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.2; }
-      .lane-title { font-size: 12.5px; font-weight: 600; fill: #334155; }
-
-      .card-slate { fill: #F1F5F9; stroke: #94A3B8; stroke-width: 1.5; }
-      .card-config { fill: #E2E8F0; stroke: #334155; stroke-width: 2; }
-      .card-blue { fill: #EFF6FF; stroke: #60A5FA; stroke-width: 1.5; }
-      .card-green { fill: #ECFDF5; stroke: #34D399; stroke-width: 1.5; }
-      .card-amber { fill: #FFFBEB; stroke: #F59E0B; stroke-width: 1.5; }
-      .card-red { fill: #FEF2F2; stroke: #F87171; stroke-width: 1.5; }
-
-      .card-h-slate { font-size: 14px; font-weight: 700; fill: #0F172A; }
-      .card-h-blue { font-size: 14px; font-weight: 700; fill: #1E3A8A; }
-      .card-h-green { font-size: 14px; font-weight: 700; fill: #065F46; }
-      .card-h-amber { font-size: 14px; font-weight: 700; fill: #78350F; }
-      .card-h-red { font-size: 14px; font-weight: 700; fill: #991B1B; }
-
-      .card-sub { font-size: 11.5px; fill: #475569; }
-      .card-sub-green { font-size: 11.5px; fill: #047857; }
-      .card-sub-amber { font-size: 11.5px; fill: #92400E; }
-      .card-sub-red { font-size: 11.5px; fill: #B91C1C; }
-
-      .edge-slate { fill: none; stroke: #475569; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
-      .edge-blue { fill: none; stroke: #2563EB; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
-      .edge-dark { fill: none; stroke: #1E293B; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-      .edge-red { fill: none; stroke: #DC2626; stroke-width: 1.8; stroke-dasharray: 6 4; stroke-linejoin: round; stroke-linecap: round; }
-      .edge-amber { fill: none; stroke: #D97706; stroke-width: 1.8; stroke-dasharray: 5 4; stroke-linejoin: round; stroke-linecap: round; }
-
-      .pill-slate { fill: #F8FAFC; stroke: #94A3B8; stroke-width: 1; }
-      .pill-dark { fill: #1E293B; stroke: none; }
-      .pill-blue { fill: #DBEAFE; stroke: #60A5FA; stroke-width: 1; }
-      .pill-green { fill: #D1FAE5; stroke: #34D399; stroke-width: 1; }
-      .pill-amber { fill: #FEF3C7; stroke: #F59E0B; stroke-width: 1; }
-      .pill-red { fill: #FEE2E2; stroke: #F87171; stroke-width: 1; }
-      .pill-red-solid { fill: #DC2626; stroke: none; }
-
-      .pill-txt { font-size: 11px; font-weight: 600; fill: #334155; }
-      .pill-txt-white { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
-      .pill-txt-blue { font-size: 11px; font-weight: 600; fill: #1E40AF; }
-      .pill-txt-green { font-size: 11px; font-weight: 600; fill: #065F46; }
-      .pill-txt-amber { font-size: 11px; font-weight: 600; fill: #92400E; }
-      .pill-txt-red { font-size: 11px; font-weight: 600; fill: #991B1B; }
-      .legend-txt { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
     </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
+    </marker>
   </defs>
 
-  <!-- Canvas Background -->
-  <rect width="1460" height="820" fill="#FAF9F6" />
-  <rect width="1460" height="820" fill="url(#dot-grid)" />
+  <!-- 1. Canvas Background & Layer Containers -->
+  <rect x="0" y="0" width="1080" height="842" fill="#ffffff"/>
 
-  <!-- Header -->
-  <text x="52" y="48" class="sans title">双层记忆与长错规则蒸馏数据流架构</text>
-  <text x="52" y="72" class="sans subtitle">内核零栈特化 · 单项目自学习 · 跨项目安全复用（Portable Profile &amp; Chronic Rule Learning）</text>
+  <!-- Title & Subtitle -->
+  <text x="540" y="38" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">双层记忆与长错规则蒸馏数据流全景图（Portable Profile &amp; Chronic Rule Learning）</text>
+  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">内核零栈特化 · 跨项目预设继承 (extends) · 单页按需注入 (when) · 产后轨迹蒸馏 (learn) · 裁判人工审批闸门</text>
 
-  <!-- Top-Right Legend -->
-  <g transform="translate(894, 34)">
-    <rect x="0" y="0" width="12" height="12" rx="3" class="card-slate" />
-    <text x="18" y="10" class="sans legend-txt">存储 / 配置</text>
-    <rect x="96" y="0" width="12" height="12" rx="3" class="card-blue" />
-    <text x="114" y="10" class="sans legend-txt">通用内核</text>
-    <rect x="180" y="0" width="12" height="12" rx="3" class="card-green" />
-    <text x="198" y="10" class="sans legend-txt">双盲裁判</text>
-    <rect x="264" y="0" width="12" height="12" rx="3" class="card-amber" />
-    <text x="282" y="10" class="sans legend-txt">离线蒸馏</text>
-    <rect x="348" y="0" width="12" height="12" rx="3" class="card-red" />
-    <text x="366" y="10" class="sans legend-txt">人工审批闸门</text>
-  </g>
+  <!-- Layer 1 Container: y=72..172 (h=100) -->
+  <rect x="25" y="72" width="1030" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="88" font-size="11" font-weight="bold" fill="#64748b">1. 跨项目预设包与项目私有配置层 (Portable Presets &amp; Project Config)</text>
 
-  <!-- ==================== SWIMLANE CONTAINERS ==================== -->
-  <!-- Lane 0 -->
-  <rect x="52" y="114" width="320" height="572" rx="14" class="lane-box" />
-  <rect x="112" y="100" width="200" height="28" rx="14" class="lane-pill" />
-  <text x="212" y="118.5" text-anchor="middle" class="sans lane-title">阶段 0 · 配置与预设装载</text>
+  <!-- Layer 2 Container: y=202..314 (h=112) -->
+  <rect x="25" y="202" width="1030" height="112" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="218" font-size="11" font-weight="bold" fill="#64748b">2. 配置继承合并与单页静态取证层 (Profile Merge &amp; Facts Fast-Path)</text>
 
-  <!-- Lane 1 -->
-  <rect x="408" y="114" width="276" height="572" rx="14" class="lane-box" />
-  <rect x="444" y="100" width="204" height="28" rx="14" class="lane-pill" />
-  <text x="546" y="118.5" text-anchor="middle" class="sans lane-title">阶段 1 · 单页静态取证</text>
+  <!-- Layer 3 Container: y=344..538 (h=194) -->
+  <rect x="25" y="344" width="1030" height="194" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="360" font-size="11" font-weight="bold" fill="#64748b">3. 运行期按需匹配与运动员/裁判隔离层 (Zero-Noise Matching &amp; Dual-Blind Gate)</text>
 
-  <!-- Lane 2 -->
-  <rect x="720" y="114" width="390" height="572" rx="14" class="lane-box" />
-  <rect x="802" y="100" width="226" height="28" rx="14" class="lane-pill" />
-  <text x="915" y="118.5" text-anchor="middle" class="sans lane-title">阶段 2 · 按需匹配与双盲校验</text>
+  <!-- Layer 4 Container: y=568..696 (h=128) -->
+  <rect x="25" y="568" width="1030" height="128" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="584" font-size="11" font-weight="bold" fill="#64748b">4. 产后轨迹落盘、日志蒸馏与人工审批闸门 (Offline Learning &amp; Anti-Cheat Gate)</text>
 
-  <!-- Lane 3 -->
-  <rect x="1146" y="114" width="268" height="572" rx="14" class="lane-box" />
-  <rect x="1166" y="100" width="228" height="28" rx="14" class="lane-pill" />
-  <text x="1280" y="118.5" text-anchor="middle" class="sans lane-title">阶段 3 · 产后日志蒸馏与闸门</text>
+  <!-- Feedback Channel Container: y=724..782 (h=58) -->
+  <rect x="25" y="724" width="1030" height="58" rx="8" fill="#fdf2f8" stroke="#ec4899" stroke-dasharray="5,3" stroke-width="1.1"/>
 
-  <!-- ==================== LANE 0 CARDS ==================== -->
-  <!-- 0A: code2req profile -->
-  <rect x="72" y="148" width="234" height="72" rx="10" class="card-blue" />
-  <text x="189" y="176" text-anchor="middle" class="mono card-h-blue">code2req profile</text>
-  <text x="189" y="199" text-anchor="middle" class="sans card-sub">静态探测栈 / 辅助模块 / 切面注解 + audit</text>
+  <!-- 2. Connectors (Middle Layer) -->
+  <!-- Layer 1 intra-layer -->
+  <path d="M357,130 L374,130" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M697,130 L714,130" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-orange)"/>
 
-  <!-- 0B: .casebuilder.yml (Highlighted Hub) -->
-  <rect x="72" y="274" width="234" height="88" rx="10" class="card-config" />
-  <text x="189" y="302" text-anchor="middle" class="sans card-h-slate">项目私有配置 .casebuilder.yml</text>
-  <text x="189" y="324" text-anchor="middle" class="mono card-sub">extends + 方言 + chronic_lessons</text>
-  <text x="189" y="344" text-anchor="middle" class="sans card-sub">pending_guardrails 仅人工待审</text>
+  <!-- Layer 1 -> Layer 2 -->
+  <path d="M539,160 C539,188 180,188 180,222" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M879,160 C879,192 224,192 224,222" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
 
-  <!-- 0C: Cross-project presets -->
-  <rect x="72" y="424" width="234" height="80" rx="10" class="card-slate" />
-  <text x="189" y="451" text-anchor="middle" class="sans card-h-slate">跨项目预设包 (Presets)</text>
-  <text x="189" y="473" text-anchor="middle" class="mono card-sub">presets/vue.yml · java_spring.yml</text>
-  <text x="189" y="492" text-anchor="middle" class="mono card-sub">~/.casebuilder/presets/*.yml</text>
+  <!-- Layer 2 intra-layer -->
+  <path d="M357,266 L374,266" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M722,266 L705,266" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
 
-  <!-- 0D: profile/loader.py -->
-  <rect x="72" y="566" width="234" height="80" rx="10" class="card-blue" />
-  <text x="189" y="596" text-anchor="middle" class="mono card-h-blue">profile/loader.py</text>
-  <text x="189" y="619" text-anchor="middle" class="sans card-sub">按 extends 继承合并 · 按 id 覆写</text>
-  <text x="189" y="636" text-anchor="middle" class="sans card-sub">支持 enabled: false 精准禁用</text>
+  <!-- Layer 2 -> Layer 3 -->
+  <path d="M539,302 L539,362" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
 
-  <!-- ==================== LANE 1 CARDS ==================== -->
-  <!-- 1A: facts.json -->
-  <rect x="428" y="162" width="236" height="96" rx="10" class="card-slate" />
-  <text x="546" y="191" text-anchor="middle" class="sans card-h-slate">事实记忆 facts.json</text>
-  <text x="546" y="214" text-anchor="middle" class="sans card-sub">SHA256 绑定（源码变更即失效）</text>
-  <text x="546" y="236" text-anchor="middle" class="mono card-sub">baseline · sql_dict · api_mapping</text>
+  <!-- Layer 3 Row 1 -> Row 2 -->
+  <path d="M360,420 C360,434 272,430 272,440" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M720,420 C720,434 808,430 808,440" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
 
-  <!-- 1B: Adapter + GraphSlicer -->
-  <rect x="428" y="344" width="236" height="98" rx="10" class="card-blue" />
-  <text x="546" y="374" text-anchor="middle" class="mono card-h-blue">Adapter + GraphSlicer</text>
-  <text x="546" y="397" text-anchor="middle" class="sans card-sub">VueAdapter / GenericAdapter</text>
-  <text x="546" y="419" text-anchor="middle" class="sans card-sub">只读 profile 参数，零栈硬编码</text>
+  <!-- Layer 3 Row 2 Athlete <-> Referee -->
+  <path d="M502,480 L570,480" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M578,500 L510,500" fill="none" stroke="#ec4899" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
 
-  <!-- 1C: EvidenceContext -->
-  <rect x="428" y="534" width="236" height="94" rx="10" class="card-slate" />
-  <text x="546" y="564" text-anchor="middle" class="mono card-h-slate">EvidenceContext</text>
-  <text x="546" y="587" text-anchor="middle" class="mono card-sub">observed_files · observed_ranges</text>
-  <text x="546" y="608" text-anchor="middle" class="mono card-sub">source_corpus · dialect_profile</text>
+  <!-- Layer 3 -> Layer 4 -->
+  <path d="M808,528 C808,554 199,550 199,588" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
 
-  <!-- ==================== LANE 2 CARDS ==================== -->
-  <!-- 2A: profile/matcher.py -->
-  <rect x="742" y="156" width="346" height="84" rx="10" class="card-blue" />
-  <text x="915" y="185" text-anchor="middle" class="mono card-h-blue">profile/matcher.py</text>
-  <text x="915" y="207" text-anchor="middle" class="sans card-sub">按 when_ext / when_regex / scope 精确过滤</text>
-  <text x="915" y="226" text-anchor="middle" class="sans card-sub">当前页未命中条件时：0 字符注入（零跨栈污染）</text>
+  <!-- Layer 4 intra-layer -->
+  <path d="M357,640 L374,640" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <path d="M697,640 L714,640" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
 
-  <!-- 2B: Athlete (Investigator) -->
-  <rect x="742" y="308" width="238" height="106" rx="10" class="card-blue" />
-  <text x="861" y="336" text-anchor="middle" class="sans card-h-blue">运动员 · Investigator</text>
-  <text x="861" y="359" text-anchor="middle" class="sans card-sub">注入命中 chronic_lessons (Top-5)</text>
-  <text x="861" y="379" text-anchor="middle" class="sans card-sub">总预算 ≤1000 字，不混入 source_corpus</text>
-  <text x="861" y="399" text-anchor="middle" class="sans card-sub">生成 SRS 草稿 &amp; PATCH 局部修正</text>
+  <!-- Layer 4 -> Bottom Feedback Channel -->
+  <path d="M539,684 L539,717" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <path d="M879,684 L879,717" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
 
-  <!-- 2C: Referee (Critic + SemanticVerifier) -->
-  <rect x="742" y="508" width="346" height="122" rx="10" class="card-green" />
-  <text x="915" y="538" text-anchor="middle" class="sans card-h-green">裁判 · CriticValidator + SemanticVerifier</text>
-  <text x="915" y="562" text-anchor="middle" class="sans card-sub-green">1) context_extractors 按需抽取补充观测视野</text>
-  <text x="915" y="584" text-anchor="middle" class="sans card-sub-green">2) judge_guardrails 防视野缺失/元数据误杀</text>
-  <text x="915" y="608" text-anchor="middle" class="sans card-sub-green" font-weight="600">严格忽略 pending_guardrails · 绝不放宽门禁</text>
+  <!-- 3. Boxes & Text (Top Layer) -->
 
-  <!-- ==================== LANE 3 CARDS ==================== -->
-  <!-- 3A: Artifacts & Logs -->
-  <rect x="1164" y="156" width="232" height="86" rx="10" class="card-slate" />
-  <text x="1280" y="185" text-anchor="middle" class="sans card-h-slate">运行产物与轨迹日志</text>
-  <text x="1280" y="207" text-anchor="middle" class="mono card-sub">all_test_cases.json + drafts/</text>
-  <text x="1280" y="227" text-anchor="middle" class="mono card-sub">critic_history / finding_codes</text>
+  <!-- Layer 1 Boxes (y=100, h=60, w=315, x=42,382,722) -->
+  <rect x="42" y="100" width="315" height="60" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="199" y="118" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">code2req profile（前置零成本探测）</text>
+  <text x="199" y="135" font-size="9.5" fill="#1e3a8a" text-anchor="middle">自动匹配 extends 栈预设 · 探测未调用辅助模块</text>
+  <text x="199" y="150" font-size="9.5" fill="#1e3a8a" text-anchor="middle">扫描高频后端切面注解 · audit 零退化自验写入</text>
 
-  <!-- 3B: code2req learn -->
-  <rect x="1164" y="314" width="232" height="118" rx="10" class="card-amber" />
-  <text x="1280" y="343" text-anchor="middle" class="sans card-h-amber">code2req learn · 聚类与蒸馏</text>
-  <text x="1280" y="366" text-anchor="middle" class="sans card-sub-amber">提取「首败→修通」+ 终败轨迹</text>
-  <text x="1280" y="387" text-anchor="middle" class="sans card-sub-amber">过滤 &lt;3 页偶发噪声 · 1 次轻量压缩</text>
-  <text x="1280" y="409" text-anchor="middle" class="sans card-sub-amber">≤60 字规则 · idle_runs≥2 自动休眠</text>
+  <rect x="382" y="100" width="315" height="60" rx="6" fill="#f1f5f9" stroke="#334155" stroke-width="1.8"/>
+  <text x="539" y="118" font-size="11.5" font-weight="bold" fill="#0f172a" text-anchor="middle">项目私有配置 .casebuilder.yml（核心控制点）</text>
+  <text x="539" y="135" font-size="9.5" fill="#334155" text-anchor="middle">extends: [vue, java_spring] · 项目方言参数</text>
+  <text x="539" y="150" font-size="9.5" fill="#334155" text-anchor="middle">chronic_lessons（生效）· pending_guardrails（待审）</text>
 
-  <!-- 3C: Human Approval Gate -->
-  <rect x="1164" y="518" width="232" height="112" rx="10" class="card-red" />
-  <text x="1280" y="548" text-anchor="middle" class="sans card-h-red">人工审批闸门（防作弊红线）</text>
-  <text x="1280" y="572" text-anchor="middle" class="sans card-sub-red">疑似误杀仅写入 pending_guardrails</text>
-  <text x="1280" y="594" text-anchor="middle" class="sans card-sub-red">运行期默认忽略，必须人工审阅确认</text>
-  <text x="1280" y="614" text-anchor="middle" class="sans card-sub-red">确认无误后方迁入裁判护栏</text>
+  <rect x="722" y="100" width="315" height="60" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="879" y="118" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">跨项目共享预设包 (Portable Presets)</text>
+  <text x="879" y="135" font-size="9.5" fill="#14532d" text-anchor="middle">引擎内置 presets/vue.yml · java_spring.yml</text>
+  <text x="879" y="150" font-size="9.5" fill="#14532d" text-anchor="middle">团队共享 ~/.casebuilder/presets/*.yml (--promote)</text>
 
-  <!-- ==================== ARROWS & LABELS (ZERO CROSSINGS) ==================== -->
+  <!-- Small Edge Labels in Layer 1 -->
+  <text x="369" y="123" font-size="8.5" font-weight="bold" fill="#1e40af" text-anchor="middle">生成</text>
+  <text x="709" y="123" font-size="8.5" font-weight="bold" fill="#b45309" text-anchor="middle">晋升</text>
 
-  <!-- Lane 0 internal arrows -->
-  <!-- 0A -> 0B -->
-  <path d="M 189 220 L 189 271" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="139" y="235" width="100" height="22" rx="11" class="pill-slate" />
-  <text x="189" y="249.5" text-anchor="middle" class="sans pill-txt">首次生成 / 更新</text>
+  <!-- Layer 2 Boxes (y=230, h=72, w=315, x=42,382,722) -->
+  <rect x="42" y="230" width="315" height="72" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="199" y="249" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">profile/loader.py（多层继承合并）</text>
+  <text x="199" y="267" font-size="9.5" fill="#1e3a8a" text-anchor="middle">按 extends 顺序继承预设 · 项目配置按 id 覆写</text>
+  <text x="199" y="284" font-size="9.5" fill="#1e3a8a" text-anchor="middle">支持 enabled: false 精准禁用单条父级规则</text>
 
-  <!-- 0B -> 0C (--promote) -->
-  <path d="M 189 362 L 189 421" class="edge-amber" marker-end="url(#arrow-amber)" />
-  <rect x="97" y="380" width="184" height="22" rx="11" class="pill-amber" />
-  <text x="189" y="394.5" text-anchor="middle" class="sans pill-txt-amber">--promote · 剥离私有路径晋升</text>
+  <rect x="382" y="230" width="315" height="72" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="539" y="249" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">Adapter + GraphSlicer（栈无关取证核）</text>
+  <text x="539" y="267" font-size="9.5" fill="#78350f" text-anchor="middle">VueAdapter / GenericAdapter 只读 profile 参数</text>
+  <text x="539" y="284" font-size="9.5" fill="#78350f" text-anchor="middle">组装单页 EvidenceContext（observed_files + corpus）</text>
 
-  <!-- 0C -> 0D (extends) -->
-  <path d="M 189 504 L 189 563" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="145" y="523" width="88" height="22" rx="11" class="pill-slate" />
-  <text x="189" y="537.5" text-anchor="middle" class="sans pill-txt">extends 继承</text>
+  <rect x="722" y="230" width="315" height="72" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="879" y="249" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">事实记忆 .casebuilder/facts.json</text>
+  <text x="879" y="267" font-size="9.5" fill="#14532d" text-anchor="middle">SHA256[:12] 源码指纹绑定（代码改动即失效）</text>
+  <text x="879" y="284" font-size="9.5" fill="#14532d" text-anchor="middle">baseline · sql_dict · api_mapping 命中直通</text>
 
-  <!-- 0B -> 0D (Project override, right inner gutter) -->
-  <path d="M 306 318 L 340 318 L 340 590 L 309 590" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="311" y="446" width="58" height="22" rx="11" class="pill-slate" />
-  <text x="340" y="460.5" text-anchor="middle" class="sans pill-txt">项目覆写</text>
+  <!-- Edge Labels between Layer 1 & 2 -->
+  <text x="342" y="185" font-size="9" font-weight="bold" fill="#475569" text-anchor="middle">项目覆写</text>
+  <text x="642" y="185" font-size="9" font-weight="bold" fill="#166534" text-anchor="middle">extends 继承</text>
 
-  <!-- Lane 0 -> Lane 1 (0D -> 1B: DialectProfile) -->
-  <path d="M 306 618 L 390 618 L 390 393 L 425 393" class="edge-blue" marker-end="url(#arrow-blue)" />
-  <rect x="347" y="495" width="86" height="22" rx="11" class="pill-blue" />
-  <text x="390" y="509.5" text-anchor="middle" class="mono pill-txt-blue">DialectProfile</text>
+  <!-- Layer 3 Row 1 Box: profile/matcher.py (y=368, h=52, x=190, w=700) -->
+  <rect x="190" y="368" width="700" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="540" y="387" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">profile/matcher.py（按 when_ext / when_regex / scope 零噪音按需过滤）</text>
+  <text x="540" y="406" font-size="9.5" fill="#1e3a8a" text-anchor="middle">当前页未命中触发条件时 0 字符注入（绝不向 Rust/Python 注入 Vue/Java 规则）· 严格分流运动员避坑与裁判护栏</text>
 
-  <!-- Lane 1 internal arrows -->
-  <!-- 1A -> 1B -->
-  <path d="M 546 258 L 546 341" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="510" y="288" width="72" height="22" rx="11" class="pill-slate" />
-  <text x="546" y="302.5" text-anchor="middle" class="sans pill-txt">命中直通</text>
+  <!-- Layer 3 Row 2 Boxes (y=446, h=82, w=460, x=42 & 578) -->
+  <rect x="42" y="446" width="460" height="82" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
+  <text x="272" y="466" font-size="12" font-weight="bold" fill="#6b21a8" text-anchor="middle">运动员：AgenticInvestigator</text>
+  <text x="272" y="484" font-size="9.5" fill="#581c87" text-anchor="middle">按 hits 降序注入命中 chronic_lessons（Top-5 / 总预算 ≤1000 字）</text>
+  <text x="272" y="500" font-size="9.5" fill="#581c87" text-anchor="middle">仅入提示词不混入 source_corpus，防止污染角色/锚点核查</text>
+  <text x="272" y="516" font-size="9.5" fill="#581c87" text-anchor="middle">首轮避坑出草稿 · 驳回时按磁盘原文执行局部增量 PATCH</text>
 
-  <!-- 1B -> 1C -->
-  <path d="M 546 442 L 546 531" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="506" y="475" width="80" height="22" rx="11" class="pill-slate" />
-  <text x="546" y="489.5" text-anchor="middle" class="sans pill-txt">静态证据包</text>
+  <rect x="578" y="446" width="460" height="82" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="808" y="466" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">裁判：CriticValidator + SemanticVerifier</text>
+  <text x="808" y="484" font-size="9.5" fill="#831843" text-anchor="middle">1) context_extractors 按需抽取组件模板/绑定等补充观测视野</text>
+  <text x="808" y="500" font-size="9.5" fill="#831843" text-anchor="middle">2) judge_guardrails 仅在命中源码特征时注入防视野误杀条款</text>
+  <text x="808" y="516" font-size="9.5" font-weight="bold" fill="#9d174d" text-anchor="middle">严格忽略 pending_guardrails · 绝不放宽真实矛盾门禁</text>
 
-  <!-- Lane 1 -> Lane 2 (1C -> 2A) -->
-  <path d="M 664 581 L 702 581 L 702 198 L 739 198" class="edge-slate" marker-end="url(#arrow-slate)" />
+  <!-- Edge Labels in Layer 3 -->
+  <text x="242" y="437" font-size="9" font-weight="bold" fill="#6b21a8" text-anchor="middle">避坑经验</text>
+  <text x="842" y="437" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">补充视野 + 已批护栏</text>
+  <text x="540" y="473" font-size="9" font-weight="bold" fill="#6b21a8" text-anchor="middle">草稿/PATCH</text>
+  <text x="540" y="515" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">驳回反馈</text>
 
-  <!-- Lane 2 internal arrows -->
-  <!-- 2A -> 2B (避坑经验) -->
-  <path d="M 848 240 L 848 305" class="edge-blue" marker-end="url(#arrow-blue)" />
-  <rect x="812" y="262" width="72" height="22" rx="11" class="pill-blue" />
-  <text x="848" y="276.5" text-anchor="middle" class="sans pill-txt-blue">避坑经验</text>
+  <!-- Layer 4 Boxes (y=596, h=88, w=315, x=42,382,722) -->
+  <rect x="42" y="596" width="315" height="88" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="199" y="616" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">运行产物与完整轨迹日志</text>
+  <text x="199" y="634" font-size="9.5" fill="#475569" text-anchor="middle">all_test_cases.json + drafts/&lt;sha256&gt;.json</text>
+  <text x="199" y="650" font-size="9.5" fill="#475569" text-anchor="middle">完整留存每轮 critic_history · finding_codes</text>
+  <text x="199" y="666" font-size="9.5" fill="#475569" text-anchor="middle">聚焦「首轮驳回 → 二轮修通」与终败轨迹</text>
 
-  <!-- 2A -> 2C (视野 + 已批护栏, right bypass clear of 2B) -->
-  <path d="M 1042 240 L 1042 505" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="989" y="350" width="106" height="22" rx="11" class="pill-green" />
-  <text x="1042" y="364.5" text-anchor="middle" class="sans pill-txt-green">视野 + 已批护栏</text>
+  <rect x="382" y="596" width="315" height="88" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="539" y="616" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">code2req learn（确定性聚类 + 1次蒸馏）</text>
+  <text x="539" y="634" font-size="9.5" fill="#78350f" text-anchor="middle">按 (finding_code, 扩展名, 模式) 聚类 · 过滤 &lt;3 页噪声</text>
+  <text x="539" y="650" font-size="9.5" fill="#78350f" text-anchor="middle">1 次低成本 LLM 归纳为 ≤60 字可执行动作规则</text>
+  <text x="539" y="666" font-size="9.5" fill="#78350f" text-anchor="middle">自动衰减：连续 2 轮未复现 (idle_runs≥2) 自动休眠</text>
 
-  <!-- 2B <-> 2C (Draft/PATCH & Reject Feedback) -->
-  <path d="M 812 414 L 812 505" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="765" y="449" width="94" height="22" rx="11" class="pill-slate" />
-  <text x="812" y="463.5" text-anchor="middle" class="sans pill-txt">草稿 / PATCH</text>
+  <rect x="722" y="596" width="315" height="88" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="879" y="616" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">人工审批闸门（防作弊红线）</text>
+  <text x="879" y="634" font-size="9.5" fill="#831843" text-anchor="middle">疑似裁判误杀仅写入 pending_guardrails 挂起</text>
+  <text x="879" y="650" font-size="9.5" fill="#831843" text-anchor="middle">运行期严格忽略，杜绝系统自我放水刷高分</text>
+  <text x="879" y="666" font-size="9.5" fill="#831843" text-anchor="middle">人工审阅确认后迁入 judge_guardrails 生效</text>
 
-  <path d="M 924 508 L 924 417" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="888" y="449" width="72" height="22" rx="11" class="pill-slate" />
-  <text x="924" y="463.5" text-anchor="middle" class="sans pill-txt">驳回反馈</text>
+  <!-- Edge Label between Layer 3 & 4 -->
+  <text x="504" y="553" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">落盘完整轨迹</text>
 
-  <!-- Lane 2 -> Lane 3 (2C -> 3A: 落盘完整轨迹) -->
-  <path d="M 1088 569 L 1128 569 L 1128 199 L 1161 199" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="1084" y="372" width="88" height="22" rx="11" class="pill-slate" />
-  <text x="1128" y="386.5" text-anchor="middle" class="sans pill-txt">落盘完整轨迹</text>
+  <!-- Feedback Channel Text (inside y=724..782) -->
+  <text x="540" y="746" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">双轨闭环回流：① 自动环（运动员）：code2req learn 提炼的 chronic_lessons 直接写回 .casebuilder.yml 生效（绝不放宽裁判）</text>
+  <text x="540" y="768" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">② 审批环（裁判）：pending_guardrails 经人工审批迁入 judge_guardrails   |   ③ 泛化环（跨项目）：--promote 剥离私有路径写入共享 Presets</text>
 
-  <!-- Lane 3 internal arrows -->
-  <!-- 3A -> 3B -->
-  <path d="M 1280 242 L 1280 311" class="edge-slate" marker-end="url(#arrow-slate)" />
-  <rect x="1236" y="266" width="88" height="22" rx="11" class="pill-slate" />
-  <text x="1280" y="280.5" text-anchor="middle" class="sans pill-txt">离线轨迹挖矿</text>
+  <!-- 4. Legend Strip (y=804..818) -->
+  <rect x="130" y="804" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="150" y="814" font-size="10" fill="#475569">探测/加载/按需匹配</text>
 
-  <!-- 3B -> 3C (疑似裁判误杀) -->
-  <path d="M 1280 432 L 1280 515" class="edge-red" marker-end="url(#arrow-red)" />
-  <rect x="1214" y="462" width="132" height="22" rx="11" class="pill-red" />
-  <text x="1280" y="476.5" text-anchor="middle" class="sans pill-txt-red">疑似裁判误杀（挂起）</text>
+  <rect x="280" y="804" width="14" height="12" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="300" y="814" font-size="10" fill="#475569">取证核/离线蒸馏</text>
 
-  <!-- ==================== BOTTOM FEEDBACK LOOPS (PLANAR, ZERO CROSSINGS) ==================== -->
-  <!-- Inner Loop (Dashed Red): 3C -> 0B (人工确认迁入 · 裁判护栏) -->
-  <path d="M 1280 630 L 1280 726 L 34 726 L 34 334 L 69 334" class="edge-red" marker-end="url(#arrow-red)" />
-  <rect x="572" y="714" width="286" height="24" rx="12" class="pill-red-solid" />
-  <text x="715" y="730" text-anchor="middle" class="sans pill-txt-white">人工确认迁入 · 裁判护栏（judge_guardrails）</text>
+  <rect x="420" y="804" width="14" height="12" rx="3" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="440" y="814" font-size="10" fill="#475569">运动员智能体</text>
 
-  <!-- Outer Loop (Solid Dark): 3B -> 0B (运动员避坑 · 自动生效) -->
-  <path d="M 1396 373 L 1436 373 L 1436 772 L 18 772 L 18 304 L 69 304" class="edge-dark" marker-end="url(#arrow-dark)" />
-  <rect x="556" y="760" width="318" height="24" rx="12" class="pill-dark" />
-  <text x="715" y="776" text-anchor="middle" class="sans pill-txt-white">运动员避坑规则（chronic_lessons）· 自动写回生效</text>
+  <rect x="540" y="804" width="14" height="12" rx="3" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="560" y="814" font-size="10" fill="#475569">共享预设/事实记忆</text>
+
+  <rect x="685" y="804" width="14" height="12" rx="3" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="705" y="814" font-size="10" fill="#475569">双盲裁判/人工审批闸门</text>
+
+  <rect x="850" y="804" width="14" height="12" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
+  <text x="870" y="814" font-size="10" fill="#475569">项目配置/轨迹日志</text>
 </svg>
