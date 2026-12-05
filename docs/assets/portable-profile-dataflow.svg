@@ -1,4 +1,4 @@
-<svg viewBox="0 0 1080 842" width="1080" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 1080 864" width="1080" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <style>
       text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
@@ -24,15 +24,15 @@
   </defs>
 
   <!-- 1. Canvas Background & Layer Containers -->
-  <rect x="0" y="0" width="1080" height="842" fill="#ffffff"/>
+  <rect x="0" y="0" width="1080" height="864" fill="#ffffff"/>
 
   <!-- Title & Subtitle -->
-  <text x="540" y="38" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">双层记忆与长错规则蒸馏数据流全景图（Portable Profile &amp; Chronic Rule Learning）</text>
-  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">内核零栈特化 · 跨项目预设继承 (extends) · 单页按需注入 (when) · 产后轨迹蒸馏 (learn) · 裁判人工审批闸门</text>
+  <text x="540" y="38" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">双层记忆与闭环规则学习数据流全景图（Portable Profile &amp; Replay-Gated Learning）</text>
+  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">内核零栈特化 · 原子预设继承 (extends) · 单页零噪音匹配 (when) · 微回放准入与消融退役 · 裁判对账卡审批</text>
 
   <!-- Layer 1 Container: y=72..172 (h=100) -->
   <rect x="25" y="72" width="1030" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
-  <text x="37" y="88" font-size="11" font-weight="bold" fill="#64748b">1. 跨项目预设包与项目私有配置层 (Portable Presets &amp; Project Config)</text>
+  <text x="37" y="88" font-size="11" font-weight="bold" fill="#64748b">1. 原子预设包与项目私有配置层 (Atomic Presets &amp; Project Config)</text>
 
   <!-- Layer 2 Container: y=202..314 (h=112) -->
   <rect x="25" y="202" width="1030" height="112" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
@@ -42,12 +42,12 @@
   <rect x="25" y="344" width="1030" height="194" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
   <text x="37" y="360" font-size="11" font-weight="bold" fill="#64748b">3. 运行期按需匹配与运动员/裁判隔离层 (Zero-Noise Matching &amp; Dual-Blind Gate)</text>
 
-  <!-- Layer 4 Container: y=568..696 (h=128) -->
-  <rect x="25" y="568" width="1030" height="128" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
-  <text x="37" y="584" font-size="11" font-weight="bold" fill="#64748b">4. 产后轨迹落盘、日志蒸馏与人工审批闸门 (Offline Learning &amp; Anti-Cheat Gate)</text>
+  <!-- Layer 4 Container: y=568..710 (h=142) -->
+  <rect x="25" y="568" width="1030" height="142" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
+  <text x="37" y="584" font-size="11" font-weight="bold" fill="#64748b">4. 产后轨迹挖矿、微回放门禁与 30 秒人工对账卡 (Replay-Gated Learning &amp; Triage)</text>
 
-  <!-- Feedback Channel Container: y=724..782 (h=58) -->
-  <rect x="25" y="724" width="1030" height="58" rx="8" fill="#fdf2f8" stroke="#ec4899" stroke-dasharray="5,3" stroke-width="1.1"/>
+  <!-- Feedback Channel Container: y=738..804 (h=66) -->
+  <rect x="25" y="738" width="1030" height="66" rx="8" fill="#fdf2f8" stroke="#ec4899" stroke-dasharray="5,3" stroke-width="1.1"/>
 
   <!-- 2. Connectors (Middle Layer) -->
   <!-- Layer 1 intra-layer -->
@@ -77,29 +77,29 @@
   <path d="M808,528 C808,554 199,550 199,588" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
 
   <!-- Layer 4 intra-layer -->
-  <path d="M357,640 L374,640" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
-  <path d="M697,640 L714,640" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
+  <path d="M357,647 L374,647" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <path d="M697,647 L714,647" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
 
   <!-- Layer 4 -> Bottom Feedback Channel -->
-  <path d="M539,684 L539,717" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
-  <path d="M879,684 L879,717" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
+  <path d="M539,698 L539,731" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <path d="M879,698 L879,731" fill="none" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arrow-pink)"/>
 
   <!-- 3. Boxes & Text (Top Layer) -->
 
   <!-- Layer 1 Boxes (y=100, h=60, w=315, x=42,382,722) -->
   <rect x="42" y="100" width="315" height="60" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
   <text x="199" y="118" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">code2req profile（前置零成本探测）</text>
-  <text x="199" y="135" font-size="9.5" fill="#1e3a8a" text-anchor="middle">自动匹配 extends 栈预设 · 探测未调用辅助模块</text>
+  <text x="199" y="135" font-size="9.5" fill="#1e3a8a" text-anchor="middle">按源码特征按需挂载原子预设 · 探测未调用辅助模块</text>
   <text x="199" y="150" font-size="9.5" fill="#1e3a8a" text-anchor="middle">扫描高频后端切面注解 · audit 零退化自验写入</text>
 
   <rect x="382" y="100" width="315" height="60" rx="6" fill="#f1f5f9" stroke="#334155" stroke-width="1.8"/>
   <text x="539" y="118" font-size="11.5" font-weight="bold" fill="#0f172a" text-anchor="middle">项目私有配置 .casebuilder.yml（核心控制点）</text>
-  <text x="539" y="135" font-size="9.5" fill="#334155" text-anchor="middle">extends: [vue, java_spring] · 项目方言参数</text>
-  <text x="539" y="150" font-size="9.5" fill="#334155" text-anchor="middle">chronic_lessons（生效）· pending_guardrails（待审）</text>
+  <text x="539" y="135" font-size="9.5" fill="#334155" text-anchor="middle">extends: [vue-routing, vue-template-state, ...]</text>
+  <text x="539" y="150" font-size="9.5" fill="#334155" text-anchor="middle">chronic_lessons（实证生效）· pending_guardrails（待审）</text>
 
   <rect x="722" y="100" width="315" height="60" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
-  <text x="879" y="118" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">跨项目共享预设包 (Portable Presets)</text>
-  <text x="879" y="135" font-size="9.5" fill="#14532d" text-anchor="middle">引擎内置 presets/vue.yml · java_spring.yml</text>
+  <text x="879" y="118" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">跨项目原子预设包 (Atomic Presets)</text>
+  <text x="879" y="135" font-size="9.5" fill="#14532d" text-anchor="middle">vue-routing · vue-template-state · java-spring-audit</text>
   <text x="879" y="150" font-size="9.5" fill="#14532d" text-anchor="middle">团队共享 ~/.casebuilder/presets/*.yml (--promote)</text>
 
   <!-- Small Edge Labels in Layer 1 -->
@@ -108,14 +108,14 @@
 
   <!-- Layer 2 Boxes (y=230, h=72, w=315, x=42,382,722) -->
   <rect x="42" y="230" width="315" height="72" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
-  <text x="199" y="249" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">profile/loader.py（多层继承合并）</text>
-  <text x="199" y="267" font-size="9.5" fill="#1e3a8a" text-anchor="middle">按 extends 顺序继承预设 · 项目配置按 id 覆写</text>
-  <text x="199" y="284" font-size="9.5" fill="#1e3a8a" text-anchor="middle">支持 enabled: false 精准禁用单条父级规则</text>
+  <text x="199" y="249" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">profile/loader.py（原子组合与继承合并）</text>
+  <text x="199" y="267" font-size="9.5" fill="#1e3a8a" text-anchor="middle">按 extends 顺序合并原子预设 · 项目配置按 id 覆写</text>
+  <text x="199" y="284" font-size="9.5" fill="#1e3a8a" text-anchor="middle">支持 enabled: false 精准禁用单条规则</text>
 
   <rect x="382" y="230" width="315" height="72" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
   <text x="539" y="249" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">Adapter + GraphSlicer（栈无关取证核）</text>
   <text x="539" y="267" font-size="9.5" fill="#78350f" text-anchor="middle">VueAdapter / GenericAdapter 只读 profile 参数</text>
-  <text x="539" y="284" font-size="9.5" fill="#78350f" text-anchor="middle">组装单页 EvidenceContext（observed_files + corpus）</text>
+  <text x="539" y="284" font-size="9.5" fill="#78350f" text-anchor="middle">组装单页 EvidenceContext（二期升级 AST 语义闭包）</text>
 
   <rect x="722" y="230" width="315" height="72" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
   <text x="879" y="249" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">事实记忆 .casebuilder/facts.json</text>
@@ -150,48 +150,51 @@
   <text x="540" y="473" font-size="9" font-weight="bold" fill="#6b21a8" text-anchor="middle">草稿/PATCH</text>
   <text x="540" y="515" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">驳回反馈</text>
 
-  <!-- Layer 4 Boxes (y=596, h=88, w=315, x=42,382,722) -->
-  <rect x="42" y="596" width="315" height="88" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <!-- Layer 4 Boxes (y=596, h=102, w=315, x=42,382,722) -->
+  <rect x="42" y="596" width="315" height="102" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
   <text x="199" y="616" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">运行产物与完整轨迹日志</text>
-  <text x="199" y="634" font-size="9.5" fill="#475569" text-anchor="middle">all_test_cases.json + drafts/&lt;sha256&gt;.json</text>
-  <text x="199" y="650" font-size="9.5" fill="#475569" text-anchor="middle">完整留存每轮 critic_history · finding_codes</text>
-  <text x="199" y="666" font-size="9.5" fill="#475569" text-anchor="middle">聚焦「首轮驳回 → 二轮修通」与终败轨迹</text>
+  <text x="199" y="635" font-size="9.5" fill="#475569" text-anchor="middle">all_test_cases.json + drafts/&lt;sha256&gt;.json</text>
+  <text x="199" y="652" font-size="9.5" fill="#475569" text-anchor="middle">留存每轮 critic_history · finding_codes · verdicts</text>
+  <text x="199" y="669" font-size="9.5" fill="#475569" text-anchor="middle">聚焦「首轮驳回 → 二轮修通」与终败样本</text>
+  <text x="199" y="686" font-size="9.5" fill="#475569" text-anchor="middle">冻结触发入口 (replay_entries) 供微回放复测</text>
 
-  <rect x="382" y="596" width="315" height="88" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
-  <text x="539" y="616" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">code2req learn（确定性聚类 + 1次蒸馏）</text>
-  <text x="539" y="634" font-size="9.5" fill="#78350f" text-anchor="middle">按 (finding_code, 扩展名, 模式) 聚类 · 过滤 &lt;3 页噪声</text>
-  <text x="539" y="650" font-size="9.5" fill="#78350f" text-anchor="middle">1 次低成本 LLM 归纳为 ≤60 字可执行动作规则</text>
-  <text x="539" y="666" font-size="9.5" fill="#78350f" text-anchor="middle">自动衰减：连续 2 轮未复现 (idle_runs≥2) 自动休眠</text>
+  <rect x="382" y="596" width="315" height="102" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="539" y="616" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">code2req learn（聚类 + 蒸馏 + 微回放门禁）</text>
+  <text x="539" y="635" font-size="9.5" fill="#78350f" text-anchor="middle">聚类 ≥3 页长错 · 1 次 LLM 压为 ≤60 字规则</text>
+  <text x="539" y="652" font-size="9.5" font-weight="bold" fill="#b45309" text-anchor="middle">--verify 微回放：重跑 3 触发页 + 2 金丝雀页</text>
+  <text x="539" y="669" font-size="9.5" fill="#78350f" text-anchor="middle">实证首过率↑、金丝雀 0 退化才准入生效</text>
+  <text x="539" y="686" font-size="9.5" fill="#78350f" text-anchor="middle">升级模型时 --prune-ablation 消融退役（无震荡）</text>
 
-  <rect x="722" y="596" width="315" height="88" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
-  <text x="879" y="616" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">人工审批闸门（防作弊红线）</text>
-  <text x="879" y="634" font-size="9.5" fill="#831843" text-anchor="middle">疑似裁判误杀仅写入 pending_guardrails 挂起</text>
-  <text x="879" y="650" font-size="9.5" fill="#831843" text-anchor="middle">运行期严格忽略，杜绝系统自我放水刷高分</text>
-  <text x="879" y="666" font-size="9.5" fill="#831843" text-anchor="middle">人工审阅确认后迁入 judge_guardrails 生效</text>
+  <rect x="722" y="596" width="315" height="102" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="879" y="616" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">人工审批闸门（30 秒实证对账卡）</text>
+  <text x="879" y="635" font-size="9.5" fill="#831843" text-anchor="middle">疑似误杀入 pending_guardrails（附 ≤3 组对账样本）</text>
+  <text x="879" y="652" font-size="9.5" fill="#831843" text-anchor="middle">每组展示：规则断言 | 磁盘源码原句 | 驳回理由</text>
+  <text x="879" y="669" font-size="9.5" fill="#831843" text-anchor="middle">三选一裁决：① 确为误杀 → 迁入 judge_guardrails</text>
+  <text x="879" y="686" font-size="9.5" fill="#831843" text-anchor="middle">② 写得糙 → 转避坑 ③ 真 Bug → 入负样本黑名单</text>
 
   <!-- Edge Label between Layer 3 & 4 -->
   <text x="504" y="553" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">落盘完整轨迹</text>
 
-  <!-- Feedback Channel Text (inside y=724..782) -->
-  <text x="540" y="746" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">双轨闭环回流：① 自动环（运动员）：code2req learn 提炼的 chronic_lessons 直接写回 .casebuilder.yml 生效（绝不放宽裁判）</text>
-  <text x="540" y="768" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">② 审批环（裁判）：pending_guardrails 经人工审批迁入 judge_guardrails   |   ③ 泛化环（跨项目）：--promote 剥离私有路径写入共享 Presets</text>
+  <!-- Feedback Channel Text (inside y=738..804) -->
+  <text x="540" y="762" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">三轨实证闭环：① 运动员闭环：微回放验证提效后写入 chronic_lessons（记录 born_model，模型升级时走 --prune-ablation 科学退役）</text>
+  <text x="540" y="786" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">② 裁判审批环：30 秒对账卡人工裁决迁入 judge_guardrails 或负样本   |   ③ 跨项目泛化：--promote 剥离私有路径写入原子 Presets</text>
 
-  <!-- 4. Legend Strip (y=804..818) -->
-  <rect x="130" y="804" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="150" y="814" font-size="10" fill="#475569">探测/加载/按需匹配</text>
+  <!-- 4. Legend Strip (y=822..836) -->
+  <rect x="130" y="822" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="150" y="832" font-size="10" fill="#475569">探测/加载/按需匹配</text>
 
-  <rect x="280" y="804" width="14" height="12" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
-  <text x="300" y="814" font-size="10" fill="#475569">取证核/离线蒸馏</text>
+  <rect x="280" y="822" width="14" height="12" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="300" y="832" font-size="10" fill="#475569">取证核/微回放学习</text>
 
-  <rect x="420" y="804" width="14" height="12" rx="3" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
-  <text x="440" y="814" font-size="10" fill="#475569">运动员智能体</text>
+  <rect x="420" y="822" width="14" height="12" rx="3" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="440" y="832" font-size="10" fill="#475569">运动员智能体</text>
 
-  <rect x="540" y="804" width="14" height="12" rx="3" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
-  <text x="560" y="814" font-size="10" fill="#475569">共享预设/事实记忆</text>
+  <rect x="540" y="822" width="14" height="12" rx="3" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="560" y="832" font-size="10" fill="#475569">原子预设/事实记忆</text>
 
-  <rect x="685" y="804" width="14" height="12" rx="3" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
-  <text x="705" y="814" font-size="10" fill="#475569">双盲裁判/人工审批闸门</text>
+  <rect x="685" y="822" width="14" height="12" rx="3" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="705" y="832" font-size="10" fill="#475569">双盲裁判/对账卡闸门</text>
 
-  <rect x="850" y="804" width="14" height="12" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
-  <text x="870" y="814" font-size="10" fill="#475569">项目配置/轨迹日志</text>
+  <rect x="850" y="822" width="14" height="12" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2"/>
+  <text x="870" y="832" font-size="10" fill="#475569">项目配置/轨迹日志</text>
 </svg>
