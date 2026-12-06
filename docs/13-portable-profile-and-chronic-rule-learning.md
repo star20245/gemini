@@ -192,7 +192,56 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 | **Exp 3a：去硬编码 + 区间诚实性（无项目规则）** | 32/36 (115 路由) / 26 页 (21 表) | 426.4s (8 页) | 3.50 | 5/8 (62.5%) | 7/8 (87.5%) | 117/123 (95.1%) | 0 / 0 | 0 |
 | **Exp 3b：3a + 极简 `.casebuilder/rules.yml`** | 32/36 (115 路由) / 26 页 (21 表) | 381.7s (8 页) | 3.12 | 7/8 (87.5%) | 8/8 (100%) | 129/140 (92.1%) | 0 / 0 | 0 |
 
-> 数据来源：`docs/benchmarks/ruoyi/audit_vue.json`、`audit_generic.json`、`exp1a_vue_run_summary.json`、`exp1b_generic_run_summary.json`、`exp3a_honest_run_summary.json` 与 `exp3b_rules_run_summary.json`。
+> 数据来源：`docs/benchmarks/ruoyi/audit_vue.json`、`audit_generic.json`、`exp1a_vue_run_summary.json`、`exp1b_generic_run_summary.json`、`exp3a_honest_run_summary.json` 与 `exp3b_rules_run_summary.json`。  
+> **RuoYi 实测结论**：`VueAdapter` 存量加速层带来 ~1.94x 均页提速与 14.6x 探索耗时下降，而 `GenericAdapter` 靠工具补查仍能达到 100% 终过与实证；去除全部内核栈硬编码后，Exp 3b 在 0 误杀、0 金丝雀退化下拿到四组最快总耗时（`381.7s`）与最高绝对实证规则数（`129` 条）；`exp3b_learn_report.md` 显示残余未证实项 100% 属 A 桶（大颗粒汇总规则触发的切片行截断），不应用 Prompt 规则掩盖，暂降级搁置，优先推进跨栈实证。
+
+### 4.6 跨栈隔离冒烟基准：`WaLiAPI`（Tauri 2 + React + Rust）
+
+在 RuoYi 验证完 Vue + Java 栈零回归后，选用开源桌面项目 **[`fuzhengwei/WaLiAPI`](https://github.com/fuzhengwei/WaLiAPI)**（纯 **Tauri 2 + React TypeScript + Rust**，零 Vue / Java / Spring / MyBatis）执行跨栈隔离冒烟，验证“重图谱薄通用 + 内核零硬编码 + 证据区间诚实性 + 零跨栈规则污染”在全新技术栈上的真实表现。
+
+> **目录结构提醒**：`WaLiAPI` 根目录包含 Tauri 桌面端（`package.json` + `src/pages/*.tsx` + `src/lib/api.ts` + `src-tauri/src/commands/*.rs`），同时存在独立的 `web/` 子目录。运行命令时显式传入 `--client-dir .`，避免前端探测偏到 `web/`。
+
+#### 固定 4 页冒烟样本
+
+| 序号 | 前端页面（`src/pages/`） | 对应 Rust 后端（`src-tauri/src/commands/`） | 测试目标 |
+| :---: | :--- | :--- | :--- |
+| 1 | `ApiKeysPage.tsx` (47 KB) | `api_key.rs` (17 KB) + `src/lib/keyRules.ts` | **标准 CRUD / 金丝雀**：表单校验、密钥规则、前端独立规则库 |
+| 2 | `ChannelsPage.tsx` (42 KB) | `channel.rs` (24 KB) | **配置与状态流转**：多渠道类型、启停与连通性校验 |
+| 3 | `AuthChannelsPage.tsx` (27 KB) | `auth.rs` (64 KB) | **鉴权复杂链路**：OAuth/凭证流转，检验大文件跨函数追踪 |
+| 4 | `AppConfigPage.tsx` (22 KB) | `app_config.rs` (86 KB) | **小前端 + 超大 Rust 后端**：压测裁判级 `unobserved_spans` 在大 Rust 文件上的防误杀表现 |
+
+#### 执行命令
+
+```bash
+# 0. 克隆并建图
+mkdir -p ~/benchmarks && cd ~/benchmarks
+git clone --depth 1 https://github.com/fuzhengwei/WaLiAPI.git wali-bench
+cd wali-bench
+codegraph init
+
+# 1. 0 LLM 体检（核对 --client-dir . 入口识别与 Tauri IPC 跨层边命中率）
+python run_builder.py audit --project ~/benchmarks/wali-bench --framework generic --client-dir . \
+  --output ~/benchmarks/wali-bench/audit_wali.json
+
+# 2. 4 页零规则裸跑（强制隔离本机全局规则）
+CASEBUILDER_NO_USER_RULES=1 python run_builder.py all --project ~/benchmarks/wali-bench --framework generic --client-dir . \
+  --include "ApiKeysPage,ChannelsPage,AuthChannelsPage,AppConfigPage" \
+  --output ~/benchmarks/wali-bench/out_wali_smoke --workers 2
+
+# 3. 离线只读诊断（4 页小样本使用 --min-pages 2 放大共性信号）
+python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_test_cases.json --min-pages 2
+```
+
+#### 核心观测口径与结果记录表
+
+1. **零跨栈污染**：4 页产物 `agent_metadata.applied_rules` 须全为 `[]`，Prompt 中 0 字符 Vue/Java 规则注入；
+2. **通用底座接通度**：观察 `audit_wali.json` 跨层边命中率与 `EXPLORE` 平均轮次（对比 RuoYi `Exp 1b` 的 `6.43` 步）；
+3. **大 Rust 文件区间诚实性**：核查 `AppConfigPage`（86 KB 后端）与 `AuthChannelsPage`（64 KB 后端）的 `CONTRADICTED` / 误杀数；
+4. **真瓶颈归桶**：记录 `learn_report.md` 聚出的首个共性问题属于 A 桶（Tauri IPC / TS 封装盲区）还是 B/C 桶。
+
+| 实验组 | `audit` 跨层命中 | 总耗时（4 页） | 平均轮次 | Critic 首过率 | Critic 终过率 | `SUPPORTED` 占比 | `CONTRADICTED` / 误杀数 | `applied_rules` 跨栈污染 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Exp 4：`WaLiAPI` 跨栈冒烟（`generic` + 零规则）** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _须为 `[]`_ |
 
 ---
 
@@ -203,4 +252,4 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 | **Phase 1：RuoYi 基线与 A/B/C 分桶** | 本地完成 Exp 1 & Exp 2，填完 4.5 实测表与分桶统计 | 明确 `VueAdapter` 真实提速幅度与 A/B/C 三类错误占比，用数据锁定规则层边界。 |
 | **Phase 2：内核去硬编码 + 极简规则层** | 新增 `case_builder/rules/`（`ProjectRule` + 扁平加载与 `when` 匹配）；`ObservedSourceIndex` 输出裁判级未观察区间声明与“直接冲突 vs 缺失证伪”约束；清理 `semantic_verifier.py` 硬编码与 `investigator.py` `rejected_samples` 埋点 | `semantic_verifier.py` 中 0 出现 `@OperateLog` / `:disabled` / `组件模板`；Exp 3a / 3b 在 RuoYi 上无退化且金丝雀 0 回归；跨栈仓 0 字符无关规则注入；`pytest -q` 与 4/4 `golden_fixtures` 全绿。 |
 | **Phase 3：离线诊断报告器 `code2req learn`** | 新增只读 `learn` 子命令，自动从 `all_test_cases.json` + `drafts/` 聚类 `>= 3` 页高频错，输出 A/B/C 分桶与带源码对账样本的 `learn_report.md` | 单测覆盖「首败→修通」样本提取、`rejected_samples` 还原、`>= 3` 页过滤、A/B/C 归类、只读不篡改配置文件。 |
-| **Phase 4：衔接 Wave-2（`docs/12`）** | 落地 `rule_lint.py`、`unsupported_clauses` 与 Stage 2 签名失效重跑 | Wave-2 结构化诊断码自动汇入 `learn_report.md`，进一步提升 B/C 桶聚类信噪比。 |
+| **Phase 4：衔接 Wave-2（`docs/12`）与 `WaLiAPI` 跨栈验证** | 落地 `rule_lint.py`、`unsupported_clauses`、Stage 2 签名失效重跑，并在 `WaLiAPI`（React + Tauri + Rust）完成 Exp 4 冒烟闭环 | Wave-2 结构化诊断码自动汇入 `learn_report.md`；`WaLiAPI` 4 页 `applied_rules == []`、无跨栈污染并完成真瓶颈归桶。 |
