@@ -1,6 +1,6 @@
 # 便携式极简规则层、内核去定制化与 Error-Driven 闭环方案（附 RuoYi 隔离实验基准）
 
-> **文档状态**：定稿（2026-12-06）  
+> **文档状态**：修订定稿（2026-12-06）  
 > **架构定位**：脱离存量代码惯性、基于第一性原理收敛的极简工程方案。拒绝为新框架堆砌重型适配器，拒绝在配置文件中引入重型状态机或自动改盘黑盒；通过 **“通用图谱底座 + 存量加速层冻结 + 证据区间诚实性 + 4 字段扁平规则 + 离线诊断分桶”** 承接无限的企业项目定制化需求，并以开源项目 **RuoYi（`RuoYi-Vue` + `RuoYi-Vue3`）** 作为公开、可复现的最小隔离实验靶场。
 
 ---
@@ -22,17 +22,19 @@
 
 ### 3. 视野误杀治本方案：**证据区间诚实性（栈无关），清空内核硬编码**
 此前在 `semantic_verifier.py` 中硬编码 Vue `<template>` 正则与 `:disabled` 条款，本质上是**裁判不知道自己存在视野盲区**，把“未看到的区段”武断当成了“代码里不存在”。
-- **底层治本**：`ObservedSourceIndex` 已掌握每个文件的总行数与已观察区间，直接向裁判透传**文件未观察行区间声明**（例如 `src/views/system/user/index.vue: observed L140-260 / total 380; unobserved: L1-139, L261-380`）。
-- **栈无关铁律**：盲审 Prompt 只保留一条通用原则——**若证伪某断言依赖于未观察的代码区段，必须判 `UNVERIFIABLE`（并指出缺失区间），严禁判 `CONTRADICTED`**。该原则对 Vue `<template>`、React JSX、Flutter `build()`、Java 父类/切面天然通吃。
-- **可选加速钩子**：若存量加速层（如 `VueAdapter`）希望顺手补送关键模板片段，仅通过 `IClientAdapter.extract_verification_context()` 填入 `EvidenceContext.supplemental_context`；`semantic_verifier.py` 零正则、零框架名硬编码。
+- **裁判可见区间（Judge-visible spans）与未观察区间声明**：按当前核验任务（`_VerificationTask`）实际送入 Payload 的源码行号集合对比磁盘文件总行数，生成裁判级区间声明（例如 `src/views/system/user/index.vue: judge-visible L140-260 / total 380; unobserved: L1-139, L261-380`），避免把调查员已读但未送入当前裁判批次的区间误算为“已完整观察”。
+- **区分“直接冲突”与“缺失证伪”（防裁判变软）**：
+  - **直接冲突**：当展示的源码片段中存在明确反向逻辑（如边界条件写反、状态流转/权限拦截/异常码明显冲突）时，**必须判 `CONTRADICTED`**，不得以文件存在未观察区间为由赦免；
+  - **缺失证伪**：仅当需要断言“**代码未实现/未配置某能力**”（如按钮未做 `:disabled` 置灰、未做鉴权、无某校验），而相关文件存在未观察行区间或未包含被调符号时，严禁按“未见到即不存在”判 `CONTRADICTED`，须判 `UNVERIFIABLE` 并指明缺失区间。
+- **可选加速钩子**：若存量加速层（如 `VueAdapter`）希望顺手补送关键模板片段，仅通过 `IClientAdapter.extract_verification_context()` 填入 `EvidenceContext.supplemental_context`；`semantic_verifier.py` 零正则、零框架名硬编码，且在无命中规则时保持 System Prompt **0 字符追加**，并在微批二分拆解中透传已匹配的 `judge` 规则与 `dialect_profile`。
 
 ### 4. “扫描 → 反馈 → 再扫描”闭环：**Error-Driven Harness 离线诊断，拒绝黑盒自动改盘**
-放弃容易引发震荡（有效规则因消除了报错而被误杀）和盲推副作用的“自动写入 + 自动衰减状态机”，采用工业界最稳健的 **Harness-First 分桶闭环**：
+放弃容易引发震荡和盲推副作用的“自动写入 + 自动衰减状态机”，采用工业界最稳健的 **Harness-First 分桶闭环**：
 - `code2req learn` 做成**秒级只读诊断报告器**（输出 `output_cases/learn_report.md`，绝不静默篡改配置）；
 - 严格按 **A（缺上下文/工具盲区）> B（裁判标尺偏差）> C（模型习惯）** 分三桶归因：
   - **桶 A**：明确归口到引擎/适配器/Phase 0 修复，**严禁用 Prompt 规则掩盖工具缺陷**；
   - **桶 B**：附 2～3 组真实 `(规则断言 | 源码原句 | 裁判驳回理由)` 对账样本 + 可直接复制的 4 行 `role: judge` YAML，供工程师 30 秒拍板；
-  - **桶 C**：附可直接复制的 4 行 `role: writer` YAML，工程师粘贴进 `.casebuilder/rules.yml` 后，用 `build --entry` 抽跑 2～3 个错题页即可验证实效。
+  - **桶 C**：附可直接复制的 4 行 `role: writer` YAML，工程师粘贴进 `.casebuilder/rules.yml` 后，用 `all --include` 抽跑 2～3 个错题页即可验证实效。
 
 ---
 
@@ -64,24 +66,24 @@ class ProjectRule(LLMBaseModel):
 
 ### 3.2 两级扁平加载与零噪音按需匹配
 
-1. **两级自动叠加（零 `extends` 配置负担）**：
-   - **共享层**：引擎内置 `case_builder/rules/*.yml` + 用户/团队共享目录 `~/.casebuilder/rules/*.yml`；
+1. **两级叠加与环境隔离（零 `extends` 配置负担）**：
+   - **共享层**：引擎内置 `case_builder/rules/*.yml` + 用户/团队共享目录 `~/.casebuilder/rules/*.yml`（支持 `--no-user-rules` / 环境变量隔离，单测与隔离基准默认禁用用户全局规则以保证可复现性）；
    - **项目私有层**：目标仓 `.casebuilder/rules.yml`（随仓库走 Git，同 `id` 覆写共享层，设 `text: ""` 即可禁用某条共享规则）。
-2. **零噪音按需注入**：
-   - 运行时拿当前页 `observed_files`、`source_corpus`、`route_path` 匹配每条规则的 `when`；
+2. **匹配与预算约束**：
+   - `RuleCondition` 多条件之间为严格 **AND 语义**（`ext` 且 `regex` 且 `scope`）；共享层规则必须至少声明 `ext` 或高特异 `regex`（禁止空 `when` 污染跨栈项目），仅项目私有 `.casebuilder/rules.yml` 允许空 `when` 作为全项目规范；
    - **未命中条件时 0 字符注入**（跑 Rust/Tauri 或 Python 仓库时，Prompt 中绝不出现一个字的 Vue/Java 规则）；
-   - 每个角色每页最多注入 **10 条**（总字符预算 `writer <= 1000`、`judge <= 800`），且 `writer` 规则绝不混入 `source_corpus`。
+   - 规则按确定性键排序（`writer` 按优先级/ID，`judge` 按 `id`），每个角色每页最多注入 **10 条**（总字符预算 `writer <= 1000`、`judge <= 800`）；`writer` 规则按首包已观测上下文匹配且绝不混入 `source_corpus`，本页实际生效规则 ID 记入 `agent_metadata["applied_rules"]`。
 
 **规则文件示例（`.casebuilder/rules.yml` 或共享层）：**
 ```yaml
 - id: java_audit_annotation_not_biz_risk
   role: judge
-  when: { regex: "@(?:OperateLog|Log)\\b" }
+  when: { ext: [".java"], regex: "@(?:OperateLog|Log)\\b" }
   text: "仅依据控制流、边界校验与权限拦截判定矛盾；严禁仅凭 @Log/@OperateLog 审计注解否定删除/不可逆操作的业务风险描述。"
 
 - id: ruoyi_datascope_implicit_filter
   role: writer
-  when: { regex: "@DataScope\\b" }
+  when: { ext: [".java"], regex: "@DataScope\\b" }
   text: "带 @DataScope 注解的查询方法默认受部门/角色数据权限过滤约束，请结合源码注解参数在查询规则中如实说明。"
 ```
 
@@ -89,10 +91,10 @@ class ProjectRule(LLMBaseModel):
 
 | 模块 | 改造内容 |
 | :--- | :--- |
-| **`case_builder/agent/critic.py`** | `ObservedSourceIndex` 新增 `describe_unobserved_spans(file_path)`，为被截断/局部观察的文件生成精确的未观察区间摘要。 |
-| **`case_builder/agent/semantic_verifier.py`** | **删除**硬编码的 `_extract_ui_template_context` 正则及 Prompt 中的 Vue `:disabled` / Java `@OperateLog` 条款；在 Payload 中注入 `file_coverage`（未观察区间声明）与可选 `ctx.supplemental_context`；按 `when` 拼接命中的 `role: judge` 规则。 |
-| **`case_builder/agent/investigator.py`** | 按 `when` 拼接命中的 `role: writer` 规则至系统/初始提示词（不混入 `source_corpus`）。 |
-| **`case_builder/client/base.py` & `vue_adapter.py`** | `IClientAdapter` 新增可选钩子 `extract_verification_context(...) -> str`；`VueAdapter` 的共享目录与未调用辅助模块名单迁出为配置项（冻结不再新增项目特化）。 |
+| **`case_builder/agent/critic.py`** | `ObservedSourceIndex` 新增基于文件总行数与观察区间计算未观察区间的辅助方法，并按当前裁判可见区间输出“直接冲突 vs 缺失证伪”约束。 |
+| **`case_builder/agent/semantic_verifier.py`** | **删除**硬编码的 `_extract_ui_template_context` 正则及 Prompt 中的 Vue `:disabled` / Java `@OperateLog` 条款；在 Payload 中注入裁判级未观察区间声明与可选 `ctx.supplemental_context`；按 `when` 拼接命中的 `role: judge` 规则（微批二分透传，无命中 0 字符）。 |
+| **`case_builder/agent/investigator.py`** | 按 `when` 拼接命中的 `role: writer` 规则至初始提示词（不混入 `source_corpus`）；门禁驳回含语义矛盾时顺带记录至多 3 条 `rejected_samples`（含首轮 `rule_claim`、锚点/源码原句与驳回理由），便于产后对账；`_finalize()` 落盘 `applied_rules`。 |
+| **`case_builder/client/base.py` & `vue_adapter.py`** | `IClientAdapter` 新增可选钩子 `extract_verification_context(...) -> str`；`VueAdapter` 冻结不再新增项目特化，可配置化共享目录与未调用辅助模块名单。 |
 | **`case_builder/profile/learner.py` & `cli.py`** | 新增只读诊断子命令 `code2req learn --assets output_cases/all_test_cases.json`，聚出 `>= 3` 页高频错（含「首败→修通」与终败），输出 A/B/C 分桶诊断报告 `output_cases/learn_report.md`。 |
 
 ---
@@ -105,13 +107,14 @@ class ProjectRule(LLMBaseModel):
 RuoYi 天然覆盖了企业全栈逆向工程的 4 类核心考题：
 1. **动态菜单路由**：`RuoYi-Vue3` 的 `src/router/index.js` 仅含公共路由，核心业务菜单全部存放在 `sql/ry_*.sql` 的 `sys_menu` 表中（直击 `VueAdapter` 加速层 vs `Generic + Phase 0` 边界）；
 2. **项目自定义字典方言**：前端广泛使用 `useDict("sys_normal_disable")` 等 Composable（不在内置字典函数清单中，直击 `code2req profile` 零代码探测）；
-3. **按钮禁用与审计切面**：前端含 `:disabled="single"`、`v-hasPermi="['system:user:edit']"`，后端 13 个 Controller 全量挂有 `@Log(title=..., businessType=...)`（直击“证据区间诚实性 + 4 字段规则”能否替代内核硬编码）；
+3. **按钮禁用与审计切面**：前端含 `:disabled="single"`、`v-hasPermi="['system:user:edit']"`，后端 Controller 全量挂有 `@Log(title=..., businessType=...)`（直击“证据区间诚实性 + 4 字段规则”能否替代内核硬编码）；
 4. **企业级隐式拦截规范**：`SysUserServiceImpl` / `SysRoleServiceImpl` / `SysDeptServiceImpl` 均带有 `@DataScope` 切面（直击项目语义规范层价值）。
 
 ### 4.2 靶场一键搭建
 ```bash
 mkdir -p ~/benchmarks/ruoyi-bench && cd ~/benchmarks/ruoyi-bench
 git clone --depth 1 https://github.com/yangzongzhuan/RuoYi-Vue.git .
+rm -rf ruoyi-ui
 git clone --depth 1 https://github.com/yangzongzhuan/RuoYi-Vue3.git ruoyi-ui
 codegraph init
 ```
@@ -128,6 +131,8 @@ codegraph init
 
 ### 4.4 三组隔离对照实验步骤与命令
 
+> 注：所有隔离实验均建议关闭本机全局规则（`--no-user-rules` 或隔离 `~/.casebuilder/rules`），并使用严格匹配上述 5 页的路由/入口过滤条件，确保 Exp 1a、Exp 1b、Exp 3a、Exp 3b 的样本集完全一致。
+
 #### 实验 1（Exp 1）：实测 `VueAdapter` 加速层的真实 ROI
 屏蔽一切规则层改动，先摸清现状下 `vue` 加速层与 `generic` 通用层在 RuoYi 上的真实差距：
 
@@ -136,17 +141,17 @@ codegraph init
 python run_builder.py audit --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone --output ~/benchmarks/ruoyi-bench/audit_vue.json
 python run_builder.py audit --project ~/benchmarks/ruoyi-bench --framework generic --output ~/benchmarks/ruoyi-bench/audit_generic.json
 
-# 1b. 先跑 Phase 0 探测，观察 useDict / 路由前缀等是否自动识别
-python run_builder.py profile --project ~/benchmarks/ruoyi-bench --offline
-
-# 1c. 同模型分别跑固定 5 页（--framework vue vs --framework generic）
+# 1b. 裸跑固定 5 页（先不写入方言配置，保持 Exp 1a 与 Exp 1b 输入条件纯净）
 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
-  --include "system/user,system/dept,system/role,system/dict,system/post" \
+  --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp1_vue --workers 2
 
 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework generic \
-  --include "user,dept,role,dict,post" \
+  --include "user/index,dept/index,role/index,dict/index,post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp1_generic --workers 2
+
+# 1c. 单独观察 Phase 0 探测输出（仅做诊断记录，不混入 Exp 1 对比）
+python run_builder.py profile --project ~/benchmarks/ruoyi-bench --offline
 ```
 
 #### 实验 2（Exp 2）：真实轨迹 A / B / C 根因分桶
@@ -157,12 +162,18 @@ python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework generic
 
 > **实验判定门禁**：若 A 桶占比 > 50%，优先加固 Phase 0 探测与证据切片；只有确认存在稳定重复的 B/C 桶错因，才按最小集合提炼进 `.casebuilder/rules.yml`。
 
-#### 实验 3（Exp 3）：内核去硬编码 + 证据区间诚实性 + 极简 `rules.yml` 验证
-按本文第三章完成最小代码改造后（剥离 `semantic_verifier.py` 硬编码、加入未观察区间声明、启用扁平 `rules.yml`），使用同一模型重跑同 5 页：
+#### 实验 3（Exp 3）：内核去硬编码 + 证据区间诚实性（3a）与极简 `rules.yml` 验证（3b）
+按本文第三章完成最小代码改造后（剥离 `semantic_verifier.py` 硬编码、加入裁判级未观察区间声明、启用扁平 `rules.yml`），拆分为 **3a（无项目规则，仅验内核去硬编码 + 区间诚实性）** 与 **3b（在 3a 基础上加入最小 `rules.yml`）**，使用同一模型重跑同 5 页：
 ```bash
+# Exp 3a：内核去硬编码 + 证据区间诚实性（不挂载项目私有 rules.yml）
 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
-  --include "system/user,system/dept,system/role,system/dict,system/post" \
-  --output ~/benchmarks/ruoyi-bench/out_exp3_clean --workers 2
+  --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
+  --output ~/benchmarks/ruoyi-bench/out_exp3a_honest --workers 2
+
+# Exp 3b：在 RuoYi 放入最小 .casebuilder/rules.yml 后重跑同 5 页
+python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
+  --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
+  --output ~/benchmarks/ruoyi-bench/out_exp3b_rules --workers 2
 ```
 同时在任意非 Vue/Java 仓库（如 React + Tauri）与 4 套 `golden_fixtures` 上验证零跨栈注入与零回归：
 ```bash
@@ -176,7 +187,8 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Exp 1a：`vue` 加速层基线** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | — |
 | **Exp 1b：`generic` 通用层基线** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | — |
-| **Exp 3：去硬编码 + 区间诚实性 + `rules.yml`** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _须为 0_ |
+| **Exp 3a：去硬编码 + 区间诚实性（无项目规则）** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _须为 0_ |
+| **Exp 3b：3a + 极简 `.casebuilder/rules.yml`** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _须为 0_ |
 
 ---
 
@@ -185,6 +197,6 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 | 阶段 | 核心交付 | 验收门禁 |
 | :--- | :--- | :--- |
 | **Phase 1：RuoYi 基线与 A/B/C 分桶** | 本地完成 Exp 1 & Exp 2，填完 4.5 实测表与分桶统计 | 明确 `VueAdapter` 真实提速幅度与 A/B/C 三类错误占比，用数据锁定规则层边界。 |
-| **Phase 2：内核去硬编码 + 极简规则层** | 新增 `case_builder/rules/`（`ProjectRule` + 扁平加载与 `when` 匹配）；`ObservedSourceIndex` 输出未观察区间声明；清理 `semantic_verifier.py` 硬编码 | `semantic_verifier.py` 中 0 出现 `@OperateLog` / `:disabled` / `组件模板`；Exp 3 在 RuoYi 上无退化且金丝雀 0 回归；跨栈仓 0 字符无关规则注入；`pytest -q` 与 4/4 `golden_fixtures` 全绿。 |
-| **Phase 3：离线诊断报告器 `code2req learn`** | 新增只读 `learn` 子命令，自动从 `all_test_cases.json` + `drafts/` 聚类 `>= 3` 页长错，输出 A/B/C 分桶与带源码对账样本的 `learn_report.md` | 单测覆盖「首败→修通」样本提取、`<3` 页偶发噪声过滤、A/B/C 归类、只读不篡改配置文件。 |
+| **Phase 2：内核去硬编码 + 极简规则层** | 新增 `case_builder/rules/`（`ProjectRule` + 扁平加载与 `when` 匹配）；`ObservedSourceIndex` 输出裁判级未观察区间声明与“直接冲突 vs 缺失证伪”约束；清理 `semantic_verifier.py` 硬编码与 `investigator.py` `rejected_samples` 埋点 | `semantic_verifier.py` 中 0 出现 `@OperateLog` / `:disabled` / `组件模板`；Exp 3a / 3b 在 RuoYi 上无退化且金丝雀 0 回归；跨栈仓 0 字符无关规则注入；`pytest -q` 与 4/4 `golden_fixtures` 全绿。 |
+| **Phase 3：离线诊断报告器 `code2req learn`** | 新增只读 `learn` 子命令，自动从 `all_test_cases.json` + `drafts/` 聚类 `>= 3` 页高频错，输出 A/B/C 分桶与带源码对账样本的 `learn_report.md` | 单测覆盖「首败→修通」样本提取、`rejected_samples` 还原、`>= 3` 页过滤、A/B/C 归类、只读不篡改配置文件。 |
 | **Phase 4：衔接 Wave-2（`docs/12`）** | 落地 `rule_lint.py`、`unsupported_clauses` 与 Stage 2 签名失效重跑 | Wave-2 结构化诊断码自动汇入 `learn_report.md`，进一步提升 B/C 桶聚类信噪比。 |
