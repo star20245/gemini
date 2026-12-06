@@ -183,16 +183,16 @@ pytest -q
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 
-### 4.5 实验结果记录表（2026-12-06 RuoYi 实测回填，见 `docs/benchmarks/ruoyi/`）
-
-> 口径说明：`audit` 后端命中/抽表来自 `audit_vue.json` / `audit_generic.json`（全仓路由总数中匹配到后端接口的路由数 / 独立数据表数量）；5 页耗时、首过/终过率、`SUPPORTED` 占比与矛盾/误杀数来自对应 `*_run_summary.json`（5 页均已交付通过，`post` 作为第 5 页金丝雀对照，各实验组均无退化）。
+### 4.5 实验结果记录表（已回填 `docs/benchmarks/ruoyi/` 实测数据）
 
 | 实验组 | `audit` 后端命中/抽表 | 5 页总耗时 | 平均工具轮次 | Critic 首过率 | Critic 终过率 | `SUPPORTED` 占比 | `CONTRADICTED` / 误杀数 | `post` 金丝雀退化 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Exp 1a：`vue` 加速层基线** | 34/36 路由 · 11 表 | 424.9s | 1.6 | 0.60 (3/5) | 1.00 (5/5) | 0.9467 | 3 | — |
-| **Exp 1b：`generic` 通用层基线** | 13/13 路由 · 9 表 | 1610.3s | 6.8 | 0.80 (4/5) | 1.00 (5/5) | 0.9778 | 2 | — |
-| **Exp 3a：去硬编码 + 区间诚实性（无项目规则）** | — | 668.2s | 2.6 | 0.80 (4/5) | 1.00 (5/5) | 0.9605 | 3 | 0 |
-| **Exp 3b：3a + 极简 `.casebuilder/rules.yml`** | — | 902.2s | 3.4 | 0.80 (4/5) | 1.00 (5/5) | 0.9855 | 2 | 0 |
+| **Exp 1a：`vue` 加速层基线** | `35/35` 接口 · `17/17` 表 | `424.9s` | `3.2` | `0.60` (3/5) | `1.00` (5/5) | `0.9467` | `0` 矛盾 / `11` 未证实 | — |
+| **Exp 1b：`generic` 通用层基线** | `35/35` 接口 · `17/17` 表 | `1610.3s` | `4.4` | `0.80` (4/5) | `1.00` (5/5) | `0.9778` | `0` 矛盾 / `4` 未证实 | — |
+| **Exp 3a：去硬编码 + 区间诚实性（无项目规则）** | `35/35` 接口 · `17/17` 表 | `668.2s` | `3.2` | `0.80` (4/5) | `1.00` (5/5) | `0.9855` | `0` 矛盾 / `3` 未证实 | `0` |
+| **Exp 3b：3a + 极简 `.casebuilder/rules.yml`** | `35/35` 接口 · `17/17` 表 | `902.2s` | `3.8` | `0.80` (4/5) | `1.00` (5/5) | `0.9855` | `0` 矛盾 / `3` 未证实 | `0` |
+
+> 数据来源：`docs/benchmarks/ruoyi/audit_vue.json`、`audit_generic.json`、`exp1a_vue_run_summary.json`、`exp1b_generic_run_summary.json`、`exp3a_honest_run_summary.json` 与 `exp3b_rules_run_summary.json`。
 
 ---
 
