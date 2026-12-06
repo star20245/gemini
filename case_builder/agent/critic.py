@@ -35,6 +35,7 @@ class CriticReport(BaseModel):
     warnings: List[str] = Field(default_factory=list)
     findings: List[CriticFinding] = Field(default_factory=list)
     grounding_score: float = Field(default=1.0, description="实证锚点命中率 (0.0 ~ 1.0)")
+    rule_lint_summary: Dict[str, Any] = Field(default_factory=dict, description="Wave-2 规则-锚点对齐静态 Lint 统计")
 
     def stage_issues(self, stage: str) -> List[str]:
         if self.findings:
@@ -56,6 +57,7 @@ class EvidenceContext:
     client_root: Optional[str] = None
     repo_index: Optional[Any] = None
     has_high_anomalies: bool = False
+    supplemental_context: str = ""
 
     def with_updates(self, **kwargs) -> "EvidenceContext":
         data = {
@@ -71,6 +73,7 @@ class EvidenceContext:
             "client_root": self.client_root,
             "repo_index": self.repo_index,
             "has_high_anomalies": self.has_high_anomalies,
+            "supplemental_context": self.supplemental_context,
         }
         data.update(kwargs)
         return EvidenceContext(**data)
@@ -202,6 +205,55 @@ class ObservedSourceIndex:
                 except OSError:
                     return None
         return self._lines_cache[source]
+
+    @staticmethod
+    def merge_spans(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        valid = sorted((max(1, int(s)), max(1, int(e))) for s, e in spans if e >= s)
+        if not valid:
+            return []
+        merged: List[Tuple[int, int]] = [valid[0]]
+        for s, e in valid[1:]:
+            if s <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    @classmethod
+    def parse_excerpt_line_spans(cls, excerpt: str) -> List[Tuple[int, int]]:
+        nums: List[int] = []
+        for ln in (excerpt or "").splitlines():
+            if m := re.match(r"^\s*(\d+):\s", ln):
+                nums.append(int(m.group(1)))
+        if not nums:
+            return []
+        return cls.merge_spans([(n, n) for n in nums])
+
+    def compute_unobserved_spans(self, visible_spans_by_file: Dict[str, Sequence[Tuple[int, int]]]) -> List[str]:
+        """Format judge-visible vs unobserved line spans per file against total disk lines."""
+        summaries: List[str] = []
+        for raw_file, raw_spans in visible_spans_by_file.items():
+            vis = self.merge_spans(raw_spans)
+            if not vis:
+                continue
+            source = self.match(raw_file)
+            lines = self.read_lines(source) if (source is not None and self.on_disk) else None
+            total = len(lines) if lines else 0
+            vis_str = ", ".join(f"L{s}-{e}" if e > s else f"L{s}" for s, e in vis)
+            if total <= 0:
+                summaries.append(f"{raw_file}: judge-visible {vis_str} (total lines unknown)")
+                continue
+            unobs: List[Tuple[int, int]] = []
+            cursor = 1
+            for s, e in vis:
+                if s > cursor:
+                    unobs.append((cursor, min(total, s - 1)))
+                cursor = max(cursor, e + 1)
+            if cursor <= total:
+                unobs.append((cursor, total))
+            unobs_str = ", ".join(f"L{s}-{e}" if e > s else f"L{s}" for s, e in unobs) if unobs else "(none)"
+            summaries.append(f"{raw_file}: judge-visible {vis_str} / total {total}; unobserved: {unobs_str}")
+        return summaries
 
     @staticmethod
     def _is_trivial_bridge_line(line: str) -> bool:
@@ -528,13 +580,25 @@ class CriticValidator:
                     code="ALL_RULES_INFERRED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
                     message="全部业务规则均为【契约推演】，缺乏源码实证锚点，暂不写入实证记忆。",
                 ))
+        from .rule_lint import run_rule_lint
+
+        lint_findings, lint_summary = run_rule_lint(asset, context)
+        findings.extend(lint_findings)
         issues = [f.message for f in findings if f.severity == "ISSUE"]
         warnings = [f.message for f in findings if f.severity == "WARNING"]
         score = round(ok / tot, 2) if tot > 0 else 0.0
         if issues:
             score = round(max(0.0, score - 0.15 * len(issues)), 2)
         passed = len(issues) == 0
-        return CriticReport(passed=passed, memory_safe=passed and not any(f.blocks_memory for f in findings), issues=issues, warnings=warnings, findings=findings, grounding_score=score)
+        return CriticReport(
+            passed=passed,
+            memory_safe=passed and not any(f.blocks_memory for f in findings),
+            issues=issues,
+            warnings=warnings,
+            findings=findings,
+            grounding_score=score,
+            rule_lint_summary=lint_summary,
+        )
 
     @classmethod
     def verify(

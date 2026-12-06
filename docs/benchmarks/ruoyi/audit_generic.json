@@ -1,0 +1,120 @@
+{
+  "schema_version": "1.0",
+  "project_root": "C:\\Users\\哒\\benchmarks\\ruoyi-bench",
+  "client_root": "C:\\Users\\哒\\benchmarks\\ruoyi-bench\\ruoyi-ui",
+  "generated_at": "2026-12-06T21:12:14",
+  "dialect_profile_used": null,
+  "run_options": {
+    "client_dir": null,
+    "framework": "generic",
+    "include_standalone": false,
+    "include_patterns": [],
+    "exclude_patterns": [],
+    "only_menu": false,
+    "dict_file": null,
+    "context_file": null,
+    "profile_path": null
+  },
+  "metrics": {
+    "total_entries": 43,
+    "registered_routes": 160,
+    "backend_controller_files": 25,
+    "zero_call_entries": 43,
+    "matched_be_entries": 5,
+    "matched_unique_routes": 5,
+    "entries_with_tables": 0,
+    "total_unique_tables": 0,
+    "unique_dict_codes": 0,
+    "max_call_tree_nodes": 0,
+    "max_prompt_slice_chars": 78,
+    "controller_survival_rate": 1.0,
+    "unmatched_calls_total": 0,
+    "param_prefix_unmatched_calls": 0,
+    "unmatched_prefix_counts": {},
+    "anomaly_counts": {
+      "ANOMALY_TRUNCATED_SLICE": 31,
+      "ANOMALY_ZERO_API": 34
+    }
+  },
+  "clusters": [
+    {
+      "cluster_id": "INV05_ANOMALY_ZERO_API",
+      "probe_id": "INV-05",
+      "severity": "HIGH",
+      "impact_score": 102,
+      "affected_entries": 34,
+      "recommended_layer": "ENGINE_HEAL",
+      "suggested_targets": [
+        "vue_adapter"
+      ],
+      "summary": "全仓共 34 个入口触发 `ANOMALY_ZERO_API` 异常信号。",
+      "samples": [
+        {
+          "entry_title": "lock",
+          "route_path": "/lock",
+          "component_path": "src/views/lock.vue",
+          "detail": "组件 src/views/lock.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        },
+        {
+          "entry_title": "login",
+          "route_path": "/login",
+          "component_path": "src/views/login.vue",
+          "detail": "组件 src/views/login.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        },
+        {
+          "entry_title": "register",
+          "route_path": "/register",
+          "component_path": "src/views/register.vue",
+          "detail": "组件 src/views/register.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        }
+      ]
+    },
+    {
+      "cluster_id": "INV03_ZERO_TABLE_CONVERSION",
+      "probe_id": "INV-03",
+      "severity": "HIGH",
+      "impact_score": 15,
+      "affected_entries": 5,
+      "recommended_layer": "ENGINE_HEAL",
+      "suggested_targets": [
+        "graph_slicer",
+        ".casebuilder.yml"
+      ],
+      "summary": "后端抽表转化率过低 (0/5)，XML 候选 20 份。",
+      "samples": [
+        {
+          "entry_title": "lock",
+          "route_path": "/lock",
+          "component_path": "src/views/lock.vue",
+          "detail": "命中 1 条路由但抽取 0 张表",
+          "related_files": [
+            "ruoyi-ui/src/router/index.js"
+          ]
+        },
+        {
+          "entry_title": "login",
+          "route_path": "/login",
+          "component_path": "src/views/login.vue",
+          "detail": "命中 1 条路由但抽取 0 张表",
+          "related_files": [
+            "ruoyi-ui/src/router/index.js"
+          ]
+        },
+        {
+          "entry_title": "register",
+          "route_path": "/register",
+          "component_path": "src/views/register.vue",
+          "detail": "命中 1 条路由但抽取 0 张表",
+          "related_files": [
+            "ruoyi-ui/src/router/index.js"
+          ]
+        }
+      ]
+    }
+  ],
+  "telemetry_hotspots": [],
+  "generation_telemetry": {}
+}

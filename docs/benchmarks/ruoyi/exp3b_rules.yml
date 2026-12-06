@@ -1,0 +1,9 @@
+- id: java_audit_annotation_not_biz_risk
+  role: judge
+  when: { ext: [".java"], regex: "@(?:OperateLog|Log)\\b" }
+  text: "仅依据控制流、边界校验与权限拦截判定矛盾；严禁仅凭 @Log/@OperateLog 审计注解否定删除/不可逆操作的业务风险描述。"
+
+- id: ruoyi_datascope_implicit_filter
+  role: writer
+  when: { ext: [".java"], regex: "@DataScope\\b" }
+  text: "带 @DataScope 注解的查询方法默认受部门/角色数据权限过滤约束，请结合源码注解参数在查询规则中如实说明。"

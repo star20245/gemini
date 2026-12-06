@@ -1,0 +1,131 @@
+{
+  "generated_at": "2026-12-06T13:20:52.766654+00:00",
+  "project_root": "C:\\Users\\哒\\benchmarks\\ruoyi-bench",
+  "mode": "full",
+  "workers": 2,
+  "elapsed_seconds": 397.41,
+  "entries": {
+    "total": 8,
+    "skipped_resume": 0,
+    "succeeded": 8,
+    "failed": 0
+  },
+  "usage": {
+    "calls": 87,
+    "prompt_tokens": 912104,
+    "completion_tokens": 199256,
+    "total_tokens": 1111360,
+    "retries": 0,
+    "length_truncations": 0,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 8,
+    "critic_rejected": 0,
+    "critic_first_pass": 7,
+    "critic_final_pass": 8,
+    "avg_steps": 3.0
+  },
+  "failed_entries": [],
+  "top_slow_entries": [
+    {
+      "entry": "分配角色",
+      "route": "/system/user-auth/role/:userId(\\\\d+)",
+      "duration_ms": 121922,
+      "steps": 3
+    },
+    {
+      "entry": "用户管理",
+      "route": "/user",
+      "duration_ms": 113188,
+      "steps": 3
+    },
+    {
+      "entry": "部门管理",
+      "route": "/dept",
+      "duration_ms": 111719,
+      "steps": 3
+    },
+    {
+      "entry": "字典数据",
+      "route": "/system/dict-data/index/:dictId(\\\\d+)",
+      "duration_ms": 91375,
+      "steps": 3
+    },
+    {
+      "entry": "角色管理",
+      "route": "/role",
+      "duration_ms": 89405,
+      "steps": 3
+    }
+  ],
+  "llm_stage_breakdown": {
+    "EXPLORE": {
+      "calls": 15,
+      "elapsed_ms": 47710,
+      "prompt_tokens": 305601,
+      "completion_tokens": 3768,
+      "reasoning_tokens": 814,
+      "cached_tokens": 147840
+    },
+    "SYNTHESIZE": {
+      "calls": 8,
+      "elapsed_ms": 377626,
+      "prompt_tokens": 196070,
+      "completion_tokens": 73385,
+      "reasoning_tokens": 21075,
+      "cached_tokens": 30720
+    },
+    "SEMANTIC": {
+      "calls": 54,
+      "elapsed_ms": 558281,
+      "prompt_tokens": 141554,
+      "completion_tokens": 86386,
+      "reasoning_tokens": 66667,
+      "cached_tokens": 5376
+    },
+    "STAGE2": {
+      "calls": 8,
+      "elapsed_ms": 160574,
+      "prompt_tokens": 238203,
+      "completion_tokens": 25943,
+      "reasoning_tokens": 5394,
+      "cached_tokens": 16384
+    },
+    "PATCH": {
+      "calls": 1,
+      "elapsed_ms": 15579,
+      "prompt_tokens": 22419,
+      "completion_tokens": 2726,
+      "reasoning_tokens": 988,
+      "cached_tokens": 2048
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "d7ce42b47293f85792a4c791e0e9a94720e20ed492f96b92e940e1f4cef2b8b4",
+    "accepted": {
+      "sys_dict_data": {
+        "columns": {
+          "dict_code": "dict_type",
+          "item_value": "dict_value",
+          "item_label": "dict_label",
+          "dict_name": "dict_type",
+          "parent_table": "",
+          "parent_key": "",
+          "parent_code": ""
+        },
+        "evidence": [
+          "table=sys_dict_data",
+          "groups=10",
+          "items=29",
+          "code_refs=10/10"
+        ]
+      }
+    },
+    "rejected": {},
+    "cache_hit": true,
+    "model_calls": 0,
+    "note": ""
+  }
+}

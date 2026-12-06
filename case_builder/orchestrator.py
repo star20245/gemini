@@ -140,6 +140,7 @@ class PipelineOrchestrator:
                 verifier_provider=verifier_provider,
                 adaptive_explore=cfg.adaptive_explore,
                 split_stage2_parallel=cfg.split_stage2_parallel,
+                include_user_rules=cfg.include_user_rules,
             )
             if model_provider is not None else None
         )
@@ -409,6 +410,7 @@ class PipelineOrchestrator:
             client_root=self.client_root,
             repo_index=self.analyzer.repo_index,
             has_high_anomalies=any(a.severity == "HIGH" for a in anomalies),
+            supplemental_context=self.analyzer.client_adapter.extract_verification_context(raw_source_corpus),
         )
 
         bundle = EntryEvidenceBundle(

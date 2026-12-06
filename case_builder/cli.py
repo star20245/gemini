@@ -129,6 +129,7 @@ def _make_pipeline_parser() -> argparse.ArgumentParser:
     g.add_argument("--memory-file", default=None, help="自定义项目记忆 JSON 文件路径 (默认 .casebuilder/facts.json)")
     g.add_argument("--resume", action="store_true", default=False, help="断点续跑：跳过已成功生成的模块")
     g.add_argument("--workers", type=int, default=3, help="批量扫描并发线程数 (默认 3)")
+    g.add_argument("--no-user-rules", action="store_true", default=False, help="隔离本机全局共享规则 (~/.casebuilder/rules/*.yml)，等价于 CASEBUILDER_NO_USER_RULES=1")
     return p
 
 
@@ -207,6 +208,15 @@ def build_parser() -> argparse.ArgumentParser:
     profile_parser.add_argument("--write", action="store_true", default=False, help="自验通过后将 .casebuilder.yml 写入目标工程根目录（或 --output 指定路径）")
     profile_parser.add_argument("--offline", action="store_true", default=False, help="纯本地启发式探测模式（不调用大模型）")
 
+    learn_parser = subparsers.add_parser(
+        "learn",
+        parents=[sub_project_min],
+        help="只读离线诊断报告器：从 all_test_cases.json 与 drafts/ 聚类高频错并输出 A/B/C 分桶报告",
+    )
+    learn_parser.add_argument("--assets", default="output_cases/all_test_cases.json", help="已生成的 all_test_cases.json 路径")
+    learn_parser.add_argument("--min-pages", type=int, default=3, help="高频错聚类最小跨页阈值 (默认 3)")
+    learn_parser.add_argument("--no-user-rules", action="store_true", default=False, help="隔离本机全局共享规则 (~/.casebuilder/rules/*.yml)")
+
     return parser
 
 
@@ -247,6 +257,16 @@ def main(argv: Optional[Sequence[str]] = None):
         print(result.model_dump_json(indent=2, exclude={"catalog"}))
         if result.status not in ("verified", "partial"):
             sys.exit(1)
+        return
+
+    if args.command == "learn":
+        from pathlib import Path
+        from .profile import analyze_learning_report
+
+        assets_p = Path(args.assets)
+        out_p = Path(args.output) if getattr(args, "output", None) else (assets_p.parent / "learn_report.md")
+        rep = analyze_learning_report(assets_p, min_pages=getattr(args, "min_pages", 3), output_path=out_p)
+        print(f"\n[Learn] 扫描 {rep.total_pages} 页（含 drafts {rep.draft_pages} 页），聚出 {len(rep.clusters)} 项高频错 -> {out_p}")
         return
 
     if args.command == "audit":
@@ -341,6 +361,7 @@ def main(argv: Optional[Sequence[str]] = None):
         memory_path=getattr(args, "memory_file", None),
         verify_sql_dicts=args.verified_sql_dicts if is_build_cmd else False,
         semantic_critic=getattr(args, "semantic_critic", "strict"),
+        include_user_rules=False if getattr(args, "no_user_rules", False) else None,
     )
     orchestrator = PipelineOrchestrator(config=cfg, model_provider=provider)
 

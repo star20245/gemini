@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "project_root": "C:\\Users\\哒\\benchmarks\\ruoyi-bench",
+  "client_root": "C:\\Users\\哒\\benchmarks\\ruoyi-bench\\ruoyi-ui",
+  "generated_at": "2026-12-06T21:12:13",
+  "dialect_profile_used": null,
+  "run_options": {
+    "client_dir": null,
+    "framework": "vue",
+    "include_standalone": true,
+    "include_patterns": [],
+    "exclude_patterns": [],
+    "only_menu": false,
+    "dict_file": null,
+    "context_file": null,
+    "profile_path": null
+  },
+  "metrics": {
+    "total_entries": 36,
+    "registered_routes": 160,
+    "backend_controller_files": 25,
+    "zero_call_entries": 7,
+    "matched_be_entries": 32,
+    "matched_unique_routes": 115,
+    "entries_with_tables": 26,
+    "total_unique_tables": 21,
+    "unique_dict_codes": 0,
+    "max_call_tree_nodes": 57,
+    "max_prompt_slice_chars": 31218,
+    "controller_survival_rate": 1.0,
+    "unmatched_calls_total": 0,
+    "param_prefix_unmatched_calls": 0,
+    "unmatched_prefix_counts": {},
+    "anomaly_counts": {
+      "ANOMALY_TRUNCATED_SLICE": 30
+    }
+  },
+  "clusters": [],
+  "telemetry_hotspots": [],
+  "generation_telemetry": {}
+}

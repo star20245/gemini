@@ -44,6 +44,30 @@ class VueAdapter(IClientAdapter):
             routed_components_by_root=self._routed_components_by_root,
         )
 
+    def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:
+        """为 Tier-2 盲审补充 Vue 组件模板与计算属性/禁用绑定摘要。"""
+        corpus = source_corpus or ""
+        if not corpus:
+            return ""
+        parts: List[str] = []
+        used = 0
+        for m in re.finditer(r"###\s*组件模板[^\n]*\n```[^\n]*\n([\s\S]*?)```", corpus):
+            block = m.group(0).strip()
+            if len(block) > 1400:
+                block = block[:1400] + "\n..."
+            if used + len(block) > max_chars and parts:
+                break
+            parts.append(block)
+            used += len(block) + 2
+        comp_hits = [
+            ln for ln in corpus.splitlines()
+            if re.search(r"\bcomputed\s*:|Disabled\s*\(|unavailable\s*\(|:disabled\s*=", ln)
+        ]
+        if comp_hits and used < max_chars:
+            snippet = "### 关键计算属性与禁用绑定摘要\n" + "\n".join(comp_hits[:20])
+            parts.append(snippet[: max(200, max_chars - used)])
+        return "\n\n".join(parts)
+
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
         return type(self)(
             dialect_profile=self.dialect_profile,

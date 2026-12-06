@@ -40,6 +40,7 @@ class PipelineConfig(BaseModel):
     semantic_critic: str = "strict"
     adaptive_explore: bool = True
     split_stage2_parallel: bool = True
+    include_user_rules: Optional[bool] = None
 
     def analyzer_kwargs(self) -> Dict[str, Any]:
         return {

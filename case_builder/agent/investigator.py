@@ -18,6 +18,7 @@ from ..model.entities import FeatureAsset, FeaturePatchOutput, Stage1SrsOutput, 
 from ..model.prompts import STAGE2_FOLLOWUP_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
+from ..rules import format_rules_prompt, load_rules, match_rules
 from .anomaly_detector import AnomalySignal
 from .critic import CriticFinding, CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
 from .loop import AgentLoop, GateResult, LoopConfig, LoopResult, LoopState
@@ -182,6 +183,19 @@ def _apply_verification_tiers(asset: FeatureAsset, sem_res: Optional[SemanticVer
             rule.verification_tier = "ANCHOR"
 
 
+def _asset_stage2_signature(asset: FeatureAsset) -> Tuple[Any, ...]:
+    rules_sig = tuple(
+        (r.rule_id, r.rule_type, r.tier, r.description, r.code_anchor)
+        for r in (asset.business_rules or [])
+    )
+    srs_sig = tuple(
+        (u.use_case_name, u.scene_type, u.case_business_rules)
+        for u in (asset.sub_use_cases or [])
+    )
+    contracts_sig = tuple(c.endpoint for c in (asset.api_contracts or []))
+    return (rules_sig, srs_sig, contracts_sig)
+
+
 def _merge_findings(rep: CriticReport, new_findings: List[CriticFinding]) -> None:
     if not new_findings:
         return
@@ -206,7 +220,7 @@ class AgenticInvestigator:
         self, model_provider: IModelProvider, max_steps: int = 5, max_critic_retries: int = 1,
         semantic_critic: str = "strict", verifier_provider: Optional[IModelProvider] = None,
         extra_verifiers: Optional[Sequence[IVerifier]] = None, adaptive_explore: bool = True,
-        split_stage2_parallel: bool = True,
+        split_stage2_parallel: bool = True, include_user_rules: Optional[bool] = None,
     ):
         self.model_provider = model_provider
         self.verifier_provider = verifier_provider or model_provider
@@ -217,14 +231,21 @@ class AgenticInvestigator:
         self.extra_verifiers: List[IVerifier] = list(extra_verifiers or [])
         self.adaptive_explore = bool(adaptive_explore)
         self.split_stage2_parallel = bool(split_stage2_parallel)
+        self.include_user_rules = include_user_rules
 
     def investigate_bundle(self, bundle: EntryEvidenceBundle, toolkit: IInvestigationToolkit, *, mode: str = "full") -> Tuple[FeatureAsset, CriticReport]:
-        return self._run_investigation(base_user_prompt=bundle.base_user_prompt, toolkit=toolkit, anomalies=bundle.anomalies,
-                                       mode=mode, dict_context_text=bundle.dict_context_text, evidence_context=bundle.evidence_context)
+        return self._run_investigation(
+            base_user_prompt=bundle.base_user_prompt, toolkit=toolkit, anomalies=bundle.anomalies,
+            mode=mode, dict_context_text=bundle.dict_context_text, evidence_context=bundle.evidence_context,
+            route_path=bundle.entry.route_path, component_path=bundle.entry.component_path,
+        )
 
     async def ainvestigate_bundle(self, bundle: EntryEvidenceBundle, toolkit: IInvestigationToolkit, *, mode: str = "full") -> Tuple[FeatureAsset, CriticReport]:
-        return await self._arun_investigation(base_user_prompt=bundle.base_user_prompt, toolkit=toolkit, anomalies=bundle.anomalies,
-                                              mode=mode, dict_context_text=bundle.dict_context_text, evidence_context=bundle.evidence_context)
+        return await self._arun_investigation(
+            base_user_prompt=bundle.base_user_prompt, toolkit=toolkit, anomalies=bundle.anomalies,
+            mode=mode, dict_context_text=bundle.dict_context_text, evidence_context=bundle.evidence_context,
+            route_path=bundle.entry.route_path, component_path=bundle.entry.component_path,
+        )
 
     def investigate_and_build(
         self, base_user_prompt: str, entry: ClientEntry, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal],
@@ -245,12 +266,42 @@ class AgenticInvestigator:
             toolkit, mode=mode,
         )
 
-    def _prepare_investigation(self, base_user_prompt: str, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal], mode: str, evidence_context: EvidenceContext):
+    def _prepare_investigation(
+        self,
+        base_user_prompt: str,
+        toolkit: IInvestigationToolkit,
+        anomalies: List[AnomalySignal],
+        mode: str,
+        evidence_context: EvidenceContext,
+        *,
+        route_path: str = "",
+        component_path: str = "",
+    ):
         base_corpus = evidence_context.source_corpus or ""
         observed_corpus_parts: List[str] = [base_corpus] if base_corpus else []
         tool_queried_files: set = set()
         lock = threading.Lock()
         initial_prompt = base_user_prompt
+        loaded_rules = load_rules(evidence_context.project_root, include_user_rules=self.include_user_rules)
+        matched_writer = match_rules(
+            loaded_rules,
+            role="writer",
+            files=list(evidence_context.observed_files),
+            source_corpus=base_corpus,
+            route_path=route_path,
+            component_path=component_path,
+        )
+        matched_judge = match_rules(
+            loaded_rules,
+            role="judge",
+            files=list(evidence_context.observed_files),
+            source_corpus=base_corpus,
+            route_path=route_path,
+            component_path=component_path,
+        )
+        writer_rules_block = format_rules_prompt(matched_writer, role="writer")
+        if writer_rules_block:
+            initial_prompt += "\n\n" + writer_rules_block
         raw_explore = 0 if self.max_steps == 1 else (self.max_steps - 1)
         critic_budget = 0 if self.max_steps == 1 else self.max_critic_retries
         has_high = any(a.severity == "HIGH" for a in anomalies)
@@ -332,7 +383,14 @@ class AgenticInvestigator:
             "speculative_s2_res": None,
             "speculative_s2_shared": None,
             "speculative_s2_parallel": False,
+            "speculative_s2_signature": None,
+            "stage2_invalidated": False,
+            "stage2_invalidation_reason": "",
+            "last_rule_lint": {},
             "post_speculative_patched": False,
+            "loaded_rules": loaded_rules,
+            "applied_rules": [r.id for r in matched_writer] + [r.id for r in matched_judge],
+            "rejected_samples": [],
             "explore_plan": {
                 "adaptive": self.adaptive_explore,
                 "initial_phase": initial_phase or "EXPLORE",
@@ -366,6 +424,8 @@ class AgenticInvestigator:
                 for v in self.extra_verifiers:
                     _merge_findings(rep, v.verify(stage1_asset, live_ctx) or [])
             state["asset"] = stage1_asset
+            if rep.rule_lint_summary:
+                state["last_rule_lint"] = dict(rep.rule_lint_summary)
             record = {"turn": loop_state.turn, "stage": "STAGE1_SRS", "passed": rep.passed, "memory_safe": rep.memory_safe,
                       "grounding_score": rep.grounding_score, "semantic_verified_ratio": sem_res.verified_ratio if sem_res else None,
                       "issues": list(rep.issues), "warnings": list(rep.warnings),
@@ -376,6 +436,24 @@ class AgenticInvestigator:
             if not rep.passed:
                 has_code_gap = any(f.severity == "ISSUE" and f.code in _CODE_DISCOVERY_CODES for f in rep.findings)
                 has_sem_issue = any(f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION") for f in rep.findings)
+                if has_sem_issue and sem_res is not None and len(state["rejected_samples"]) < 3:
+                    rule_desc_map = {
+                        (r.rule_id or "").strip().upper(): r.description
+                        for r in (stage1_asset.business_rules or [])
+                    }
+                    for v in sem_res.verdicts:
+                        if v.verdict != "CONTRADICTED":
+                            continue
+                        if len(state["rejected_samples"]) >= 3:
+                            break
+                        rid_u = (v.rule_id or "").strip().upper()
+                        claim = "[SRS_BODY]" if rid_u == "SRS_BODY" else rule_desc_map.get(rid_u, v.rule_id)
+                        state["rejected_samples"].append({
+                            "rule_id": v.rule_id,
+                            "rule_claim": claim,
+                            "source_excerpt": v.evidence_quote,
+                            "reason": v.reason,
+                        })
                 has_unexcerpted_sem = has_sem_issue and not bool(sem_res and sem_res.contradicted_excerpts)
                 retry_kind = "semantic" if has_sem_issue else "evidence"
                 allow_tools_next = bool(has_code_gap or has_unexcerpted_sem)
@@ -391,6 +469,15 @@ class AgenticInvestigator:
                         used += len(ex)
                     if exs:
                         fb += "\n\n#### [盲审器核对到的磁盘源码原文（可直接据此修正，无需重复读取）]\n" + "\n".join(exs)
+                lint_msgs = [f.message for f in rep.findings if f.code.startswith("RULE_LINT_")]
+                if lint_msgs:
+                    fb += "\n\n#### [规则对齐静态 Lint 告警（可在本轮搭车修正）]\n" + "\n".join(f"- {m}" for m in lint_msgs[:6])
+                if sem_res and sem_res.unverifiable_clauses:
+                    clause_lines = [
+                        f"- {rid}: {'; '.join(clauses)}"
+                        for rid, clauses in list(sem_res.unverifiable_clauses.items())[:6]
+                    ]
+                    fb += "\n\n#### [未证实子句缺口（可在本轮搭车补全或拆分）]\n" + "\n".join(clause_lines)
                 if stage1_asset.business_rules:
                     if can_tools_next:
                         fb += "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码；补读完毕后请核对并同步修正受影响的规则描述与正文，再仅返回需要修改或删除的局部补丁 JSON（FeaturePatchOutput）。"
@@ -517,7 +604,14 @@ class AgenticInvestigator:
             "critic_first_pass": bool(history and history[0]["passed"]), "critic_history": history, "grounding_score": critic.grounding_score,
             "semantic_critic_mode": self.semantic_critic, "semantic_verified_ratio": sem.verified_ratio if sem else None,
             "semantic_verdicts": [v.model_dump() for v in sem.verdicts] if sem else [], "critic_issues": critic.issues, "critic_warnings": critic.warnings,
+            "applied_rules": list(state.get("applied_rules") or []),
+            "rule_lint": dict(state.get("last_rule_lint") or {}),
+            "stage2_invalidated": bool(state.get("stage2_invalidated")),
         }
+        if state.get("stage2_invalidation_reason"):
+            meta["stage2_invalidation_reason"] = state["stage2_invalidation_reason"]
+        if state.get("rejected_samples"):
+            meta["rejected_samples"] = list(state["rejected_samples"][:3])
         if loop_res.error_message:
             meta["patch_abort_reason"] = loop_res.error_message
             if loop_res.error_message not in critic.warnings:
@@ -531,8 +625,22 @@ class AgenticInvestigator:
         asset.agent_metadata = meta
         return asset, critic
 
-    def _run_investigation(self, *, base_user_prompt: str, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal], mode: str = "full", dict_context_text: str = "", evidence_context: EvidenceContext) -> Tuple[FeatureAsset, CriticReport]:
-        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
+    def _run_investigation(
+        self,
+        *,
+        base_user_prompt: str,
+        toolkit: IInvestigationToolkit,
+        anomalies: List[AnomalySignal],
+        mode: str = "full",
+        dict_context_text: str = "",
+        evidence_context: EvidenceContext,
+        route_path: str = "",
+        component_path: str = "",
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(
+            base_user_prompt, toolkit, anomalies, mode, evidence_context,
+            route_path=route_path, component_path=component_path,
+        )
         use_split = (mode == "full" and self.split_stage2_parallel)
         schema = InvestigatorStage1Output if use_split else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
         sys_prompt = AGENTIC_SYSTEM_PROMPT if use_split else (AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT)
@@ -549,6 +657,7 @@ class AgenticInvestigator:
             need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and st["speculative_s2_res"] is None)
 
             if need_sem and need_spec_s2:
+                spec_sig = _asset_stage2_signature(asset)
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_sem = pool.submit(
                         contextvars.copy_context().run,
@@ -558,6 +667,10 @@ class AgenticInvestigator:
                         previous_result=st["sem"],
                         changed_rule_ids=st["last_patch_changed_rules"],
                         recheck_body=bool(st["last_patch_body_changed"]),
+                        rules=st.get("loaded_rules"),
+                        route_path=route_path,
+                        component_path=component_path,
+                        include_user_rules=self.include_user_rules,
                     )
                     fut_s2 = pool.submit(
                         contextvars.copy_context().run,
@@ -574,6 +687,7 @@ class AgenticInvestigator:
                     st["speculative_s2_res"] = s2_res
                     st["speculative_s2_shared"] = s2_shared
                     st["speculative_s2_parallel"] = True
+                    st["speculative_s2_signature"] = spec_sig
                     if s2_res.output is not None and s2_res.output.test_cases:
                         asset.test_cases = list(s2_res.output.test_cases)
             elif need_sem:
@@ -582,6 +696,10 @@ class AgenticInvestigator:
                     previous_result=st["sem"],
                     changed_rule_ids=st["last_patch_changed_rules"],
                     recheck_body=bool(st["last_patch_body_changed"]),
+                    rules=st.get("loaded_rules"),
+                    route_path=route_path,
+                    component_path=component_path,
+                    include_user_rules=self.include_user_rules,
                 )
                 st["sem"] = sem
                 st["last_patch_changed_rules"] = None
@@ -599,6 +717,14 @@ class AgenticInvestigator:
         critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False)
 
         s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
+        if s2_res is not None and st.get("speculative_s2_signature") is not None and _asset_stage2_signature(asset) != st["speculative_s2_signature"]:
+            st["speculative_s2_res"] = None
+            st["speculative_s2_shared"] = None
+            st["stage2_invalidated"] = True
+            st["stage2_invalidation_reason"] = "stage1_asset_changed_after_speculative_s2"
+            s2_res, s2_shared = None, None
+            asset.test_cases = []
+            logger.info("[Stage 2 失效重跑] Stage 1 资产签名已变更，作废投机 Stage 2 缓存并基于最新资产重跑。")
         if mode == "full" and not asset.test_cases and s2_res is None:
             if not critic.passed:
                 s2_skip = "stage1_critic_failed"
@@ -608,8 +734,22 @@ class AgenticInvestigator:
                 s2_res = s2_loop.run(sp, fp, initial_messages=pm)
         return self._finalize(loop_res, st, anomalies, toolkit, tq_files, mode, s2_res, s2_shared, s2_skip)
 
-    async def _arun_investigation(self, *, base_user_prompt: str, toolkit: IInvestigationToolkit, anomalies: List[AnomalySignal], mode: str = "full", dict_context_text: str = "", evidence_context: EvidenceContext) -> Tuple[FeatureAsset, CriticReport]:
-        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(base_user_prompt, toolkit, anomalies, mode, evidence_context)
+    async def _arun_investigation(
+        self,
+        *,
+        base_user_prompt: str,
+        toolkit: IInvestigationToolkit,
+        anomalies: List[AnomalySignal],
+        mode: str = "full",
+        dict_context_text: str = "",
+        evidence_context: EvidenceContext,
+        route_path: str = "",
+        component_path: str = "",
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(
+            base_user_prompt, toolkit, anomalies, mode, evidence_context,
+            route_path=route_path, component_path=component_path,
+        )
         use_split = (mode == "full" and self.split_stage2_parallel)
         schema = InvestigatorStage1Output if use_split else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
         sys_prompt = AGENTIC_SYSTEM_PROMPT if use_split else (AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT)
@@ -626,12 +766,17 @@ class AgenticInvestigator:
             need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and st["speculative_s2_res"] is None)
 
             if need_sem and need_spec_s2:
+                spec_sig = _asset_stage2_signature(asset)
                 sem, (s2_res, s2_shared) = await asyncio.gather(
                     SemanticEvidenceVerifier.averify(
                         asset, live_ctx, self.verifier_provider, mode=self.semantic_critic,
                         previous_result=st["sem"],
                         changed_rule_ids=st["last_patch_changed_rules"],
                         recheck_body=bool(st["last_patch_body_changed"]),
+                        rules=st.get("loaded_rules"),
+                        route_path=route_path,
+                        component_path=component_path,
+                        include_user_rules=self.include_user_rules,
                     ),
                     self._arun_speculative_stage2(asset, loop_state, make_ctx, dict_context_text),
                 )
@@ -643,6 +788,7 @@ class AgenticInvestigator:
                     st["speculative_s2_res"] = s2_res
                     st["speculative_s2_shared"] = s2_shared
                     st["speculative_s2_parallel"] = True
+                    st["speculative_s2_signature"] = spec_sig
                     if s2_res.output is not None and s2_res.output.test_cases:
                         asset.test_cases = list(s2_res.output.test_cases)
             elif need_sem:
@@ -651,6 +797,10 @@ class AgenticInvestigator:
                     previous_result=st["sem"],
                     changed_rule_ids=st["last_patch_changed_rules"],
                     recheck_body=bool(st["last_patch_body_changed"]),
+                    rules=st.get("loaded_rules"),
+                    route_path=route_path,
+                    component_path=component_path,
+                    include_user_rules=self.include_user_rules,
                 )
                 st["sem"] = sem
                 st["last_patch_changed_rules"] = None
@@ -668,6 +818,14 @@ class AgenticInvestigator:
         critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False)
 
         s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
+        if s2_res is not None and st.get("speculative_s2_signature") is not None and _asset_stage2_signature(asset) != st["speculative_s2_signature"]:
+            st["speculative_s2_res"] = None
+            st["speculative_s2_shared"] = None
+            st["stage2_invalidated"] = True
+            st["stage2_invalidation_reason"] = "stage1_asset_changed_after_speculative_s2"
+            s2_res, s2_shared = None, None
+            asset.test_cases = []
+            logger.info("[Stage 2 失效重跑] Stage 1 资产签名已变更，作废投机 Stage 2 缓存并基于最新资产重跑。")
         if mode == "full" and not asset.test_cases and s2_res is None:
             if not critic.passed:
                 s2_skip = "stage1_critic_failed"

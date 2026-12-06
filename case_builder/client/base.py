@@ -199,6 +199,10 @@ class IClientAdapter(ABC):
         """返回绑定项目方言配置的适配器实例（默认不持有状态，直接返回自身）。"""
         return self
 
+    def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:
+        """可选：提取供 Tier-2 语义盲审参考的额外上下文片段（如视图模板绑定摘要）。"""
+        return ""
+
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
         """返回绑定共享 RepoIndex 缓存的适配器实例（默认不持有状态，直接返回自身）。"""
         return self
