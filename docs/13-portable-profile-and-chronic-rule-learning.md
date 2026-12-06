@@ -54,7 +54,7 @@
 class RuleCondition(LLMBaseModel):
     ext: List[str] = Field(default_factory=list)   # 命中任一文件后缀，如 [".vue"]
     regex: str = ""                                # 命中当前页 source_corpus 正则
-    scope: str = "*"                               # "*" 全局，或路由/路径前缀
+    scope: str = "*"                               # "*" 全局，或路由/路径前缀/路径段
 
 
 class ProjectRule(LLMBaseModel):
@@ -67,12 +67,14 @@ class ProjectRule(LLMBaseModel):
 ### 3.2 两级扁平加载与零噪音按需匹配
 
 1. **两级叠加与环境隔离（零 `extends` 配置负担）**：
-   - **共享层**：引擎内置 `case_builder/rules/*.yml` + 用户/团队共享目录 `~/.casebuilder/rules/*.yml`（支持 `--no-user-rules` / 环境变量隔离，单测与隔离基准默认禁用用户全局规则以保证可复现性）；
+   - **共享层**：引擎内置 `case_builder/rules/*.yml` + 用户/团队共享目录 `~/.casebuilder/rules/*.yml`；
+   - **隔离开关契约**：`all` 与 `learn` 子命令统一支持 `--no-user-rules`，且支持环境变量 `CASEBUILDER_NO_USER_RULES=1`（命中任一即跳过 `~/.casebuilder/rules/*.yml`；单测与隔离基准默认启用此隔离以保证可复现性）；
    - **项目私有层**：目标仓 `.casebuilder/rules.yml`（随仓库走 Git，同 `id` 覆写共享层，设 `text: ""` 即可禁用某条共享规则）。
 2. **匹配与预算约束**：
    - `RuleCondition` 多条件之间为严格 **AND 语义**（`ext` 且 `regex` 且 `scope`）；共享层规则必须至少声明 `ext` 或高特异 `regex`（禁止空 `when` 污染跨栈项目），仅项目私有 `.casebuilder/rules.yml` 允许空 `when` 作为全项目规范；
+   - `scope` 匹配语义：当 `scope` 非 `"*"` 时，先做路径分隔符与大小写规范化；若以 `"/"` 开头则按 `route_path` 或仓库相对路径前缀匹配，否则匹配规范化路径段或组件/关联文件路径前缀（例如 `system/user` 仅匹配 `system/user` 路径段或前缀，不误伤 `user_profile`）；
    - **未命中条件时 0 字符注入**（跑 Rust/Tauri 或 Python 仓库时，Prompt 中绝不出现一个字的 Vue/Java 规则）；
-   - 规则按确定性键排序（`writer` 按优先级/ID，`judge` 按 `id`），每个角色每页最多注入 **10 条**（总字符预算 `writer <= 1000`、`judge <= 800`）；`writer` 规则按首包已观测上下文匹配且绝不混入 `source_corpus`，本页实际生效规则 ID 记入 `agent_metadata["applied_rules"]`。
+   - 规则按确定性键排序（`writer` 按优先级/ID，`judge` 按 `id`），每个角色每页最多注入 **10 条**，且不超过字符硬上限（`writer <= 1000`、`judge <= 800`）；`writer` 规则按首包已观测上下文匹配且绝不混入 `source_corpus`，本页实际生效规则 ID 记入 `agent_metadata["applied_rules"]`。
 
 **规则文件示例（`.casebuilder/rules.yml` 或共享层）：**
 ```yaml
@@ -92,10 +94,10 @@ class ProjectRule(LLMBaseModel):
 | 模块 | 改造内容 |
 | :--- | :--- |
 | **`case_builder/agent/critic.py`** | `ObservedSourceIndex` 新增基于文件总行数与观察区间计算未观察区间的辅助方法，并按当前裁判可见区间输出“直接冲突 vs 缺失证伪”约束。 |
-| **`case_builder/agent/semantic_verifier.py`** | **删除**硬编码的 `_extract_ui_template_context` 正则及 Prompt 中的 Vue `:disabled` / Java `@OperateLog` 条款；在 Payload 中注入裁判级未观察区间声明与可选 `ctx.supplemental_context`；按 `when` 拼接命中的 `role: judge` 规则（微批二分透传，无命中 0 字符）。 |
-| **`case_builder/agent/investigator.py`** | 按 `when` 拼接命中的 `role: writer` 规则至初始提示词（不混入 `source_corpus`）；门禁驳回含语义矛盾时顺带记录至多 3 条 `rejected_samples`（含首轮 `rule_claim`、锚点/源码原句与驳回理由），便于产后对账；`_finalize()` 落盘 `applied_rules`。 |
+| **`case_builder/agent/semantic_verifier.py`** | **删除**硬编码的 `_extract_ui_template_context` 正则及 Prompt 中的 Vue `:disabled` / Java `@OperateLog` 条款；在 Payload 中注入裁判级未观察区间声明与可选 `ctx.supplemental_context`；按 `when` 拼接命中的 `role: judge` 规则（每页最多 10 条且 `<= 800` 字，微批二分透传，无命中 0 字符）。 |
+| **`case_builder/agent/investigator.py`** | 按 `when` 拼接命中的 `role: writer` 规则至初始提示词（每页最多 10 条且 `<= 1000` 字，不混入 `source_corpus`）；门禁驳回含语义矛盾时顺带记录至多 3 条 `rejected_samples`（含首轮 `rule_claim`、锚点/源码原句与驳回理由），便于产后对账；`_finalize()` 落盘 `applied_rules`。 |
 | **`case_builder/client/base.py` & `vue_adapter.py`** | `IClientAdapter` 新增可选钩子 `extract_verification_context(...) -> str`；`VueAdapter` 冻结不再新增项目特化，可配置化共享目录与未调用辅助模块名单。 |
-| **`case_builder/profile/learner.py` & `cli.py`** | 新增只读诊断子命令 `code2req learn --assets output_cases/all_test_cases.json`，聚出 `>= 3` 页高频错（含「首败→修通」与终败），输出 A/B/C 分桶诊断报告 `output_cases/learn_report.md`。 |
+| **`case_builder/profile/learner.py` & `cli.py`** | `cli.py` 新增 `--no-user-rules`（响应 `CASEBUILDER_NO_USER_RULES`）与只读诊断子命令 `code2req learn --assets output_cases/all_test_cases.json`，聚出 `>= 3` 页高频错（含「首败→修通」与终败），输出 A/B/C 分桶诊断报告 `output_cases/learn_report.md`。 |
 
 ---
 
@@ -131,22 +133,22 @@ codegraph init
 
 ### 4.4 三组隔离对照实验步骤与命令
 
-> 注：所有隔离实验均建议关闭本机全局规则（`--no-user-rules` 或隔离 `~/.casebuilder/rules`），并使用严格匹配上述 5 页的路由/入口过滤条件，确保 Exp 1a、Exp 1b、Exp 3a、Exp 3b 的样本集完全一致。
+> 注：所有隔离实验均应隔离本机全局规则（`CASEBUILDER_NO_USER_RULES=1` 或 `--no-user-rules`），并在跑 `all` 前先通过 `audit` 输出确认精确的入口名称/路径，确保 Exp 1a、Exp 1b、Exp 3a、Exp 3b 实际执行的页面数量与目标页集合完全一致，避免 `--include` 子串误纳入子路由或衍生页导致耗时失真。
 
 #### 实验 1（Exp 1）：实测 `VueAdapter` 加速层的真实 ROI
 屏蔽一切规则层改动，先摸清现状下 `vue` 加速层与 `generic` 通用层在 RuoYi 上的真实差距：
 
 ```bash
-# 1a. 离线全仓体检对照（0 LLM）
+# 1a. 离线全仓体检对照（0 LLM），并顺便核对目标 5 页对应的精确入口标识
 python run_builder.py audit --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone --output ~/benchmarks/ruoyi-bench/audit_vue.json
 python run_builder.py audit --project ~/benchmarks/ruoyi-bench --framework generic --output ~/benchmarks/ruoyi-bench/audit_generic.json
 
 # 1b. 裸跑固定 5 页（先不写入方言配置，保持 Exp 1a 与 Exp 1b 输入条件纯净）
-python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
+CASEBUILDER_NO_USER_RULES=1 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
   --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp1_vue --workers 2
 
-python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework generic \
+CASEBUILDER_NO_USER_RULES=1 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework generic \
   --include "user/index,dept/index,role/index,dict/index,post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp1_generic --workers 2
 
@@ -165,13 +167,13 @@ python run_builder.py profile --project ~/benchmarks/ruoyi-bench --offline
 #### 实验 3（Exp 3）：内核去硬编码 + 证据区间诚实性（3a）与极简 `rules.yml` 验证（3b）
 按本文第三章完成最小代码改造后（剥离 `semantic_verifier.py` 硬编码、加入裁判级未观察区间声明、启用扁平 `rules.yml`），拆分为 **3a（无项目规则，仅验内核去硬编码 + 区间诚实性）** 与 **3b（在 3a 基础上加入最小 `rules.yml`）**，使用同一模型重跑同 5 页：
 ```bash
-# Exp 3a：内核去硬编码 + 证据区间诚实性（不挂载项目私有 rules.yml）
-python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
+# Exp 3a：内核去硬编码 + 证据区间诚实性（不挂载项目私有 rules.yml，且隔离用户全局规则）
+CASEBUILDER_NO_USER_RULES=1 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
   --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp3a_honest --workers 2
 
 # Exp 3b：在 RuoYi 放入最小 .casebuilder/rules.yml 后重跑同 5 页
-python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
+CASEBUILDER_NO_USER_RULES=1 python run_builder.py all --project ~/benchmarks/ruoyi-bench --framework vue --include-standalone \
   --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" \
   --output ~/benchmarks/ruoyi-bench/out_exp3b_rules --workers 2
 ```
