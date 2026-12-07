@@ -1,8 +1,9 @@
 """Unified Tree-sitter JS/TS/TSX AST extractor replacing hand-rolled JS lexers and regex fallbacks."""
 from __future__ import annotations
 
+import re
 import threading
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import tree_sitter
 import tree_sitter_typescript as tsts
@@ -559,3 +560,62 @@ def extract_object_arrays_ast(js_code: str) -> List[Tuple[str, List[str]]]:
                     seen.add(rng)
                     arrays.append((vname, objs))
     return arrays
+
+
+_SFC_SCRIPT_EXTS = (".vue", ".svelte", ".astro")
+_HTTP_CLIENT_HINT_RE = re.compile(r"(?:\$http|\b(?:request|axios|http|fetch|defHttp|service)\b)", re.I)
+
+
+def extract_sfc_script_text(content: str, file_path: str = "") -> str:
+    """Extract concatenated <script> blocks for SFC files (.vue/.svelte/.astro); return JS/TS as-is."""
+    text = content or ""
+    if not file_path or file_path.lower().endswith(_SFC_SCRIPT_EXTS):
+        blocks = re.findall(r"<script[^>]*>([\s\S]*?)</script>", text, re.IGNORECASE)
+        if blocks:
+            return "\n\n".join(blocks)
+    return text
+
+
+def resolve_api_module_calls(
+    api_content: str,
+    target_funcs: Sequence[str],
+    *,
+    member_calls: Optional[Dict[str, Sequence[str]]] = None,
+    extra_prefix_vars: Optional[Sequence[str]] = None,
+    ignored_prefixes: Optional[Sequence[str]] = None,
+    require_http_hint_for_unresolved: bool = False,
+) -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+    """Resolve imported API functions or namespace methods to (METHOD, URL) and return unresolved non-type exports."""
+    fns = list(dict.fromkeys(fn for fn in target_funcs if fn))
+    if not fns or not api_content:
+        return {}, []
+    consts = extract_js_string_constants_ast(api_content, extra_prefix_vars=list(extra_prefix_vars or ()))
+    parsed_map = extract_api_function_calls_ast(api_content, fns, const_map=consts)
+    resolved_symbols: Set[str] = set(parsed_map.keys())
+
+    if member_calls:
+        for sym, methods in member_calls.items():
+            if sym in resolved_symbols or not methods:
+                continue
+            m_list = list(dict.fromkeys(m for m in methods if m))
+            m_parsed = extract_api_function_calls_ast(api_content, m_list, const_map=consts)
+            if m_parsed:
+                for m_name, pair in m_parsed.items():
+                    parsed_map[f"{sym}.{m_name}"] = pair
+                if len(m_parsed) == len(m_list):
+                    resolved_symbols.add(sym)
+
+    missing = [fn for fn in fns if fn not in resolved_symbols]
+    if not missing:
+        return parsed_map, []
+    norm_ignored = ["/" + p.strip().strip("/").lower() for p in (ignored_prefixes or ()) if p and p.strip()]
+    if parsed_map and norm_ignored and all(
+        any(("/" + u.lstrip("/").lower()) == ip or ("/" + u.lstrip("/").lower()).startswith(ip + "/") for ip in norm_ignored)
+        for _, u in parsed_map.values()
+    ):
+        return parsed_map, []
+    if require_http_hint_for_unresolved and not _HTTP_CLIENT_HINT_RE.search(api_content):
+        return parsed_map, []
+    val_exports = extract_value_exports_ast(api_content)
+    unresolved = [fn for fn in missing if fn in val_exports]
+    return parsed_map, unresolved

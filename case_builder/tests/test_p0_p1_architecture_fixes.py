@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import tempfile
@@ -16,68 +15,7 @@ from case_builder.config import PipelineConfig
 from case_builder.exporter.csv_exporter import CsvExporter
 from case_builder.exporter.markdown_exporter import MarkdownExporter
 from case_builder.model.entities import BusinessRuleEntity, FeatureAsset, TestCaseEntity
-from case_builder.model.provider import TurnResponse, UniversalOpenAICompatibleProvider
 from case_builder.orchestrator import PipelineOrchestrator
-
-
-class _AsyncScriptedProvider:
-    def __init__(self):
-        self.async_calls = 0
-
-    def chat_turn(self, *args, **kwargs):
-        raise AssertionError("arun_pipeline should use async achat_turn")
-
-    async def achat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
-        self.async_calls += 1
-        schema_name = getattr(response_schema, "__name__", "")
-        if "ProjectBaseline" in schema_name:
-            payload = {
-                "global_auth_and_guards": [],
-                "shared_widget_defaults": [],
-                "global_http_contracts": [],
-                "backend_global_contracts": [],
-                "summary_for_prompt": "默认登录态校验",
-            }
-        else:
-            payload = {
-                "feature_name": "异步测试页",
-                "menu_path": "/async/demo",
-                "api_endpoint": "无显式网络调用",
-                "summary": "异步测试页面",
-                "business_rules": [
-                    {
-                        "rule_id": "BR_001",
-                        "rule_type": "VALIDATION",
-                        "tier": "CLIENT_UI",
-                        "code_anchor": "src/views/demo/index.vue:1",
-                        "description": "页面展示异步测试内容",
-                    }
-                ],
-                "test_cases": [
-                    {
-                        "case_id": "TC_001",
-                        "type": "POSITIVE",
-                        "title": "正常打开异步测试页",
-                        "pre_condition": "用户已登录",
-                        "input_and_steps": "打开页面",
-                        "expected_ui": "显示异步测试页",
-                        "expected_db": "无",
-                        "related_rules": ["BR_001"],
-                    }
-                ],
-            }
-        raw = json.dumps(payload, ensure_ascii=False)
-        return TurnResponse(content=raw, parsed_dict=payload, raw_assistant_msg={"role": "assistant", "content": raw})
-
-    async def agenerate_structured_json(self, system_prompt, user_prompt, schema_model, *args, **kwargs):
-        turn = await self.achat_turn(
-            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            response_schema=schema_model,
-        )
-        return schema_model.model_validate(turn.parsed_dict)
-
-    def get_usage_stats(self):
-        return {"calls": self.async_calls}
 
 
 class TestP0P1ArchitectureFixes(unittest.TestCase):
@@ -218,48 +156,6 @@ class TestP0P1ArchitectureFixes(unittest.TestCase):
             saved = json.loads(custom_facts.read_text(encoding="utf-8"))
             self.assertIn("sql_dict:global", saved.get("facts", {}))
             self.assertIn("baseline:global", saved.get("facts", {}))
-
-    def test_async_orchestrator_arun_pipeline_and_provider_async_context(self):
-        async def _run():
-            async with UniversalOpenAICompatibleProvider("http://127.0.0.1:8000/v1", "", "demo") as p:
-                client = p._get_async_client()
-                self.assertFalse(client.is_closed)
-            self.assertTrue(client.is_closed)
-
-            with tempfile.TemporaryDirectory() as tmp:
-                Path(tmp, "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
-                Path(tmp, "src/router").mkdir(parents=True)
-                Path(tmp, "src/views/demo").mkdir(parents=True)
-                Path(tmp, "src/views/demo/index.vue").write_text(
-                    "<template><div>async</div></template>\n<script>export default {}</script>\n",
-                    encoding="utf-8",
-                )
-                Path(tmp, "src/router/index.js").write_text(
-                    "export default [{ path: '/async/demo', meta: { title: '异步测试页' }, component: () => import('@/views/demo/index.vue') }]\n",
-                    encoding="utf-8",
-                )
-                out_dir = Path(tmp, "out")
-                prov = _AsyncScriptedProvider()
-                orch = PipelineOrchestrator(
-                    config=PipelineConfig(
-                        project_root=tmp,
-                        output_dir=str(out_dir),
-                        auto_index=False,
-                        mode="full",
-                        max_steps=1,
-                        use_memory=False,
-                        verify_sql_dicts=False,
-                        semantic_critic="off",
-                    ),
-                    model_provider=prov,
-                )
-                assets = await orch.arun_pipeline(workers=2)
-                self.assertEqual(len(assets), 1)
-                self.assertTrue((out_dir / "README.md").is_file())
-                self.assertTrue((out_dir / "all_test_cases.json").is_file())
-                self.assertTrue((out_dir / "test_cases_matrix.csv").is_file())
-
-        asyncio.run(_run())
 
     def test_atomic_exporters_and_entities_pytest_collection_guard(self):
         self.assertFalse(TestCaseEntity.__test__)

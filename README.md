@@ -24,6 +24,8 @@
    阐述协议严格互斥（`tools` XOR `response_format`）、KV-Cache Append-Only 前缀保护、Tier-2 语义盲审（`SemanticEvidenceVerifier`）、统一实证事实库（`.casebuilder/facts.json`）、CodeGraph 跨层边消费（`tier='client→server'`）、单轮一体化 `UnifiedFeatureOutput`、异步 `arun_pipeline` 与 P0/P1/P2 工程加固。
 7. **[便携式极简规则层、内核去定制化与 Error-Driven 闭环方案](docs/13-portable-profile-and-chronic-rule-learning.md)**  
    确立“重图谱、薄通用、`VueAdapter` 冻结为存量加速层”架构，清空内核与外围诊断器的栈硬编码，落地裁判可见区间诚实性（区分直接冲突与缺失证伪）、3 条语言无关 `rule_lint`、投机 Stage 2 签名失效重跑、4 字段扁平规则层（`.casebuilder/rules.yml`）与纯结构化只读离线诊断器（`code2req learn`），并附 RuoYi（Exp 1–3）、WaLiAPI Tauri+React+Rust（Exp 4）及脱敏企业多模块仓（Exp 5）三套实测基准。
+8. **[通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计](docs/15-core-boundary-realignment-and-refactor-assessment.md)**  
+   彻底切断加速层向通用内核的残留外溢，收敛同步线程池单轨执行（移除异步双轨镜像与 `httpx`），将通用 JS/TS API 封装静态追踪下沉至共享底座并加固 `GenericClientAdapter`。
 
 ---
 
@@ -35,7 +37,7 @@
 
 - **双通道跨层对齐**：通道 A 通过 `PathNormalizer` 抹平 `/api`、ContextPath、`.do` 后缀及路径参数差异并执行 SQLite 递归 CTE 切片；通道 B 直接消费 CodeGraph 合成的跨层调用边（`tier='client→server'`），支持 HTTP / Tauri IPC / Event / RPC。
 - **单轮一体化 + 共享前缀回退**：`--mode full` 默认基于 `UnifiedFeatureOutput` 单轮产出 SRS 与测试用例；若未产齐用例则自动接续 Stage 1 会话前缀（`<= 60K` 字符复用 KV-Cache）进入 Stage 2 补全。
-- **同步 / 异步双通道内核**：同时支持 `PipelineOrchestrator.run_pipeline`（线程并发）与 `arun_pipeline`（`asyncio` + `httpx.AsyncClient`）。
+- **同步单轨并发内核**：统一通过 `PipelineOrchestrator.run_pipeline`（`ThreadPoolExecutor` + `requests.Session` 连接池 + 网关并发信号量）调度全链路执行。
 - **三层实证门禁与交付隔离**：Tier-1 `CriticValidator`（v4，8 条规则 + 行区间账本 + 3 条语言无关 `rule_lint`）+ Tier-2 `SemanticEvidenceVerifier`（零历史封闭方法盲审 + 裁判可见区间诚实性 + `unsupported_clauses` 子句缺口）+ Tier-3 `IVerifier` SPI；未通过门禁的资产隔离落盘 `drafts/<sha256>.json`，投机 Stage 2 检测到 Stage 1 签名变更时自动失效重跑。
 - **便携式 4 字段规则层与只读离线诊断**：项目语义规范收口至 `.casebuilder/rules.yml`（`id`/`role`/`when`/`text`，未命中 0 字符注入，支持 `--no-user-rules` 隔离）；产后可通过 0-LLM `code2req learn` 基于结构化信号（`rejected_samples`、`semantic_verdicts`、`rule_lint`、`critic_history.findings`）输出 A/B/C 分桶诊断报告与唯一 ID 规则骨架。
 
@@ -57,7 +59,8 @@ code_to_requirements/
 │   ├── 04-autonomous-audit-and-self-evolution-architecture.md # 全仓自动体检与项目方言配置方案
 │   ├── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
 │   ├── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告 (Phase 1–7)
-│   └── 13-portable-profile-and-chronic-rule-learning.md       # 便携式 4 字段规则层、内核去定制化与三栈基准报告
+│   ├── 13-portable-profile-and-chronic-rule-learning.md       # 便携式 4 字段规则层、内核去定制化与三栈基准报告
+│   └── 15-core-boundary-realignment-and-refactor-assessment.md # 通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计
 ├── skills/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
@@ -78,7 +81,7 @@ code_to_requirements/
 │   ├── languages.py           # 统一多语言扩展名、后缀与源码行锚点正则定义
 │   ├── repo_index.py          # 全仓单次遍历线程安全文件与 SHA256[:12] 缓存索引 (RepoIndex)
 │   ├── analyzer.py            # 纯静态扫描、切片、EvidenceManifest 构建与反向字典匹配引擎 (ProjectAnalyzer)
-│   ├── orchestrator.py        # 生命周期与并发/异步调度微内核 (PipelineOrchestrator)
+│   ├── orchestrator.py        # 生命周期与同步线程池并发调度微内核 (PipelineOrchestrator)
 │   ├── utils.py               # 公共底座模型 (LLMBaseModel)、安全路径解析与原子写盘工具
 │   └── cli.py                 # CLI 命令行入口 (discover-dicts / scan / build / all / export / audit / profile / learn)
 ├── run_builder.py             # 顶层快捷启动脚本

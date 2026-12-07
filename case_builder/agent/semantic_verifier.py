@@ -1,7 +1,6 @@
-"""Tier-2 zero-history semantic blind-review verifier (micro-batch parallel, sync + async)."""
+"""Tier-2 zero-history semantic blind-review verifier (micro-batch parallel)."""
 from __future__ import annotations
 
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from dataclasses import dataclass, field
@@ -549,35 +548,6 @@ class SemanticEvidenceVerifier:
         return cls._parse_semantic_output(turn.parsed_dict)
 
     @classmethod
-    async def _arun_single(
-        cls,
-        model_provider: IModelProvider,
-        payload: str,
-        norm_mode: str,
-        is_micro: bool,
-        *,
-        is_body_only: bool = False,
-        judge_rules_prompt: str = "",
-    ) -> SemanticAuditOutput:
-        max_tok = cls.MICRO_BATCH_MAX_TOKENS if is_micro else 16384
-        base_prompt = SRS_BODY_VERIFIER_SYSTEM_PROMPT if is_body_only else SEMANTIC_VERIFIER_SYSTEM_PROMPT
-        sys_prompt = f"{base_prompt}\n\n{judge_rules_prompt}" if judge_rules_prompt else base_prompt
-        with llm_call_stage("SEMANTIC"):
-            turn = await model_provider.achat_turn(
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": payload},
-                ],
-                temperature=0.0,
-                max_tokens=max_tok,
-                reasoning_effort=None if norm_mode == "strict" else "none",
-                response_schema=SemanticAuditOutput,
-            )
-        if turn.truncated or turn.parsed_dict is None:
-            raise ValueError("Tier-2 盲审批次被截断或未返回合法 JSON 对象")
-        return cls._parse_semantic_output(turn.parsed_dict)
-
-    @classmethod
     def _execute_task_isolated_sync(
         cls,
         model_provider: IModelProvider,
@@ -650,82 +620,6 @@ class SemanticEvidenceVerifier:
             return [], []
 
     @classmethod
-    async def _execute_task_isolated_async(
-        cls,
-        model_provider: IModelProvider,
-        task: _VerificationTask,
-        norm_mode: str,
-        all_items: List[RuleEvidenceItem],
-        sources: Optional[ObservedSourceIndex] = None,
-    ) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
-        payload = cls._serialize_task_payload(task, all_items=all_items)
-        try:
-            out = await cls._arun_single(
-                model_provider,
-                payload,
-                norm_mode,
-                task.is_micro,
-                is_body_only=task.is_body_only,
-                judge_rules_prompt=task.judge_rules_prompt,
-            )
-            return list(out.verdicts), []
-        except Exception as exc:
-            if task.is_body_only:
-                return [], [cls._body_skip_finding(exc)]
-            if task.include_body and task.srs_claims:
-                rule_sub = _VerificationTask(
-                    rule_items=task.rule_items,
-                    is_micro=True,
-                    is_body_only=False,
-                    unobserved_spans=cls._compute_task_unobserved_spans(sources, task.rule_items),
-                    judge_rules_prompt=task.judge_rules_prompt,
-                )
-                body_refs = task.ref_items or task.rule_items or all_items
-                body_sub = _VerificationTask(
-                    rule_items=[],
-                    is_micro=True,
-                    is_body_only=True,
-                    srs_claims=task.srs_claims,
-                    supplemental_context=task.supplemental_context,
-                    unobserved_spans=cls._compute_task_unobserved_spans(sources, body_refs[:15]),
-                    judge_rules_prompt=task.judge_rules_prompt,
-                    ref_items=body_refs,
-                )
-                (v1, f1), (v2, f2) = await asyncio.gather(
-                    cls._execute_task_isolated_async(model_provider, rule_sub, norm_mode, all_items, sources),
-                    cls._execute_task_isolated_async(model_provider, body_sub, norm_mode, all_items, sources),
-                )
-                return v1 + v2, f1 + f2
-            if len(task.rule_items) > 1:
-                mid = len(task.rule_items) // 2
-                left_items = task.rule_items[:mid]
-                right_items = task.rule_items[mid:]
-                left = _VerificationTask(
-                    rule_items=left_items,
-                    is_micro=True,
-                    unobserved_spans=cls._compute_task_unobserved_spans(sources, left_items),
-                    judge_rules_prompt=task.judge_rules_prompt,
-                )
-                right = _VerificationTask(
-                    rule_items=right_items,
-                    is_micro=True,
-                    unobserved_spans=cls._compute_task_unobserved_spans(sources, right_items),
-                    judge_rules_prompt=task.judge_rules_prompt,
-                )
-                logger.warning(
-                    "[SemanticVerifier] 异步微批 (%s 条规则) 复验失败，二分拆分为 %s+%s 重试: %s",
-                    len(task.rule_items), len(left.rule_items), len(right.rule_items), exc,
-                )
-                (vl, fl), (vr, fr) = await asyncio.gather(
-                    cls._execute_task_isolated_async(model_provider, left, norm_mode, all_items, sources),
-                    cls._execute_task_isolated_async(model_provider, right, norm_mode, all_items, sources),
-                )
-                return vl + vr, fl + fr
-            if len(task.rule_items) == 1:
-                return cls._single_rule_skip(task.rule_items[0], exc)
-            return [], []
-
-    @classmethod
     def verify(
         cls,
         asset: FeatureAsset,
@@ -781,69 +675,6 @@ class SemanticEvidenceVerifier:
                         vs, fs = fut.result()
                         all_verdicts.extend(vs)
                         extra_findings.extend(fs)
-            combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput(verdicts=all_verdicts))
-            res = cls._evaluate(items, combined, norm_mode)
-            if extra_findings:
-                existing = {(f.code, f.severity, f.message) for f in res.findings}
-                for f in extra_findings:
-                    key = (f.code, f.severity, f.message)
-                    if key not in existing:
-                        res.findings.append(f)
-                        existing.add(key)
-            return res
-        except Exception as exc:
-            return cls._skip_result(items, exc)
-
-    @classmethod
-    async def averify(
-        cls,
-        asset: FeatureAsset,
-        ctx: EvidenceContext,
-        model_provider: Optional[IModelProvider],
-        mode: str = "strict",
-        radius: int = 8,
-        *,
-        previous_result: Optional[SemanticVerificationResult] = None,
-        changed_rule_ids: Optional[Set[str]] = None,
-        recheck_body: bool = True,
-        rules: Optional[Sequence[ProjectRule]] = None,
-        route_path: str = "",
-        component_path: str = "",
-        include_user_rules: Optional[bool] = None,
-    ) -> SemanticVerificationResult:
-        norm_mode, items, reusable, delta_items, include_body, srs_claims, supp_ctx, judge_rules_prompt, sources = cls._prepare(
-            asset, ctx, mode, radius,
-            previous_result=previous_result,
-            changed_rule_ids=changed_rule_ids,
-            recheck_body=recheck_body,
-            rules=rules,
-            route_path=route_path,
-            component_path=component_path,
-            include_user_rules=include_user_rules,
-        )
-        if norm_mode == "off" or model_provider is None or not items:
-            return SemanticVerificationResult()
-        tasks = cls._build_verification_tasks(
-            items, delta_items, include_body, srs_claims, supp_ctx,
-            judge_rules_prompt=judge_rules_prompt, sources=sources,
-        )
-        if not tasks:
-            combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput())
-            return cls._evaluate(items, combined, norm_mode)
-        extra_findings: List[CriticFinding] = []
-        all_verdicts: List[RuleSemanticVerdict] = []
-        try:
-            if len(tasks) == 1:
-                vs, fs = await cls._execute_task_isolated_async(model_provider, tasks[0], norm_mode, items, sources)
-                all_verdicts.extend(vs)
-                extra_findings.extend(fs)
-            else:
-                pairs = await asyncio.gather(
-                    *[cls._execute_task_isolated_async(model_provider, t, norm_mode, items, sources) for t in tasks]
-                )
-                for vs, fs in pairs:
-                    all_verdicts.extend(vs)
-                    extra_findings.extend(fs)
             combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput(verdicts=all_verdicts))
             res = cls._evaluate(items, combined, norm_mode)
             if extra_findings:

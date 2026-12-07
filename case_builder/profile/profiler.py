@@ -9,9 +9,10 @@ from pydantic import BaseModel
 
 from ..audit import AuditDiffReport, AuditReport, AuditRunner, compare_audit_reports
 from ..knowledge.baseline_distiller import BaselineDistiller
-from ..languages import CLIENT_CODE_EXTS
+from ..languages import CLIENT_CODE_EXTS, fence_language_for_path
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
+from ..normalizer.path_normalizer import FRONTEND_PROXY_CONFIG_FILES
 from ..repo_index import RepoIndex
 from ..utils import merge_pydantic_models
 from .loader import save_project_profile
@@ -29,7 +30,7 @@ PROFILE_SYSTEM_PROMPT = f"""你是资深全栈工程分析专家。你的任务�
 1. 只输出合法 JSON，禁止输出 Markdown 解释。
 2. 仅填入在样本中**真实观察到**的方言命名，禁止臆造未出现的函数名、前缀或文件名。
 3. 未发现特殊方言的字段请留空数组 `[]` 或 `null`。
-4. 禁止将 Vue 内置 `<component>` 标签填入 `shell_component_tags`。
+4. 禁止将框架内置动态组件标签填入 `shell_component_tags`。
 5. 严格区分 `gateway_prefixes`（剥离后命中后端路由）与 `ignore_unmatched_prefixes`（外部公共平台接口）。
 """
 
@@ -114,15 +115,27 @@ class ProjectProfiler:
         for rel in sampled:
             full = os.path.join(client_root, rel)
             if txt := (c_idx.read_text(full) if c_idx else None):
-                parts.append(f"### 样本组件: {rel}\n```vue\n{txt[:3000]}\n```")
-            for cfg in ("custom.js", "custom.ts"):
-                cp = os.path.join(os.path.dirname(full), cfg)
-                if ctxt := (c_idx.read_text(cp) if c_idx else None):
-                    parts.append(f"### 样本配置: {os.path.relpath(cp, client_root).replace(chr(92), '/')}\n```javascript\n{ctxt[:1500]}\n```")
-                    break
+                lang = fence_language_for_path(rel)
+                parts.append(f"### 样本组件: {rel}\n```{lang}\n{txt[:3000]}\n```")
+            if c_idx is not None:
+                comp_dir = os.path.dirname(rel).replace("\\", "/")
+                siblings = sorted(
+                    (
+                        f for f in c_idx.all_files(exts=(".js", ".ts"))
+                        if os.path.dirname(f.rel_path).replace("\\", "/") == comp_dir
+                        and f.rel_path != rel
+                        and ".test." not in f.name_lower
+                        and ".spec." not in f.name_lower
+                    ),
+                    key=lambda f: f.rel_path,
+                )
+                for sib in siblings[:1]:
+                    if ctxt := c_idx.read_text(sib.abs_path):
+                        sib_lang = fence_language_for_path(sib.rel_path) or "javascript"
+                        parts.append(f"### 样本配置: {sib.rel_path}\n```{sib_lang}\n{ctxt[:1500]}\n```")
 
         if c_idx is not None:
-            api_cands = sorted(c_idx.all_files(subdir="src/api", exts=(".js", ".ts")), key=lambda f: (0 if f.name_lower.startswith("common.") else 1, len(f.abs_path)))
+            api_cands = sorted(c_idx.all_files(subdir="src/api", exts=(".js", ".ts")), key=lambda f: (len(f.rel_path), f.rel_path))
             for f in api_cands[:2]:
                 if atxt := c_idx.read_text(f.abs_path):
                     parts.append(f"### API 模块样本: {f.rel_path}\n```javascript\n{atxt[:1500]}\n```")
@@ -132,7 +145,7 @@ class ProjectProfiler:
             if xmls:
                 parts.append("### 后端 XML Mapper 文件名清单\n" + "\n".join(f"- {x}" for x in xmls))
 
-        for cfg in ("vue.config.js", "vite.config.js", "vite.config.ts"):
+        for cfg in FRONTEND_PROXY_CONFIG_FILES:
             if c_idx and (txt := c_idx.read_text(os.path.join(client_root, cfg))):
                 parts.append(f"### 前端代理配置: {cfg}\n```javascript\n{BaselineDistiller._sanitize_config_content(txt[:2000])}\n```")
                 break

@@ -297,7 +297,7 @@ class ProjectAnalyzer:
 
     @staticmethod
     def detect_client_framework(client_root: str) -> str:
-        """极简二元探测：判定前端目录是否为 Vue，否则归入通用适配器（空目录兼容回落 vue）。"""
+        """极简二元探测：判定前端目录是否为 Vue，否则统一归入通用适配器。"""
         pkg_path = os.path.join(client_root, "package.json")
         if os.path.isfile(pkg_path):
             try:
@@ -343,7 +343,7 @@ class ProjectAnalyzer:
             return "vue"
         if has_other_client:
             return "generic"
-        return "vue"
+        return "generic"
 
     def _make_client_adapter(self) -> IClientAdapter:
         """获取客户端适配器实例；当存在项目方言配置或共享索引时返回隔离实例避免污染全局单例"""
@@ -454,6 +454,8 @@ class ProjectAnalyzer:
             r = (rel or "").replace("\\", "/").lstrip("./")
             return {r, f"{client_prefix}{r}"} if client_prefix else {r}
 
+        ui_d = getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
+        extra_cfgs = [c for c in (getattr(ui_d, "field_config_files", None) or []) if c]
         affected: List[ClientEntry] = []
         for entry in entries:
             entry_files: Set[str] = set()
@@ -461,9 +463,15 @@ class ProjectAnalyzer:
             for c in entry.consumed_components:
                 entry_files.update(_norm_client_path(c))
             comp_dir = os.path.dirname(entry.component_path)
-            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
+            for extra in extra_cfgs:
                 entry_files.update(_norm_client_path(os.path.join(comp_dir, extra)))
             try:
+                ui_rules = self.client_adapter.extract_ui_rules(self.client_root, entry.component_path)
+                for c in ui_rules.aggregated_components:
+                    entry_files.update(_norm_client_path(c))
+                for sb in getattr(ui_rules, "source_blocks", None) or []:
+                    if sb.rel_path:
+                        entry_files.update(_norm_client_path(sb.rel_path))
                 calls = self.client_adapter.extract_network_calls(self.client_root, entry.component_path)
                 for call in calls:
                     if call.api_file:
@@ -573,7 +581,11 @@ class ProjectAnalyzer:
         ui_rules = adapter.extract_ui_rules(self.client_root, entry.component_path)
         if self.dict_catalog.dictionaries:
             matched_codes = self._match_catalog_dicts_in_components(
-                [entry.component_path, *ui_rules.aggregated_components]
+                [
+                    entry.component_path,
+                    *ui_rules.aggregated_components,
+                    *(sb.rel_path for sb in (getattr(ui_rules, "source_blocks", None) or []) if sb.rel_path),
+                ]
             )
             existing_upper = {c.upper() for c in ui_rules.referenced_dict_codes}
             for code in matched_codes:
@@ -961,12 +973,24 @@ class ProjectAnalyzer:
                             f"{s['name']}(L{s['start_line']}-{s['end_line']})" for s in syms[:10]
                         )
                 lines.append(f"  * [{tag}] `{rel}` ({lc_str}{sym_str})")
+            fe_seen = {r.replace("\\", "/") for r in fe_files}
+            for sb in getattr(ui_rules, "source_blocks", None) or []:
+                sb_rel = (sb.rel_path or "").replace("\\", "/")
+                if sb_rel and sb_rel not in fe_seen:
+                    fe_seen.add(sb_rel)
+                    lc = _line_cnt(self.client_root, sb_rel)
+                    if lc is not None:
+                        tag = sb.title or "伴随文件"
+                        lines.append(f"  * [{tag}] `{sb_rel}` ({lc} 行)")
+            ui_d = getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
             comp_dir = os.path.dirname(entry.component_path or "")
-            for cfg in ("custom.js", "custom.ts", "config.js", "rules.js"):
+            for cfg in (getattr(ui_d, "field_config_files", None) or []):
                 cfg_rel = os.path.join(comp_dir, cfg).replace("\\", "/") if comp_dir else cfg
-                lc = _line_cnt(self.client_root, cfg_rel)
-                if lc is not None:
-                    lines.append(f"  * [同级配置] `{cfg_rel}` ({lc} 行)")
+                if cfg_rel not in fe_seen:
+                    fe_seen.add(cfg_rel)
+                    lc = _line_cnt(self.client_root, cfg_rel)
+                    if lc is not None:
+                        lines.append(f"  * [同级配置] `{cfg_rel}` ({lc} 行)")
 
         api_funcs: Dict[str, List[str]] = {}
         for nc in network_calls:
@@ -1099,14 +1123,6 @@ class ProjectAnalyzer:
                         chunks.append(f.read())
                 except OSError:
                     pass
-                custom_p = os.path.join(os.path.dirname(full_p), "custom.js")
-                if os.path.isfile(custom_p) and custom_p not in seen_paths:
-                    seen_paths.add(custom_p)
-                    try:
-                        with open(custom_p, "r", encoding="utf-8", errors="ignore") as f:
-                            chunks.append(f.read())
-                    except OSError:
-                        pass
         if not chunks:
             return []
         joined = "\n".join(chunks)

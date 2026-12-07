@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..facts.models import VerifiedFact
 from ..facts.store import VerifiedFactStore
+from ..languages import BACKEND_CODE_EXTS, CLIENT_CODE_EXTS
 from ..model.provider import IModelProvider, llm_call_stage
 from ..repo_index import RepoIndex
 from . import sql_parser
@@ -32,11 +33,11 @@ _PRIVATE = re.compile(r"password|passwd|secret|token|api_?key|private_?key|crede
 _DICT_TABLE_HINT = re.compile(r"dict|enum|code|lookup|option", re.I)
 _META_TABLE_HINT = re.compile(r"dict|enum|code|lookup|option|menu|nav|resource|role", re.I)
 _NON_DICT_TABLE = re.compile(
-    r"^(?:(?:sys_|t_|bw_)?(?:[a-z0-9_]*_)?(?:menu|role|user|dept|post|notice|config|job|oper_?log|logininfor|"
+    r"^(?:(?:sys_|t_)?(?:[a-z0-9_]*_)?(?:menu|role|user|dept|post|notice|config|job|oper_?log|logininfor|"
     r"gen_table|qrtz_|quartz_|act_|flyway|schema_version|alembic).*|.*(?:_role_menu|_user_role|_role_dept|_user_post))$", re.I,
 )
 _IGNORED_SEGS = frozenset({"test", "tests", "__tests__", "coverage", "fixtures", "golden_fixtures"})
-_SOURCE_EXTS = (".vue", ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".py", ".go", ".xml", ".html")
+_SOURCE_EXTS = tuple(dict.fromkeys((*CLIENT_CODE_EXTS, *BACKEND_CODE_EXTS, ".xml")))
 
 _SYSTEM_PROMPT = """从实际项目的 SQL 建表与 INSERT 样本中识别字典表、菜单表、角色表及角色-菜单关联表的列语义，返回单个 JSON 对象：
 1. `metadata_mapping`（字典表，小写物理表名为键）：`dict_code`, `item_value`, `item_label`, 可选 `dict_name` / `parent_table` / `parent_key` / `parent_code`

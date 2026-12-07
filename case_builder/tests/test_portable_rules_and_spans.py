@@ -218,8 +218,9 @@ def test_semantic_verifier_zero_char_when_no_judge_rules_and_bisect_preserves_ru
 
 
 def test_kernel_and_diagnostics_have_no_stack_hardcoding():
-    """Guardrail: core verification, rule_lint, learner, and audit diagnostics stay stack-agnostic."""
+    """Guardrail: diagnostics, universal core, and sync single-track runtime stay free of spillover & async mirrors."""
     pkg_root = Path(__file__).resolve().parent.parent
+    repo_root = pkg_root.parent
     guarded_files = [
         pkg_root / "agent" / "semantic_verifier.py",
         pkg_root / "agent" / "rule_lint.py",
@@ -246,3 +247,91 @@ def test_kernel_and_diagnostics_have_no_stack_hardcoding():
         text = fp.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             assert token not in text, f"Forbidden stack-specific token {token!r} leaked into {fp.name}"
+
+    core_spillover_files = [
+        pkg_root / "agent" / "anomaly_detector.py",
+        pkg_root / "analyzer.py",
+        pkg_root / "orchestrator.py",
+        pkg_root / "profile" / "profiler.py",
+        pkg_root / "facts" / "store.py",
+        pkg_root / "knowledge" / "sql_mapping.py",
+    ]
+    spillover_tokens = (
+        '"x-page"',
+        "'x-page'",
+        '"custom.js"',
+        "'custom.js'",
+        '"custom.ts"',
+        "'custom.ts'",
+        '"vue_adapter"',
+        "Inner Loop II",
+        "repair_target",
+        r"<script\s+setup",
+        "```vue",
+        '"web/"',
+        '"index.vue"',
+        "bw_",
+    )
+    for fp in core_spillover_files:
+        text = fp.read_text(encoding="utf-8")
+        for token in spillover_tokens:
+            assert token not in text, f"Acceleration-layer spillover token {token!r} leaked into {fp.name}"
+
+    sync_only_files = [
+        pkg_root / "orchestrator.py",
+        pkg_root / "agent" / "investigator.py",
+        pkg_root / "agent" / "loop.py",
+        pkg_root / "agent" / "semantic_verifier.py",
+        pkg_root / "model" / "provider.py",
+    ]
+    for fp in sync_only_files:
+        text = fp.read_text(encoding="utf-8")
+        for token in ("import asyncio", "import httpx", "async def "):
+            assert token not in text, f"Removed async mirror token {token!r} reintroduced in {fp.name}"
+
+    for pkg_file in (repo_root / "pyproject.toml", repo_root / "requirements.txt"):
+        assert "httpx" not in pkg_file.read_text(encoding="utf-8"), f"httpx must stay removed from {pkg_file.name}"
+
+
+def test_changed_since_tracks_generic_imported_helpers_and_no_false_ledger_registration(tmp_path: Path, monkeypatch):
+    from case_builder.analyzer import ProjectAnalyzer
+    from case_builder.facts.store import VerifiedFactStore
+    from case_builder.orchestrator import PipelineOrchestrator
+
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "^18.0.0"}}', encoding="utf-8")
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "lib").mkdir(parents=True)
+    (tmp_path / "src" / "lib" / "keyRules.ts").write_text("export const MAX_LEN = 64;\n", encoding="utf-8")
+    (tmp_path / "src" / "pages" / "ApiKeysPage.tsx").write_text(
+        "import { MAX_LEN } from '../lib/keyRules';\nexport default function ApiKeysPage() { return MAX_LEN; }\n",
+        encoding="utf-8",
+    )
+    # Unimported sibling config.js should NOT be falsely registered as observed in ledger
+    (tmp_path / "src" / "pages" / "config.js").write_text("export const SECRET_FLAG = true;\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(str(tmp_path), client_dir=".", framework="generic", auto_index=False)
+    entries = analyzer.scan_entries()
+    api_entry = next(e for e in entries if e.component_path == "src/pages/ApiKeysPage.tsx")
+    monkeypatch.setattr(analyzer, "get_git_changed_files", lambda _ref: {"src/lib/keyRules.ts"})
+    affected = analyzer.filter_entries_by_git_changes(entries, "HEAD~1")
+    assert [e.component_path for e in affected] == ["src/pages/ApiKeysPage.tsx"]
+
+    orch = PipelineOrchestrator(
+        project_root=str(tmp_path),
+        client_dir=".",
+        framework="generic",
+        model_provider=None,
+        auto_index=False,
+        use_memory=False,
+        verify_sql_dicts=False,
+    )
+    prep = orch._prepare_feature_bundle(api_entry)
+    observed = prep["toolkit"].get_observed_files()
+    assert "src/pages/ApiKeysPage.tsx" in observed
+    assert "src/pages/config.js" not in observed
+
+    # VerifiedFactStore should not strip "web/" when client_root is project root
+    (tmp_path / "foo.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    store = VerifiedFactStore(str(tmp_path), client_root=str(tmp_path), load_existing=False)
+    assert store.resolve_existing_file("web/foo.ts") is None
+    assert store.resolve_existing_file("foo.ts") is not None

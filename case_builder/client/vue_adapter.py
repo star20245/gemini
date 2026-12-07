@@ -514,11 +514,26 @@ class VueAdapter(IClientAdapter):
         )
         rules.aggregated_components = child_rels
         rules.child_entry_refs = child_entry_refs
-        entry_raw = self._read_text(client_root, full_comp)[:2048]
+        entry_full_text = self._read_text(client_root, full_comp)
+        entry_raw = entry_full_text[:2048]
+        ui_d = self._get_ui_dialect()
+        if not child_rels and not child_entry_refs and len(entry_full_text) < 1800:
+            shell_tags = [
+                t.strip() for t in (getattr(ui_d, "shell_component_tags", None) or [])
+                if t and re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", t.strip())
+            ]
+            shell_pats = [r"<component\b[^>]*\b:?is\s*="] + [rf"<{re.escape(t)}\b" for t in shell_tags]
+            is_shell = bool(re.search("|".join(shell_pats), entry_full_text, re.I))
+            min_script = (
+                bool(re.search(r"methods\s*:\s*\{\s*\}", entry_full_text))
+                or not re.search(r"\b(?:methods|computed|watch|setup)\s*[:(]", entry_full_text)
+                or (bool(re.search(r"<script\s+setup\b", entry_full_text)) and len(entry_full_text) < 600)
+            )
+            if is_shell and min_script:
+                rules.unresolved_shells.append(component_path.replace("\\", "/"))
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
         rem_tpl = 4000
         seen: Set[str] = set()
-        ui_d = self._get_ui_dialect()
         extra_cfgs = list(dict.fromkeys(["custom.js", "custom.ts", "config.js", "rules.js", *(getattr(ui_d, "field_config_files", None) or [])]))
 
         for vrel in [component_path] + child_rels:
@@ -645,20 +660,19 @@ class VueAdapter(IClientAdapter):
                     continue
                 arel = os.path.relpath(afull, client_root).replace("\\", "/")
                 acontent = self._read_text(client_root, afull)
-                consts = js_ast.extract_js_string_constants_ast(acontent, extra_prefix_vars=self._get_api_prefix_vars())
-                parsed_map = js_ast.extract_api_function_calls_ast(acontent, fns, const_map=consts)
-                parsed = [NetworkCall(method=m, path=u, callee_name=fn, api_file=arel) for fn, (m, u) in parsed_map.items()]
-                calls.extend(parsed)
-                missing = [fn for fn in fns if fn not in parsed_map]
-                if missing and not (parsed and ignored_pfxs and all(any(("/" + c.path.lstrip("/").lower()) == ip or ("/" + c.path.lstrip("/").lower()).startswith(ip + "/") for ip in ignored_pfxs) for c in parsed)):
-                    if re.search(r"(?:\$http|\b(?:request|axios|http|fetch|defHttp|service)\b)", acontent, re.I):
-                        val_exports = js_ast.extract_value_exports_ast(acontent)
-                        bucket = unresolved.setdefault(arel, [])
-                        for fn in missing:
-                            if fn in val_exports and fn not in bucket:
-                                bucket.append(fn)
-                        if not bucket:
-                            unresolved.pop(arel, None)
+                parsed_map, missing_exports = js_ast.resolve_api_module_calls(
+                    acontent,
+                    fns,
+                    extra_prefix_vars=self._get_api_prefix_vars(),
+                    ignored_prefixes=ignored_pfxs,
+                    require_http_hint_for_unresolved=True,
+                )
+                calls.extend(NetworkCall(method=m, path=u, callee_name=fn, api_file=arel) for fn, (m, u) in parsed_map.items())
+                if missing_exports:
+                    bucket = unresolved.setdefault(arel, [])
+                    for fn in missing_exports:
+                        if fn not in bucket:
+                            bucket.append(fn)
 
         for vrel in [component_path] + child_rels:
             vfull = os.path.join(client_root, vrel)

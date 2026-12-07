@@ -888,7 +888,8 @@ class TestDictProviderPhase1(unittest.TestCase):
 
             # 3. 壳组件未穿透触发 ANOMALY_SHELL_COMPONENT
             shell_entry = ClientEntry(entry_id="s1", entry_title="空壳页", route_path="/sys/shell", component_path="src/views/sys/shell/index.vue")
-            sigs = AnomalyDetector.inspect(tmp, shell_entry, UIRules(), [], [], [])
+            shell_ui = va.extract_ui_rules(tmp, shell_entry.component_path)
+            sigs = AnomalyDetector.inspect(tmp, shell_entry, shell_ui, [], [], [])
             self.assertIn("ANOMALY_SHELL_COMPONENT", {s.code for s in sigs})
 
 

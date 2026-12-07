@@ -91,8 +91,6 @@ class VerifiedFactStore:
         cname = os.path.basename(self.client_root).strip("/\\")
         if cname and clean.startswith(cname + "/"):
             cands.append(clean[len(cname) + 1:])
-        if clean.startswith("web/"):
-            cands.append(clean[4:])
         for c_rel in cands:
             if hit := safe_resolve_within((self.client_root, self.project_root), c_rel, require_file=True):
                 return os.path.relpath(hit[2], self.project_root).replace("\\", "/"), hit[2]
@@ -266,7 +264,7 @@ class VerifiedFactStore:
         tokens: Set[str] = set()
         for src in (route_path or "", component_path or ""):
             for seg in src.replace("\\", "/").split("/"):
-                if seg and seg not in ("src", "views", "components", "index.vue", "web"):
+                if seg and seg not in ("src", "views", "components") and os.path.splitext(seg)[0].lower() != "index":
                     tokens.add(seg.lower())
                     tokens.update(p.lower() for p in re.split(r"[^A-Za-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", seg)) if len(p) >= 2)
         return {t for t in tokens if len(t) >= 3}

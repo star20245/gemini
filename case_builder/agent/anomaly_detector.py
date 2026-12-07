@@ -18,7 +18,6 @@ class AnomalySignal(BaseModel):
     severity: str = Field(default="MEDIUM", description="HIGH | MEDIUM | LOW")
     message: str = Field(description="具体异常描述")
     target_file: str = Field(default="", description="触发异常的源码文件路径")
-    repair_target: str = Field(default="", description="Inner Loop II 建议修复的模块 (vue_adapter | path_normalizer | graph_slicer)")
 
 
 class AnomalyDetector:
@@ -43,23 +42,29 @@ class AnomalyDetector:
 
         signals: List[AnomalySignal] = []
         ui_d = getattr(dialect_profile, "ui_extraction", None) if dialect_profile else None
-        if not network_calls and re.search(r"@/api/|request\s*\(|axios\b|fetch\s*\(|store\.dispatch\s*\(|\$http\.", comp_src):
-            signals.append(AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", target_file=entry.component_path, repair_target="vue_adapter",
-                                       message=f"组件 {entry.component_path} 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。"))
+        if not network_calls and re.search(r"/api/|request\s*\(|axios\b|fetch\s*\(|invoke\s*\(|dispatch\s*\(", comp_src):
+            signals.append(AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", target_file=entry.component_path,
+                                       message=f"组件 {entry.component_path} 包含网络请求或状态分发特征，但 extract_network_calls 提取结果为 0。"))
 
         if unresolved_api_imports:
             parts = [f"{af}({', '.join(fns[:4])}{'...' if len(fns) > 4 else ''})" for af, fns in unresolved_api_imports.items() if fns]
             if parts:
                 first_api = next((af for af, fns in unresolved_api_imports.items() if fns), entry.component_path)
-                signals.append(AnomalySignal(code="ANOMALY_PARTIAL_API_LOSS", severity="HIGH", target_file=first_api, repair_target="vue_adapter",
+                signals.append(AnomalySignal(code="ANOMALY_PARTIAL_API_LOSS", severity="HIGH", target_file=first_api,
                                            message=f"源码守恒对账发现业务 API 封装漏提取：{'；'.join(parts[:3])}（已显式导入但未解析出 HTTP 路径）"))
 
-        shell_tags = ["x-page"] + [s.strip() for s in (getattr(ui_d, "shell_component_tags", None) or []) if s and re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", s.strip()) and s.strip() != "x-page"]
-        shell_rx = "|".join(f"<{re.escape(t)}\\b" for t in shell_tags)
-        is_shell = bool(re.search(rf"<component\b[^>]*\b:?is\s*=|{shell_rx}", comp_src, re.I))
-        min_script = len(comp_src) < 1800 and (bool(re.search(r"methods\s*:\s*\{\s*\}", comp_src)) or not re.search(r"\b(?:methods|computed|watch|setup)\s*[:(]", comp_src) or (bool(re.search(r"<script\s+setup\b", comp_src)) and len(comp_src) < 600))
-        if is_shell and min_script and not ui_rules.aggregated_components:
-            signals.append(AnomalySignal(code="ANOMALY_SHELL_COMPONENT", severity="HIGH", target_file=entry.component_path, repair_target="vue_adapter",
+        unresolved_shells = list(getattr(ui_rules, "unresolved_shells", None) or [])
+        shell_tags = [
+            s.strip() for s in (getattr(ui_d, "shell_component_tags", None) or [])
+            if s and re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", s.strip())
+        ]
+        custom_shell_hit = bool(
+            shell_tags
+            and len(comp_src) < 1800
+            and re.search("|".join(rf"<{re.escape(t)}\b" for t in shell_tags), comp_src, re.I)
+        )
+        if not ui_rules.aggregated_components and (unresolved_shells or custom_shell_hit):
+            signals.append(AnomalySignal(code="ANOMALY_SHELL_COMPONENT", severity="HIGH", target_file=entry.component_path,
                                        message=f"组件 {entry.component_path} 为动态/低代码薄壳组件，但静态适配器未能穿透定位到真实业务子组件。"))
 
         routing_d = getattr(dialect_profile, "routing", None) if dialect_profile else None
@@ -74,7 +79,7 @@ class AnomalyDetector:
                     continue
                 cs = [s for s in c.path.strip("/").lower().split("/") if s]
                 if len(cs) >= 2 and f"{cs[0]}/{cs[1]}" in pfxs:
-                    signals.append(AnomalySignal(code="ANOMALY_ORPHAN_BACKEND", severity="MEDIUM", target_file=entry.component_path, repair_target="path_normalizer",
+                    signals.append(AnomalySignal(code="ANOMALY_ORPHAN_BACKEND", severity="MEDIUM", target_file=entry.component_path,
                                                message=f"前端接口 {c.method} {c.path} 未命中本地切片，但后端图谱中存在同前缀 '{cs[0]}/{cs[1]}' 路由。"))
                     break
 

@@ -1,12 +1,11 @@
-"""Unified sync & async multi-turn AgentLoop with KV-cache prefix preservation."""
+"""Multi-turn AgentLoop with KV-cache prefix preservation."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Type
 
 from pydantic import BaseModel
 
@@ -435,68 +434,6 @@ class AgentLoop:
             format_retries = 0
             final_obj, state, parsed_dict = draft
             gate_res = self.gate(final_obj, state)
-            stop, phase = self._apply_gate(final_obj, parsed_dict, gate_res, result, messages, explore_tools, turn_no)
-            if stop:
-                return result
-            patch_active = self._next_patch_active(result, gate_res)
-
-        if result.output is None:
-            result.error_message = result.error_message or f"达到最大步数 ({cfg.max_total_turns}) 仍未产出合法终稿 JSON"
-            if cfg.raise_on_final_parse_error:
-                raise RuntimeError(result.error_message)
-        return result
-
-    async def arun(
-        self, system_prompt: str, initial_user_prompt: str, *, initial_messages: Optional[List[Dict[str, Any]]] = None,
-        agate: Optional[Callable[[Any, LoopState], Awaitable[GateResult]]] = None,
-    ) -> LoopResult:
-        cfg = self.config
-        result, messages, explore_tools, phase = self._init_run(system_prompt, initial_user_prompt, initial_messages)
-        seen_calls, cum_chars, parse_errs, patch_active, format_retries = set(), 0, 0, False, 0
-
-        for turn_no in range(1, max(1, cfg.max_total_turns) + 1):
-            result.steps_taken = turn_no
-            phase, can_tools, is_hard_final, effort, req_msgs, turn_tools = self._turn_request(result, messages, explore_tools, phase, turn_no)
-            stage_label, active_schema = self._stage_and_schema(can_tools, patch_active)
-            try:
-                with llm_call_stage(stage_label):
-                    turn = await self.model_provider.achat_turn(
-                        messages=req_msgs, tools=turn_tools if can_tools else None, tool_choice="auto" if can_tools else None,
-                        reasoning_effort=effort, response_schema=active_schema,
-                    )
-                result.protocol, parse_errs = turn.protocol, 0
-            except Exception as exc:
-                act, parse_errs = self._on_call_error(exc, result, messages, turn_no, parse_errs)
-                if act == "break":
-                    break
-                continue
-
-            if turn.tool_calls:
-                batch = self._prep_tool_batch(turn, result, messages, can_tools, turn_no, seen_calls)
-                if batch is None:
-                    continue
-                has_ready, dup_flags, runnable, can_par = batch
-                pre = {}
-                if can_par:
-                    vals = await asyncio.gather(*[
-                        asyncio.to_thread(self.tools.execute, turn.tool_calls[i - 1].name, turn.tool_calls[i - 1].arguments)
-                        for i in runnable
-                    ])
-                    pre = dict(zip(runnable, vals))
-                phase, cum_chars = self._finish_tool_batch(turn, result, messages, phase, turn_no, has_ready, dup_flags, pre, cum_chars)
-                continue
-
-            draft, status, phase, format_retries = self._validate_draft(
-                turn, result, messages, can_tools, is_hard_final, turn_no,
-                patch_active=patch_active, format_retries=format_retries,
-            )
-            if status == "break":
-                break
-            if status == "continue" or draft is None:
-                continue
-            format_retries = 0
-            final_obj, state, parsed_dict = draft
-            gate_res = await agate(final_obj, state) if agate is not None else self.gate(final_obj, state)
             stop, phase = self._apply_gate(final_obj, parsed_dict, gate_res, result, messages, explore_tools, turn_no)
             if stop:
                 return result

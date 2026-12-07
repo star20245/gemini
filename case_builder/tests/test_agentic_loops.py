@@ -153,7 +153,7 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         tk = LocalCodeGraphToolkit(self.root)
         tk.register_observed_file("src/views/Login.vue")
         entry = ClientEntry(entry_id="1", entry_title="Login", route_path="/", component_path="src/views/Login.vue")
-        anomalies = [AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="missing api", target_file="src/views/Login.vue", repair_target="vue_adapter")]
+        anomalies = [AnomalySignal(code="ANOMALY_ZERO_API", severity="HIGH", message="missing api", target_file="src/views/Login.vue")]
 
         # Step 1 (fast reasoning_effort="none"): native search_code('/doLogin.do')
         # Step 2 (deep reasoning_effort=None): READY with hallucinated file -> Critic REJECTS!

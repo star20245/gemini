@@ -191,7 +191,7 @@ class TestCrossStackGeneralization(unittest.TestCase):
 
     def test_detect_client_framework(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(ProjectAnalyzer.detect_client_framework(tmp), "vue")
+            self.assertEqual(ProjectAnalyzer.detect_client_framework(tmp), "generic")
 
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
@@ -438,6 +438,90 @@ class TestCrossStackGeneralization(unittest.TestCase):
             skeleton = analyzer.format_locked_skeleton(calls, slices)
             self.assertIn("IPC create_api_key", skeleton)
             self.assertIn("CodeGraph跨层图谱", skeleton)
+
+    def test_generic_adapter_shared_api_tracing_tsconfig_aliases_routes_and_sandbox(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = os.path.join(parent, "app")
+            sibling = os.path.join(parent, "app2")
+            os.makedirs(os.path.join(root, "src", "pages", "users", "components"), exist_ok=True)
+            os.makedirs(os.path.join(root, "src", "pages", "orders"), exist_ok=True)
+            os.makedirs(os.path.join(root, "src", "lib", "api"), exist_ok=True)
+            os.makedirs(os.path.join(root, "src", "views", "svelte_mod"), exist_ok=True)
+            os.makedirs(sibling, exist_ok=True)
+
+            # JSONC tsconfig with comments & trailing commas
+            with open(os.path.join(root, "tsconfig.json"), "w", encoding="utf-8") as f:
+                f.write(
+                    "{\n"
+                    "  // alias config\n"
+                    '  "compilerOptions": {\n'
+                    '    "baseUrl": ".",\n'
+                    '    "paths": {\n'
+                    '      "@lib/*": ["src/lib/*",],\n'
+                    '    },\n'
+                    "  },\n"
+                    "}\n"
+                )
+            with open(os.path.join(sibling, "secret.ts"), "w", encoding="utf-8") as f:
+                f.write("export const leaked = () => axios.get('/secret');\n")
+            with open(os.path.join(root, "src", "lib", "api", "userApi.ts"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import axios from 'axios';\n"
+                    "const PREFIX = '/api/v1';\n"
+                    "export const listUsers = () => axios.get(`${PREFIX}/users`);\n"
+                    "export const userApi = {\n"
+                    "  create: (d: any) => axios.post(`${PREFIX}/users`, d),\n"
+                    "};\n"
+                    "export interface UserRow { id: string }\n"
+                )
+            with open(os.path.join(root, "src", "pages", "users", "components", "UserModal.tsx"), "w", encoding="utf-8") as f:
+                f.write(
+                    'import { userApi } from "@lib/api/userApi";\n'
+                    "export function UserModal() { return userApi.create({}); }\n"
+                )
+            with open(os.path.join(root, "src", "pages", "users", "detail.tsx"), "w", encoding="utf-8") as f:
+                f.write(
+                    'import { listUsers, UserRow } from "@lib/api/userApi";\n'
+                    'import { UserModal } from "./components/UserModal";\n'
+                    'import { leaked } from "../../../../app2/secret";\n'
+                    "export function UserDetail() { listUsers(); return <UserModal />; }\n"
+                )
+            with open(os.path.join(root, "src", "pages", "orders", "detail.tsx"), "w", encoding="utf-8") as f:
+                f.write("export function OrderDetail() { return null; }\n")
+            with open(os.path.join(root, "src", "views", "svelte_mod", "index.svelte"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<script lang="ts">\n'
+                    'import { listUsers } from "@lib/api/userApi";\n'
+                    "listUsers();\n"
+                    "</script>\n<div>ok</div>\n"
+                )
+
+            adapter = GenericClientAdapter()
+            # 1. Unique hierarchical routes & excluded components/ subdir
+            entries = adapter.discover_entries(root)
+            routes = {e.component_path: e.route_path for e in entries}
+            self.assertEqual(routes["src/pages/users/detail.tsx"], "/users/detail")
+            self.assertEqual(routes["src/pages/orders/detail.tsx"], "/orders/detail")
+            self.assertEqual(routes["src/views/svelte_mod/index.svelte"], "/svelte_mod")
+            self.assertNotIn("src/pages/users/components/UserModal.tsx", routes)
+
+            # 2. Sibling-directory sandbox blocks ../../../../app2/secret
+            self.assertIsNone(
+                adapter._resolve_import_path(root, "src/pages/users/detail.tsx", "../../../../app2/secret")
+            )
+
+            # 3. Shared JS/TS API static tracing resolves both direct function & child-component namespace call via @lib/*
+            calls, unresolved = adapter.extract_network_calls_with_unresolved(root, "src/pages/users/detail.tsx")
+            self.assertEqual(
+                {(c.method, c.path) for c in calls},
+                {("GET", "/api/v1/users"), ("POST", "/api/v1/users")},
+            )
+            self.assertEqual(unresolved, {})
+
+            # 4. SFC .svelte <script> block shares the exact same API tracing
+            sv_calls, sv_unres = adapter.extract_network_calls_with_unresolved(root, "src/views/svelte_mod/index.svelte")
+            self.assertEqual([(c.method, c.path) for c in sv_calls], [("GET", "/api/v1/users")])
+            self.assertEqual(sv_unres, {})
 
 
 if __name__ == "__main__":

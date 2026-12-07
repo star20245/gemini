@@ -61,6 +61,7 @@ class UIRules(BaseModel):
     permissions: List[str] = Field(default_factory=list, description="前端权限标识列表")
     aggregated_components: List[str] = Field(default_factory=list, description="合并提取的子组件相对路径")
     child_entry_refs: List[Dict[str, str]] = Field(default_factory=list, description="嵌套的独立路由子页面引用（停止向下展开源码，仅做导航关联）")
+    unresolved_shells: List[str] = Field(default_factory=list, description="静态扫描识别到但未能穿透的动态薄壳目标清单")
     referenced_dict_codes: List[str] = Field(default_factory=list, description="前端脚本/动态调用中直接引用的字典编码列表")
 
 

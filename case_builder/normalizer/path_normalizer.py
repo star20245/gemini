@@ -8,6 +8,17 @@ from typing import Any, Dict, List, Optional, Set
 from ..repo_index import RepoIndex
 
 
+FRONTEND_PROXY_CONFIG_FILES = (
+    "vite.config.ts",
+    "vite.config.js",
+    "vue.config.ts",
+    "vue.config.js",
+    "webpack.config.js",
+    "next.config.js",
+    "next.config.mjs",
+)
+
+
 class PathNormalizer:
     GENERIC_TAIL_SEGMENTS = frozenset({"api", "v1", "v2", "common", "tablelist", "form", "list", "detail", "index", "public"})
 
@@ -58,7 +69,7 @@ class PathNormalizer:
                         _add(ctx_set, m.group(1))
 
         for base_dir in filter(None, {project_root, client_root}):
-            for cfg in ("vue.config.js", "vue.config.ts", "vite.config.js", "vite.config.ts"):
+            for cfg in FRONTEND_PROXY_CONFIG_FILES:
                 cpath = os.path.join(base_dir, cfg)
                 if not os.path.isfile(cpath):
                     continue

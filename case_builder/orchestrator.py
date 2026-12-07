@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import logging
 import os
@@ -375,17 +374,6 @@ class PipelineOrchestrator:
         if baseline_text:
             for bfile in baseline.source_files:
                 ledger.register_range(bfile, origin="initial")
-        comp_dirs = [os.path.dirname(entry.component_path)]
-        for agg_comp in ui_rules.aggregated_components:
-            agg_dir = os.path.dirname(agg_comp)
-            if agg_dir and agg_dir not in comp_dirs:
-                comp_dirs.append(agg_dir)
-        sb_rel_set = {sb.rel_path.replace("\\", "/") for sb in source_blocks}
-        for comp_dir in comp_dirs:
-            for extra in ("custom.js", "custom.ts", "config.js", "rules.js"):
-                extra_rel = os.path.join(comp_dir, extra).replace("\\", "/")
-                if extra_rel not in sb_rel_set and os.path.isfile(os.path.join(self.client_root, extra_rel)):
-                    ledger.register_range(extra_rel, origin="initial")
         for call in network_calls:
             if call.api_file:
                 ledger.register_range(call.api_file, origin="initial")
@@ -519,20 +507,6 @@ class PipelineOrchestrator:
         with record_llm_timings(llm_timings):
             prep = self._prepare_feature_bundle(entry)
             asset, critic_report = self.investigator.investigate_bundle(
-                prep["bundle"],
-                prep["toolkit"],
-                mode=self.mode,
-            )
-        return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
-
-    async def abuild_feature(self, entry: ClientEntry) -> FeatureAsset:
-        """异步端到端构建单个业务功能点的业务规则矩阵与测试用例"""
-        if self.investigator is None:
-            raise ValueError("构建业务规则与测试用例需要配置模型")
-        llm_timings: List[Dict[str, Any]] = []
-        with record_llm_timings(llm_timings):
-            prep = await asyncio.to_thread(self._prepare_feature_bundle, entry)
-            asset, critic_report = await self.investigator.ainvestigate_bundle(
                 prep["bundle"],
                 prep["toolkit"],
                 mode=self.mode,
@@ -848,67 +822,5 @@ class PipelineOrchestrator:
                             record_failure(entry, e)
         finally:
             self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
-
-        return self._finish_pipeline_run(plan, generated_assets, rejected_assets)
-
-    async def arun_pipeline(
-        self,
-        target_entry_id: Optional[str] = None,
-        max_entries: Optional[int] = None,
-        resume: bool = False,
-        workers: int = 1,
-    ) -> List[FeatureAsset]:
-        """异步端到端处理流水线：使用 asyncio 并发调度 abuild_feature 与原子汇总导出"""
-        plan = await asyncio.to_thread(
-            self._plan_pipeline_run,
-            target_entry_id=target_entry_id,
-            max_entries=max_entries,
-            resume=resume,
-            workers=workers,
-        )
-        if plan is None:
-            return []
-        pending_entries = plan["pending_entries"]
-        cumulative_dict = plan["cumulative_dict"]
-        baseline = plan["baseline"]
-        eff_workers = plan["workers"]
-        if not pending_entries:
-            await asyncio.to_thread(self.repository.export_summary_bundle, cumulative_dict, project_baseline=baseline)
-            return list(cumulative_dict.values())
-
-        generated_assets: List[FeatureAsset] = []
-        rejected_assets: List[FeatureAsset] = []
-        sem = asyncio.Semaphore(eff_workers)
-
-        async def _aprocess_one(idx: int, entry: ClientEntry) -> Optional[FeatureAsset]:
-            async with sem:
-                entry_t0 = time.monotonic()
-                try:
-                    logger.info("[%s/%s] 正在异步分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
-                    asset = await self.abuild_feature(entry)
-                    asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
-                    await asyncio.to_thread(self.repository.persist_incremental, entry, asset, cumulative_dict)
-                    logger.info(
-                        "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
-                        entry.entry_title,
-                        len(asset.business_rules),
-                        len(asset.test_cases),
-                        asset.agent_metadata["duration_ms"],
-                    )
-                    return asset
-                except Exception as exc:
-                    record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
-                    if isinstance(exc, DeliveryRejected):
-                        rejected_assets.append(exc.asset)
-                        record["draft_file"] = exc.draft_file
-                    self.last_failed_entries.append(record)
-                    logger.error("✗ [%s] 异步处理失败: %s", entry.entry_title, exc)
-                    return None
-
-        try:
-            results = await asyncio.gather(*[_aprocess_one(idx, entry) for idx, entry in enumerate(pending_entries, 1)])
-            generated_assets.extend(a for a in results if a is not None)
-        finally:
-            await asyncio.to_thread(self.repository.export_summary_bundle, cumulative_dict, project_baseline=baseline)
 
         return self._finish_pipeline_run(plan, generated_assets, rejected_assets)

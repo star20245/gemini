@@ -244,7 +244,8 @@ class TestBatch1CriticalFixes(unittest.TestCase):
             with open(os.path.join(tmp, "src", "views", "a", "shell.vue"), "w", encoding="utf-8") as f:
                 f.write('<template><component :is="activeComp" /></template><script setup>const activeComp = "remote"</script>')
             shell_entry = ClientEntry(entry_id="2", entry_title="S", route_path="/s", component_path="src/views/a/shell.vue")
-            sigs2 = AnomalyDetector.inspect(tmp, shell_entry, UIRules(), [], [], [])
+            shell_ui = va.extract_ui_rules(tmp, shell_entry.component_path)
+            sigs2 = AnomalyDetector.inspect(tmp, shell_entry, shell_ui, [], [], [])
             self.assertIn("ANOMALY_SHELL_COMPONENT", {s.code for s in sigs2})
 
     def test_investigator_pydantic_self_correction_and_8k_tool_budget(self):

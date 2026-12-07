@@ -355,12 +355,6 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertEqual(len(sem_timings), 3)
             self.assertTrue(any(t["stage"] == "STAGE2" for t in timings))
 
-            bundle = EntryEvidenceBundle(entry=entry, base_user_prompt="base", evidence_context=ctx)
-            asset_async, rep_async = asyncio.run(inv.ainvestigate_bundle(bundle, tk, mode="full"))
-            self.assertTrue(rep_async.passed)
-            self.assertTrue(asset_async.agent_metadata.get("speculative_stage2_parallel"))
-            self.assertEqual(len(asset_async.test_cases), 1)
-
     def test_route_boundary_isolation_universal_dead_import_pruning_and_deterministic_appendix(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "src", "api"), exist_ok=True)
@@ -493,30 +487,6 @@ class TestPerfOptimizations(unittest.TestCase):
                     f.result()
         self.assertLessEqual(peak, 2)
 
-        a_active = 0
-        a_peak = 0
-
-        class FakeAsyncClient:
-            async def post(self, url, headers=None, json=None):
-                nonlocal a_active, a_peak
-                a_active += 1
-                a_peak = max(a_peak, a_active)
-                await asyncio.sleep(0.03)
-                a_active -= 1
-                r = MagicMock()
-                r.raise_for_status.return_value = None
-                r.json.return_value = {
-                    "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                }
-                return r
-
-        with patch.object(prov, "_get_async_client", return_value=FakeAsyncClient()):
-            async def _run():
-                await asyncio.gather(*[prov._arequest_with_retries_with_usage({}, {}, 100) for _ in range(6)])
-            asyncio.run(_run())
-        self.assertLessEqual(a_peak, 2)
-
         err_resp = MagicMock()
         err_resp.status_code = 400
         err_resp.text = "invalid payload detail: bad parameter"
@@ -580,9 +550,6 @@ class TestPerfOptimizations(unittest.TestCase):
                         },
                     )
 
-                async def achat_turn(self, messages, **kwargs):
-                    return self.chat_turn(messages, **kwargs)
-
             prov = StubProvider()
             res_sync = SemanticEvidenceVerifier.verify(asset, ctx, prov, mode="strict")
             self.assertEqual(res_sync.supported_count, 4)
@@ -590,13 +557,6 @@ class TestPerfOptimizations(unittest.TestCase):
             body_skips = [f for f in res_sync.findings if f.code == "SEMANTIC_BODY_CHECK_SKIPPED"]
             self.assertEqual(len(body_skips), 1)
             self.assertFalse(body_skips[0].blocks_memory)
-            self.assertTrue(any(p == SRS_BODY_VERIFIER_SYSTEM_PROMPT for p in seen_body_prompts))
-
-            seen_body_prompts.clear()
-            res_async = asyncio.run(SemanticEvidenceVerifier.averify(asset, ctx, prov, mode="strict"))
-            self.assertEqual(res_async.supported_count, 4)
-            self.assertEqual(res_async.verified_ratio, 1.0)
-            self.assertEqual(len([f for f in res_async.findings if f.code == "SEMANTIC_BODY_CHECK_SKIPPED"]), 1)
             self.assertTrue(any(p == SRS_BODY_VERIFIER_SYSTEM_PROMPT for p in seen_body_prompts))
 
     def test_extract_items_supports_six_anchors_and_merges_adjacent(self):
@@ -677,11 +637,6 @@ class TestPerfOptimizations(unittest.TestCase):
                     if rids == ["BR_6"]:
                         return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
                     return TurnResponse(content='{"verdicts":[]}', parsed_dict={"verdicts": []}, raw_assistant_msg={"role": "assistant", "content": '{"verdicts":[]}'})
-
-                async def achat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
-                                   reasoning_effort=None, *, response_schema=None):
-                    return self.chat_turn(messages, tools=tools, tool_choice=tool_choice, temperature=temperature,
-                                         max_tokens=max_tokens, reasoning_effort=reasoning_effort, response_schema=response_schema)
 
             res = SemanticEvidenceVerifier.verify(asset, ctx, _IsolatedProvider(), mode="strict")
             self.assertEqual(res.contradicted_count, 1)

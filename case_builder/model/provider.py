@@ -1,7 +1,6 @@
-"""Unified OpenAI-compatible sync & async model provider."""
+"""Unified OpenAI-compatible model provider with pooled sync HTTP."""
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import json
 import logging
@@ -13,9 +12,7 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
-from weakref import WeakKeyDictionary
 
-import httpx
 import json_repair
 import requests
 from pydantic import BaseModel
@@ -127,7 +124,7 @@ class TurnResponse:
 
 
 class IModelProvider(ABC):
-    """Unified message interface for tool turns, async turns, and structured outputs."""
+    """Unified message interface for tool turns and structured outputs."""
 
     @abstractmethod
     def chat_turn(
@@ -142,28 +139,6 @@ class IModelProvider(ABC):
         response_schema: Optional[type[BaseModel]] = None,
     ) -> TurnResponse:
         pass
-
-    async def achat_turn(
-        self,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]] = None,
-        tool_choice: Optional[str] = None,
-        temperature: float = 0.2,
-        max_tokens: int = 16384,
-        reasoning_effort: Optional[str] = None,
-        *,
-        response_schema: Optional[type[BaseModel]] = None,
-    ) -> TurnResponse:
-        return await asyncio.to_thread(
-            self.chat_turn,
-            messages,
-            tools=tools,
-            tool_choice=tool_choice,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-            response_schema=response_schema,
-        )
 
     def generate_structured_json(
         self,
@@ -201,42 +176,6 @@ class IModelProvider(ABC):
                     messages.append({"role": "assistant", "content": turn.content})
                 messages.append({"role": "user", "content": f"请根据以下校验反馈重新输出 JSON。{str(exc)[:800]}"})
 
-    async def agenerate_structured_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        schema_model: type[Schema],
-        temperature: float = 0.2,
-        max_tokens: int = 16384,
-        reasoning_effort: Optional[str] = None,
-        *,
-        max_attempts: int = 2,
-    ) -> Schema:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be positive")
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        for attempt in range(1, max_attempts + 1):
-            turn = await self.achat_turn(
-                messages, temperature=temperature, max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort, response_schema=schema_model,
-            )
-            try:
-                if turn.truncated:
-                    raise ValueError("输出因长度限制截断，请精简后重新输出完整 JSON")
-                if turn.tool_calls or turn.parsed_dict is None:
-                    raise ValueError("此步骤需要一个 JSON 对象")
-                return schema_model.model_validate(turn.parsed_dict)
-            except ValueError as exc:
-                if attempt == max_attempts:
-                    raise
-                self._record_retry()
-                if turn.content and not turn.tool_calls:
-                    messages.append({"role": "assistant", "content": turn.content})
-                messages.append({"role": "user", "content": f"请根据以下校验反馈重新输出 JSON。{str(exc)[:800]}"})
-
     def _record_retry(self) -> None:
         pass
 
@@ -245,7 +184,7 @@ class IModelProvider(ABC):
 
 
 class UniversalOpenAICompatibleProvider(IModelProvider):
-    """OpenAI-compatible provider with pooled sync HTTP and native httpx async support."""
+    """OpenAI-compatible provider with pooled sync HTTP and concurrency limiting."""
 
     RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -266,24 +205,14 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         env_conc = os.environ.get("CODEGRAPH_LLM_MAX_CONCURRENCY", "8")
         self.max_concurrency = max(1, int(max_concurrency if max_concurrency is not None else env_conc))
         self._sync_sem = threading.BoundedSemaphore(self.max_concurrency)
-        self._async_sems: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
         self._local = threading.local()
         self._usage_lock = threading.Lock()
-        self._async_clients: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
         self.total_calls = 0
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_retries = 0
         self.total_length_truncations = 0
         self.total_json_repairs = 0
-
-    def _get_async_sem(self) -> asyncio.Semaphore:
-        loop = asyncio.get_running_loop()
-        sem = self._async_sems.get(loop)
-        if sem is None:
-            sem = asyncio.Semaphore(self.max_concurrency)
-            self._async_sems[loop] = sem
-        return sem
 
     def get_usage_stats(self) -> Dict[str, int]:
         with self._usage_lock:
@@ -306,36 +235,6 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             sess.mount("https://", adapter)
             self._local.session = sess
         return sess
-
-    def _get_async_client(self) -> httpx.AsyncClient:
-        loop = asyncio.get_running_loop()
-        with self._usage_lock:
-            for lp in list(self._async_clients.keys()):
-                cl = self._async_clients.get(lp)
-                if lp.is_closed() or cl is None or cl.is_closed:
-                    self._async_clients.pop(lp, None)
-            client = self._async_clients.get(loop)
-            if client is None or client.is_closed:
-                client = httpx.AsyncClient(
-                    timeout=self.timeout,
-                    limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
-                )
-                self._async_clients[loop] = client
-            return client
-
-    async def aclose(self) -> None:
-        with self._usage_lock:
-            clients = list(self._async_clients.values())
-            self._async_clients.clear()
-        for client in clients:
-            if not client.is_closed:
-                await client.aclose()
-
-    async def __aenter__(self) -> "UniversalOpenAICompatibleProvider":
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        await self.aclose()
 
     def _record_response_with_usage(self, data: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         usage = data.get("usage")
@@ -453,46 +352,6 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         msg, truncated, _usage = self._request_with_retries_with_usage(headers, payload, max_tokens)
         return msg, truncated
 
-    async def _arequest_with_retries_with_usage(
-        self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
-    ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
-        client = self._get_async_client()
-        sem = self._get_async_sem()
-        effective_retries = self.max_retries
-        attempt = 0
-        while attempt < effective_retries:
-            attempt += 1
-            http_status = 0
-            try:
-                async with sem:
-                    resp = await client.post(self.endpoint, headers=headers, json=payload)
-                    resp.raise_for_status()
-                    data = resp.json()
-                return self._record_response_with_usage(data, max_tokens)
-            except httpx.HTTPStatusError as e:
-                status = e.response.status_code
-                http_status = status
-                if status in (429, 502, 503, 504) and self.max_retries >= 3:
-                    effective_retries = max(effective_retries, self.max_retries + 1)
-                body = (e.response.text or "").strip()[:300]
-                if status not in self.RETRYABLE_HTTP_STATUS or attempt >= effective_retries:
-                    detail = f" - {body}" if body else ""
-                    raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}{detail}") from e
-                reason = f"HTTP {status}"
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, _TransientEmptyChoicesError) as e:
-                if attempt >= effective_retries:
-                    raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
-                reason = type(e).__name__
-            backoff = min(2 ** attempt, 16) if http_status in (429, 502, 503, 504) else min(2 ** (attempt - 1), 8)
-            logger.info("[ModelProvider] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, effective_retries)
-            self._record_retry()
-            await asyncio.sleep(backoff)
-        raise GatewayRequestError("调用大模型网关失败")
-
-    async def _arequest_with_retries(self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int) -> Tuple[Dict[str, Any], bool]:
-        msg, truncated, _usage = await self._arequest_with_retries_with_usage(headers, payload, max_tokens)
-        return msg, truncated
-
     @staticmethod
     def _emit_llm_timing(
         elapsed_ms: int,
@@ -547,32 +406,6 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         headers, payload = self._build_payload(messages, tools, tool_choice, temperature, max_tokens, reasoning_effort, response_schema)
         t0 = time.monotonic()
         msg, truncated, usage = self._request_with_retries_with_usage(headers, payload, max_tokens)
-        c_tok = int(usage.get("completion_tokens") or 0)
-        turn = self._message_to_native_turn(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
-        self._emit_llm_timing(
-            int((time.monotonic() - t0) * 1000),
-            usage,
-            has_tools="tools" in payload,
-            has_schema="response_format" in payload,
-            truncated=turn.truncated,
-            at_token_limit=bool(max_tokens > 0 and c_tok >= max_tokens),
-        )
-        return turn
-
-    async def achat_turn(
-        self,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]] = None,
-        tool_choice: Optional[str] = None,
-        temperature: float = 0.2,
-        max_tokens: int = 16384,
-        reasoning_effort: Optional[str] = None,
-        *,
-        response_schema: Optional[type[BaseModel]] = None,
-    ) -> TurnResponse:
-        headers, payload = self._build_payload(messages, tools, tool_choice, temperature, max_tokens, reasoning_effort, response_schema)
-        t0 = time.monotonic()
-        msg, truncated, usage = await self._arequest_with_retries_with_usage(headers, payload, max_tokens)
         c_tok = int(usage.get("completion_tokens") or 0)
         turn = self._message_to_native_turn(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
         self._emit_llm_timing(
