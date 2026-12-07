@@ -1,7 +1,7 @@
 # Tier-2 语义盲审（SEMANTIC）耗时与成本优化：单变量实证与 `git worktree` 执行手册
 
 > **文档状态**：可执行实验设计稿（按 `git worktree` 隔离执行，顺序 P1 → P2 → P3，未达门禁即删 worktree 止损归零）  
-> **设计日期**：2026-12-07  
+> **设计日期**：2026-12-07（2026-12-08 补充 P1 动态输出余量与防坑细节）  
 > **相关文档**：[Exp 6/7 跨代全量基准对照](benchmarks/enterprise_kb/exp6_full62_three_gen_comparison.md) | [Exp 7 原始汇总数据](benchmarks/enterprise_kb/exp7_enterprise_kb_full62_run_summary.json) | [通用内核边界归位与重构设计](15-core-boundary-realignment-and-refactor-assessment.md) | [设计与修改原则](../GEMINI.md)
 
 ---
@@ -41,7 +41,7 @@
 
 ### 2.2 执行优先级（严格串行）
 
-1. **P1 · 实验 1（预算驱动动态装箱 / 放宽微批粒度）** —— 改动最小、风险最低，先压减 458 次碎片调用与并发排队；
+1. **P1 · 实验 1（预算驱动动态装箱 / 放宽微批粒度 + 按批动态输出余量）** —— 改动最小、风险最低，先压减 458 次碎片调用与并发排队；
 2. **P2 · 实验 3（评审推理档位独立化 / 两级级联盲审）** —— 在 P1 收敛后的 `main` 基线上，直击 `373k` 推理 Token；
 3. **P3 · 实验 2（页内稳定前缀与网关缓存亲和）** —— 在 P1/P2 收敛后的 `main` 基线上，先跑 0 侵入网关探针，再决定是否实施前缀共享与缓存键。
 
@@ -129,28 +129,33 @@ git branch -D exp/<variant>
 
 ## 四、P1 / P2 / P3 逐项代码实现规格（本地可直接按此实施）
 
-### P1 · 实验 1：预算驱动动态装箱，放宽固定微批粒度
+### P1 · 实验 1：预算驱动动态装箱，放宽微批粒度 + 按批动态输出余量
 
-* **开源对标**：`The-PR-Agent/pr-agent`（`AttemptTokenBudget` + `pr_processing.py` 预算优先装箱）。
-* **核心假设**：在 `workers=4`、`CODEGRAPH_LLM_MAX_CONCURRENCY=8` 下，每页仅分到 ~2 个并发槽；固定 `RULE_BATCH_SIZE=3` 将 ~17 条规则/页硬切成 6–7 批，产生严重串行排队与系统提示词重复开销。由于 `_execute_task_isolated_sync` 已有**失败/截断自动二分拆批重试**兜底，应放宽初始装箱上限。
+* **开源对标**：`The-PR-Agent/pr-agent`（`AttemptTokenBudget` + `pr_processing.py` 预算优先装箱、预留输出/推理空间）。
+* **核心假设**：在 `workers=4`、`CODEGRAPH_LLM_MAX_CONCURRENCY=8` 下，每页仅分到 ~2 个并发槽；固定 `RULE_BATCH_SIZE=3` 将 ~17 条规则/页硬切成 6–7 批，产生严重串行排队与系统提示词重复开销；同时微批固定 `MICRO_BATCH_MAX_TOKENS=8192` 在规则增多时易触发假性截断并引发二分拆批重试。由于 `_execute_task_isolated_sync` 已有**失败/截断自动二分拆批重试**兜底，应放宽初始装箱上限，并按本批规则规模动态计算输出余量（设地板与天花板）。
 * **改动范围（唯一文件）**：`case_builder/agent/semantic_verifier.py`（及对应单测 `case_builder/tests/test_perf_optimizations.py`）。
 * **严格不变项**：不修改 `SEMANTIC_VERIFIER_SYSTEM_PROMPT`、`reasoning_effort`、`temperature`、增量复用逻辑与二分重试逻辑。
 
+#### 按批动态算 `max_tokens` 的统一规格（`p1a` 与 `p1b` 共用）
+* 固定小微批基准线设为 `DEFAULT_MICRO_BATCH_SIZE = 3`（**严禁**写成 `cls.RULE_BATCH_SIZE`，否则把 `RULE_BATCH_SIZE` 改成 `8` 后会连带把 `8` 条规则压回 `8192`）；
+* 规则数 `<= 3` 时沿用 `cls.MICRO_BATCH_MAX_TOKENS`（`8192`）；规则数 `> 3` 时按本批规则数线性预留输出余量，并在 `[8192, 16384]` 区间内夹紧（例如 `min(16384, max(cls.MICRO_BATCH_MAX_TOKENS, len(rule_items) * 2048))`）；当二分拆回 `<= 3` 条时自动回到 `8192`。
+
 #### 变体 `exp/p1a-batch8`（定长放大对照）
-1. 将类常量 `RULE_BATCH_SIZE` 从 `3` 改为 `8`。
-2. 在 `_execute_task_isolated_sync()` 调用 `_run_single_sync()`（或 `_run_single_sync()` 内部计算 `max_tok`）时，保证单批规则数 `> 3` 时 `max_tokens = 16384`（避免沿用按 3 条设定的 `MICRO_BATCH_MAX_TOKENS = 8192` 导致假性长度截断；二分拆回 `<= 3` 条后仍可使用 `8192`）。
+1. 将类常量 `RULE_BATCH_SIZE` 从 `3` 改为 `8`（保留 `DEFAULT_MICRO_BATCH_SIZE = 3` 作为输出余量基准）。
+2. 在 `_run_single_sync()` / `_execute_task_isolated_sync()` 中按上述动态 `max_tokens` 公式计算输出上限（不再简单按 `is_micro` 写死 `8192`）。
 3. 跑 `pytest -q`（若 `test_perf_optimizations.py` 中旧用例硬断言了 `3` 条一拆，先在实验分支中记录该断言差异，晋级时同步调整测试入参条数或预期批次数）。
 
 #### 变体 `exp/p1b-budget12k`（双阈值预算动态装箱对照）
 1. 在 `SemanticEvidenceVerifier` 中设定：
    * `RULE_BATCH_SIZE = 10`（单批最大规则条数上限）；
-   * `RULE_BATCH_CHAR_BUDGET = 12000`（单批规则序列化的近似字符预算上限）。
+   * `RULE_BATCH_CHAR_BUDGET = 12000`（单批规则序列化的近似字符预算上限）；
+   * `DEFAULT_MICRO_BATCH_SIZE = 3`（输出余量基准线）。
 2. 新增辅助方法 `_chunk_rule_items(cls, delta_items: List[RuleEvidenceItem]) -> List[List[RuleEvidenceItem]]`：
    * 按现有 `_serialize_task_payload` 的单条规则结构精确计算每条 `RuleEvidenceItem` 的 JSON 字符数；
    * 顺序贪心装箱：若当前桶非空且（`len(cur) >= cls.RULE_BATCH_SIZE` 或 `cur_chars + item_chars > cls.RULE_BATCH_CHAR_BUDGET`），则封桶新开一桶；
    * 单条规则自身超过预算时允许独占 1 桶，防止死循环。
 3. 在 `_build_verification_tasks()` 中用 `chunks = cls._chunk_rule_items(delta_items)` 替换原先按 `cls.RULE_BATCH_SIZE` 的定长切片与单批判断（`if len(chunks) == 1:` 走单批快路径）。
-4. 同 `p1a`：单批 `len(task.rule_items) > 3` 时 `max_tokens = 16384`。
+4. 按上述动态 `max_tokens` 公式计算输出上限，并同步观测 `include_body`（首/合批附带 `srs_claims`）同批合并时是否触发拆批或 `SEMANTIC_BODY_CHECK_SKIPPED`。
 
 #### 拉起与运行命令
 ```bash
@@ -175,7 +180,7 @@ git worktree add -b exp/p1b-budget12k ../gemini-wt-p1b main
 
 #### 变体 `exp/p2b-cascade`（两级级联盲审：快筛 + 异常项深度复审）
 1. **Pass 1（快筛）**：在 `verify()` 中保持既有分批与并发结构，先用 `reasoning_effort="none"`（或网关最低快筛档位）执行一轮盲审，得到初筛 `verdicts_pass1`。
-2. **筛选升级集**：提取初筛结果为 `CONTRADICTED`、`UNVERIFIABLE` 或被跳过/漏判的 `rule_id` 子集 `escalate_items`（预期仅占 6%–15%）。
+2. **筛选升级集**：提取初筛结果为 `CONTRADICTED`、`UNVERIFIABLE` 或被跳过/漏判的 `rule_id` 子集 `escalate_items`（预期仅占 6%–15%，但留意按页聚合时触发二审的页面比例与额外 RTT）。
 3. **Pass 2（深度复核）**：若 `escalate_items` 非空，仅对这部分规则用 `reasoning_effort=None`（`strict` 深度推理）重审一次，并用 Pass 2 裁决覆盖对应规则的 Pass 1 裁决；若为空则直接结束。
 4. **核心高压验证**：除 6 页隔离样本集外，若 `p2a` 或 `p2b` 初测达标，**必须额外抽测历史真矛盾样本页**，确认“低思考快筛”不存在将真矛盾直接误判为 `SUPPORTED` 的假阴性漏拦；出现任意 1 条真矛盾漏拦即直接止损归零。
 
@@ -264,8 +269,8 @@ PY
 | 轮次 | worktree 分支 / 变体 | 隔离样本数 | 墙钟耗时 (s) | `SEMANTIC` 调用数 | `SEMANTIC` 累计耗时 (s) | `SEMANTIC` 推理 Tokens | `SEMANTIC` 缓存命中率 | 截断 / 重试 | 真矛盾哨兵 (`BR_011`) | 实证率 / 误杀数 | 裁决（晋级 / 止损归零） |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Base** | `main`（`BATCH=3`, `strict`） | 6 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | 拦截 | *TBD* / 0 | 基线 |
-| **P1-a** | `exp/p1a-batch8`（定长 `BATCH=8`） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
-| **P1-b** | `exp/p1b-budget12k`（`<=10` 且 `<=12K`） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
+| **P1-a** | `exp/p1a-batch8`（定长 `BATCH=8` + 动态余量） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
+| **P1-b** | `exp/p1b-budget12k`（`<=10` 且 `<=12K` + 动态余量） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
 | **P2-a** | `exp/p2a-effort-low`（受控推理档位） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
 | **P2-b** | `exp/p2b-cascade`（两级级联盲审） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
 | **P3** | `exp/p3-cache-affinity`（稳定前缀 + 亲和键） | 同上 | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *待测* |
