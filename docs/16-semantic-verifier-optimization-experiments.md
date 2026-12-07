@@ -1,7 +1,7 @@
 # Tier-2 语义盲审（SEMANTIC）耗时与成本优化：单变量实证与 `git worktree` 执行手册
 
 > **文档状态**：可执行实验设计稿（按 `git worktree` 隔离执行，顺序 P1 → P2 → P3，未达门禁即删 worktree 止损归零）  
-> **设计日期**：2026-12-07（2026-12-08 补充 P1 动态输出余量与防坑细节）  
+> **设计日期**：2026-12-07（2026-12-08 补充 P1 动态输出余量及 P2/P3 实操细节与探针脚本）  
 > **相关文档**：[Exp 6/7 跨代全量基准对照](benchmarks/enterprise_kb/exp6_full62_three_gen_comparison.md) | [Exp 7 原始汇总数据](benchmarks/enterprise_kb/exp7_enterprise_kb_full62_run_summary.json) | [通用内核边界归位与重构设计](15-core-boundary-realignment-and-refactor-assessment.md) | [设计与修改原则](../GEMINI.md)
 
 ---
@@ -172,17 +172,21 @@ git worktree add -b exp/p1b-budget12k ../gemini-wt-p1b main
 
 * **开源对标**：`openai/codex` Guardian Reviewer（`preferred_reasoning_effort` 评审角色推理档位解耦）；`anomalyco/opencode` 分层推理控制。
 * **核心假设**：Exp 7 中 `SEMANTIC` 消耗 `373k` 推理 Token（占盲审总输出 65.8%），但 94% 规则为明确 `SUPPORTED`，全量无上限深度推理是尾延迟主因。
-* **改动范围**：仅 `case_builder/agent/semantic_verifier.py`（必要时查看 `case_builder/model/provider.py` 确认网关支持的 `reasoning_effort` 枚举值）。
+* **改动范围**：仅 `case_builder/agent/semantic_verifier.py`（先核对 `case_builder/model/provider.py` 确认网关/Provider 实际支持的 `reasoning_effort` 传参方式与合法枚举值，避免传参被静默忽略或报错）。
 
 #### 变体 `exp/p2a-effort-low`（单级受控推理档位）
-1. 在 `_run_single_sync()` 中，将 `strict` 模式的 `reasoning_effort` 从 `None`（默认深度思考）改为明确受控档位（优先测试 `"low"`；若网关仅支持开关型则测 `"minimal"` / 网关对应低档）。
-2. （可选二次单测，勿与第 1 点混在第一次跑）在 `SEMANTIC_VERIFIER_SYSTEM_PROMPT` 中补充一句约束：对 `SUPPORTED` 规则仅输出不超过 20 字的精简依据，仅对 `CONTRADICTED` / `UNVERIFIABLE` 展开完整子句差异。
+1. 在 `_run_single_sync()` 中，将 `strict` 模式的 `reasoning_effort` 从 `None`（默认深度思考）改为明确受控档位（优先测试 `"low"`；若网关仅支持开关型或特定取值则按 Provider 实际支持档位设低档）。
+2. **分步验证，勿一次性混改**：
+   * 第一次跑只改 `reasoning_effort` 低档，观察 `SEMANTIC` 推理 Token、累计耗时、墙钟耗时及 `BR_011` 哨兵表现；
+   * 若单调低档仍偏慢或有余量，再另起对照测“对 `SUPPORTED` 规则约束精简输出、仅对 `CONTRADICTED` / `UNVERIFIABLE` 展开完整子句差异”。
 
 #### 变体 `exp/p2b-cascade`（两级级联盲审：快筛 + 异常项深度复审）
-1. **Pass 1（快筛）**：在 `verify()` 中保持既有分批与并发结构，先用 `reasoning_effort="none"`（或网关最低快筛档位）执行一轮盲审，得到初筛 `verdicts_pass1`。
-2. **筛选升级集**：提取初筛结果为 `CONTRADICTED`、`UNVERIFIABLE` 或被跳过/漏判的 `rule_id` 子集 `escalate_items`（预期仅占 6%–15%，但留意按页聚合时触发二审的页面比例与额外 RTT）。
+1. **Pass 1（快筛）**：在 `verify()` 中保持既有分批与并发结构，先用最低/无推理档位（如网关支持的 `"none"` / `"minimal"` / `"low"`）执行一轮盲审，得到初筛 `verdicts_pass1`。
+2. **筛选升级集**：提取初筛结果为 `CONTRADICTED`、`UNVERIFIABLE` 或被跳过/漏判的 `rule_id` 子集 `escalate_items`（预期仅占 6%–15%）。
 3. **Pass 2（深度复核）**：若 `escalate_items` 非空，仅对这部分规则用 `reasoning_effort=None`（`strict` 深度推理）重审一次，并用 Pass 2 裁决覆盖对应规则的 Pass 1 裁决；若为空则直接结束。
-4. **核心高压验证**：除 6 页隔离样本集外，若 `p2a` 或 `p2b` 初测达标，**必须额外抽测历史真矛盾样本页**，确认“低思考快筛”不存在将真矛盾直接误判为 `SUPPORTED` 的假阴性漏拦；出现任意 1 条真矛盾漏拦即直接止损归零。
+4. **双维度账本对比与假阴性高压校验**：
+   * **防“省了推理 Token、没省墙钟”**：即使单条规则升级率仅 ~6%–15%，只要页面里出现 `UNVERIFIABLE`（Exp 7 涉及 38/62 页），按页聚合后仍可能触发 Pass 2 的额外串行 RTT。跑完后务必把 `p2a`（单轮降档）与 `p2b`（两级级联）并列对比总墙钟耗时；
+   * **零假阴性红线**：除 6 页隔离样本集外，若 `p2a` 或 `p2b` 初测达标，**必须额外抽测历史真矛盾样本页**，确认“低思考快筛”不存在将真矛盾直接误判为 `SUPPORTED` 的假阴性漏拦；出现任意 1 条真矛盾漏拦即直接止损归零。
 
 #### 拉起命令
 ```bash
@@ -194,24 +198,24 @@ git worktree add -b exp/p2b-cascade ../gemini-wt-p2b main
 
 ### P3 · 实验 2：页内稳定前缀结构与网关缓存亲和
 
-> **前置条件**：在 P1、P2 全部收口后的最新 `main` 上执行。若 P1 装箱后绝大多数页面已经降为 1 批/页且 `PATCH` 占比很低，需先评估剩余可复用空间是否值得引入复杂度。
+> **前置条件**：在 P1、P2 全部收口后的最新 `main` 上执行。先看 P1 之后单页平均批次数和 `PATCH` 重验占比——若绝大多数页面已降为 1 批/页且多批/跨轮重验很少，同页微批缓存的边际收益会明显变小，需结合探针结果审慎判断是否值得引入复杂度。
 
 * **开源对标**：`openai/codex`（`PromptCacheKey` + `prepare_review_prewarm`）、`anomalyco/opencode`（`acceptsAffinity` + `promptCacheKey`）、`cline/cline`（multipart `cache_control: {"type": "ephemeral"}`）。
 
 #### 第一步：0 侵入网关缓存探针（不改仓库代码，先验真）
-在本地跑一个最小一次性脚本，向当前使用的 `CODEGRAPH_LLM_BASE_URL` / `MODEL` 连续发送 2 次带 `~2500` tokens 相同前缀的请求，分别测试：
-1. **默认裸请求**：两次请求的 `usage.prompt_tokens_details.cached_tokens` 是否 > 0；
-2. **附带 `prompt_cache_key`**：传 `"prompt_cache_key": "probe-page-001"` 是否被网关接受（不报 HTTP 400）且显著提高 `cached_tokens`；
+在本地终端运行一段最小探针脚本（读取环境变量 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），向目标网关连续发送相同长前缀（约 `2500` tokens）请求，分别测试：
+1. **默认裸请求**：两次请求的 `usage.prompt_tokens_details.cached_tokens`（或 `cache_read_input_tokens`）是否 `> 0`；
+2. **附带 `prompt_cache_key`**：传 `"prompt_cache_key": "probe-sem-001"` 是否被网关接受（不报 HTTP 400）且显著提高缓存命中；
 3. **附带 `cache_control`**：multipart content 块带 `{"type": "text", "text": "...", "cache_control": {"type": "ephemeral"}}` 是否生效；
-4. **并发齐发 vs 首批预热**：同时并发发 3 个相同前缀请求，观察后 2 个是否因冷启动竞态（Thundering Herd）出现 0 命中。
+4. **并发齐发（3 路并发）**：同时并发发 3 个相同前缀请求，观察后 2 个是否因冷启动竞态（Thundering Herd）出现 `0` 命中。
 
-> **提前止损点**：若网关对以上所有方式均不支持或 `cached_tokens` 始终为 0，直接记录探针结论并终止 P3，无需建 worktree 改代码。
+> **提前止损点**：若网关对以上所有方式均不支持（返回 400 或缓存命中始终为 0），直接记录探针结论并终止 P3，无需建 worktree 改代码。
 
 #### 第二步：变体 `exp/p3-cache-affinity`（仅当探针证实有效时实施）
 1. **改动文件**：`case_builder/model/provider.py`、`case_builder/agent/semantic_verifier.py`。
 2. **Provider 透传**：在 `IModelProvider.chat_turn()` 与 `UniversalOpenAICompatibleProvider._build_payload()` 增加可选参数 `prompt_cache_key: Optional[str] = None`（仅非空且探针证实网关支持时写入 payload）。
 3. **页内静态前缀稳定化**：在 `SemanticEvidenceVerifier` 中，将同页多批共享的静态内容（`system_prompt` + `judge_rules_prompt` + 按路径与行号确定性排序的页级共享上下文摘要）固定置顶，把差异化的待审规则数组放在 user message 末尾，并为同页所有批次及跨轮 `PATCH` 复验绑定统一的页级 key（如 `f"sem:{sha256(route_path or component_path)[:16]}"`）。
-4. **反面代价核对**：对比开启后总 `prompt_tokens` 是否因共享前缀复制而膨胀、总 `cached_tokens` 收益是否净覆盖膨胀成本、以及墙钟耗时是否真的下降。
+4. **反面代价核对**：核算开启后总 `prompt_tokens` 是否因共享前缀复制而净膨胀、总 `cached_tokens` 减免是否净覆盖膨胀、以及端到端墙钟耗时是否真的下降。
 
 ```bash
 git worktree add -b exp/p3-cache-affinity ../gemini-wt-p3 main
