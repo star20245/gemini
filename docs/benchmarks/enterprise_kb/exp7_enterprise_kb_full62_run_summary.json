@@ -1,0 +1,128 @@
+{
+  "generated_at": "2026-12-07T10:11:56.447831+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 4,
+  "elapsed_seconds": 1681.62,
+  "entries": {
+    "total": 62,
+    "skipped_resume": 0,
+    "succeeded": 61,
+    "failed": 1
+  },
+  "usage": {
+    "calls": 723,
+    "prompt_tokens": 7600927,
+    "completion_tokens": 1500007,
+    "total_tokens": 9100934,
+    "retries": 1,
+    "length_truncations": 2,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 62,
+    "critic_rejected": 1,
+    "critic_first_pass": 46,
+    "critic_final_pass": 61,
+    "avg_steps": 2.98
+  },
+  "failed_entries": [
+    {
+      "entry": "我发起表单流程",
+      "route": "/security/flowable/bwActFormLaunch/",
+      "error": "规则 BR_011 与源码语义矛盾: 每页条数默认值 [10, 15, 20, 30, 50] 与源码一致；但规则称“页码修正为总条数除每页条数的向下取整结果”，而源码虽计算了 `const offset = Math.floor(count / this.size)`，却只在 offset 为 0 时才把 this.offset 置为 1，非 0 时并未把 this.offset 赋为该向下取整结果，页码实际保持不变。规则描述的页码修正行为与源码可见逻辑明确不符。 | 源码依据:         const offset = Math.floor(count / this.size);\n        if(offset == 0){ this.offset = 1 }",
+      "draft_file": "drafts/9bd4cf985fbb550bc22a9601ff07fdc526932c085688c744a010218b222e122a.json"
+    }
+  ],
+  "top_slow_entries": [
+    {
+      "entry": "企业知识库 -> 日志审计主页面",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/System/LogAudit/logIndex/",
+      "duration_ms": 209437,
+      "steps": 4
+    },
+    {
+      "entry": "企业知识库 -> 知识文件库",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libFile/",
+      "duration_ms": 209093,
+      "steps": 4
+    },
+    {
+      "entry": "企业知识库 -> 问答助手详情页",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/QAAssistant/assistantDetail/",
+      "duration_ms": 193202,
+      "steps": 6
+    },
+    {
+      "entry": "企业知识库 -> 知识切片",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libSlice/",
+      "duration_ms": 168593,
+      "steps": 3
+    },
+    {
+      "entry": "问答助手",
+      "route": "/chat/:id",
+      "duration_ms": 167140,
+      "steps": 2
+    }
+  ],
+  "llm_stage_breakdown": {
+    "EXPLORE": {
+      "calls": 107,
+      "elapsed_ms": 415423,
+      "prompt_tokens": 2190367,
+      "completion_tokens": 34094,
+      "reasoning_tokens": 7030,
+      "cached_tokens": 1033216
+    },
+    "SYNTHESIZE": {
+      "calls": 64,
+      "elapsed_ms": 3243807,
+      "prompt_tokens": 1484012,
+      "completion_tokens": 615577,
+      "reasoning_tokens": 193122,
+      "cached_tokens": 315264
+    },
+    "SEMANTIC": {
+      "calls": 458,
+      "elapsed_ms": 5031645,
+      "prompt_tokens": 1390851,
+      "completion_tokens": 567171,
+      "reasoning_tokens": 373179,
+      "cached_tokens": 38400
+    },
+    "STAGE2": {
+      "calls": 74,
+      "elapsed_ms": 1764344,
+      "prompt_tokens": 2101522,
+      "completion_tokens": 247675,
+      "reasoning_tokens": 58244,
+      "cached_tokens": 470656
+    },
+    "PATCH": {
+      "calls": 14,
+      "elapsed_ms": 201555,
+      "prompt_tokens": 415204,
+      "completion_tokens": 28401,
+      "reasoning_tokens": 12209,
+      "cached_tokens": 67584
+    },
+    "API_MAP": {
+      "calls": 5,
+      "elapsed_ms": 16420,
+      "prompt_tokens": 8673,
+      "completion_tokens": 398,
+      "reasoning_tokens": 0,
+      "cached_tokens": 6272
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": false,
+    "model_calls": 1,
+    "note": ""
+  }
+}
