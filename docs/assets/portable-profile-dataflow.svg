@@ -28,7 +28,7 @@
 
   <!-- Title & Subtitle -->
   <text x="540" y="38" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">极简双层定制、证据区间诚实性与 Error-Driven 诊断闭环架构</text>
-  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">重图谱薄通用 (VueAdapter 冻结为加速层) · 结构事实 vs 4字段规则分离 · 栈无关未观察区间声明 · 离线 A/B/C 分桶诊断</text>
+  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">重图谱薄通用 (VueAdapter 冻结为加速层) · 结构事实 vs 4字段规则分离 · 裁判可见区间诚实性 · 0-LLM 结构化 A/B/C 分桶诊断</text>
 
   <!-- Layer 1 Container: y=72..172 (h=100) -->
   <rect x="25" y="72" width="1030" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
@@ -36,7 +36,7 @@
 
   <!-- Layer 2 Container: y=200..312 (h=112) -->
   <rect x="25" y="200" width="1030" height="112" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
-  <text x="37" y="216" font-size="11" font-weight="bold" fill="#64748b">2. 栈无关取证核、存量加速层与证据区间诚实性 (Stack-Agnostic Core &amp; Range Honesty)</text>
+  <text x="37" y="216" font-size="11" font-weight="bold" fill="#64748b">2. 栈无关取证核、存量加速层与裁判可见区间诚实性 (Stack-Agnostic Core &amp; Span Honesty)</text>
 
   <!-- Layer 3 Container: y=340..534 (h=194) -->
   <rect x="25" y="340" width="1030" height="194" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
@@ -99,9 +99,10 @@
 
   <rect x="722" y="100" width="315" height="60" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
   <text x="879" y="118" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">跨项目共享规则目录 (Shared Rules)</text>
-  <text x="879" y="135" font-size="9.5" fill="#14532d" text-anchor="middle">内置 case_builder/rules/*.yml + ~/.casebuilder/rules/</text>
-  <text x="879" y="150" font-size="9.5" fill="#14532d" text-anchor="middle">同 id 项目覆写 · text: "" 即禁用 · 跨仓验证后晋升</text>
+  <text x="879" y="135" font-size="9.2" fill="#14532d" text-anchor="middle">~/.casebuilder/rules/*.yml（内置目录留空扩展位）</text>
+  <text x="879" y="150" font-size="9.0" fill="#14532d" text-anchor="middle">同 id 覆写 · text: "" 禁用 · --no-user-rules / 环境变量隔离</text>
 
+  <!-- Small Edge Label in Layer 1 -->
   <text x="709" y="123" font-size="8.5" font-weight="bold" fill="#b45309" text-anchor="middle">晋升</text>
 
   <!-- Layer 2 Boxes (y=228, h=72, w=315, x=42,382,722) -->
@@ -116,31 +117,31 @@
   <text x="539" y="282" font-size="9.5" fill="#78350f" text-anchor="middle">VueAdapter 冻结为存量加速层（只减不增）</text>
 
   <rect x="722" y="228" width="315" height="72" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
-  <text x="879" y="247" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">EvidenceContext + 证据区间诚实性</text>
-  <text x="879" y="265" font-size="9.5" fill="#1e3a8a" text-anchor="middle">透传 observed_ranges 与「未观察行区间声明」</text>
-  <text x="879" y="282" font-size="9.5" fill="#1e3a8a" text-anchor="middle">合并两级扁平 rules · 跨栈消除视野残缺误杀</text>
+  <text x="879" y="247" font-size="11.5" font-weight="bold" fill="#1e40af" text-anchor="middle">EvidenceContext + 裁判可见区间声明</text>
+  <text x="879" y="265" font-size="9.3" fill="#1e3a8a" text-anchor="middle">按裁判可见行区间生成「未观察区间声明」</text>
+  <text x="879" y="282" font-size="9.3" fill="#1e3a8a" text-anchor="middle">合并两级扁平 rules · 严格区分冲突与缺失证伪</text>
 
   <!-- Edge Labels between Layer 1 & 2 -->
   <text x="172" y="191" font-size="8.5" font-weight="bold" fill="#1e40af" text-anchor="middle">验真入库</text>
   <text x="695" y="184" font-size="8.5" font-weight="bold" fill="#475569" text-anchor="middle">两级叠加 (id 覆写)</text>
 
-  <!-- Layer 3 Row 1 Box: rules/matcher.py (y=364, h=50, x=190, w=700) -->
+  <!-- Layer 3 Row 1 Box: rules/loader.py (y=364, h=50, x=190, w=700) -->
   <rect x="190" y="364" width="700" height="50" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
-  <text x="540" y="383" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">rules/matcher.py（按 when.ext / when.regex / scope 零噪音按需注入）</text>
-  <text x="540" y="401" font-size="9.5" fill="#1e3a8a" text-anchor="middle">当前页未命中条件时 0 字符注入（绝不跨栈污染）· 严格按 role 分流至运动员与裁判</text>
+  <text x="540" y="383" font-size="11.8" font-weight="bold" fill="#1e40af" text-anchor="middle">rules/loader.py（load_rules / match_rules · 严格 AND 零噪音过滤）</text>
+  <text x="540" y="401" font-size="9.3" fill="#1e3a8a" text-anchor="middle">按 when.ext / when.regex / scope 匹配 · 未命中 0 字符注入 · 生效规则 ID 记入 applied_rules</text>
 
   <!-- Layer 3 Row 2 Boxes (y=440, h=82, w=460, x=42 & 578) -->
   <rect x="42" y="440" width="460" height="82" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="272" y="460" font-size="12" font-weight="bold" fill="#6b21a8" text-anchor="middle">运动员：AgenticInvestigator</text>
-  <text x="272" y="478" font-size="9.5" fill="#581c87" text-anchor="middle">仅注入命中的 role: writer 规则（≤10 条 / ≤1000 字）</text>
-  <text x="272" y="494" font-size="9.5" fill="#581c87" text-anchor="middle">不混入 source_corpus，防止污染角色/锚点反向核查</text>
-  <text x="272" y="510" font-size="9.5" fill="#581c87" text-anchor="middle">探索补查 + 首轮避坑出草稿 · 驳回时执行局部 PATCH</text>
+  <text x="272" y="478" font-size="9.4" fill="#581c87" text-anchor="middle">仅注入命中的 role: writer 规则（≤10 条 / ≤1000 字）</text>
+  <text x="272" y="494" font-size="9.4" fill="#581c87" text-anchor="middle">不混入 source_corpus，防止污染角色/锚点反向核查</text>
+  <text x="272" y="510" font-size="9.4" fill="#581c87" text-anchor="middle">探索补查 + 首轮出草稿 · 驳回时按源码/子句缺口局部 PATCH</text>
 
   <rect x="578" y="440" width="460" height="82" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
-  <text x="808" y="460" font-size="12" font-weight="bold" fill="#9d174d" text-anchor="middle">裁判：CriticValidator + SemanticVerifier（零栈硬编码）</text>
-  <text x="808" y="478" font-size="9.5" fill="#831843" text-anchor="middle">底层铁律：依赖「未观察行区间」证伪时只能判 UNVERIFIABLE，禁判矛盾</text>
-  <text x="808" y="494" font-size="9.5" fill="#831843" text-anchor="middle">仅在命中源码特征时注入 role: judge 规则（如 @Log/@OperateLog）</text>
-  <text x="808" y="510" font-size="9.5" font-weight="bold" fill="#9d174d" text-anchor="middle">Vue/React/Rust/Java 统一尺度 · 绝无自我放水后门</text>
+  <text x="808" y="460" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">裁判：CriticValidator + rule_lint + SemanticVerifier</text>
+  <text x="808" y="478" font-size="9.2" fill="#831843" text-anchor="middle">Tier-1 8 规则 + 3 条语言无关 rule_lint · Tier-2 零栈硬编码</text>
+  <text x="808" y="494" font-size="9.0" fill="#831843" text-anchor="middle">直接冲突判 CONTRADICTED；缺失证伪判 UNVERIFIABLE + unsupported_clauses</text>
+  <text x="808" y="510" font-size="9.2" font-weight="bold" fill="#9d174d" text-anchor="middle">仅注入命中 role: judge 规则（≤10 条 / ≤800 字）· 绝无放水后门</text>
 
   <!-- Edge Labels in Layer 3 -->
   <text x="240" y="431" font-size="9" font-weight="bold" fill="#6b21a8" text-anchor="middle">writer 规则</text>
@@ -150,29 +151,29 @@
 
   <!-- Layer 4 Boxes (y=590, h=84, w=315, x=42,382,722) -->
   <rect x="42" y="590" width="315" height="84" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
-  <text x="199" y="610" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">运行产物与完整轨迹日志</text>
-  <text x="199" y="628" font-size="9.5" fill="#475569" text-anchor="middle">all_test_cases.json + drafts/&lt;sha256&gt;.json</text>
-  <text x="199" y="644" font-size="9.5" fill="#475569" text-anchor="middle">留存每轮 critic_history · finding_codes · verdicts</text>
-  <text x="199" y="660" font-size="9.5" fill="#475569" text-anchor="middle">同步聚焦「首败→修通」与终败轨迹</text>
+  <text x="199" y="610" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">运行产物与结构化轨迹日志</text>
+  <text x="199" y="628" font-size="9.3" fill="#475569" text-anchor="middle">all_test_cases.json + drafts/&lt;sha256&gt;.json</text>
+  <text x="199" y="644" font-size="9.0" fill="#475569" text-anchor="middle">结构化 critic_history[*].findings · rejected_samples</text>
+  <text x="199" y="660" font-size="8.9" fill="#475569" text-anchor="middle">semantic_verdicts (子句缺口) · rule_lint · applied_rules</text>
 
   <rect x="382" y="590" width="315" height="84" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4"/>
-  <text x="539" y="610" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">code2req learn（秒级只读诊断）</text>
-  <text x="539" y="628" font-size="9.5" fill="#78350f" text-anchor="middle">聚类 ≥3 页高频长错 · 过滤单页偶发噪声</text>
-  <text x="539" y="644" font-size="9.5" fill="#78350f" text-anchor="middle">输出 output_cases/learn_report.md 诊断报告</text>
-  <text x="539" y="660" font-size="9.5" font-weight="bold" fill="#b45309" text-anchor="middle">绝不静默改盘 · 0 状态机 · 0 衰减震荡</text>
+  <text x="539" y="610" font-size="11.5" font-weight="bold" fill="#b45309" text-anchor="middle">code2req learn（0-LLM 秒级只读诊断）</text>
+  <text x="539" y="628" font-size="9.3" fill="#78350f" text-anchor="middle">纯结构化信号聚类 ≥3 页高频错 · 过滤偶发噪声</text>
+  <text x="539" y="644" font-size="9.0" fill="#78350f" text-anchor="middle">覆盖「首败→修通」与终败 → output_cases/learn_report.md</text>
+  <text x="539" y="660" font-size="9.2" font-weight="bold" fill="#b45309" text-anchor="middle">绝不静默改盘 · 0 状态机 · 0 栈硬编码 · 0 震荡</text>
 
   <rect x="722" y="590" width="315" height="84" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
   <text x="879" y="610" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">A / B / C 根因分桶与人工裁决</text>
-  <text x="879" y="628" font-size="9.5" fill="#831843" text-anchor="middle">A 桶 [缺证据/截断] → 修引擎 / Phase 0（禁写 Prompt）</text>
-  <text x="879" y="644" font-size="9.5" fill="#831843" text-anchor="middle">B 桶 [疑似误杀] → 3 组对账样本 → 批 judge YAML</text>
-  <text x="879" y="660" font-size="9.5" fill="#831843" text-anchor="middle">C 桶 [编写习惯] → 贴 4 行 writer YAML + 抽页复测</text>
+  <text x="879" y="628" font-size="9.2" fill="#831843" text-anchor="middle">A 桶 [缺证据/截断] → 修引擎 / Phase 0（禁写 Prompt）</text>
+  <text x="879" y="644" font-size="9.2" fill="#831843" text-anchor="middle">B 桶 [裁判分歧] → 对账样本 + 唯一 ID 实证后缀骨架</text>
+  <text x="879" y="660" font-size="9.2" fill="#831843" text-anchor="middle">C 桶 [编写习惯] → 补全唯一 ID 规则骨架写入 rules.yml</text>
 
   <!-- Edge Label between Layer 3 & 4 -->
-  <text x="504" y="547" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">落盘完整轨迹</text>
+  <text x="504" y="547" font-size="9" font-weight="bold" fill="#9d174d" text-anchor="middle">落盘结构化轨迹</text>
 
   <!-- Feedback Channel Text (inside y=712..772) -->
-  <text x="540" y="735" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">Harness-First 优先级：① A 类视野缺口必须回修确定性代码/Phase 0，绝不用 Prompt 掩盖工具盲区</text>
-  <text x="540" y="757" font-size="10.5" font-weight="bold" fill="#9d174d" text-anchor="middle">② B/C 类高频错经人工审阅 learn_report.md 写入 .casebuilder/rules.yml，用 build --entry 抽跑 2~3 页实证后提交</text>
+  <text x="540" y="735" font-size="10.2" font-weight="bold" fill="#9d174d" text-anchor="middle">Harness-First 优先级：① A 类视野缺口必须回修确定性代码/Phase 0，绝不用 Prompt 掩盖工具盲区</text>
+  <text x="540" y="757" font-size="10.2" font-weight="bold" fill="#9d174d" text-anchor="middle">② B/C 类高频错经人工审阅 learn_report.md 补全骨架写入 .casebuilder/rules.yml，用 all --include 抽跑 2~3 页实证后提交</text>
 
   <!-- 4. Legend Strip (y=790..804) -->
   <rect x="125" y="790" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
