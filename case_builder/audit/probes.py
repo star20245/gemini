@@ -9,10 +9,7 @@ from ..exporter.repository import rejection_draft_path
 from ..graph.models import BackendSlice
 from ..repo_index import RepoIndex
 
-_XML_VENDOR_RE = re.compile(r"_([a-z0-9]{2,12})\.xml$", re.I)
-_KNOWN_VENDORS = frozenset({"mysql", "oracle", "pg", "postgres", "postgresql", "dm", "kingbase", "mssql", "sqlserver", "sqlite", "gauss", "tidb", "db2"})
 _CTRL_RE = re.compile(r"controller\.(?:java|kt|cs|py|go|ts|js)$", re.I)
-_SKIP_XML = ("pom.xml", "logback", "log4j", "mybatis-config", "web.xml", "spring", "checkstyle")
 
 
 def count_backend_controller_files(project_root: str, repo_index: Optional[RepoIndex] = None) -> int:
@@ -20,22 +17,6 @@ def count_backend_controller_files(project_root: str, repo_index: Optional[RepoI
         return 0
     idx = repo_index or RepoIndex(project_root)
     return sum(1 for f in idx.all_files() if _CTRL_RE.search(f.name_lower))
-
-
-def scan_xml_mapper_stats(project_root: str, repo_index: Optional[RepoIndex] = None) -> Dict[str, Any]:
-    if not project_root or not os.path.isdir(project_root):
-        return {"xml_count": 0, "vendor_suffixes": []}
-    idx = repo_index or RepoIndex(project_root)
-    xml_count = 0
-    vendors = collections.Counter()
-    for f in idx.all_files(exts=(".xml",)):
-        low = f.name_lower
-        if any(k in low for k in _SKIP_XML):
-            continue
-        xml_count += 1
-        if (vm := _XML_VENDOR_RE.search(low)) and vm.group(1) in _KNOWN_VENDORS:
-            vendors[f"_{vm.group(1)}"] += 1
-    return {"xml_count": xml_count, "vendor_suffixes": [k for k, _ in vendors.most_common(5)]}
 
 
 def evaluate_controller_survival(slices: List[BackendSlice], formatted_prompt_text: str) -> Tuple[bool, bool]:

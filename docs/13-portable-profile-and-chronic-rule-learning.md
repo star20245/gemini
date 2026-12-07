@@ -30,11 +30,11 @@
 
 ### 4. “扫描 → 反馈 → 再扫描”闭环：**Error-Driven Harness 离线诊断，拒绝黑盒自动改盘**
 放弃容易引发震荡和盲推副作用的“自动写入 + 自动衰减状态机”，采用工业界最稳健的 **Harness-First 分桶闭环**：
-- `code2req learn` 做成**秒级只读诊断报告器**（输出 `output_cases/learn_report.md`，绝不静默篡改配置）；
+- `code2req learn` 做成**秒级只读、纯结构化信号诊断报告器**（输出 `output_cases/learn_report.md`，绝不静默篡改配置，也不内嵌任何栈/注解关键词硬编码）；
 - 严格按 **A（缺上下文/工具盲区）> B（裁判标尺偏差）> C（模型习惯）** 分三桶归因：
   - **桶 A**：明确归口到引擎/适配器/Phase 0 修复，**严禁用 Prompt 规则掩盖工具缺陷**；
-  - **桶 B**：附 2～3 组真实 `(规则断言 | 源码原句 | 裁判驳回理由)` 对账样本 + 可直接复制的 4 行 `role: judge` YAML，供工程师 30 秒拍板；
-  - **桶 C**：附可直接复制的 4 行 `role: writer` YAML，工程师粘贴进 `.casebuilder/rules.yml` 后，用 `all --include` 抽跑 2～3 个错题页即可验证实效。
+  - **桶 B**：附 2～3 组真实 `(规则断言 | 源码原句 | 裁判驳回理由)` 对账样本 + 唯一 ID 且按实证源码后缀派生的 4 行 `role: judge` 规则骨架，供工程师 30 秒拍板；
+  - **桶 C**：附唯一 ID 且按实证源码后缀派生的 4 行 `role: writer` 规则骨架，工程师补充一句项目规范粘贴进 `.casebuilder/rules.yml` 后，用 `all --include` 抽跑 2～3 个错题页即可验证实效。
 
 ---
 
@@ -97,7 +97,7 @@ class ProjectRule(LLMBaseModel):
 | **`case_builder/agent/semantic_verifier.py`** | **删除**硬编码的 `_extract_ui_template_context` 正则及 Prompt 中的 Vue `:disabled` / Java `@OperateLog` 条款；在 Payload 中注入裁判级未观察区间声明与可选 `ctx.supplemental_context`；按 `when` 拼接命中的 `role: judge` 规则（每页最多 10 条且 `<= 800` 字，微批二分透传，无命中 0 字符）。 |
 | **`case_builder/agent/investigator.py`** | 按 `when` 拼接命中的 `role: writer` 规则至初始提示词（每页最多 10 条且 `<= 1000` 字，不混入 `source_corpus`）；门禁驳回含语义矛盾时顺带记录至多 3 条 `rejected_samples`（含首轮 `rule_claim`、锚点/源码原句与驳回理由），便于产后对账；`_finalize()` 落盘 `applied_rules`。 |
 | **`case_builder/client/base.py` & `vue_adapter.py`** | `IClientAdapter` 新增可选钩子 `extract_verification_context(...) -> str`；`VueAdapter` 冻结不再新增项目特化，可配置化共享目录与未调用辅助模块名单。 |
-| **`case_builder/profile/learner.py` & `cli.py`** | `cli.py` 新增 `--no-user-rules`（响应 `CASEBUILDER_NO_USER_RULES`）与只读诊断子命令 `code2req learn --assets output_cases/all_test_cases.json`，聚出 `>= 3` 页高频错（含「首败→修通」与终败），输出 A/B/C 分桶诊断报告 `output_cases/learn_report.md`。 |
+| **`case_builder/profile/learner.py` & `cli.py`** | `cli.py` 新增 `--no-user-rules`（响应 `CASEBUILDER_NO_USER_RULES`）与只读诊断子命令 `code2req learn --assets output_cases/all_test_cases.json`，纯结构化信号聚出 `>= 3` 页高频错（含「首败→修通」与终败），输出 A/B/C 分桶诊断报告 `output_cases/learn_report.md`。 |
 
 ---
 
@@ -247,7 +247,7 @@ python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_
 > **WaLiAPI 实测结论**：
 > 1. **零跨栈污染与通用底座接通**：无需任何 Tauri / React / Rust 专用适配器，`GenericClientAdapter + CodeGraph` 离线体检即达成 **10/10 入口全命中（157 条跨层路由，0 零接口）**，平均轮次仅 `2.75`（较 RuoYi `Exp 1b` 的 `6.43` 下降 57%）；4 页 `agent_metadata.applied_rules` 全部为 `[]`，0 字符 Vue/Java 规则渗入；
 > 2. **大 Rust 文件区间诚实性与精准打假并存**：86 KB 后端 `AppConfigPage` 首过即达 `17/17 SUPPORTED`（0 误杀）；64 KB 后端 `AuthChannelsPage` 首轮精准捕获 1 条真实条件逻辑冲突（`BR_016` 多账号 `result.notice` 优先级冲突），经 PATCH 自动修通并现场触发 Wave-2 Stage 2 签名失效重跑；其余 9 条未证实项均为跨模块辅助函数/未观察区间（如 `set_grants`、`effective_probe_key`），裁判全部诚实判为 `UNVERIFIABLE` 并指明未观察行号，**0 误杀**（另 `ChannelsPage` 首轮驳回系模型触及 `max_tokens=16384` 输出截断，非裁判误杀）；
-> 3. **真瓶颈归桶与小瑕疵发现**：`exp4_wali_learn_report.md`（`--min-pages 2`）聚出 1 项 **A 桶**（3 页：Rust 跨模块辅助函数切片截断，归口引擎切片追踪深度优化）与 2 项 **C 桶**（各 2 页：Wave-2 `RULE_LINT_COMPOUND_SINGLE_ANCHOR`、`RULE_LINT_GLOBAL_CLAIM` 已自动汇入报告）；同时暴露一个低风险待修细节：`learner.py` 生成的 C 桶 YAML 草案模板仍硬编码默认 `ext: [".java", ".vue"]`，后续应改为按实际扫描后缀动态推断或留空。
+> 3. **残留栈回流已彻底清零**：针对本次冒烟暴露的 3 处外围栈泄漏，已按纯减法一次性收口——① `learner.py` 剥离全部注解/关键词猜子桶与写死模板，改为纯结构化信号分桶 + 唯一 ID + 实证源码后缀骨架；② `rule_lint.py` 移除 `.vue` `<template>` 特判，只留 3 条语言无关检查；③ `audit/` 移除 MyBatis XML 扫描与 `INV03_ZERO_TABLE_CONVERSION` 跨栈假高危，目标名去 `vue_adapter` 化，并补齐源码净度守卫单测。
 
 ---
 
@@ -257,5 +257,5 @@ python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_
 | :--- | :--- | :--- |
 | **Phase 1：RuoYi 基线与 A/B/C 分桶** | 本地完成 Exp 1 & Exp 2，填完 4.5 实测表与分桶统计 | 明确 `VueAdapter` 真实提速幅度与 A/B/C 三类错误占比，用数据锁定规则层边界。 |
 | **Phase 2：内核去硬编码 + 极简规则层** | 新增 `case_builder/rules/`（`ProjectRule` + 扁平加载与 `when` 匹配）；`ObservedSourceIndex` 输出裁判级未观察区间声明与“直接冲突 vs 缺失证伪”约束；清理 `semantic_verifier.py` 硬编码与 `investigator.py` `rejected_samples` 埋点 | `semantic_verifier.py` 中 0 出现 `@OperateLog` / `:disabled` / `组件模板`；Exp 3a / 3b 在 RuoYi 上无退化且金丝雀 0 回归；跨栈仓 0 字符无关规则注入；`pytest -q` 与 4/4 `golden_fixtures` 全绿。 |
-| **Phase 3：离线诊断报告器 `code2req learn`** | 新增只读 `learn` 子命令，自动从 `all_test_cases.json` + `drafts/` 聚类 `>= 3` 页高频错，输出 A/B/C 分桶与带源码对账样本的 `learn_report.md` | 单测覆盖「首败→修通」样本提取、`rejected_samples` 还原、`>= 3` 页过滤、A/B/C 归类、只读不篡改配置文件。 |
-| **Phase 4：衔接 Wave-2（`docs/12`）与 `WaLiAPI` 跨栈验证** | 落地 `rule_lint.py`、`unsupported_clauses`、Stage 2 签名失效重跑，并在 `WaLiAPI`（React + Tauri + Rust）完成 Exp 4 冒烟闭环 | Wave-2 结构化诊断码自动汇入 `learn_report.md`；`WaLiAPI` 4 页 `applied_rules == []`、无跨栈污染并完成真瓶颈归桶。 |
+| **Phase 3：离线诊断报告器 `code2req learn`** | 新增只读 `learn` 子命令，纯结构化信号从 `all_test_cases.json` + `drafts/` 聚类 `>= 3` 页高频错，输出 A/B/C 分桶、源码对账样本与唯一 ID 规则骨架 | 单测覆盖「首败→修通」样本提取、`rejected_samples` 还原、`>= 3` 页过滤、A/B/C 归类、跨栈后缀推断、只读不篡改配置文件。 |
+| **Phase 4：衔接 Wave-2（`docs/12`）与 `WaLiAPI` 跨栈验证** | 落地语言无关 `rule_lint.py`、`unsupported_clauses`、Stage 2 签名失效重跑，完成 `WaLiAPI` Exp 4 冒烟闭环并清理外围栈泄漏 | Wave-2 结构化诊断码自动汇入 `learn_report.md`；`WaLiAPI` 4 页 `applied_rules == []`、无跨栈污染、源码净度守卫全绿。 |

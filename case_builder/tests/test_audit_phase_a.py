@@ -70,13 +70,12 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
         clusters = build_clusters(
             metrics,
             entry_records,
-            xml_stats={"xml_count": 12, "vendor_suffixes": ["_mysql"]},
             telemetry=telemetry,
         )
         cids = {c.cluster_id for c in clusters}
         self.assertIn("INV02_STALE_OR_MISSING_INDEX", cids)
         self.assertIn("INV01_PARAM_PREFIX_URL", cids)
-        self.assertIn("INV03_ZERO_TABLE_CONVERSION", cids)
+        self.assertNotIn("INV03_ZERO_TABLE_CONVERSION", cids)
         self.assertIn("INV04_FANOUT_OR_BUDGET_OVERFLOW", cids)
         self.assertIn("INV04_CONTROLLER_STARVATION", cids)
         starv = next(c for c in clusters if c.cluster_id == "INV04_CONTROLLER_STARVATION")
@@ -84,9 +83,27 @@ class TestPhaseAAuditAndGoldenFixtures(unittest.TestCase):
         self.assertIn("INV05_ANOMALY_SHELL_COMPONENT", cids)
         self.assertIn("INV06_TELEMETRY_HOTSPOT_FILES", cids)
         self.assertIn("INV06_HIGH_CRITIC_REJECTION", cids)
+        # 确认无栈特化目标残留
+        for cl in clusters:
+            self.assertNotIn("vue_adapter", cl.suggested_targets)
         # 确认按 impact_score 降序排列
         scores = [c.impact_score for c in clusters]
         self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_cross_stack_zero_tables_does_not_trigger_inv03(self):
+        metrics = AuditMetrics(
+            total_entries=10,
+            registered_routes=35,
+            backend_controller_files=0,
+            zero_call_entries=0,
+            matched_be_entries=10,
+            matched_unique_routes=157,
+            entries_with_tables=0,
+            total_unique_tables=0,
+            controller_survival_rate=1.0,
+        )
+        clusters = build_clusters(metrics, [])
+        self.assertEqual(clusters, [])
 
     def test_compare_audit_reports_detects_regressions_and_improvements(self):
         base = AuditReport(

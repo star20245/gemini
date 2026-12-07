@@ -18,9 +18,9 @@ from case_builder.model.provider import TurnResponse
 from case_builder.profile import analyze_learning_report
 
 
-def test_rule_lint_four_checks_and_false_positive_guards(tmp_path: Path):
-    java_file = tmp_path / "Service.java"
-    java_file.write_text(
+def test_rule_lint_three_checks_and_false_positive_guards(tmp_path: Path):
+    svc_file = tmp_path / "Service.java"
+    svc_file.write_text(
         "\n".join([
             "public class Service {",
             "  private static final int MAX_RETRY = 3;",
@@ -34,8 +34,8 @@ def test_rule_lint_four_checks_and_false_positive_guards(tmp_path: Path):
         ]),
         encoding="utf-8",
     )
-    vue_file = tmp_path / "Page.vue"
-    vue_file.write_text(
+    ui_file = tmp_path / "Page.vue"
+    ui_file.write_text(
         "\n".join([
             "<template>",
             "  <button :disabled='isOff'>Go</button>",
@@ -104,8 +104,8 @@ def test_rule_lint_four_checks_and_false_positive_guards(tmp_path: Path):
     assert "BR_002" not in summary["by_code"]["RULE_LINT_GLOBAL_CLAIM"]["rule_ids"]
     assert "RULE_LINT_COMPOUND_SINGLE_ANCHOR" in codes
     assert "RULE_LINT_MISSING_CONST_DEF" in codes
-    assert "RULE_LINT_UI_MISSING_TEMPLATE" in codes
-    assert summary["total_warnings"] >= 4
+    assert "RULE_LINT_UI_MISSING_TEMPLATE" not in codes
+    assert summary["total_warnings"] == 3
 
 
 def test_semantic_verifier_collects_unsupported_clauses(tmp_path: Path):

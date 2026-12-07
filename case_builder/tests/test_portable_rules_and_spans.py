@@ -215,3 +215,32 @@ def test_semantic_verifier_zero_char_when_no_judge_rules_and_bisect_preserves_ru
     )
     assert res_with_rules.supported_count == 4
     assert all("rust_check" in p for p in seen_sys_prompts)
+
+
+def test_kernel_and_diagnostics_have_no_stack_hardcoding():
+    """Guardrail: core verification, rule_lint, learner, and audit diagnostics stay stack-agnostic."""
+    pkg_root = Path(__file__).resolve().parent.parent
+    guarded_files = [
+        pkg_root / "agent" / "semantic_verifier.py",
+        pkg_root / "agent" / "rule_lint.py",
+        pkg_root / "profile" / "learner.py",
+        pkg_root / "audit" / "probes.py",
+        pkg_root / "audit" / "clustering.py",
+    ]
+    forbidden_tokens = (
+        "@OperateLog",
+        ":disabled",
+        '".vue"',
+        "'.vue'",
+        '".java"',
+        "'.java'",
+        '"vue_adapter"',
+        "<template>",
+        "组件模板",
+        "mybatis-config",
+        "B_JUDGE_AUDIT_ANNOTATION",
+    )
+    for fp in guarded_files:
+        text = fp.read_text(encoding="utf-8")
+        for token in forbidden_tokens:
+            assert token not in text, f"Forbidden stack-specific token {token!r} leaked into {fp.name}"

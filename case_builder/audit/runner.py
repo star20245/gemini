@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..utils import atomic_write_json
 from .clustering import build_clusters, compare_audit_reports
 from .models import AuditDiffReport, AuditMetrics, AuditReport, AuditRunOptions
-from .probes import analyze_post_generation_telemetry, count_backend_controller_files, evaluate_controller_survival, scan_xml_mapper_stats
+from .probes import analyze_post_generation_telemetry, count_backend_controller_files, evaluate_controller_survival
 
 
 def _matches_ignored_prefix(path: str, prefixes: List[str]) -> bool:
@@ -110,7 +110,6 @@ class AuditRunner:
 
         ridx = getattr(analyzer, "repo_index", None)
         ctrl_cnt = count_backend_controller_files(analyzer.project_root, repo_index=ridx)
-        xml_stats = scan_xml_mapper_stats(analyzer.project_root, repo_index=ridx)
         telemetry = analyze_post_generation_telemetry(assets_json_path) if assets_json_path else {}
         metrics = AuditMetrics(
             total_entries=len(entries), registered_routes=len(routes), backend_controller_files=ctrl_cnt,
@@ -132,7 +131,7 @@ class AuditRunner:
                 only_menu=only_menu, dict_file=dict_file, context_file=context_file,
                 profile_path=profile_path or analyzer.profile_source_path,
             ),
-            metrics=metrics, clusters=build_clusters(metrics, records, xml_stats=xml_stats, telemetry=telemetry),
+            metrics=metrics, clusters=build_clusters(metrics, records, telemetry=telemetry),
             telemetry_hotspots=telemetry.get("hotspots") or [],
             generation_telemetry={k: v for k, v in telemetry.items() if k != "hotspots"},
         )

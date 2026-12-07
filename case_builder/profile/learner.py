@@ -1,12 +1,31 @@
 """Read-only Error-Driven Harness diagnostic reporter (`code2req learn`)."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_BUCKET_A_CODES = frozenset({
+    "SEMANTIC_UNVERIFIABLE",
+    "SEMANTIC_BATCH_SKIPPED",
+    "SEMANTIC_OMITTED",
+    "UNOBSERVED_FILE_CITATION",
+    "UNOBSERVED_LINE_RANGE",
+    "MISSING_BACKEND_SLICE",
+    "ANOMALY_ZERO_API",
+    "ANOMALY_UNRESOLVED_API",
+    "ANOMALY_EMPTY_DICT",
+    "RULE_LINT_MISSING_CONST_DEF",
+})
+
+_NON_CODE_EXTS = frozenset({
+    ".json", ".md", ".txt", ".yml", ".yaml", ".toml", ".lock", ".log",
+    ".csv", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".map",
+})
+_EXT_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
 
 
 @dataclass
@@ -54,78 +73,91 @@ def _load_features_and_drafts(assets_path: Path) -> Tuple[List[Dict[str, Any]], 
     return features, draft_count
 
 
+def _extract_ext_from_path(raw_path: str) -> str:
+    token = (raw_path or "").strip().strip("`'\"").split(":", 1)[0].strip()
+    if not token or "契约推演" in token:
+        return ""
+    ext = Path(token).suffix.lower()
+    if ext and ext not in _NON_CODE_EXTS and _EXT_RE.match(ext):
+        return ext
+    return ""
+
+
+def _extract_page_code_exts(feat: Dict[str, Any]) -> List[str]:
+    exts: List[str] = []
+    seen = set()
+
+    def _add(raw_path: str) -> None:
+        ext = _extract_ext_from_path(raw_path)
+        if ext and ext not in seen:
+            seen.add(ext)
+            exts.append(ext)
+
+    for rule in (feat.get("business_rules") or []):
+        if not isinstance(rule, dict):
+            continue
+        anchor_str = str(rule.get("code_anchor") or "")
+        for part in re.split(r"[;,\s]+", anchor_str):
+            if part:
+                _add(part)
+        anchor_obj = rule.get("anchor")
+        if isinstance(anchor_obj, dict) and anchor_obj.get("file"):
+            _add(str(anchor_obj["file"]))
+
+    if not exts:
+        meta = feat.get("agent_metadata") or {}
+        for obs in (meta.get("observed_files") or []):
+            if isinstance(obs, str):
+                _add(obs)
+    return exts
+
+
 def _classify_finding_bucket(
     code: str,
-    message: str,
     *,
-    is_semantic_contradiction: bool,
-    is_unverifiable: bool,
+    is_semantic_contradiction: bool = False,
+    is_unverifiable: bool = False,
 ) -> Tuple[str, str, str]:
-    """Classify into A (tool/context gap) > B (judge bias) > C (writer habit)."""
-    cu = (code or "").upper()
-    msg = message or ""
+    """Classify purely from structured signals: A (context/tool gap) > B (judge dispute) > C (writer habit)."""
+    cu = (code or "").strip().upper()
 
-    # Wave-2 deterministic rule_lint codes
-    if cu == "RULE_LINT_UI_MISSING_TEMPLATE":
-        return "A", "A_RULE_LINT_UI_MISSING_TEMPLATE", "前端视图状态规则缺少模板绑定行覆盖"
-    if cu == "RULE_LINT_MISSING_CONST_DEF":
-        return "A", "A_RULE_LINT_MISSING_CONST_DEF", "规则引用常量但锚点未覆盖同文件常量定义行"
-    if cu in ("RULE_LINT_GLOBAL_CLAIM", "RULE_LINT_COMPOUND_SINGLE_ANCHOR"):
-        return "C", f"C_{cu}", f"规则粒度/锚点对齐习惯 ({cu})"
+    if is_unverifiable or cu in _BUCKET_A_CODES:
+        key_suffix = cu or "SEMANTIC_UNVERIFIABLE"
+        return "A", f"A_{key_suffix}", f"上下文/锚点缺口 ({key_suffix})"
 
-    # Bucket A: missing context / truncation / tool blind spot / anchor gap
-    if is_unverifiable or cu in (
-        "SEMANTIC_UNVERIFIABLE",
-        "SEMANTIC_BATCH_SKIPPED",
-        "SEMANTIC_OMITTED",
-        "UNOBSERVED_FILE_CITATION",
-        "UNOBSERVED_LINE_RANGE",
-        "MISSING_BACKEND_SLICE",
-        "ANOMALY_ZERO_API",
-        "ANOMALY_UNRESOLVED_API",
-        "ANOMALY_EMPTY_DICT",
-    ) or any(k in msg for k in ("切片", "未包含", "未提供", "截断", "未观察", "无法确认")):
-        if "SQL" in msg or "Mapper" in msg:
-            return "A", "A_MISSING_SQL_CONTEXT", "后端 Mapper/SQL 切片缺失导致无法证伪或证实"
-        if "被调" in msg or "方法" in msg or "注解" in msg:
-            return "A", "A_TRUNCATED_CALLEE_SLICE", "切片截断或未包含被调方法/相邻注解"
-        return "A", "A_CONTEXT_OR_TOOL_GAP", "上下文切片不足或工具盲区"
-
-    # Bucket B: judge calibration bias (semantic contradiction on annotations/metadata/UI)
     if is_semantic_contradiction or cu in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION"):
-        if re.search(r"@(?:OperateLog|Log|Audit)\b", msg, re.I):
-            return "B", "B_JUDGE_AUDIT_ANNOTATION", "裁判误将审计注解元数据当作业务风险否定依据"
-        if re.search(r":disabled|置灰|按钮", msg, re.I):
-            return "B", "B_JUDGE_UI_DISABLED_INFERENCE", "裁判在缺少模板上下文时反推前端按钮禁用状态"
-        return "B", "B_JUDGE_SEMANTIC_DISPUTE", "Tier-2 语义裁判驳回需人工复核标尺"
+        key_suffix = cu or "SEMANTIC_CONTRADICTION"
+        return "B", f"B_{key_suffix}", f"语义裁判分歧待复核 ({key_suffix})"
 
-    # Bucket C: writer / model habit
-    return "C", f"C_{cu or 'WRITER_HABIT'}", f"模型编写/锚定习惯偏差 ({cu or 'GENERAL'})"
+    key_suffix = cu or "WRITER_HABIT"
+    return "C", f"C_{key_suffix}", f"模型编写/规范习惯 ({key_suffix})"
 
 
-def _build_yaml_draft(cluster_key: str, bucket: str) -> str:
+def _slug(cluster_key: str) -> str:
+    raw = re.sub(r"^[ABC]_", "", (cluster_key or "").strip(), flags=re.I)
+    cleaned = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    return cleaned or "rule"
+
+
+def _build_yaml_draft(cluster_key: str, bucket: str, exts: Sequence[str] = ()) -> str:
     if bucket == "A":
         return ""
-    if cluster_key == "B_JUDGE_AUDIT_ANNOTATION":
-        return (
-            "- id: audit_annotation_not_biz_risk\n"
-            "  role: judge\n"
-            '  when: { ext: [".java"], regex: "@(?:OperateLog|Log)\\\\b" }\n'
-            '  text: "仅依据控制流、边界校验与权限拦截判定矛盾；严禁仅凭审计注解否定业务风险描述。"'
-        )
-    if bucket == "B":
-        return (
-            "- id: judge_custom_calibration\n"
-            "  role: judge\n"
-            '  when: { ext: [".java"] }\n'
-            '  text: "请结合项目实际规范核对，勿将框架切面或元数据误判为业务矛盾。"'
-        )
-    return (
-        "- id: writer_custom_habit_fix\n"
-        "  role: writer\n"
-        '  when: { ext: [".java", ".vue"] }\n'
-        '  text: "请严格拆分为独立单句业务规则，并显式说明框架隐式约束。"'
+    role = "judge" if bucket == "B" else "writer"
+    rule_id = f"{role}_{_slug(cluster_key)}"
+    lines = [
+        f"- id: {rule_id}",
+        f"  role: {role}",
+    ]
+    clean_exts = [e for e in exts if e]
+    if clean_exts:
+        lines.append(f"  when: {{ ext: {json.dumps(clean_exts, ensure_ascii=False)} }}")
+    placeholder = (
+        "TODO: 若经核对确属裁判标尺误杀，请在此填写 1 句项目裁判规则（<=80字）"
+        if bucket == "B"
+        else "TODO: 请结合上方样本在此填写 1 句项目编写规范（<=80字）"
     )
+    lines.append(f"  text: {json.dumps(placeholder, ensure_ascii=False)}")
+    return "\n".join(lines)
 
 
 def analyze_learning_report(
@@ -149,11 +181,32 @@ def analyze_learning_report(
                 "first_fail_fixed": [],
                 "final_fail": [],
                 "samples": [],
+                "ext_counts": Counter(),
             }
         return buckets[key]
 
+    def _record(
+        entry: Dict[str, Any],
+        page_name: str,
+        page_exts: Sequence[str],
+        *,
+        first_fail_fixed: bool,
+        is_draft: bool,
+        sample: Optional[Dict[str, str]] = None,
+    ) -> None:
+        if page_name not in entry["pages"]:
+            entry["pages"].append(page_name)
+            entry["ext_counts"].update(page_exts)
+        if first_fail_fixed and page_name not in entry["first_fail_fixed"]:
+            entry["first_fail_fixed"].append(page_name)
+        if is_draft and page_name not in entry["final_fail"]:
+            entry["final_fail"].append(page_name)
+        if sample is not None and len(entry["samples"]) < 3:
+            entry["samples"].append(sample)
+
     for feat in features:
         page_name = str(feat.get("feature_name") or feat.get("entry_path") or "unknown")
+        page_exts = _extract_page_code_exts(feat)
         meta = feat.get("agent_metadata") or {}
         is_draft = bool(feat.get("_is_draft")) or not bool(meta.get("critic_passed", True))
         critic_hist = meta.get("critic_history") or []
@@ -164,31 +217,30 @@ def analyze_learning_report(
         sem_verdicts = meta.get("semantic_verdicts") or []
         seen_keys_for_page = set()
 
-        # 1) Process rejected_samples (from Critic rejections, including first-fail->fixed)
+        # 1) Critic rejected_samples (including first-fail -> fixed)
         for rs in rejected_samples:
             if not isinstance(rs, dict):
                 continue
-            reason = str(rs.get("reason") or "")
-            bucket, key, title = _classify_finding_bucket(
-                "SEMANTIC_CONTRADICTION", reason, is_semantic_contradiction=True, is_unverifiable=False
-            )
+            rid_u = str(rs.get("rule_id") or "").strip().upper()
+            code = "SEMANTIC_BODY_CONTRADICTION" if rid_u == "SRS_BODY" else "SEMANTIC_CONTRADICTION"
+            bucket, key, title = _classify_finding_bucket(code, is_semantic_contradiction=True)
             entry = _ensure(bucket, key, title)
-            if page_name not in entry["pages"]:
-                entry["pages"].append(page_name)
-            if first_fail_fixed and page_name not in entry["first_fail_fixed"]:
-                entry["first_fail_fixed"].append(page_name)
-            if is_draft and page_name not in entry["final_fail"]:
-                entry["final_fail"].append(page_name)
-            if len(entry["samples"]) < 3:
-                entry["samples"].append({
+            _record(
+                entry,
+                page_name,
+                page_exts,
+                first_fail_fixed=first_fail_fixed,
+                is_draft=is_draft,
+                sample={
                     "page": page_name,
                     "rule_claim": str(rs.get("rule_claim") or ""),
                     "source_excerpt": str(rs.get("source_excerpt") or ""),
-                    "reason": reason,
-                })
+                    "reason": str(rs.get("reason") or ""),
+                },
+            )
             seen_keys_for_page.add(key)
 
-        # 2) Process semantic_verdicts (CONTRADICTED / UNVERIFIABLE)
+        # 2) Semantic verdicts (CONTRADICTED / UNVERIFIABLE)
         rule_desc_map = {
             str(r.get("rule_id") or "").strip().upper(): str(r.get("description") or "")
             for r in (feat.get("business_rules") or [])
@@ -200,58 +252,63 @@ def analyze_learning_report(
             verdict = str(sv.get("verdict") or "").upper()
             if verdict not in ("CONTRADICTED", "UNVERIFIABLE"):
                 continue
-            reason = str(sv.get("reason") or "")
+            rid_u = str(sv.get("rule_id") or "").strip().upper()
             is_con = verdict == "CONTRADICTED"
             is_unv = verdict == "UNVERIFIABLE"
+            code = (
+                ("SEMANTIC_BODY_CONTRADICTION" if rid_u == "SRS_BODY" else "SEMANTIC_CONTRADICTION")
+                if is_con
+                else "SEMANTIC_UNVERIFIABLE"
+            )
             bucket, key, title = _classify_finding_bucket(
-                "SEMANTIC_CONTRADICTION" if is_con else "SEMANTIC_UNVERIFIABLE",
-                reason,
+                code,
                 is_semantic_contradiction=is_con,
                 is_unverifiable=is_unv,
             )
             entry = _ensure(bucket, key, title)
-            if page_name not in entry["pages"]:
-                entry["pages"].append(page_name)
-            if first_fail_fixed and page_name not in entry["first_fail_fixed"]:
-                entry["first_fail_fixed"].append(page_name)
-            if is_draft and page_name not in entry["final_fail"]:
-                entry["final_fail"].append(page_name)
-            if len(entry["samples"]) < 3:
-                rid_u = str(sv.get("rule_id") or "").strip().upper()
-                clauses = sv.get("unsupported_clauses") or []
-                clause_note = f" [未证实子句: {'; '.join(str(c) for c in clauses[:2])}]" if clauses else ""
-                entry["samples"].append({
+            clauses = sv.get("unsupported_clauses") or []
+            clause_note = f" [未证实子句: {'; '.join(str(c) for c in clauses[:2])}]" if clauses else ""
+            _record(
+                entry,
+                page_name,
+                page_exts,
+                first_fail_fixed=first_fail_fixed,
+                is_draft=is_draft,
+                sample={
                     "page": page_name,
                     "rule_claim": "[SRS_BODY]" if rid_u == "SRS_BODY" else rule_desc_map.get(rid_u, rid_u),
                     "source_excerpt": str(sv.get("evidence_quote") or ""),
-                    "reason": reason + clause_note,
-                })
+                    "reason": str(sv.get("reason") or "") + clause_note,
+                },
+            )
             seen_keys_for_page.add(key)
 
-        # 2b) Process Wave-2 structured rule_lint summary
+        # 3) Structured static rule_lint warnings
         lint_by_code = (meta.get("rule_lint") or {}).get("by_code") or {}
         for lcode, linfo in lint_by_code.items():
             if not isinstance(linfo, dict) or not linfo.get("count"):
                 continue
-            bucket, key, title = _classify_finding_bucket(
-                str(lcode), str(lcode), is_semantic_contradiction=False, is_unverifiable=False
-            )
+            bucket, key, title = _classify_finding_bucket(str(lcode))
             if key in seen_keys_for_page:
                 continue
             entry = _ensure(bucket, key, title)
-            if page_name not in entry["pages"]:
-                entry["pages"].append(page_name)
-            if len(entry["samples"]) < 3:
-                rids = ", ".join(str(x) for x in (linfo.get("rule_ids") or [])[:3])
-                entry["samples"].append({
+            rids = ", ".join(str(x) for x in (linfo.get("rule_ids") or [])[:3])
+            _record(
+                entry,
+                page_name,
+                page_exts,
+                first_fail_fixed=first_fail_fixed,
+                is_draft=is_draft,
+                sample={
                     "page": page_name,
                     "rule_claim": rids or str(lcode),
                     "source_excerpt": "",
-                    "reason": f"Wave-2 静态对齐检查命中 {lcode} (共 {linfo.get('count')} 处)",
-                })
+                    "reason": f"静态对齐检查命中 {lcode} (共 {linfo.get('count')} 处)",
+                },
+            )
             seen_keys_for_page.add(key)
 
-        # 3) Process critic_history issues & finding_codes (for Bucket C or missed A/B)
+        # 4) Critic history finding_codes & issues
         for h in critic_hist:
             if not isinstance(h, dict) or h.get("passed", True):
                 continue
@@ -259,25 +316,23 @@ def analyze_learning_report(
             issues = list(h.get("issues") or [])
             for idx, iss in enumerate(issues):
                 code = codes[idx] if idx < len(codes) else ""
-                bucket, key, title = _classify_finding_bucket(
-                    code, str(iss), is_semantic_contradiction=False, is_unverifiable=False
-                )
+                bucket, key, title = _classify_finding_bucket(code)
                 if key in seen_keys_for_page:
                     continue
                 entry = _ensure(bucket, key, title)
-                if page_name not in entry["pages"]:
-                    entry["pages"].append(page_name)
-                if first_fail_fixed and page_name not in entry["first_fail_fixed"]:
-                    entry["first_fail_fixed"].append(page_name)
-                if is_draft and page_name not in entry["final_fail"]:
-                    entry["final_fail"].append(page_name)
-                if len(entry["samples"]) < 3:
-                    entry["samples"].append({
+                _record(
+                    entry,
+                    page_name,
+                    page_exts,
+                    first_fail_fixed=first_fail_fixed,
+                    is_draft=is_draft,
+                    sample={
                         "page": page_name,
                         "rule_claim": code or "CriticIssue",
                         "source_excerpt": "",
                         "reason": str(iss),
-                    })
+                    },
+                )
                 seen_keys_for_page.add(key)
 
     order_map = {"A": 0, "B": 1, "C": 2}
@@ -286,13 +341,14 @@ def analyze_learning_report(
         if len(info["pages"]) < min_pages:
             continue
         b = info["bucket"]
+        top_exts = [ext for ext, _ in sorted(info["ext_counts"].items(), key=lambda kv: (-kv[1], kv[0]))[:2]]
         advice = (
             "归口引擎/适配器/Phase 0 修复，严禁用 Prompt 规则掩盖工具缺陷。"
             if b == "A"
             else (
-                "请核对下方对账样本；若确属裁判标尺偏差，复制 YAML 至 `.casebuilder/rules.yml` 后用 `all --include` 抽跑验证。"
+                "请核对下方对账样本；若确属裁判标尺偏差，补充下方规则骨架后写入 `.casebuilder/rules.yml` 并用 `all --include` 抽跑验证。"
                 if b == "B"
-                else "请复制 YAML 规则至 `.casebuilder/rules.yml` 规范模型编写习惯，并用 `all --include` 抽跑验证。"
+                else "请结合上方样本补充下方规则骨架，写入 `.casebuilder/rules.yml` 并用 `all --include` 抽跑验证。"
             )
         )
         clusters.append(
@@ -304,7 +360,7 @@ def analyze_learning_report(
                 first_fail_then_fixed_pages=info["first_fail_fixed"],
                 final_fail_pages=info["final_fail"],
                 samples=info["samples"],
-                yaml_draft=_build_yaml_draft(key, b),
+                yaml_draft=_build_yaml_draft(key, b, top_exts),
                 action_advice=advice,
             )
         )
@@ -321,7 +377,7 @@ def analyze_learning_report(
         "",
     ]
     if not clusters:
-        lines.append("> 未发现跨 `>= 3` 页的高频错误聚类，当前配置与上下文切片健康。")
+        lines.append(f"> 未发现跨 `>= {min_pages}` 页的高频错误聚类，当前配置与上下文切片健康。")
     else:
         for c in clusters:
             lines.extend([
@@ -345,7 +401,7 @@ def analyze_learning_report(
                 lines.append("")
             if c.yaml_draft:
                 lines.extend([
-                    "### 可复制规则草案（`.casebuilder/rules.yml`）",
+                    "### 规则骨架草案（`.casebuilder/rules.yml`）",
                     "",
                     "```yaml",
                     c.yaml_draft,

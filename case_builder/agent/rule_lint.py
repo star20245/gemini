@@ -1,4 +1,4 @@
-"""Deterministic zero-LLM static rule-to-anchor alignment linter (Wave-2)."""
+"""Deterministic zero-LLM language-agnostic rule-to-anchor alignment linter."""
 from __future__ import annotations
 
 import re
@@ -18,7 +18,6 @@ _CONST_BLACKLIST = frozenset({
     "SELECT", "INSERT", "UPDATE", "FROM", "WHERE", "AND", "OR", "NOT",
     "HTTP", "HTTPS", "JSON", "XML", "SQL", "DTO", "VO", "DAO", "API",
 })
-_UI_STATE_RE = re.compile(r"(置灰|禁用|不可点|显示|隐藏|默认选中|默认展开|默认隐藏)")
 
 
 def run_rule_lint(
@@ -26,7 +25,7 @@ def run_rule_lint(
     ctx: EvidenceContext,
     sources: ObservedSourceIndex | None = None,
 ) -> Tuple[List[CriticFinding], Dict[str, Any]]:
-    """Run 4 deterministic alignment lint checks on asset.business_rules."""
+    """Run 3 language-agnostic deterministic alignment lint checks on asset.business_rules."""
     if not asset.business_rules:
         return [], {"total_warnings": 0, "by_code": {}}
 
@@ -103,28 +102,6 @@ def run_rule_lint(
                             "RULE_LINT_MISSING_CONST_DEF",
                             rid,
                             f"[RULE_LINT_MISSING_CONST_DEF] 规则 {rid} 引用常量 {cname}（定义于 {ref.file}:{hit_ln}），当前锚点未覆盖其定义行。",
-                        )
-                        break
-
-        # 4. RULE_LINT_UI_MISSING_TEMPLATE
-        if (rule.tier or "").upper() == "CLIENT_UI" and _UI_STATE_RE.search(desc) and refs and src_idx.on_disk:
-            for ref in refs:
-                if not ref.file.lower().endswith(".vue"):
-                    continue
-                f_path = src_idx.match(ref.file)
-                lines = src_idx.read_lines(f_path) if f_path is not None else None
-                if not lines:
-                    continue
-                tpl_start = next((i for i, ln in enumerate(lines, 1) if "<template" in ln.lower()), None)
-                tpl_end = next((i for i, ln in enumerate(lines, 1) if "</template>" in ln.lower()), None)
-                if tpl_start and tpl_end and tpl_end >= tpl_start:
-                    s_ln = ref.line_start or 0
-                    e_ln = ref.line_end or s_ln
-                    if not (tpl_start <= s_ln <= tpl_end or tpl_start <= e_ln <= tpl_end):
-                        _add(
-                            "RULE_LINT_UI_MISSING_TEMPLATE",
-                            rid,
-                            f"[RULE_LINT_UI_MISSING_TEMPLATE] 规则 {rid} 描述前端视图状态但锚点未覆盖 {ref.file} 的 <template> 绑定行 (L{tpl_start}-L{tpl_end})。",
                         )
                         break
 

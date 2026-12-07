@@ -17,8 +17,9 @@ def _norm_prefix(path: str) -> str:
 def build_clusters(
     metrics: AuditMetrics, entry_records: List[Dict[str, Any]], xml_stats: Optional[Dict[str, Any]] = None, telemetry: Optional[Dict[str, Any]] = None,
 ) -> List[RootCauseCluster]:
+    del xml_stats  # Kept as optional parameter for backward compatibility; static table conversion is stack-specific.
     clusters: List[RootCauseCluster] = []
-    xml_stats, telemetry = xml_stats or {"xml_count": 0, "vendor_suffixes": []}, telemetry or {}
+    telemetry = telemetry or {}
 
     def _add(cid: str, pid: str, sev: str, aff: int, layer: str, tgts: List[str], summary: str, samples: List[SampleEvidence]):
         clusters.append(RootCauseCluster(
@@ -51,7 +52,7 @@ def build_clusters(
 
     param_ratio = (metrics.param_prefix_unmatched_calls / metrics.unmatched_calls_total) if metrics.unmatched_calls_total > 0 else 0.0
     if metrics.param_prefix_unmatched_calls >= 2 or (metrics.unmatched_calls_total >= 5 and param_ratio > 0.10):
-        _add("INV01_PARAM_PREFIX_URL", "INV-01", "HIGH", len(param_entries) or metrics.param_prefix_unmatched_calls, "ENGINE_HEAL", ["vue_adapter", "path_normalizer"],
+        _add("INV01_PARAM_PREFIX_URL", "INV-01", "HIGH", len(param_entries) or metrics.param_prefix_unmatched_calls, "ENGINE_HEAL", ["client_adapter", "path_normalizer"],
              f"检测到 {metrics.param_prefix_unmatched_calls} 次未匹配接口以 `{{param}}` 开头。", param_samples)
 
     if not stale_index and metrics.registered_routes >= 5:
@@ -61,13 +62,6 @@ def build_clusters(
             _add("INV01_LOW_ROUTE_MATCH_RATE", "INV-01", "HIGH", max(1, ewc - metrics.matched_be_entries), "DIALECT_CONFIG", [".casebuilder.yml", "path_normalizer"],
                  f"全仓路由匹配率偏低 ({metrics.matched_be_entries}/{ewc})，高频未命中前缀: {', '.join(f'`{p}` ({len(s)}页)' for p, s in tops) or '无'}。",
                  [ev for p, _ in tops for ev in pfx_groups[p][:1]])
-
-    if metrics.matched_be_entries >= 1:
-        trate = metrics.entries_with_tables / metrics.matched_be_entries
-        if (metrics.matched_be_entries >= 3 and trate < 0.30) or (metrics.entries_with_tables == 0 and xml_stats.get("xml_count", 0) > 0):
-            samps = [SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=f"命中 {r['matched_routes_count']} 条路由但抽取 0 张表", related_files=r.get("controller_files", [])[:2]) for r in entry_records if r.get("matched_routes_count", 0) > 0 and r.get("tables_count", 0) == 0]
-            _add("INV03_ZERO_TABLE_CONVERSION", "INV-03", "HIGH", metrics.matched_be_entries - metrics.entries_with_tables, "ENGINE_HEAL", ["graph_slicer", ".casebuilder.yml"],
-                 f"后端抽表转化率过低 ({metrics.entries_with_tables}/{metrics.matched_be_entries})，XML 候选 {xml_stats.get('xml_count', 0)} 份。", samps)
 
     if metrics.max_call_tree_nodes > 60 or metrics.max_prompt_slice_chars > 36000:
         hs = [SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=f"最大调用树 {r['max_tree_nodes']} 节点，切片 {r['prompt_slice_chars']} 字符")
@@ -81,9 +75,9 @@ def build_clusters(
              f"核心 Controller/Service 留存率仅 {metrics.controller_survival_rate:.0%}。", st)
 
     for code, (dsev, layer, tgts) in {
-        "ANOMALY_ZERO_API": ("HIGH", "ENGINE_HEAL", ["vue_adapter"]),
-        "ANOMALY_PARTIAL_API_LOSS": ("HIGH", "ENGINE_HEAL", ["vue_adapter", "js_ast"]),
-        "ANOMALY_SHELL_COMPONENT": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "vue_adapter"]),
+        "ANOMALY_ZERO_API": ("HIGH", "ENGINE_HEAL", ["client_adapter"]),
+        "ANOMALY_PARTIAL_API_LOSS": ("HIGH", "ENGINE_HEAL", ["client_adapter", "js_ast"]),
+        "ANOMALY_SHELL_COMPONENT": ("HIGH", "DIALECT_CONFIG", [".casebuilder.yml", "client_adapter"]),
         "ANOMALY_ORPHAN_BACKEND": ("MEDIUM", "DIALECT_CONFIG", [".casebuilder.yml", "path_normalizer"]),
     }.items():
         cnt = metrics.anomaly_counts.get(code, 0)
