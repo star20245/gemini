@@ -1,0 +1,121 @@
+{
+  "generated_at": "2026-12-07T02:12:43.158731+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 2,
+  "elapsed_seconds": 400.64,
+  "entries": {
+    "total": 5,
+    "skipped_resume": 0,
+    "succeeded": 5,
+    "failed": 0
+  },
+  "usage": {
+    "calls": 68,
+    "prompt_tokens": 941887,
+    "completion_tokens": 138895,
+    "total_tokens": 1080782,
+    "retries": 0,
+    "length_truncations": 1,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 5,
+    "critic_rejected": 0,
+    "critic_first_pass": 3,
+    "critic_final_pass": 5,
+    "avg_steps": 4.6
+  },
+  "failed_entries": [],
+  "top_slow_entries": [
+    {
+      "entry": "KB -> 知识文件库",
+      "route": "/kb/main/libFile/",
+      "duration_ms": 202344,
+      "steps": 5
+    },
+    {
+      "entry": "KB -> 问答助手详情页",
+      "route": "/kb/assistant/detail/",
+      "duration_ms": 195078,
+      "steps": 7
+    },
+    {
+      "entry": "KB -> 知识库",
+      "route": "/kb/main/lib/",
+      "duration_ms": 96765,
+      "steps": 3
+    },
+    {
+      "entry": "KB -> 回收站",
+      "route": "/kb/recycle/",
+      "duration_ms": 91594,
+      "steps": 3
+    },
+    {
+      "entry": "KB -> 评测任务详情",
+      "route": "/kb/eval/detail/",
+      "duration_ms": 77484,
+      "steps": 5
+    }
+  ],
+  "llm_stage_breakdown": {
+    "EXPLORE": {
+      "calls": 15,
+      "elapsed_ms": 64103,
+      "prompt_tokens": 320235,
+      "completion_tokens": 6326,
+      "reasoning_tokens": 3151,
+      "cached_tokens": 184960
+    },
+    "SYNTHESIZE": {
+      "calls": 6,
+      "elapsed_ms": 346138,
+      "prompt_tokens": 167424,
+      "completion_tokens": 61686,
+      "reasoning_tokens": 14750,
+      "cached_tokens": 55296
+    },
+    "SEMANTIC": {
+      "calls": 37,
+      "elapsed_ms": 330932,
+      "prompt_tokens": 119185,
+      "completion_tokens": 44906,
+      "reasoning_tokens": 29234,
+      "cached_tokens": 0
+    },
+    "STAGE2": {
+      "calls": 7,
+      "elapsed_ms": 147623,
+      "prompt_tokens": 247426,
+      "completion_tokens": 21834,
+      "reasoning_tokens": 4275,
+      "cached_tokens": 87680
+    },
+    "PATCH": {
+      "calls": 2,
+      "elapsed_ms": 28328,
+      "prompt_tokens": 84850,
+      "completion_tokens": 4098,
+      "reasoning_tokens": 941,
+      "cached_tokens": 8192
+    },
+    "API_MAP": {
+      "calls": 1,
+      "elapsed_ms": 1342,
+      "prompt_tokens": 2767,
+      "completion_tokens": 45,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": true,
+    "model_calls": 0,
+    "note": ""
+  }
+}

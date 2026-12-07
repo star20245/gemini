@@ -249,6 +249,28 @@ python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_
 > 2. **大 Rust 文件区间诚实性与精准打假并存**：86 KB 后端 `AppConfigPage` 首过即达 `17/17 SUPPORTED`（0 误杀）；64 KB 后端 `AuthChannelsPage` 首轮精准捕获 1 条真实条件逻辑冲突（`BR_016` 多账号 `result.notice` 优先级冲突），经 PATCH 自动修通并现场触发 Wave-2 Stage 2 签名失效重跑；其余 9 条未证实项均为跨模块辅助函数/未观察区间（如 `set_grants`、`effective_probe_key`），裁判全部诚实判为 `UNVERIFIABLE` 并指明未观察行号，**0 误杀**（另 `ChannelsPage` 首轮驳回系模型触及 `max_tokens=16384` 输出截断，非裁判误杀）；
 > 3. **残留栈回流已彻底清零**：针对本次冒烟暴露的 3 处外围栈泄漏，已按纯减法一次性收口——① `learner.py` 剥离全部注解/关键词猜子桶与写死模板，改为纯结构化信号分桶 + 唯一 ID + 实证源码后缀骨架；② `rule_lint.py` 移除 `.vue` `<template>` 特判，只留 3 条语言无关检查；③ `audit/` 移除 MyBatis XML 扫描与 `INV03_ZERO_TABLE_CONVERSION` 跨栈假高危，目标名去 `vue_adapter` 化，并补齐源码净度守卫单测。
 
+### 4.7 企业级多模块回归验证（脱敏 Vue 2 + 多模块 Java 内部仓 `enterprise-kb`）
+
+在开源 RuoYi 与跨栈 WaLiAPI 之后，追加一套真实企业级多模块知识库仓（Vue 2.6 + Element UI + 多模块 Java，全仓 62 入口 / 317 注册路由，已脱敏）的**零规则隔离回放（Exp 5：`CASEBUILDER_NO_USER_RULES=1`，零项目 `rules.yml`）**。样本精确锁定 **改造前历史全量跑批中全部 4 个终败隔离页**（含此前触发 `:disabled` vs `send()` 误杀的原告页）+ **1 个带 `@OperateLog` 与不可逆删除的回收站金丝雀页**：
+
+| 序号 | 脱敏页面（路由） | 改造前历史基线 | Exp 5 新架构（零规则） | `SUPPORTED` | 关键表现 |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| 1 | `KB -> 问答助手详情页` (`/kb/assistant/detail/`) | 终败隔离（`:disabled` 误杀） | **PASS (1.0)** | 15/15 (100%) | 历史 `:disabled` 误杀消失；首轮精准捕获 1 条真矛盾（保存与发布校验不一致），PATCH 修通并触发 Stage 2 失效重跑 |
+| 2 | `KB -> 知识文件库` (`/kb/main/libFile/`) | 终败隔离（未观察区间） | **PASS (1.0)** | 17/17 (100%) | 首轮 `max_tokens` 截断重试；次轮精准捕获 1 条真矛盾（遗漏策略分支），PATCH 自动修通 |
+| 3 | `KB -> 知识库` (`/kb/main/lib/`) | 终败隔离（未观察区间） | **PASS (1.0)** | 21/21 (100%) | 首过 PASS，0 矛盾，0 未证实 |
+| 4 | `KB -> 评测任务详情` (`/kb/eval/detail/`) | 终败隔离（大组件未观察区间） | **PASS (1.0)** | 13/13 (100%) | 首过 PASS，0 矛盾，0 未证实 |
+| 5 | `KB -> 回收站` (`/kb/recycle/`) | 金丝雀（`@OperateLog` + 彻底删除） | **PASS (1.0)** | 20/20 (100%) | 首过 PASS，零项目规则下 0 次 `@OperateLog` 误杀 |
+
+| 实验组 | `audit` 后端命中/抽表 | 总耗时（5 页） | 平均轮次 | Critic 首过率 | Critic 终过率 | `SUPPORTED` 占比 | `CONTRADICTED` / 误杀数 | `learn` 高频错 (`>=2` 页) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Exp 5：脱敏企业多模块仓（零规则回放）** | 47/62 (239 路由) / 45 页 (52 表) | 400.6s (5 页) | 4.60 | 3/5 (60.0%) | 5/5 (100%) | 86/86 (100%) | 0 / 0 | 0 项 |
+
+> 数据来源（已脱敏）：`docs/benchmarks/enterprise_kb/audit_enterprise_kb.json`、`exp5_enterprise_kb_run_summary.json` 与 `exp5_enterprise_kb_learn_report.md`。  
+> **企业仓实测结论**：
+> 1. **历史 4 个终败重灾区页 4/4 翻盘通关**：零项目规则下 5 页终盘达成 **86/86（100%）全部 `SUPPORTED`、0 误杀**，原告页 `:disabled` 误杀与回收站 `@OperateLog` 误杀均未复现，同时裁判在 `问答助手详情页` 与 `知识文件库` 上仍精准拦截 2 条真实业务逻辑冲突并自动修通；
+> 2. **结构化 `critic_history.findings` 现场防错位**：两次首轮失败中均出现 `WARNING` 排在 `ISSUE` 前的真实场景，新落盘的结构化 `findings` 彻底避免旧版 `finding_codes`/`issues` 下标错位；
+> 3. **拒绝过度配置验证**：`exp5_enterprise_kb_learn_report.md`（`--min-pages 2`）聚出 **0 项高频错**，印证新架构在无项目规则下已足够稳健，无需强行堆砌 `.casebuilder/rules.yml`。
+
 ---
 
 ## 五、分步落地与验收标准

@@ -1,0 +1,152 @@
+{
+  "schema_version": "1.0",
+  "project_root": "<redacted>/enterprise-kb",
+  "client_root": "<redacted>/enterprise-kb/web",
+  "generated_at": "2026-12-07T10:05:02",
+  "dialect_profile_used": null,
+  "run_options": {
+    "client_dir": null,
+    "framework": null,
+    "include_standalone": false,
+    "include_patterns": [],
+    "exclude_patterns": [],
+    "only_menu": false,
+    "dict_file": null,
+    "context_file": null,
+    "profile_path": null
+  },
+  "metrics": {
+    "total_entries": 62,
+    "registered_routes": 317,
+    "backend_controller_files": 97,
+    "zero_call_entries": 6,
+    "matched_be_entries": 47,
+    "matched_unique_routes": 239,
+    "entries_with_tables": 45,
+    "total_unique_tables": 52,
+    "unique_dict_codes": 20,
+    "max_call_tree_nodes": 55,
+    "max_prompt_slice_chars": 33679,
+    "controller_survival_rate": 1.0,
+    "unmatched_calls_total": 40,
+    "param_prefix_unmatched_calls": 0,
+    "unmatched_prefix_counts": {
+      "/sys/*": 8,
+      "/system/*": 2,
+      "/captcha.do/*": 1,
+      "/doLogin.do/*": 1,
+      "/doLoginNew.do/*": 1,
+      "/getUserInfo.do/*": 1
+    },
+    "anomaly_counts": {
+      "ANOMALY_TRUNCATED_SLICE": 53,
+      "ANOMALY_PARTIAL_API_LOSS": 5,
+      "ANOMALY_ZERO_API": 3,
+      "ANOMALY_SHELL_COMPONENT": 2
+    }
+  },
+  "clusters": [
+    {
+      "cluster_id": "INV05_ANOMALY_PARTIAL_API_LOSS",
+      "probe_id": "INV-05",
+      "severity": "HIGH",
+      "impact_score": 15,
+      "affected_entries": 5,
+      "recommended_layer": "ENGINE_HEAL",
+      "suggested_targets": [
+        "client_adapter",
+        "js_ast"
+      ],
+      "summary": "全仓共 5 个入口触发 `ANOMALY_PARTIAL_API_LOSS` 异常信号。",
+      "samples": [
+        {
+          "entry_title": "KB -> 问答助手详情页",
+          "route_path": "/kb/assistant/detail/",
+          "component_path": "src/views/kb/assistant/detail/index.vue",
+          "detail": "源码守恒对账发现业务 API 封装漏提取：src/api/assistantStream.js（已显式导入但未解析出 HTTP 路径）",
+          "related_files": []
+        },
+        {
+          "entry_title": "KB -> 评测任务列表",
+          "route_path": "/kb/eval/index/",
+          "component_path": "src/views/kb/eval/index/index.vue",
+          "detail": "源码守恒对账发现业务 API 封装漏提取：src/api/evaluationApis.js（已显式导入但未解析出 HTTP 路径）",
+          "related_files": []
+        },
+        {
+          "entry_title": "流程表单发起页",
+          "route_path": "/workflow/launchForm/",
+          "component_path": "src/views/system/process/launchForm/index.vue",
+          "detail": "源码守恒对账发现业务 API 封装漏提取：src/components/system/BaseTable/public/index.js（已显式导入但未解析出 HTTP 路径）",
+          "related_files": []
+        }
+      ]
+    },
+    {
+      "cluster_id": "INV05_ANOMALY_ZERO_API",
+      "probe_id": "INV-05",
+      "severity": "HIGH",
+      "impact_score": 9,
+      "affected_entries": 3,
+      "recommended_layer": "ENGINE_HEAL",
+      "suggested_targets": [
+        "client_adapter"
+      ],
+      "summary": "全仓共 3 个入口触发 `ANOMALY_ZERO_API` 异常信号。",
+      "samples": [
+        {
+          "entry_title": "KB -> 评测运行报告",
+          "route_path": "/kb/eval/report/",
+          "component_path": "src/views/kb/eval/report/index.vue",
+          "detail": "组件 src/views/kb/eval/report/index.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        },
+        {
+          "entry_title": "KB -> 评测任务详情",
+          "route_path": "/kb/eval/detail/",
+          "component_path": "src/views/kb/eval/detail/index.vue",
+          "detail": "组件 src/views/kb/eval/detail/index.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        },
+        {
+          "entry_title": "KB -> 评测任务列表",
+          "route_path": "/kb/eval/index/",
+          "component_path": "src/views/kb/eval/index/index.vue",
+          "detail": "组件 src/views/kb/eval/index/index.vue 包含网络请求或 store.dispatch 特征，但 extract_network_calls 提取结果为 0。",
+          "related_files": []
+        }
+      ]
+    },
+    {
+      "cluster_id": "INV05_ANOMALY_SHELL_COMPONENT",
+      "probe_id": "INV-05",
+      "severity": "HIGH",
+      "impact_score": 6,
+      "affected_entries": 2,
+      "recommended_layer": "DIALECT_CONFIG",
+      "suggested_targets": [
+        ".casebuilder.yml",
+        "client_adapter"
+      ],
+      "summary": "全仓共 2 个入口触发 `ANOMALY_SHELL_COMPONENT` 异常信号。",
+      "samples": [
+        {
+          "entry_title": "KB -> 评测运行报告",
+          "route_path": "/kb/eval/report/",
+          "component_path": "src/views/kb/eval/report/index.vue",
+          "detail": "组件 src/views/kb/eval/report/index.vue 为动态/低代码薄壳组件，但静态适配器未能穿透定位到真实业务子组件。",
+          "related_files": []
+        },
+        {
+          "entry_title": "KB -> 评测任务详情",
+          "route_path": "/kb/eval/detail/",
+          "component_path": "src/views/kb/eval/detail/index.vue",
+          "detail": "组件 src/views/kb/eval/detail/index.vue 为动态/低代码薄壳组件，但静态适配器未能穿透定位到真实业务子组件。",
+          "related_files": []
+        }
+      ]
+    }
+  ],
+  "telemetry_hotspots": [],
+  "generation_telemetry": {}
+}
