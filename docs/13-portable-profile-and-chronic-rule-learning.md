@@ -241,7 +241,13 @@ python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_
 
 | 实验组 | `audit` 跨层命中 | 总耗时（4 页） | 平均轮次 | Critic 首过率 | Critic 终过率 | `SUPPORTED` 占比 | `CONTRADICTED` / 误杀数 | `applied_rules` 跨栈污染 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Exp 4：`WaLiAPI` 跨栈冒烟（`generic` + 零规则）** | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ | _须为 `[]`_ |
+| **Exp 4：`WaLiAPI` 跨栈冒烟（`generic` + 零规则）** | 10/10 (157 路由) | 285.4s (4 页) | 2.75 | 2/4 (50.0%) | 4/4 (100%) | 62/71 (87.3%) | 0 / 0 | `[]` (4/4 零污染) |
+
+> 数据来源：`docs/benchmarks/wali/audit_wali.json`、`exp4_wali_smoke_run_summary.json` 与 `exp4_wali_learn_report.md`。  
+> **WaLiAPI 实测结论**：
+> 1. **零跨栈污染与通用底座接通**：无需任何 Tauri / React / Rust 专用适配器，`GenericClientAdapter + CodeGraph` 离线体检即达成 **10/10 入口全命中（157 条跨层路由，0 零接口）**，平均轮次仅 `2.75`（较 RuoYi `Exp 1b` 的 `6.43` 下降 57%）；4 页 `agent_metadata.applied_rules` 全部为 `[]`，0 字符 Vue/Java 规则渗入；
+> 2. **大 Rust 文件区间诚实性与精准打假并存**：86 KB 后端 `AppConfigPage` 首过即达 `17/17 SUPPORTED`（0 误杀）；64 KB 后端 `AuthChannelsPage` 首轮精准捕获 1 条真实条件逻辑冲突（`BR_016` 多账号 `result.notice` 优先级冲突），经 PATCH 自动修通并现场触发 Wave-2 Stage 2 签名失效重跑；其余 9 条未证实项均为跨模块辅助函数/未观察区间（如 `set_grants`、`effective_probe_key`），裁判全部诚实判为 `UNVERIFIABLE` 并指明未观察行号，**0 误杀**（另 `ChannelsPage` 首轮驳回系模型触及 `max_tokens=16384` 输出截断，非裁判误杀）；
+> 3. **真瓶颈归桶与小瑕疵发现**：`exp4_wali_learn_report.md`（`--min-pages 2`）聚出 1 项 **A 桶**（3 页：Rust 跨模块辅助函数切片截断，归口引擎切片追踪深度优化）与 2 项 **C 桶**（各 2 页：Wave-2 `RULE_LINT_COMPOUND_SINGLE_ANCHOR`、`RULE_LINT_GLOBAL_CLAIM` 已自动汇入报告）；同时暴露一个低风险待修细节：`learner.py` 生成的 C 桶 YAML 草案模板仍硬编码默认 `ext: [".java", ".vue"]`，后续应改为按实际扫描后缀动态推断或留空。
 
 ---
 

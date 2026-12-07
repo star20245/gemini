@@ -1,0 +1,106 @@
+{
+  "generated_at": "2026-12-07T00:47:41.433105+00:00",
+  "project_root": "C:\\Users\\BW\\benchmarks\\wali-bench",
+  "mode": "full",
+  "workers": 2,
+  "elapsed_seconds": 285.39,
+  "entries": {
+    "total": 4,
+    "skipped_resume": 0,
+    "succeeded": 4,
+    "failed": 0
+  },
+  "usage": {
+    "calls": 52,
+    "prompt_tokens": 432142,
+    "completion_tokens": 123114,
+    "total_tokens": 555256,
+    "retries": 0,
+    "length_truncations": 1,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 4,
+    "critic_rejected": 0,
+    "critic_first_pass": 2,
+    "critic_final_pass": 4,
+    "avg_steps": 2.75
+  },
+  "failed_entries": [],
+  "top_slow_entries": [
+    {
+      "entry": "ChannelsPage",
+      "route": "/ChannelsPage",
+      "duration_ms": 170094,
+      "steps": 3
+    },
+    {
+      "entry": "认证渠道账号管理（AuthChannelsPage）",
+      "route": "/AuthChannelsPage",
+      "duration_ms": 168765,
+      "steps": 3
+    },
+    {
+      "entry": "应用配置（AppConfigPage）",
+      "route": "/AppConfigPage",
+      "duration_ms": 115218,
+      "steps": 3
+    },
+    {
+      "entry": "API 密钥管理（ApiKeysPage）",
+      "route": "/ApiKeysPage",
+      "duration_ms": 83812,
+      "steps": 2
+    }
+  ],
+  "llm_stage_breakdown": {
+    "API_MAP": {
+      "calls": 4,
+      "elapsed_ms": 6577,
+      "prompt_tokens": 17216,
+      "completion_tokens": 66,
+      "reasoning_tokens": 0,
+      "cached_tokens": 256
+    },
+    "EXPLORE": {
+      "calls": 5,
+      "elapsed_ms": 13407,
+      "prompt_tokens": 76259,
+      "completion_tokens": 811,
+      "reasoning_tokens": 22,
+      "cached_tokens": 21376
+    },
+    "SYNTHESIZE": {
+      "calls": 5,
+      "elapsed_ms": 365373,
+      "prompt_tokens": 87976,
+      "completion_tokens": 65561,
+      "reasoning_tokens": 28100,
+      "cached_tokens": 31744
+    },
+    "SEMANTIC": {
+      "calls": 32,
+      "elapsed_ms": 243262,
+      "prompt_tokens": 98414,
+      "completion_tokens": 35635,
+      "reasoning_tokens": 23329,
+      "cached_tokens": 3072
+    },
+    "STAGE2": {
+      "calls": 5,
+      "elapsed_ms": 101388,
+      "prompt_tokens": 125334,
+      "completion_tokens": 16107,
+      "reasoning_tokens": 3435,
+      "cached_tokens": 32384
+    },
+    "PATCH": {
+      "calls": 1,
+      "elapsed_ms": 27062,
+      "prompt_tokens": 26943,
+      "completion_tokens": 4934,
+      "reasoning_tokens": 3456,
+      "cached_tokens": 2048
+    }
+  }
+}
