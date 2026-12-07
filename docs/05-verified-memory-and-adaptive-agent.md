@@ -1,13 +1,13 @@
 # 实证项目记忆、自适应调查与三速学习闭环设计方案
 
-> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/`、`knowledge/api_mapping.py` 前置单文件 API 提炼验真、`AgenticInvestigator` 双预算与 `audit` 产后遥测；原 `.codegraph/project_memory.json` 与 `case_builder/memory/` 已统一收敛至 `case_builder/facts/` 与 `.casebuilder/facts.json`，内置 `OfflineHealer` 与 `governance/` 补丁沙箱已下线）  
-> **关联文档**：承接 [总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构](02-agentic-self-healing-architecture.md) 与 [全仓体检与离线自演化方案](04-autonomous-audit-and-self-evolution-architecture.md)，补齐运行期跨页经验复用与反馈沉淀层，完成从“单页失忆流水线”向“三速学习自主智能体”的演进。
+> **文档状态**：✅ 已落地并升级为统一实证事实库（`case_builder/facts/`、`knowledge/api_mapping.py` 前置单文件 API 提炼验真、`AgenticInvestigator` 双预算与 `audit` / `learn` 产后闭环；慢环语义规范层已升级至 [docs/13](13-portable-profile-and-chronic-rule-learning.md) 的 4 字段 `.casebuilder/rules.yml` 与 `code2req learn` 只读诊断）  
+> **关联文档**：承接 [总体架构设计书](01-system-architecture-guide.md)、[智能体运行期自检架构](02-agentic-self-healing-architecture.md) 与 [全仓体检与项目方言配置方案](04-autonomous-audit-and-self-evolution-architecture.md)，并衔接 [便携式规则层与离线诊断闭环方案](13-portable-profile-and-chronic-rule-learning.md)。
 
 ---
 
 ## 一、 演进动机：补齐“快/中环经验记忆”
 
-此前系统已具备完整的**确定性验真底座**（CodeGraph 拓扑切片、Critic 七项门禁、`audit` 守恒探针、隔离 `git worktree` 离线自愈），但运行期存在两处明显约束：
+此前系统已具备完整的**确定性验真底座**（CodeGraph 拓扑切片、Critic 实证门禁、`audit` 守恒探针），但运行期存在两处明显约束：
 1. **单页失忆**：页面 A 在内循环里查明的自定义 API 封装（如 `post('task/list') -> POST /evaluation/task/list`）或 900 行核心 Service 规则，在页面 A 结束后即被丢弃，后续同域页面 B/C 与二次重跑只能重复摸索。
 2. **探索与修正耦合 + 发现层漏网**：`max_steps=4` 将探索与 Critic 修正混算，耗尽探索轮次后末轮强行直出并跳过 Critic 驳回；同时局部 API 封装失效易被 `/common/` 等外部豁免接口掩盖。
 
@@ -44,7 +44,7 @@ flowchart TD
     subgraph L4 ["4. 三速反馈输出与离线体检 (Three-Speed Outputs)"]
         FastOut["快环 (秒级)\n同仓后续页面直通匹配后端路由与物理表"]:::mem
         MedOut["中环 (分钟级)\n运行账单 run_summary.json 与真实补查热点 (INV-06)"]:::fb
-        SlowOut["慢环 (离线体检)\nAudit (ANOMALY_PARTIAL_API_LOSS)\n-> profile .casebuilder.yml / 引擎演进"]:::gate
+        SlowOut["慢环 (离线诊断与治理)\nAudit + code2req learn (A/B/C 分桶)\n-> .casebuilder.yml / .casebuilder/rules.yml / 引擎演进"]:::gate
     end
 
     Static --> Discover --> Investigator

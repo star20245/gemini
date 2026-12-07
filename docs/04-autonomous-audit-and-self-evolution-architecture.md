@@ -1,13 +1,13 @@
-# 全仓自动体检、项目方言配置与离线沙箱自演化架构设计方案
+# 全仓自动体检与项目方言配置架构设计方案
 
-> **文档状态**：✅ Phase A（`audit` + `INV-00..06` + 4 套黄金基准集）与 Phase B（`.casebuilder.yml` + `profile`）已落地；原 Phase C 内置 `OfflineHealer`（`heal`）及 `PatchPolicy`/`PatchVerifier`/`WorktreeSandbox`（`verify-patch` / `--emit-brief`）均已退役清理，Phase C 章节保留为历史演进参考。  
-> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，并与 [实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md) 协同（`audit` 保持 `use_memory=False` 裁判纯洁性，而 `ANOMALY_PARTIAL_API_LOSS` 与 `INV-06` 为持续优化提供产后遥测反馈）。
+> **文档状态**：✅ Phase A（`audit` + 跨栈守恒探针 + 4 套黄金基准集）与 Phase B（`.casebuilder.yml` + `profile`）已落地；早期规划的 Phase C 补丁自愈沙箱（`OfflineHealer` / `governance/` / `verify-patch`）及 MyBatis XML 专用探针（`INV-03`）已全部退役清理，产后闭环由 [便携式 4 字段规则层与 `code2req learn` 离线诊断方案](13-portable-profile-and-chronic-rule-learning.md) 承接。  
+> **关联文档**：承接 [系统总体架构设计书](01-system-architecture-guide.md)、[智能体运行期自检架构](02-agentic-self-healing-architecture.md) 与 [工程全局基座与外部先验字典 SPI 扩展设计方案](03-global-baseline-and-dict-spi.md)，并与 [实证项目记忆与自适应调查方案](05-verified-memory-and-adaptive-agent.md)、[便携式规则层与离线诊断闭环方案](13-portable-profile-and-chronic-rule-learning.md) 协同。
 
 ---
 
 ## 一、 演进背景：为什么“线上单步自愈”仍需多轮人工审查？
 
-在 `entKnowledgeBase`（289 条后端路由、89 个前端视图）与 `demo_new`（33 个前端视图）的真实工程压测与 Batch 1–4 四轮深度盲点修复后，我们发现了一个关键事实：尽管系统已上线了 `AnomalyDetector` + `AdapterMaintainer`（内循环 II），但大量高价值盲点仍依赖人工审查与双仓压测脚本才得以暴露。
+在某企业级多模块知识库仓与传统业务工程的真实压测与四轮深度盲点修复后，我们发现了一个关键事实：仅靠单页运行期异常检测无法系统性暴露全仓级解析与方言长尾问题。
 
 对四轮修复的数十项问题做根因归类，可以清晰拆分为两类：
 
@@ -24,7 +24,7 @@
 | :--- | :--- | :---: | :--- |
 | **Layer 0：项目方言配置（`.casebuilder.yml`）** | 70% 的新项目差异（命名约定、网关前缀、字典函数名、壳组件标签、XML 后缀、噪声方法） | **否**（自动生成项目配置） | `loadDict` / `queryDictByCode`、`*_mysql.xml`、`this.formlist`、网关前缀映射 |
 | **Layer 1：运行时兜底（Inner Loop I）** | 15% 极其罕见、仅出现 1~2 次的页面动态写法 | **否**（多轮只读工具补查） | 复杂动态权限表达式、特殊拼装子组件、长文件尾部逻辑 |
-| **Layer 2：离线沙箱自演化（`audit` + `heal`）** | 15% 真正通用的解析/切片算法缺口与指标退化型 Bug | **是**（隔离 `worktree` + Draft PR 审阅） | 模板常量 URL 展开、MyBatis namespace 索引、HTML 引号感知扫描 |
+| **Layer 2：离线体检、诊断与黄金基准门禁（`audit` + `learn`）** | 15% 真正通用的解析/切片算法缺口、高频错归因与指标退化型 Bug | **按桶归口**（A 桶改引擎 / B、C 桶写 `.casebuilder/rules.yml`） | 模板常量 URL 展开、`code2req learn` A/B/C 分桶、4 套 Golden Fixtures 回归门禁 |
 | **Layer 3：人工架构把关（Human-in-the-Loop）** | 安全边界、并发原语、裁判规则（Critic/Audit）、领域模型演进 | **是**（人工主导 + 审阅合入） | AST 安全策略、密钥脱敏规则、`CriticValidator` 校验口径、PR 最终 Merge |
 
 ---
@@ -91,18 +91,17 @@ python run_builder.py audit --project /path/to/repo --baseline prev_audit.json -
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 
-### 3.2 六类仓库级守恒不变量（Corpus-level Invariants）
+### 3.2 跨栈仓库级守恒不变量（Corpus-level Invariants）
 
-区别于 `AnomalyDetector` 的单页判定，`audit` 站在**全仓库统计分布**视角，自动捕捉静默失效：
+区别于 `AnomalyDetector` 的单页判定，`audit` 站在**全仓库统计分布**视角，自动捕捉静默失效（注：早期依赖 MyBatis XML 扫描的 `INV-03` 抽表转化率告警已在跨栈净化中移除，避免在 Rust/Go/Python/非 MyBatis 仓库产生假高危）：
 
 | 探针编号 | 指标名称 | 计算口径 | 默认告警阈值 | 指向的典型根因 |
 | :--- | :--- | :--- | :--- | :--- |
 | **INV-01** | **路由匹配与占位符退化率** | `matched_entries / entries_with_calls`；未匹配中 `{param}` 作为首段的占比 `param_prefix_ratio` | 匹配率 `< 0.50` 或 `param_prefix_ratio > 0.10` | API 常量前缀未展开、网关/ContextPath 未配置、路径归一化规则缺失 |
 | **INV-02** | **图谱索引陈旧度** | 后端 Controller 文件数 vs `codegraph.db` 已索引路由数 | `controllers >= 5` 且 `routes <= 2` | `.codegraph/codegraph.db` 过期、未索引或 `project_root` 指向子目录 |
-| **INV-03** | **后端抽表转化率** | `entries_with_tables / entries_with_matched_be` | 有后端命中 `>= 5` 页但抽表转化率 `< 0.30` | MyBatis XML 命名变体（如 `*_mysql.xml`）、Mapper namespace 或 JPA/MyBatis-Plus 实体未关联 |
-| **INV-04** | **Prompt 预算与核心代码留存率** | 单路由最大节点数 `max_call_tree_nodes`；单页最终 Prompt 字节数 `max_prompt_slice_chars`；**`controller_survival_rate`**（最终切片包含至少 1 段 depth 0/1 Controller/Service 源码的匹配页占比） | `max_call_tree_nodes > 60` 或 `max_prompt_slice_chars > 36000` 或 `controller_survival_rate < 0.90` | 公共方法/DTO 高扇出爆炸、巨型 XML 独占预算饿死业务代码 |
-| **INV-05** | **前端表单/字典/薄壳覆盖度** | 源码含表单控件但 `fields == 0` 的占比 `zero_field_with_hint_rate`；`ANOMALY_PARTIAL_API_LOSS` / `ANOMALY_PARTIAL_DICT_LOSS` / `ANOMALY_PARTIAL_RULE_LOSS` / `ANOMALY_SHELL_COMPONENT` 聚合计数 | `zero_field_with_hint_rate > 0.25` 或任意守恒异常 `>= 3` 页 | 新表单定义方式（如 `this.formlist`）、局部自定义 HTTP 包装失效、新字典调用封装、桶文件全局注册薄壳 |
-| **INV-06** | **产后运行遥测（可选）** | 读取 `all_test_cases.json`：优先从 `tool_queried_files` / `tool_calls`（`file_path`/`file`）而非 Phase 0 `observed_files` 统计主动补查热点（出现 `>= 3` 页），并统计 Critic 驳回原因 Top-N 与 `avg_steps_taken` | 同一类文件被 `>= 3` 个模块重复补查，或 Critic 首次驳回率 `> 0.30` | 静态切片系统性漏掉了某类通用文件（如全局常量、公共 Service、枚举文件） |
+| **INV-04** | **Prompt 预算与核心代码留存率** | 单路由最大节点数 `max_call_tree_nodes`；单页最终 Prompt 字节数 `max_prompt_slice_chars`；**`controller_survival_rate`**（最终切片包含至少 1 段 depth 0/1 核心后端源码的匹配页占比） | `max_call_tree_nodes > 60` 或 `max_prompt_slice_chars > 36000` 或 `controller_survival_rate < 0.90` | 公共方法/DTO 高扇出爆炸、巨型切片独占预算饿死业务代码 |
+| **INV-05** | **前端调用/薄壳异常聚合** | `ANOMALY_ZERO_API` / `ANOMALY_PARTIAL_API_LOSS` / `ANOMALY_SHELL_COMPONENT` / `ANOMALY_ORPHAN_BACKEND` 聚合计数 | 对应异常计数 `>= 1` | 局部自定义 HTTP 包装漏提取、桶文件全局注册薄壳、孤立后端路由 |
+| **INV-06** | **产后运行遥测（可选）** | 读取 `all_test_cases.json`：优先从 `tool_queried_files` / `tool_calls`（`file_path`/`file`）统计主动补查热点（出现 `>= 3` 页），并统计 Critic 驳回率 | 同一类文件被 `>= 3` 个模块重复补查，或 Critic 驳回率 `> 0.30` | 静态切片系统性漏掉了某类通用文件（如全局常量、公共 Service、枚举文件） |
 
 ### 3.3 根因指纹聚类（Root-Cause Clustering）
 
@@ -155,8 +154,8 @@ class SampleEvidence(BaseModel):
 
 class RootCauseCluster(BaseModel):
     """按根因指纹聚类的缺陷集群"""
-    cluster_id: str = Field(description="如 INV03_ZERO_TABLE_XML_MYSQL")
-    probe_id: str = Field(description="INV-01 .. INV-06")
+    cluster_id: str = Field(description="如 INV01_PARAM_PREFIX_URL")
+    probe_id: str = Field(description="INV-01 / INV-02 / INV-04 / INV-05 / INV-06")
     severity: str = Field(description="HIGH | MEDIUM | LOW")
     impact_score: int = 0
     affected_entries: int = 0
@@ -165,7 +164,7 @@ class RootCauseCluster(BaseModel):
     )
     suggested_targets: List[str] = Field(
         default_factory=list,
-        description="建议检查的引擎模块或配置段 (如 vue_adapter, graph_slicer, .casebuilder.yml)"
+        description="建议检查的引擎模块或配置段 (如 client_adapter, graph_slicer, .casebuilder.yml)"
     )
     summary: str
     samples: List[SampleEvidence] = Field(default_factory=list, description="最多保留 3 条代表性样本")
@@ -187,12 +186,12 @@ class AuditReport(BaseModel):
 
 将真实项目反复踩过的典型模式沉淀为轻量化、无业务敏感信息的微型测试工程，放置于 `case_builder/tests/golden_fixtures/`：
 
-1. **`fixture_kb_dialect/`**（抽象自 `entKnowledgeBase`）：包含 `const PREFIX = '/kb/ast'` 模板拼接、`loadDict("Mod$Enum")` + `codeList`、`src/components/sys/index.js` 桶注册薄壳、`v-if="a > 0"` 按钮、独立 `v-model="form.name"`、`*_mysql.xml` 映射及超大 XML 预算压力样本。
-2. **`fixture_legacy_extend/`**（抽象自 `demo_new`）：包含 `this.formlist = [...]`、`custom.js` + `index.vue` 新增/编辑双声明去重、`ExtendController` 继承型路由、`@RequestMapping` + `.do` 后缀。
+1. **`fixture_kb_dialect/`**（抽象自企业多模块知识库方言）：包含 `const PREFIX = '/kb/ast'` 模板拼接、`loadDict("Mod$Enum")` + `codeList`、`src/components/sys/index.js` 桶注册薄壳、`v-if="a > 0"` 按钮、独立 `v-model="form.name"`、`*_mysql.xml` 映射及超大 XML 预算压力样本。
+2. **`fixture_legacy_extend/`**（抽象自传统企业管理端）：包含 `this.formlist = [...]`、`custom.js` + `index.vue` 新增/编辑双声明去重、`ExtendController` 继承型路由、`@RequestMapping` + `.do` 后缀。
 3. **`fixture_vue3_modern/`**：包含 `<script setup>`、Vue 3 `reactive`/`ref` `rules`、默认导出 + 命名空间 API 导入、多路由复用组件。
-4. **`fixture_precision_guard/`**：负面精确率防误报上限基准，校验 `max_metrics` 防止正则过度扩张误提取假字段、假按钮或伪 API 调用。
+4. **`fixture_precision_guard/`**：负面精确率防误报上限基准，校验 `max_metrics` 防止正则过度扩张误提取假 API 调用或错误路由。
 
-每个 fixture 附带一份 `expected_baseline.json`（最低指标下限），作为 CI 与 Phase C 门禁 3 的**零退化基准尺**。
+每个 fixture 附带一份 `expected_baseline.json`（最低指标下限），作为 CI 回归门禁的**零退化基准尺**。
 
 ---
 
@@ -274,102 +273,19 @@ python run_builder.py profile --project /path/to/new_repo --write
 
 ---
 
-## 五、 Phase C：历史补丁沙箱设计归档说明
+## 五、 分阶段落地状态与验收标准
 
-> **退役说明**：早期规划的 `case_builder/governance/`（`PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`）及 `verify-patch` / `audit --emit-brief` 已在 Phase 7 收敛重构（`a5f7249`）中移除，不再作为运行时或 CLI 子命令保留。以下内容仅作为早期架构演进参考留存。
-
-当 `audit_report.json` 中存在 `recommended_layer == "ENGINE_HEAL"` 的高影响集群（即无法靠 `.casebuilder.yml` 解决，确实是核心解析或切片逻辑缺失）时，采用 **“离线任务单派发（`audit --emit-brief`）→ 外部编码智能体修改 → 独立确定性裁判验收（`verify-patch`）”** 闭环，避免在引擎内重复造通用编码智能体。
-
-### 5.1 隔离沙箱独立验收流转
-
-```mermaid
-sequenceDiagram
-    participant Dev as 开发者 / 外部编码智能体
-    participant Audit as code2req audit
-    participant VP as code2req verify-patch
-    participant WT as Git Worktree 沙箱
-    participant Guard as PatchPolicy (Gate 0)
-    participant Bench as Unittest + Golden Audit
-
-    Audit-->>Dev: 生成 audit_report.json 与 --emit-brief 修复任务单
-    Dev->>Dev: 修改引擎白名单代码并在 test_evolved_cases.py 追加复现单测
-    Dev->>VP: 触发 verify-patch (校验工作区改动或外部 .patch)
-    VP->>WT: git worktree add 隔离临时分支并应用补丁
-    VP->>Guard: Gate 0: 路径白名单 + 裁判只读锁 + AST 差集安全审计
-    VP->>Bench: Gate 1: 复现单测修改前 FAIL -> 修改后 PASS (Red-to-Green)
-    VP->>Bench: Gate 2: 全量 unittest 100% PASS
-    VP->>Bench: Gate 3: 目标仓指标改善 + 4 套 Golden Fixtures 零退化
-    Bench-->>VP: 四重门禁全部 PASS
-    VP->>VP: 可选导出 heal_reports/<cluster_id>/ (fix.patch + audit_diff.json + REPORT.md)
-    VP->>WT: git worktree remove 清理临时沙箱
-```
-
-### 5.2 安全与防作弊红线（`PatchPolicy` 统一策略内核）
-
-任何引擎自演化闭环最大的系统性风险是 **Reward Hacking（修改裁判来让测试变绿）**。本方案将全部路径权限与 AST 安全规则收口于唯一权威模块 `case_builder/governance/patch_policy.py`（`PatchPolicy`），由 `PatchVerifier` 在 Gate 0 终审强制执行：
-
-1. **允许修改列表（运动员模块）**：
-   - `case_builder/client/*.py`（显式排除 `base.py`、`registry.py`、`__init__.py`）
-   - `case_builder/normalizer/*.py`
-   - `case_builder/graph/graph_slicer.py`
-   - `case_builder/knowledge/dict_providers.py`
-   - `case_builder/tests/test_evolved_cases.py`（仅允许追加新测试方法，禁止删除既有测试）
-2. **绝对禁止修改列表（只读裁判与安全围栏）**：
-   - `case_builder/agent/critic.py`、`case_builder/agent/semantic_verifier.py`、`case_builder/agent/anomaly_detector.py`
-   - `case_builder/governance/`（`patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`）、`case_builder/agent/evidence_ledger.py`、`case_builder/agent/loop.py`、`case_builder/agent/tool_registry.py`
-   - `case_builder/audit/**`
-   - `case_builder/tests/golden_fixtures/**`、`test_case_builder.py`、`test_blind_spot_fixes.py`、`test_audit_phase_a.py`、`test_profile_phase_b.py`、`test_patch_verifier.py`
-3. **AST 静态安全审计**：由 `PatchPolicy` 对改写前后的源码执行 AST 差集分析（`validate_patch_ast_diff`），禁止新增任何系统命令、动态代码执行、网络请求或非法导入（`subprocess`/`socket`/`http`/`urllib`/`requests`/`ctypes`/`shutil`/`webbrowser`/`ftplib`/`smtplib`/`importlib` 及 `eval`/`exec`/`compile`/`__import__`/`import_module`/`system`/`popen`/`spawn`/`rmtree`/`unlink`）。
-4. **变更半径熔断**：单次补丁最多修改 3 个引擎文件、净变更不超过 250 行；超限直接驳回并清理 `worktree`。
-
-### 5.3 四重硬验收门禁与独立验收命令（`PatchVerifier` / `verify-patch`）
-
-所有面向引擎代码的补丁统一由 `case_builder/governance/patch_verifier.py`（`PatchVerifier`）在隔离 `git worktree` 中执行以下门禁，**100% 同时通过**后才允许生成交付包：
-
-0. **门禁 0 — 策略合规与裁判只读锁（Gate 0）**：通过 `PatchPolicy` 复核全部变更文件路径白名单、裁判文件不可变、`test_evolved_cases.py` 仅追加、修改文件数/净变更行数上限以及 AST 差集安全无违规。
-1. **门禁 1 — 复现闭环（Red-to-Green）**：针对该集群在 `test_evolved_cases.py` 新增的最小单元测试，必须在**未改引擎前明确 FAIL**，在**改引擎后 PASS**（杜绝写出永真的空壳测试）。
-2. **门禁 2 — 全量单元零回归**：`python -m unittest discover -s case_builder/tests` 100% PASS。
-3. **门禁 3 — 黄金基准零退化（Golden Audit Gate）**：
-   - **目标仓库**：被修复集群的 `affected_entries` 下降 $\ge 30\%$（或核心对应指标如 `matched_unique_routes` / `entries_with_tables` 严格正向提升；纯重构提交可通过 `--allow-no-improvement` 声明零退化放行）；
-   - **所有 Golden Fixtures**：全部核心指标满足 `after >= before`（零退化），且 `max_call_tree_nodes`、`max_prompt_slice_chars` 不超过预算上限，`controller_survival_rate >= 0.90`。
-
-```bash
-python run_builder.py verify-patch \
-  --project /path/to/repo \
-  --audit audit_report.json \
-  --export-bundle \
-  --output heal_reports/
-```
-
-### 5.4 交付产物格式（Human-in-the-Loop PR Bundle）
-
-每次自愈成功在 `heal_reports/<timestamp>_<cluster_id>/` 输出标准化审阅包：
-
-```text
-heal_reports/20261127_INV03_ZERO_TABLE_XML_MYSQL/
-├── REPORT.md        # 根因诊断 + 修改文件清单 + 目标仓/黄金仓 Before/After 指标对比表 + 审阅要点
-├── fix.patch        # 可直接 `git apply` 的标准 unified diff（含引擎修改与新增回归单测）
-└── audit_diff.json  # 机器可读的门禁验证凭据
-```
-
-开发者仅需花 1 分钟审阅 `REPORT.md` 与 `fix.patch`，确认无误后执行 `git apply` 或一键合入 Draft PR。
-
----
-
-## 六、 分阶段实施路线图与验收标准
-
-为控制复杂度与风险，严格按 **Phase A $\rightarrow$ Phase B $\rightarrow$ Phase C** 顺序交付，每个阶段独立闭环、独立产生收益：
-
-| 阶段 | 核心新增/改造模块 | 交付能力 | 阶段验收标准（Definition of Done） |
+| 阶段 | 核心模块 | 交付能力 | 阶段验收标准（Definition of Done） |
 | :--- | :--- | :--- | :--- |
-| **Phase A：全仓体检与黄金基准**（最高 ROI，优先落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` 新增 `audit` 子命令 | `case_builder audit` 纯离线 10 秒体检 + 6 类不变量 + 根因聚类 Top-K + 4 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对 `entKnowledgeBase` / `demo_new` 输出完整 `audit_report.json`，无 LLM 调用。<br>2. 人工破坏 1 项规则（如撤回 `*_mysql.xml` 匹配），`audit` 自动产出 `INV-03` 告警且 `--fail-on-regression` 返回非零退出码。<br>3. 全量 `unittest` 通过。 |
-| **Phase B：项目方言配置与自动探测**（治本降维） | `case_builder/profile/`（`schema.py`、`loader.py`、`profiler.py`）<br>`VueAdapter` / `PathNormalizer` / `GraphSlicer` / `BaselineDistiller` 接入配置<br>`case_builder/cli.py` 新增 `profile` 子命令 | `.casebuilder.yml` 声明式契约 + `case_builder profile` 自动采样生成与 `audit` 自验闭环 | 1. 无 `.casebuilder.yml` 时 100% 向后兼容现有行为。<br>2. 新增一个含自定义方言（如自定义字典函数 `fetchEnum` + 自定义表单数组 `customCols`）的测试工程，仅靠 `.casebuilder.yml`（零改引擎代码）即可实现完整字段/字典/路由提取。<br>3. `profile` 在模拟 provider 下能端到端生成并通过 `audit` 校验。 |
-| **Phase C：任务单派发与独立沙箱验收裁判**（外部编码智能体协同闭环） | `case_builder/governance/patch_policy.py`、`patch_verifier.py`、`worktree_sandbox.py`<br>`case_builder/cli.py` 新增 `verify-patch` 及 `audit --emit-brief` | `PatchPolicy` 裁判只读硬锁 + `PatchVerifier` 隔离 `git worktree` 四重硬门禁 + `heal_reports/` PR 审阅包 | 1. 单测验证：企图修改 `critic.py` / `semantic_verifier.py` / `anomaly_detector.py` / `governance/` 或注入危险 AST 调用时被 `PatchPolicy` 硬拦截。<br>2. 单测验证：空壳恒真测试被门禁 1（Red-to-Green）拦截；导致黄金仓指标退化的补丁被门禁 3 拦截。<br>3. 外部编码智能体修改工作区或 `.patch` 后，可由 `verify-patch` 端到端完成复现、四重门禁验收并导出审阅包。 |
+| **Phase A：全仓体检与黄金基准**（✅ 已落地） | `case_builder/audit/`（`models.py`、`probes.py`、`clustering.py`、`runner.py`）<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/cli.py` `audit` 子命令 | `code2req audit` 纯离线 10 秒体检 + 跨栈守恒探针 + 根因聚类 Top-K + 4 套脱敏黄金基准仓 + `--fail-on-regression` | 1. 跑 `audit` 对多栈目标仓输出完整 `audit_report.json`，无 LLM 调用。<br>2. 4 套 Golden Fixtures 零退化回归门禁全绿。<br>3. 全量 `pytest -q` 通过。 |
+| **Phase B：项目方言配置与自动探测**（✅ 已落地） | `case_builder/profile/`（`schema.py`、`loader.py`、`profiler.py`）<br>`VueAdapter` / `PathNormalizer` / `GraphSlicer` / `BaselineDistiller` 接入配置<br>`case_builder/cli.py` `profile` 子命令 | `.casebuilder.yml` 声明式契约 + `code2req profile` 自动采样生成与 `audit` 自验闭环 | 1. 无 `.casebuilder.yml` 时 100% 向后兼容现有行为。<br>2. 自定义方言工程仅靠 `.casebuilder.yml`（零改引擎代码）即可完成提取。<br>3. `profile` 可端到端生成并通过 `audit` 校验。 |
+
+> 注：后续演进中，项目语义规范与产后高频错闭环已统一收敛至 [docs/13](13-portable-profile-and-chronic-rule-learning.md) 的 **4 字段扁平规则层（`.casebuilder/rules.yml`）** 与 **只读离线诊断器（`code2req learn`）**。
 
 ---
 
-## 七、 风险与边界说明
+## 六、 风险与边界说明
 
-1. **并非所有问题都应自动修复**：并发锁竞争、原子落盘协议、安全脱敏边界、业务 SRS 模板定义属于架构决策与安全底座，不在外部任务单自动修改范围内；`audit` 会将此类问题标记为 `recommended_layer = "MANUAL"` 交由人工处理。
+1. **并非所有问题都应自动配置化**：并发锁竞争、原子落盘协议、安全脱敏边界、业务 SRS 模板定义属于架构决策与安全底座，`audit` 会将此类问题标记为 `recommended_layer = "MANUAL"` 交由人工处理。
 2. **避免过度配置化导致配置膨胀**：`.casebuilder.yml` 仅承载“不同企业项目间必然变化的命名与约定参数”（约 15~20 个字段），不试图把任意代码逻辑塞进 YAML DSL。
 3. **与 CodeGraph 上游能力的协同**：当后端路由解析本身缺失（如新后端框架或动态代理路由未被 `codegraph.db` 索引）时，归属上游 CodeGraph 索引能力范畴，`audit` 仅通过 `INV-02` 明确识别边界并提示刷新或补充上游提取器，避免在 `case_builder` 层做无意义的正则堆砌。

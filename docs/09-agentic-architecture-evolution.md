@@ -1,6 +1,6 @@
 # 智能体架构全面演进与实测报告（Phase 1–7）
 
-本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成七个阶段的架构瘦身与闭环升级，并在 **EntKnowledgeBase** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
+本次重构围绕“**所有智能体均配备支持原生 `tools` 与 `response_format` 的现代大模型**”这一第一性前提，完成七个阶段的架构瘦身与闭环升级，并在 **脱敏企业多模块知识库仓** 与 **RuoYi-Vue** 两套真实全栈工程上完成端到端实测。
 
 ---
 
@@ -24,9 +24,8 @@
 - `analyzer.py` 与 `model/prompts.py` 引入紧凑的 `【一、证据地图 (Evidence Manifest)】`，移除重复语料。
 - 精简 `AnomalyDetector`、`audit/` 与 4 个 `golden_fixtures` 基线（移除 `total_fields`、`INV05_ZERO_FIELD_WITH_FORM_HINT` 等 UI 表单正则指标）。
 
-### Phase 4：下线内置 `OfflineHealer`，保留独立审校裁判
-- 移除 `agent/healer.py`、`agent/healer_toolkit.py`、`tests/test_healer_phase_c.py` 与 `cli.py` `heal` 子命令。
-- 保留并解耦 `audit --emit-brief` 与 `verify-patch`（`PatchPolicy` + `PatchVerifier` + `WorktreeSandbox`），由外部编码智能体按任务单改代码、本地独立裁判执行四重门禁验收。
+### Phase 4：下线内置 `OfflineHealer` 与补丁沙箱
+- 移除 `agent/healer.py`、`agent/healer_toolkit.py`、`tests/test_healer_phase_c.py` 与 `cli.py` `heal` 子命令（后续在 Phase 7 中亦同步清理了 `governance/` 补丁验收沙箱与 `verify-patch` / `--emit-brief`，全面收敛为 `audit` + `profile` + 4 套 Golden Fixtures + `code2req learn`）。
 
 ### Phase 5：字典子系统智能体化演进
 - 删除 383 行的窄静态证明器 `knowledge/sql_mapping_evidence.py`，废除 `dict_providers.py` 中的旧 SQL 字典猜列启发式。
@@ -64,9 +63,9 @@
 
 ## 二、测试与真实项目实测基线
 
-- **单元测试**：`pytest -q` / `python -m unittest discover -s case_builder/tests -b -q` → **165/165 全部通过（OK）**。
+- **单元测试**：`pytest -q` → Phase 7 节点 **165 passed**（叠加后续 Wave-2 与 `docs/13` 扩展后现为 **189 passed**）。
 - **黄金基准审计**：`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` → **4/4 PASS**。
-- **EntKnowledgeBase 实测**（`Qoder-dsf4.1`）：
+- **脱敏企业多模块知识库仓实测**（`Qoder-dsf4.1`）：
   - `audit`：89 入口、287 路由、后端命中 44/89 页（42 张去重表），核心代码留存率 100%。
   - 2 个核心页面端到端（`evalIndex`、`assistantDetail`）：2/2 成功，17 次调用 **重试=0、截断=0、JSON修复=0**，`--resume` 复跑 0 Token 全量跳过。
   - `discover-dicts`：准确识别无 SQL 字典种子并干净返回 `no_candidates`（0 次模型调用）。

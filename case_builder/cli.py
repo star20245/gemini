@@ -154,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_project, root_knowledge],
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / discover-dicts")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / learn / discover-dicts")
 
     dicts_parser = subparsers.add_parser(
         "discover-dicts", parents=[_make_project_parser(False, False, False), llm_opts],

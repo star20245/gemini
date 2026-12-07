@@ -284,15 +284,15 @@ classDiagram
 
 ## 六、 落地实现状态与当前默认策略
 
-上述运行期智能体闭环、统一智能体运行时及标准 SRS 升级均已在 `case_builder/` 中完成落地（详情另见 [Phase 1–5 演进报告](09-agentic-architecture-evolution.md)）：
+上述运行期智能体闭环、统一智能体运行时及标准 SRS 升级均已在 `case_builder/` 中完成落地（详情另见 [Phase 1–7 演进报告](09-agentic-architecture-evolution.md) 与 [便携式规则层与离线诊断闭环方案](13-portable-profile-and-chronic-rule-learning.md)）：
 
 ### 各阶段落地状态
 1. **Phase 1（统一 `AgentLoop` 与内循环 I）— ✅ 已落地**：
    * 在 `case_builder/agent/` 实现了 `AgentLoop`（`loop.py`）+ `ToolRegistry`（`tool_registry.py`）统一 ReAct 内核、`LocalCodeGraphToolkit`（`codegraph_explore` / `read_code_lines` / `search_code`，SQLite FTS5 `nodes_fts` + 路径忽略规则）、`AgenticInvestigator`（探索 `--max-steps 5` 与修正 `--max-critic-retries 1` 双预算解耦）、`CriticValidator` 与 Tier-2 `SemanticEvidenceVerifier`（`--semantic-critic strict|warn|off`）。
 2. **Phase 2（微内核解耦、Schema 单一事实源与可观测体系）— ✅ 已落地**：
    * 将 `PipelineOrchestrator` 拆分为 `ProjectAnalyzer`（`analyzer.py`，纯静态分析与切片）、`AssetRepository`（`exporter/repository.py`，增量落盘与离线重导出）与 `PipelineOrchestrator` 调度内核；引入 `schema_prompt.py` 从 Pydantic 自动生成 Prompt 示例，`LLMBaseModel`（`utils.py`）统一 null 容错；全仓日志走标准库 `logging`，产出 `output_cases/run_summary.json`、`critic_history` 与 `critic_first_pass`。
-3. **Phase 3/4（`OfflineHealer` 与 `governance/` 补丁沙箱退役）— 🗄️ 已下线**：
-   * 早期线上热修 `AdapterMaintainer`、内置离线修复智能体 `OfflineHealer`（`healer.py` / `healer_toolkit.py` / `heal` CLI）及 `PatchPolicy` / `PatchVerifier` / `WorktreeSandbox`（`verify-patch` / `--emit-brief`）均已退役清理；现行统一通过 `audit` 全仓体检、`profile` 生成 `.casebuilder.yml` 方言配置及 4 套 Golden Fixtures 回归门禁保障演进质量。
+3. **离线体检与配置化演进 — ✅ 已落地（早期热修/沙箱已下线）**：
+   * 现行统一通过 `audit` 全仓体检、`profile` 生成 `.casebuilder.yml` 方言配置、4 字段 `.casebuilder/rules.yml`、`code2req learn` 只读诊断与 4 套 Golden Fixtures 回归门禁保障演进质量（早期热修与补丁沙箱方案已清理）。
 4. **标准 SRS 模板与两阶段交付 — ✅ 已落地（`--mode full | srs`）**：
    * 升级 `FeatureAsset`（支持 `SubUseCaseSpec` 4 类标准场景、菜单优先 + 子组件 Import 聚合、MyBatis XML 库表提取、确定性直通补全），支持 Stage 1（SRS 规格）与 Stage 2（可追溯测试用例）两阶段生成。
 5. **实证项目记忆与自适应闭环 — ✅ 已落地**：
@@ -300,5 +300,5 @@ classDiagram
 
 ### 当前代码采用的默认运行策略
 1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
-2. **引擎自改代码权限策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；新项目差异优先通过 `profile` 生成 `.casebuilder.yml` 配置化解决，并用 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 保障零退化。
+2. **引擎代码只读与项目定制策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；结构方言差异通过 `profile` 生成 `.casebuilder.yml`，业务语义规范沉淀至 4 字段 `.casebuilder/rules.yml`，并用 `code2req learn` 与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 保障零退化。
 3. **模型网关**。默认模型占位为 `Qoder-dsf4.1`（网关 URL 默认 `http://127.0.0.1:8000/v1`、API Key 为空，通过 `CODEGRAPH_LLM_*` / `OPENAI_*` 或 CLI 参数注入）并采用原生工具协议。网关超时或返回 HTTP 429/5xx 时，提供商按重试预算重发原请求。
