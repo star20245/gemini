@@ -265,7 +265,7 @@ python run_builder.py learn --assets ~/benchmarks/wali-bench/out_wali_smoke/all_
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Exp 5：脱敏企业多模块仓（零规则回放）** | 47/62 (239 路由) / 45 页 (52 表) | 400.6s (5 页) | 4.60 | 3/5 (60.0%) | 5/5 (100%) | 86/86 (100%) | 0 / 0 | 0 项 |
 
-> 数据来源（已脱敏）：`docs/benchmarks/enterprise_kb/audit_enterprise_kb.json`、`exp5_enterprise_kb_run_summary.json` 与 `exp5_enterprise_kb_learn_report.md`。  
+> 数据来源（已脱敏）：`docs/benchmarks/enterprise_kb/audit_enterprise_kb.json`、`exp5_enterprise_kb_run_summary.json`、`exp5_enterprise_kb_learn_report.md`；另已完成全仓 **62/62 (100%) 一次性通关**的三代横向对照，见 [`exp6_full62_three_gen_comparison.md`](benchmarks/enterprise_kb/exp6_full62_three_gen_comparison.md)。  
 > **企业仓实测结论**：
 > 1. **历史 4 个终败重灾区页 4/4 翻盘通关**：零项目规则下 5 页终盘达成 **86/86（100%）全部 `SUPPORTED`、0 误杀**，原告页 `:disabled` 误杀与回收站 `@OperateLog` 误杀均未复现，同时裁判在 `问答助手详情页` 与 `知识文件库` 上仍精准拦截 2 条真实业务逻辑冲突并自动修通；
 > 2. **结构化 `critic_history.findings` 现场防错位**：两次首轮失败中均出现 `WARNING` 排在 `ISSUE` 前的真实场景，新落盘的结构化 `findings` 彻底避免旧版 `finding_codes`/`issues` 下标错位；

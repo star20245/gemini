@@ -1,0 +1,121 @@
+{
+  "generated_at": "2026-12-07T03:31:12.932057+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 4,
+  "elapsed_seconds": 2147.23,
+  "entries": {
+    "total": 62,
+    "skipped_resume": 0,
+    "succeeded": 62,
+    "failed": 0
+  },
+  "usage": {
+    "calls": 757,
+    "prompt_tokens": 8197556,
+    "completion_tokens": 1588404,
+    "total_tokens": 9785960,
+    "retries": 1,
+    "length_truncations": 4,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 62,
+    "critic_rejected": 0,
+    "critic_first_pass": 44,
+    "critic_final_pass": 62,
+    "avg_steps": 3.23
+  },
+  "failed_entries": [],
+  "top_slow_entries": [
+    {
+      "entry": "KB -> 评测任务列表",
+      "route": "/kb/eval/index/",
+      "duration_ms": 514016,
+      "steps": 4
+    },
+    {
+      "entry": "KB -> 回收站",
+      "route": "/kb/recycle/",
+      "duration_ms": 479358,
+      "steps": 4
+    },
+    {
+      "entry": "KB -> 问答助手列表",
+      "route": "/kb/assistant/list/",
+      "duration_ms": 351266,
+      "steps": 2
+    },
+    {
+      "entry": "KB -> 标准问答列表",
+      "route": "/kb/stdqa/list/",
+      "duration_ms": 238655,
+      "steps": 5
+    },
+    {
+      "entry": "KB -> 评测运行报告",
+      "route": "/kb/eval/report/",
+      "duration_ms": 194000,
+      "steps": 9
+    }
+  ],
+  "llm_stage_breakdown": {
+    "SYNTHESIZE": {
+      "calls": 67,
+      "elapsed_ms": 3763552,
+      "prompt_tokens": 1630837,
+      "completion_tokens": 603609,
+      "reasoning_tokens": 154108,
+      "cached_tokens": 477056
+    },
+    "SEMANTIC": {
+      "calls": 475,
+      "elapsed_ms": 6036744,
+      "prompt_tokens": 1445792,
+      "completion_tokens": 645581,
+      "reasoning_tokens": 441897,
+      "cached_tokens": 29440
+    },
+    "STAGE2": {
+      "calls": 76,
+      "elapsed_ms": 1859921,
+      "prompt_tokens": 2191935,
+      "completion_tokens": 253579,
+      "reasoning_tokens": 63673,
+      "cached_tokens": 569216
+    },
+    "EXPLORE": {
+      "calls": 116,
+      "elapsed_ms": 840010,
+      "prompt_tokens": 2407171,
+      "completion_tokens": 32919,
+      "reasoning_tokens": 8725,
+      "cached_tokens": 1271424
+    },
+    "PATCH": {
+      "calls": 17,
+      "elapsed_ms": 372976,
+      "prompt_tokens": 502850,
+      "completion_tokens": 45507,
+      "reasoning_tokens": 22142,
+      "cached_tokens": 117760
+    },
+    "API_MAP": {
+      "calls": 5,
+      "elapsed_ms": 10031,
+      "prompt_tokens": 8673,
+      "completion_tokens": 398,
+      "reasoning_tokens": 0,
+      "cached_tokens": 5504
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": false,
+    "model_calls": 1,
+    "note": ""
+  }
+}
