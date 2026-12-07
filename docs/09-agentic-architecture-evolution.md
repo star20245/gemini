@@ -10,7 +10,7 @@
 1. **单轮 `tools` XOR `response_format` 严格互斥**（`model/provider.py`、`agent/loop.py`）
    - 探索轮仅携带 `tools`（禁用 `response_format`），收口/强迫终稿轮仅携带 `response_schema`（禁用 `tools`），彻底消除网关混用报错。
 2. **Append-Only KV-Cache 上下文与工具预算**（`agent/loop.py`）
-   - 移除会破坏前缀缓存的旧工具消息改写压缩，改为每次工具输出软截断（`soft_tool_output_chars=2500`）与总探索轮次预算；放开 Critic 驳回后重新调工具查证（`allow_tools_after_reject=True`）。
+   - 移除会破坏前缀缓存的旧工具消息改写压缩，改为历史工具字符预算触发软截断（`soft_tool_output_chars=1800`）与总探索轮次预算；放开 Critic 驳回后重新调工具查证（`allow_tools_after_reject=True`）。
 3. **Critic 去篡改 + Tier-2 锚点语义盲审**（`agent/critic.py`、`agent/semantic_verifier.py`、`analyzer.py`）
    - 移除 Critic 前静默合并覆盖规则的 `deterministic_merger`，改为只读契约检查 + Critic 通过后由 `enrich_deterministic_appendix` 追加确定性附录。
    - 新增 `SemanticEvidenceVerifier`（`--semantic-critic strict|warn|off`，默认 `strict`，`CRITIC_GATE_VERSION="3"`），基于 `ObservedSourceIndex` 提取的磁盘锚点源码切片，逐条盲审规则是否被源码实证支持。

@@ -31,7 +31,7 @@
 
 #### 1.2.2 初始化数据与运行时元数据支撑详图 (Init & Runtime Metadata Detail)
 
-针对系统初始化数据（**字典、菜单、角色、流程数据、其他初始化数据与运行开关**），系统通过 `IDictProvider`（`StaticRepoDictProvider` 仓库静态扫描 + `SnapshotDictProvider` 外部快照覆盖）汇聚至统一的 `DictCatalog`，按五条垂直数据主线支撑下游生成与实证校验：
+针对系统初始化数据（**字典、菜单、角色、流程数据、其他初始化数据与运行开关**），系统通过 `IDictProvider`（`StaticRepoDictProvider` JVM/JS 静态枚举与标准 SQL 菜单/角色 + `sql_mapping.py` SQL 字典发现与确定性验真 + `SnapshotDictProvider` 外部快照覆盖）汇聚至统一的 `DictCatalog`，按五条垂直数据主线支撑下游生成与实证校验：
 
 ```mermaid
 flowchart TD
@@ -49,7 +49,7 @@ flowchart TD
     end
 
     subgraph M2 ["2. 双通道采集、关联回放与优先级合并层 (CompositeDictProvider SPI)"]
-        P_Dict["字典多源提取与覆盖合并\n外部快照 > 仓库 SQL/Enum > 字面量\n跨 SQL 文件主子表 dict_id 聚合"]:::spi
+        P_Dict["字典多源提取、验真与覆盖合并\n外部快照 > sql_mapping 验真字典 > 静态 Enum\n反向词元匹配 + facts.json 缓存"]:::spi
         P_Menu["菜单拓扑解析与状态回放\nCREATE TABLE 列对齐 + INSERT 解析\n回放 UPDATE 显隐与停用语句"]:::spi
         P_Role["角色-菜单跨表关联聚合\n解析 role_id <-> menu_id 映射\n合并路由 URL / menu_code / 权限码"]:::spi
         P_Flow["流程底座豁免与上下文挂载\n.casebuilder.yml 外部流程前缀识别\nDictCatalog.workflows 流程扩展槽"]:::spi
@@ -103,8 +103,9 @@ flowchart TD
 | **流程与工作流数据** | 外部流程定义快照 / 工作流配置（通过 `--context-file` 传入） | `DictCatalog.workflows`（`WorkflowSpec`） | `PipelineOrchestrator` Prompt 注入、`GLOBAL_BASELINE.md` 契约输出 | 🟡 模型与快照已落地（BPMN 静态解析器为 SPI 扩展位） |
 | **其他初始化数据与开关** | 部署参数 / 验证码开关 / 上传上限（`--context-file`） | `DictCatalog.runtime_configs`（`RuntimeConfigSpec`） | Prompt 前置条件与边界测试参数、环境配置说明 | ✅ 已落地（SPI 可扩展） |
 | **工程全局基座与方言** | 守卫/拦截器/公共组件/`application.yml`、`.casebuilder.yml` | `BaselineDistiller` → `.casebuilder/facts.json`；`ProjectDialectProfile` | `PipelineOrchestrator`、`VueAdapter`、`GraphSlicer`、`GLOBAL_BASELINE.md` | ✅ 已落地 |
-| **体检、黄金基准与交付遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json`、`drafts/` | `AuditReport`（`INV-00..06` + `max_metrics`）、`run_summary.json`、`drafts/<sha256>.json` | `ProjectProfiler` 零退化自验、CI 回归对比与 `INV-06` 产后遥测 | ✅ 已落地 |
+| **体检、黄金基准与交付遥测** | `audit`、`golden_fixtures/`（4 套基准）、`all_test_cases.json`、`drafts/` | `AuditReport`（跨栈探针 `INV-01/02/04/05/06` + `max_metrics`）、`run_summary.json`、`drafts/<sha256>.json` | `ProjectProfiler` 零退化自验、CI 回归对比与 `INV-06` 产后遥测 | ✅ 已落地 |
 | **实证项目记忆与人工反馈** | 单文件 API 映射验真、SQL 字典、基线、`.casebuilder/human_feedback.md` | `VerifiedFactStore`（`case_builder/facts/`，`.casebuilder/facts.json`，`SHA256[:12]` 防腐化） | `ProjectAnalyzer` API 快路径、`AgenticInvestigator` 精准上下文（受 `--no-memory`/`--memory-file` 控制） | ✅ 已落地 |
+| **便携式规则层与离线诊断** | `.casebuilder/rules.yml`、`~/.casebuilder/rules/*.yml`、`code2req learn` | `ProjectRule`（4 字段 `id`/`role`/`when`/`text`）、`LearnReport`（A/B/C 分桶 + 实证后缀骨架） | `Investigator`（`writer`）、`SemanticEvidenceVerifier`（`judge`）、`output_cases/learn_report.md` | ✅ 已落地 |
 
 ---
 
@@ -132,14 +133,18 @@ class ClientEntry(BaseModel):
     consumed_components: List[str] = []     # 已聚合归属的子组件路径列表
 
 class UIRules(BaseModel):
-    """从任意客户端代码中提取出的通用业务约束与结构化直通要素"""
-    validation_rules: List[str]  # 必填、格式正则、范围约束等
-    state_controls: List[str]    # 按钮置灰 (disabled)、显示/隐藏 (v-if/hidden)
-    data_mappings: List[str]     # 字典映射 (如 statusMap)、单位/脱敏格式化
-    fields: List[FieldSpec] = [] # 结构化字段字典 (直通 SRS)
-    actions: List[UIActionSpec] = [] # 结构化按钮与操作清单
-    permissions: List[str] = []  # 前端权限标识列表
-    aggregated_components: List[str] = [] # 合并提取的子组件相对路径
+    """从任意客户端代码中提取出的通用业务约束与源码切片元数据"""
+    validation_rules: List[str] = []       # 必填、格式正则、范围约束等
+    state_controls: List[str] = []         # 按钮置灰、显示/隐藏等状态控制
+    data_mappings: List[str] = []          # 字典映射、列定义
+    raw_snippets: List[str] = []           # 关键源码原始片段
+    source_blocks: List[SourceBlockSpec] = []  # 带真实行号区间的源码块元数据（供 EvidenceLedger 记账）
+    fields: List[FieldSpec] = []           # 结构化字段字典
+    actions: List[UIActionSpec] = []       # 结构化按钮与操作清单
+    permissions: List[str] = []            # 前端权限标识列表
+    aggregated_components: List[str] = []  # 合并提取的子组件相对路径
+    child_entry_refs: List[Dict[str, str]] = []  # 嵌套独立路由子页面引用
+    referenced_dict_codes: List[str] = []  # 前端直接引用的字典编码列表
 
 class NetworkCall(BaseModel):
     """客户端发起的通用网络调用特征"""
@@ -176,8 +181,16 @@ class IClientAdapter(ABC):
         """可选：返回绑定项目方言配置的隔离适配器实例"""
         return self
 
+    def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:
+        """可选：提取供 Tier-2 语义盲审参考的额外上下文片段（存量加速钩子）"""
+        return ""
+
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
         """可选：返回绑定共享 RepoIndex 缓存的隔离适配器实例"""
+        return self
+
+    def with_routed_components(self, routed_components: Optional[Dict[str, Tuple[str, str]]]) -> "IClientAdapter":
+        """可选：注入已注册路由组件映射，供子组件展开时执行路由边界隔离"""
         return self
 
     def extract_project_baseline(self, client_root: str) -> ProjectBaseline:
@@ -205,7 +218,7 @@ class ClientAdapterRegistry:
         return adapter
 ```
 
-> **扩展说明与粒度收敛策略**：系统内置 `VueAdapter`（`vue`/`vue2`/`vue3`）与 `GenericClientAdapter`（`generic`），调度微内核只面对 `IClientAdapter` 编程。`VueAdapter` 默认采用**菜单优先 + 子组件 Import 聚合**策略：主菜单自动吸收其引用的表单/弹窗子组件（记录于 `consumed_components`），避免弹窗碎片化；未被路由引用的 `demo*`/`test*` 默认过滤，真孤立视图标记 `is_standalone=True` 并由 `--include-standalone` 控制是否导出；`ProjectAnalyzer` 通过 `with_dialect_profile()` 与 `with_repo_index()` 构造隔离实例，避免污染全局单例。
+> **扩展策略与粒度收敛**：系统遵循“**重图谱、薄通用**”原则（详见 [docs/13](13-portable-profile-and-chronic-rule-learning.md)）：`GenericClientAdapter`（`generic`）结合 `CodeGraph` 跨层边直接承接 React / Next.js / Tauri / Rust / Go / Python 等新栈，**不再为新框架编写重型适配器**；`VueAdapter`（`vue`/`vue2`/`vue3`）冻结为老旧 Vue 2/3 存量加速层，采用菜单优先 + 子组件 Import 聚合策略（`consumed_components`），并通过 `with_dialect_profile()`、`with_repo_index()` 与 `with_routed_components()` 构造隔离实例。
 
 ---
 
@@ -340,7 +353,7 @@ ORDER BY ct.depth ASC;
 > * **工具协议**。模型通过原生 `tools` 声明工具调用，单轮 `tools` XOR `response_format` 互斥；探索轮纯文本收尾时平滑切入结构化终稿轮，终稿 JSON 经过分阶段 Schema 校验。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
-3. **单轮一体化合成与两阶段回退（`--mode full | srs`）**：`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化产出 SRS 与测试用例，通过 Tier-1 Critic（`CRITIC_GATE_VERSION="4"`，8 条规则 + 行区间证据账本 `observed_ranges`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级语义盲审）实证门禁后，由 `ProjectAnalyzer.enrich_deterministic_appendix` 追加静态提取的前端权限标签（`ui_rules.permissions`）；若 `--mode full` 下 Stage 1 通过 Critic 但尚未产出 `test_cases`，才自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符复用 KV-Cache，超长降级 `TESTCASE_SYSTEM_PROMPT`）进入 Stage 2 补全测试用例；`--mode srs` 仅产出 SRS 资产。未通过门禁的资产由 `AssetRepository` 隔离写入 `drafts/<sha256(key)>.json` 墓碑文件并撤回旧版导出。
+3. **单轮一体化合成、投机 Stage 2 失效重跑与三层门禁（`--mode full | srs`）**：`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化产出 SRS 与测试用例，经过 Tier-1 Critic（`CRITIC_GATE_VERSION="4"`，8 条确定性规则 + 行区间证据账本 `observed_ranges` + 3 条语言无关 `rule_lint`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级盲审 + 裁判可见区间诚实性 + `unsupported_clauses` 子句缺口），每轮门禁结构化落盘至 `critic_history[*].findings`；若投机 Stage 2 启动后 Stage 1 资产签名发生变更，自动作废旧缓存并重跑 Stage 2（`stage2_invalidated=True`）；`--mode srs` 仅产出 SRS 资产。未通过门禁的资产由 `AssetRepository` 隔离写入 `drafts/<sha256(key)>.json` 墓碑文件并撤回旧版导出。
 
 ```mermaid
 classDiagram
@@ -382,6 +395,8 @@ classDiagram
         +String tier (CLIENT_UI | BACKEND_SERVICE)
         +String related_action
         +String code_anchor
+        +CodeAnchor anchor
+        +String verification_tier (ANCHOR | SEMANTIC | EXECUTED | INFERRED)
         +String description
     }
 
@@ -524,7 +539,7 @@ classDiagram
 
 ## 七、 实施与落地指引
 
-1. **统一索引**：在包含各端代码的根目录运行 `npx @colbymchenry/codegraph index`，生成基础拓扑图库。
-2. **挂载客户端适配器**：根据当前项目的实际技术栈，挂载对应的 `IClientAdapter` 实现类。
-3. **注入模型配置**：在网关中配置你的目标模型 `base_url`、`api_key` 和 `model_name`。
-4. **触发全链路分析**：输入目标功能入口名称，系统自动完成“客户端发现 $\rightarrow$ 网关前缀对齐 $\rightarrow$ 后端调用切片 $\rightarrow$ 大模型规则归纳 $\rightarrow$ 用例库导出”全流程。
+1. **统一索引**：在目标全栈仓库根目录运行 `codegraph init`（已有 `.codegraph/` 索引则用 `codegraph sync`），生成跨层代码拓扑图库。
+2. **离线体检与方言适配**：运行 `python run_builder.py scan` 与 `audit`（非 Vue 跨栈工程传入 `--framework generic`，前端在根目录时加 `--client-dir .`），必要时通过 `profile --offline --write` 生成结构方言 `.casebuilder.yml`。
+3. **注入模型配置**：配置 `CODEGRAPH_LLM_BASE_URL`、`CODEGRAPH_LLM_MODEL`、`CODEGRAPH_LLM_API_KEY`（或通过 CLI 参数传入）。
+4. **触发分析与产后闭环**：运行 `build` / `all` 产出 SRS 与测试用例；批量跑完后可运行只读 `code2req learn` 做 A/B/C 诊断分桶，按需将项目语义规范沉淀到 4 字段 `.casebuilder/rules.yml`。

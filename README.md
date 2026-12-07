@@ -63,7 +63,7 @@ code_to_requirements/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
 ├── case_builder/
 │   ├── agent/                 # 智能体运行时内核 (AgentLoop / ToolRegistry / EvidenceLedger / Investigator / CriticValidator / rule_lint / IVerifier / SemanticEvidenceVerifier)
-│   ├── audit/                 # Phase A 全仓离线体检引擎 (INV-00..06 探针 / 根因聚类 / 黄金基准门禁)
+│   ├── audit/                 # Phase A 全仓离线体检引擎 (跨栈守恒探针 INV-01/02/04/05/06 / 根因聚类 / 黄金基准门禁)
 │   ├── facts/                 # 统一实证事实库与跨页记忆 (.casebuilder/facts.json / human_feedback.md / ApiMappingFact / SHA256 防腐化)
 │   ├── rules/                 # 便携式 4 字段扁平规则层 (.casebuilder/rules.yml Schema / 两级加载与零噪音 when 匹配)
 │   ├── profile/               # Phase 0 项目方言探测 (.casebuilder.yml) 与只读离线诊断报告器 (learner.py / `code2req learn`)

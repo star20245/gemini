@@ -1,10 +1,10 @@
-# 基于 CodeGraph 与智能体双闭环的端到端自愈架构设计方案
+# 基于 CodeGraph 与智能体运行期自检的端到端实证架构设计方案
 
 ---
 
-## 一、 演进背景：从“开环流水线”走向“双闭环自愈系统”
+## 一、 演进背景：从“开环流水线”走向“运行期自检 + 离线诊断闭环”
 
-在前期 `demo_new` 与 `bw-config-manage` 的真实工程验证中，我们已经跑通了 `Client SPI -> PathNormalizer -> GraphSlicer -> LLM Gateway -> Exporters` 的主干链路，但也暴露了**静态开环流水线（Open-Loop Pipeline）**的天然天花板：
+在早期传统全栈工程验证中，系统跑通了 `Client SPI -> PathNormalizer -> GraphSlicer -> LLM Gateway -> Exporters` 的主干链路，但也暴露了**静态开环流水线（Open-Loop Pipeline）**的天然天花板：
 
 | 真实工程遇见的复杂情况 | 开环流水线的表现 | 本质症结 |
 | :--- | :--- | :--- |
@@ -23,7 +23,7 @@ flowchart LR
         O1["固定正则 / SQL 提取"]:::open --> O2["一次性塞入 Prompt"]:::open --> O3["单次 LLM 输出"]:::open
     end
 
-    subgraph NewWay ["智能体双闭环自愈架构 (Dual Closed-Loop)"]
+    subgraph NewWay ["运行期自检 + 离线诊断闭环"]
         direction LR
         N1["确定性快路径初筛"]:::closed --> N2["缺口探测 / 原生工具"]:::closed
         N2 -->|"缺上下文"| N3["CodeGraph + 源码按需补查"]:::closed
@@ -33,14 +33,14 @@ flowchart LR
 ```
 
 **核心设计哲学**：
-1. **快路径保下限，智能体破上限**：80% 的标准结构仍由确定性代码（`CodeGraph SQLite + SPI 适配器`）秒级完成，保证低成本与高速度；20% 的未知写法、截断盲区和语义歧义交由智能体内循环自主解决。
-2. **双闭环分离职责**：将**“运行期查证补全（不改代码，安全通用）”**与**“工程期适配器自进化（改解析器+跑测试，降本提效）”**彻底解耦。
+1. **快路径保下限，智能体破上限**：80% 的标准结构仍由确定性代码（`CodeGraph SQLite + SPI 适配器`）秒级完成，保证低成本与高速度；20% 的未知写法、截断盲区和语义歧义交由智能体内循环自主查证解决。
+2. **运行期只读与离线治理分离**：运行期（`build`/`all`）严格只读引擎代码，靠只读工具补查与三层实证门禁保质量；离线期靠 `audit` 体检、`profile` 结构方言（`.casebuilder.yml`）、`learn` A/B/C 诊断与 4 字段语义规则（`.casebuilder/rules.yml`）持续提效。
 
 ---
 
-## 二、 系统全景架构设计 (Hybrid Self-Healing Architecture)
+## 二、 系统全景架构设计 (Runtime Verification & Offline Governance)
 
-整体架构在现有 `case_builder` 五层模型之上，新增**异常与缺口探测器**、**运行期调查自检内循环（内循环 I）**和**工程期适配器进化内循环（内循环 II）**：
+整体架构在 `case_builder` 五层模型之上，串联**异常与缺口探测器**、**运行期调查自检内循环（内循环 I）**和**离线体检/配置/诊断闭环**：
 
 ```mermaid
 flowchart TD
@@ -52,7 +52,7 @@ flowchart TD
 
     subgraph FastPath ["1. 确定性快路径 (Deterministic Fast Path)"]
         direction LR
-        ClientSPI["Client SPI 适配器\n(Vue / React / Generic)"]:::fast
+        ClientSPI["Client SPI 适配器\n(Generic 通用底座 / Vue 存量加速层)"]:::fast
         Normalizer["PathNormalizer\n网关与后缀对齐"]:::fast
         GraphDB[("CodeGraph\ncodegraph.db + 源码")]:::fast
         ClientSPI --> Normalizer --> GraphDB
@@ -60,27 +60,29 @@ flowchart TD
 
     subgraph AnomalyGate ["2. 覆盖度与异常探测器 (Anomaly & Gap Detector)"]
         direction TB
-        SignalCheck{"静态信号检测\n(零接口 / 零规则 / 截断 / 孤立路由)"}:::probe
+        SignalCheck{"静态信号检测\n(零接口 / 局部漏提 / 截断 / 薄壳 / 孤立路由)"}:::probe
     end
 
     subgraph InnerLoop1 ["3. 内循环 I: 运行期按需补全与自检 (Agent-as-Investigator)"]
         direction TB
         Investigator["统一 ReAct 引擎 AgentLoop + ToolRegistry\n(原生 tools · EXPLORE / SYNTHESIZE)"]:::loop1
         Tools["只读工具箱 LocalCodeGraphToolkit\n(codegraph_explore / read_lines / search / outline)"]:::loop1
-        Critic["三层实证门禁 (Critic v4)\nTier-1 8规则 · Tier-2 语义盲审 · Tier-3 IVerifier"]:::loop1
+        Critic["三层实证门禁 (Critic v4)\nTier-1 8规则+3条rule_lint · Tier-2 区间诚实盲审 · Tier-3 IVerifier"]:::loop1
 
-        Investigator <-->|"按需取证 (Max 4 轮)"| Tools
+        Investigator <-->|"按需取证 (自适应预算)"| Tools
         Investigator --> Critic
-        Critic -->|"驳回并内联磁盘源码"| Investigator
+        Critic -->|"驳回并内联磁盘源码 / 子句缺口"| Investigator
     end
 
-    subgraph InnerLoop2 ["4. 离线体检与方言配置降维 (audit & profile)"]
+    subgraph OfflineGov ["4. 离线体检、配置降维与诊断闭环 (audit / profile / learn)"]
         direction TB
-        Audit["AuditRunner (0-LLM)\nINV-00..06 全仓守恒体检与聚类"]:::loop2
+        Audit["AuditRunner (0-LLM)\n跨栈守恒体检与根因聚类"]:::loop2
         Profiler["ProjectProfiler (Phase 0)\n生成 .casebuilder.yml 并零退化自验"]:::loop2
+        Learner["code2req learn (0-LLM)\nA/B/C 分桶 -> .casebuilder/rules.yml"]:::loop2
         Golden["4 套 Golden Fixtures\n回归门禁基线"]:::loop2
 
         Audit --> Profiler --> Golden
+        Audit --> Learner
     end
 
     subgraph Delivery ["5. 交付隔离与多端资产导出 (AssetRepository)"]
@@ -90,8 +92,10 @@ flowchart TD
     FastPath --> SignalCheck
     SignalCheck -->|"正常 / 局部存疑"| Investigator
     SignalCheck -.->|"离线 audit 聚类触发"| Audit
-    Profiler -.->|"写入方言契约"| ClientSPI
+    Profiler -.->|"写入结构方言"| ClientSPI
+    Learner -.->|"人工确认后写入语义规则"| Investigator
     Critic -->|"通过校验"| Out
+    Out -.->|"产后结构化诊断"| Learner
 ```
 
 ---
@@ -102,11 +106,11 @@ flowchart TD
 
 ### 3.1 原生工具回合与结构化输出
 
-`AgenticInvestigator` 基于 `AgentLoop` 和 `ToolRegistry` 运行（原内置 `OfflineHealer` 已在 Phase 4 下线）。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求；单轮严格遵守 `tools` XOR `response_format` 互斥。
+`AgenticInvestigator` 基于 `AgentLoop` 和 `ToolRegistry` 运行。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求；单轮严格遵守 `tools` XOR `response_format` 互斥。
 
-收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + Tier-2 `SemanticEvidenceVerifier` 封闭方法级源码语义盲审，驳回时直接将磁盘源码原文内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余探索预算内重新调用工具查证。
+收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + 3 条语言无关 `rule_lint` + Tier-2 `SemanticEvidenceVerifier` 封闭方法级盲审与裁判可见区间诚实性校验，驳回时将磁盘源码原文、`rule_lint` 告警及 `unsupported_clauses` 子句缺口一并搭车内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars=1800`、`max_history_tool_chars=14000`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余预算内重新调用工具查证。
 
-`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化输出菜单、子用例、接口、表结构、业务规则与测试用例；若 Stage 1 通过 Critic 但尚未产出 `test_cases`，则 Stage 2 自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符命中前缀 KV-Cache，超限降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`）生成带 `related_rules` 的测试用例。
+`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化输出菜单、子用例、接口、表结构、业务规则与测试用例，并支持投机并行 Stage 2（若 Stage 1 修正导致最终资产签名变更，自动作废投机 Stage 2 缓存并重跑）；若 Stage 1 通过 Critic 但尚未产出 `test_cases`，则 Stage 2 自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符命中前缀 KV-Cache，超限降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`）生成带 `related_rules` 的测试用例。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 
@@ -153,7 +157,7 @@ sequenceDiagram
     Orch->>Orch: 追加确定性附录并导出 MD / JSON / CSV
 ```
 
-**Critic 的结构化规则表与 8 条确定性门禁（`CriticValidator.DEFAULT_RULES`，`CriticFinding` + `EvidenceContext`；每轮核查结果独立记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
+**Critic 的结构化规则表、8 条确定性门禁与 3 条语言无关 `rule_lint`（`CriticValidator.DEFAULT_RULES` + `rule_lint.run_rule_lint`；每轮核查结果均以结构化 `findings: [{"code", "severity", "stage", "message"}]` 记录于 `agent_metadata.critic_history` 并产出 `critic_first_pass`）**：
 > 内部采用 `CriticFinding(code, severity, stage, message, blocks_memory)` 与只读 `EvidenceContext` 规则表分离“Stage 1 SRS / Stage 2 用例”检查与记忆阻断标记（`CriticReport.memory_safe`），替代脆弱的中文子串匹配：
 1. **核心非空门禁（`check_non_empty_core`）**：校验 `business_rules` 非空，且 `require_test_cases=True` 时 `test_cases` 非空。
 2. **代码锚点真实性与行区间覆盖核查（`check_anchor_grounding`）**：检查每条 `business_rule` 声明的文件名、行号区间（`±2` 行容差）与符号，是否在已读取的 `observed_files` / `observed_ranges` 中真实存在。
@@ -164,13 +168,13 @@ sequenceDiagram
 7. **参与者角色反向实证核查（`check_actor_grounding`）**：隔离纯源码 `source_corpus`，逐词核查参与者角色——无角色快照时禁止编造岗位名，有快照时禁止越权角色（`WARNING` + `blocks_memory=True`）。
 8. **确定性接口与库表覆盖告警（`check_deterministic_contract_coverage`）**：核对已实证 `network_calls` 与 `backend_slices.table_schemas` 是否被 `api_contracts` / `table_schemas` 覆盖，缺失时输出 `MISSING_API_CONTRACT` / `MISSING_TABLE_SCHEMA`（`WARNING`）。
 
-> 随后进入 **Tier-2 `SemanticEvidenceVerifier`**（对规则锚点封闭方法体及 `srs_claims` 执行零历史独立语义盲审，检查数值边界、逻辑取反与漏判 `SEMANTIC_OMITTED`）与 **Tier-3 `IVerifier`** 扩展校验，确定 `BusinessRuleEntity.verification_tier`。
+> 除上述 8 条规则外，Tier-1 同步执行 3 条完全语言无关的静态对齐检查（`rule_lint.py`：`RULE_LINT_GLOBAL_CLAIM`、`RULE_LINT_COMPOUND_SINGLE_ANCHOR`、`RULE_LINT_MISSING_CONST_DEF`，默认 `WARNING`，落盘 `agent_metadata.rule_lint`）。随后进入 **Tier-2 `SemanticEvidenceVerifier`**（对规则锚点封闭方法体及 `srs_claims` 执行零历史独立语义盲审，显式注入裁判可见行区间与未观察区间声明，严格区分“直接冲突判 `CONTRADICTED`”与“缺失证伪判 `UNVERIFIABLE` + `unsupported_clauses`”，零框架硬编码，按需注入命中的 `role: judge` 项目规则）与 **Tier-3 `IVerifier`** 扩展校验，确定 `BusinessRuleEntity.verification_tier`。
 
 ---
 
-## 四、 内循环 II：工程期“异常探测与适配器自进化”闭环
+## 四、 异常探测与离线诊断治理闭环
 
-如果遇到一个全新前端框架（比如 React + AntD 或新封装的低代码表单引擎），每页都靠内循环 I 多轮查文件虽然能做对，但**全库批量扫描时效率太低**。此时需要内循环 II（**Agent-as-Maintainer**）来**升级快路径代码本身**。
+在批量扫描时，系统一方面在运行期通过确定性信号驱动 `AgenticInvestigator` 补查，另一方面将问题沉淀为离线体检、方言配置与结构化诊断闭环，**绝不在运行期热改引擎源码**。
 
 ### 4.1 静默失效探测器（Anomaly Signals）
 
@@ -184,27 +188,28 @@ sequenceDiagram
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
-### 4.2 离线体检、方言配置与黄金基准回归
+### 4.2 离线体检、方言配置、规则诊断与黄金基准回归
 
-引擎代码在运行期（`build` / `all`）严格只读；早期线上热修 `AdapterMaintainer`、内置 `OfflineHealer`（`heal`）及补丁验收沙箱（`verify-patch` / `governance/`）已全部下线清理。当需要排查新仓解析盲区时，采用“离线体检 + 方言配置”闭环：
-1. `python run_builder.py audit --project <repo> --output audit_report.json`：零 LLM 成本计算 `INV-00..06` 不变量与根因聚类；
-2. `python run_builder.py profile --project <repo> --write`：自动探测并生成 `.casebuilder.yml`，通过 `audit` 零退化自验后落地；
-3. 对引擎源码本身的通用能力改进，统一在本地开发后通过 `pytest` 全量单测与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 黄金基准验证。
+引擎代码在运行期（`build` / `all`）严格只读；当需要排查新仓解析盲区或治理高频错时，采用四步离线闭环（详见 [docs/04](04-autonomous-audit-and-self-evolution-architecture.md) 与 [docs/13](13-portable-profile-and-chronic-rule-learning.md)）：
+1. `python run_builder.py audit --project <repo> --output audit_report.json`：零 LLM 成本计算跨栈守恒不变量（`INV-01/02/04/05/06`）与根因聚类；
+2. `python run_builder.py profile --project <repo> --write`：自动探测并生成结构方言 `.casebuilder.yml`，通过 `audit` 零退化自验后落地；
+3. `python run_builder.py learn --assets <output>/all_test_cases.json`：零 LLM 只读聚类高频错并按 **A（工具/切片）> B（裁判标尺）> C（编写习惯）** 分桶，按需将项目语义规范沉淀至 4 字段 `.casebuilder/rules.yml`；
+4. 对引擎源码本身的通用能力改进，统一在本地开发后通过 `pytest -q` 全量单测与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 黄金基准验证。
 
 ---
 
-## 五、 双模型策略路由与现有代码库集成设计
+## 五、 模型策略路由与核心类结构
 
-### 5.1 双模型策略路由（Explorer + Reasoner）
+### 5.1 模型策略路由（Explorer + Reasoner / Verifier）
 
-你之前在网关设计中已经预留了模型路由概念，在双闭环架构下可以发挥最大价值：
+网关层支持按角色配置独立模型端点（如 `AgenticInvestigator` 支持单独注入 `verifier_provider` 用于 Tier-2 语义盲审）：
 
 | 角色 | 职责特点 | 推荐模型选型 |
 | :--- | :--- | :--- |
-| **Explorer / Critic 轻量路由** | 多轮短输入输出、判断是否缺上下文、生成工具查询参数、核对锚点 | 响应快的通用对话/Tool-Use 模型（如 Qwen3 / DeepSeek-V3 等，或同款低温度快捷端点） |
-| **Reasoner 深度推理路由** | 基于完整切片进行跨层业务规则归纳、状态机推导、安全/边界用例设计 | 强推理模型（如当前默认接入的 **`Qoder-dsf4.1`**，或 `deepseek-r1` 等） |
+| **Explorer / Verifier 轻量路由** | 多轮短输入输出、生成工具查询参数、封闭方法级语义盲审 | 响应快、严格遵循 JSON Schema 的通用 Tool-Use 模型 |
+| **Reasoner 深度推理路由** | 基于完整切片进行跨层业务规则归纳、状态机推导、安全/边界用例设计 | 强推理模型（如当前默认占位的 **`Qoder-dsf4.1`**，通过 `CODEGRAPH_LLM_*` 配置） |
 
-> 注：当仅配置单个模型端点（如 `Qoder-dsf4.1`）时，系统通过第 3.1 节的 **原生工具调用**配合 `reasoning_effort="none"`（快速探查）与默认深度思考切换即可无缝运行单模型内循环；且 `UniversalOpenAICompatibleProvider` 在遇到网关 `502`/`504` 或 `ReadTimeout` 时会按原请求重试。
+> 注：单模型部署下，系统通过 `adaptive_explore` 三档策略自动控流（干净页直接进入 `SYNTHESIZE` 免探索），无需额外切分模型端点；`UniversalOpenAICompatibleProvider` 在遇到网关 `429`/`5xx` 或 `ReadTimeout` 时按重试预算重发原请求。
 
 ### 5.2 与现有 `case_builder` 的类结构演进
 
@@ -299,6 +304,6 @@ classDiagram
    * 跨页实证记忆复用（统一持久化于 `.casebuilder/facts.json` + 只读 `.casebuilder/human_feedback.md`）、自适应早停/重试解耦及反馈账本细节，详见 **[实证项目记忆、自适应调查与三速学习闭环设计方案](05-verified-memory-and-adaptive-agent.md)**。
 
 ### 当前代码采用的默认运行策略
-1. **运行期延迟 vs 准确率策略**：全链路统一走 `AgenticInvestigator`（需要单轮快速直出时传入 `--max-steps 1` 即可），且仅当 `AnomalyDetector` 检出 `HIGH` 级异常时第 1 轮才用 `reasoning_effort="none"` 先快速查工具，常规无异常页面直接 1 轮推理产出，兼顾耗时与准确率。
+1. **运行期延迟 vs 准确率策略（`adaptive_explore=True` 三档调度）**：全链路统一走 `AgenticInvestigator`（需单轮直出时传入 `--max-steps 1`）；`HIGH` 级异常时首轮强制 `EXPLORE` 补查，`MEDIUM` 或重度截断（`>=2` 处截断或 `>=4` 个后端切片）限制最多 2 轮探索，其余干净页面首轮直接进入 `SYNTHESIZE` 输出（若被 Critic 驳回仍保留 1 次驳回后补查配额）；`effort_for_phase=None` 保持模型默认推理配置，兼顾耗时与实证率。
 2. **引擎代码只读与项目定制策略**：线上运行期（`build` / `all`）**严格只读引擎代码**；结构方言差异通过 `profile` 生成 `.casebuilder.yml`，业务语义规范沉淀至 4 字段 `.casebuilder/rules.yml`，并用 `code2req learn` 与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 保障零退化。
 3. **模型网关**。默认模型占位为 `Qoder-dsf4.1`（网关 URL 默认 `http://127.0.0.1:8000/v1`、API Key 为空，通过 `CODEGRAPH_LLM_*` / `OPENAI_*` 或 CLI 参数注入）并采用原生工具协议。网关超时或返回 HTTP 429/5xx 时，提供商按重试预算重发原请求。
