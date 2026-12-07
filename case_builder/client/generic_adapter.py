@@ -121,7 +121,11 @@ class GenericClientAdapter(IClientAdapter):
             for pat, targets in aliases:
                 if "*" in pat:
                     prefix, suffix = pat.split("*", 1)
-                    if norm_mod.startswith(prefix) and (not suffix or norm_mod.endswith(suffix)):
+                    if (
+                        len(norm_mod) >= len(prefix) + len(suffix)
+                        and norm_mod.startswith(prefix)
+                        and (not suffix or norm_mod.endswith(suffix))
+                    ):
                         mid = norm_mod[len(prefix): len(norm_mod) - len(suffix) if suffix else None]
                         for tgt in targets:
                             mapped = tgt.replace("*", mid, 1)
@@ -317,7 +321,7 @@ class GenericClientAdapter(IClientAdapter):
         unique: List[NetworkCall] = []
         seen_k: Set[str] = set()
         for c in calls:
-            k = f"{c.method}:{c.path}"
+            k = f"{c.method}:{c.path}:{c.api_file}:{c.callee_name}"
             if k not in seen_k:
                 seen_k.add(k)
                 unique.append(c)

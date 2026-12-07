@@ -458,6 +458,8 @@ class TestCrossStackGeneralization(unittest.TestCase):
                     '    "baseUrl": ".",\n'
                     '    "paths": {\n'
                     '      "@lib/*": ["src/lib/*",],\n'
+                    '      "@/*/*.ts": ["src/*/*.ts"],\n'
+                    '      "@overlap/*suffix": ["src/lib/*.ts"],\n'
                     '    },\n'
                     "  },\n"
                     "}\n"
@@ -469,6 +471,7 @@ class TestCrossStackGeneralization(unittest.TestCase):
                     "import axios from 'axios';\n"
                     "const PREFIX = '/api/v1';\n"
                     "export const listUsers = () => axios.get(`${PREFIX}/users`);\n"
+                    "export const listUsersAlias = () => axios.get(`${PREFIX}/users`);\n"
                     "export const userApi = {\n"
                     "  create: (d: any) => axios.post(`${PREFIX}/users`, d),\n"
                     "};\n"
@@ -481,10 +484,10 @@ class TestCrossStackGeneralization(unittest.TestCase):
                 )
             with open(os.path.join(root, "src", "pages", "users", "detail.tsx"), "w", encoding="utf-8") as f:
                 f.write(
-                    'import { listUsers, UserRow } from "@lib/api/userApi";\n'
+                    'import { listUsers, listUsersAlias, UserRow } from "@lib/api/userApi";\n'
                     'import { UserModal } from "./components/UserModal";\n'
                     'import { leaked } from "../../../../app2/secret";\n'
-                    "export function UserDetail() { listUsers(); return <UserModal />; }\n"
+                    "export function UserDetail() { listUsers(); listUsersAlias(); return <UserModal />; }\n"
                 )
             with open(os.path.join(root, "src", "pages", "orders", "detail.tsx"), "w", encoding="utf-8") as f:
                 f.write("export function OrderDetail() { return null; }\n")
@@ -505,16 +508,28 @@ class TestCrossStackGeneralization(unittest.TestCase):
             self.assertEqual(routes["src/views/svelte_mod/index.svelte"], "/svelte_mod")
             self.assertNotIn("src/pages/users/components/UserModal.tsx", routes)
 
-            # 2. Sibling-directory sandbox blocks ../../../../app2/secret
+            # 2. Sibling-directory sandbox blocks ../../../../app2/secret; suffix wildcard & overlap guard
             self.assertIsNone(
                 adapter._resolve_import_path(root, "src/pages/users/detail.tsx", "../../../../app2/secret")
             )
+            self.assertEqual(
+                adapter._resolve_import_path(root, "src/pages/users/detail.tsx", "@/lib/api/userApi.ts"),
+                "src/lib/api/userApi.ts",
+            )
+            self.assertIsNone(
+                adapter._resolve_import_path(root, "src/pages/users/detail.tsx", "@overlap/suffix")
+            )
 
             # 3. Shared JS/TS API static tracing resolves both direct function & child-component namespace call via @lib/*
+            #    and preserves distinct callee_name entries sharing the same (method, path)
             calls, unresolved = adapter.extract_network_calls_with_unresolved(root, "src/pages/users/detail.tsx")
             self.assertEqual(
                 {(c.method, c.path) for c in calls},
                 {("GET", "/api/v1/users"), ("POST", "/api/v1/users")},
+            )
+            self.assertEqual(
+                {c.callee_name for c in calls if (c.method, c.path) == ("GET", "/api/v1/users")},
+                {"listUsers", "listUsersAlias"},
             )
             self.assertEqual(unresolved, {})
 
