@@ -15,9 +15,8 @@ def _norm_prefix(path: str) -> str:
 
 
 def build_clusters(
-    metrics: AuditMetrics, entry_records: List[Dict[str, Any]], xml_stats: Optional[Dict[str, Any]] = None, telemetry: Optional[Dict[str, Any]] = None,
+    metrics: AuditMetrics, entry_records: List[Dict[str, Any]], telemetry: Optional[Dict[str, Any]] = None,
 ) -> List[RootCauseCluster]:
-    del xml_stats  # Kept as optional parameter for backward compatibility; static table conversion is stack-specific.
     clusters: List[RootCauseCluster] = []
     telemetry = telemetry or {}
 

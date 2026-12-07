@@ -12,12 +12,15 @@ _BUCKET_A_CODES = frozenset({
     "SEMANTIC_UNVERIFIABLE",
     "SEMANTIC_BATCH_SKIPPED",
     "SEMANTIC_OMITTED",
-    "UNOBSERVED_FILE_CITATION",
-    "UNOBSERVED_LINE_RANGE",
-    "MISSING_BACKEND_SLICE",
-    "ANOMALY_ZERO_API",
-    "ANOMALY_UNRESOLVED_API",
-    "ANOMALY_EMPTY_DICT",
+    "SEMANTIC_VERIFIER_SKIPPED",
+    "SEMANTIC_BODY_CHECK_SKIPPED",
+    "UNOBSERVED_ANCHOR",
+    "ANCHOR_LINE_UNOBSERVED",
+    "ANCHOR_LINE_OUT_OF_RANGE",
+    "ANCHOR_SYMBOL_NOT_FOUND",
+    "MISSING_SOURCE_ANCHOR",
+    "HIGH_ANOMALY_ALL_INFERRED",
+    "UNRESOLVED_DICT_ENUM_HINT",
     "RULE_LINT_MISSING_CONST_DEF",
 })
 
@@ -308,14 +311,18 @@ def analyze_learning_report(
             )
             seen_keys_for_page.add(key)
 
-        # 4) Critic history finding_codes & issues
+        # 4) Failed critic_history turns: structured `findings` list (no legacy fallback)
         for h in critic_hist:
             if not isinstance(h, dict) or h.get("passed", True):
                 continue
-            codes = list(h.get("finding_codes") or [])
-            issues = list(h.get("issues") or [])
-            for idx, iss in enumerate(issues):
-                code = codes[idx] if idx < len(codes) else ""
+            for finding in (h.get("findings") or []):
+                if not isinstance(finding, dict):
+                    continue
+                if str(finding.get("severity") or "ISSUE").upper() != "ISSUE":
+                    continue
+                code = str(finding.get("code") or "").strip()
+                if not code:
+                    continue
                 bucket, key, title = _classify_finding_bucket(code)
                 if key in seen_keys_for_page:
                     continue
@@ -328,9 +335,9 @@ def analyze_learning_report(
                     is_draft=is_draft,
                     sample={
                         "page": page_name,
-                        "rule_claim": code or "CriticIssue",
+                        "rule_claim": code,
                         "source_excerpt": "",
-                        "reason": str(iss),
+                        "reason": str(finding.get("message") or ""),
                     },
                 )
                 seen_keys_for_page.add(key)

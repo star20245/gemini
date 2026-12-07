@@ -5,7 +5,7 @@
 - 聚类阈值: `>= 2` 页 | 命中高频错聚类: **3** 项
 - 优先级原则: **桶 A（缺上下文/工具盲区）> 桶 B（裁判标尺偏差）> 桶 C（模型习惯）**（本报告为只读诊断，不自动修改任何配置）
 
-## [桶 A] 上下文切片不足或工具盲区（波及 3 页）
+## [桶 A] 上下文/锚点缺口 (SEMANTIC_UNVERIFIABLE)（波及 3 页）
 
 - **波及页面**: API 密钥管理（ApiKeysPage）, 认证渠道账号管理（AuthChannelsPage）, ChannelsPage
 - **首败→修通**: 2 页 | **终败隔离**: 0 页
@@ -19,46 +19,46 @@
 | API 密钥管理（ApiKeysPage） | 知识库授权读取返回该密钥名下的知识库 ID 列表；保存时以传入的 ID 列表整体覆盖原有授权集合。 | crate::server::knowledge_access::set_grants(&state.db.pool, &id, &kb_ids) | 读取命令直接调用 get_grants 并返回 Vec<String>，可确认读取路径；但 set_grants 的内部实现未在片段中展示，无法确认保存时是否以传入列表整体覆盖原有授权集合。 [未证实子句: set_grants 是否以传入 ID 列表整体覆盖原有授权集合未展示] |
 | API 密钥管理（ApiKeysPage） | Wiki 授权读取返回该密钥名下的 Wiki 项目 ID 列表；保存时以传入的项目 ID 列表整体覆盖原有授权集合。 | crate::server::knowledge_access::set_wiki_grants(&state.db.pool, &id, &project_ids) | 读取命令直接调用 get_wiki_grants 并返回 Vec<String>，可确认读取路径；但 set_wiki_grants 的内部实现未在片段中展示，无法确认保存时是否以传入项目列表整体覆盖原有授权集合。 [未证实子句: set_wiki_grants 是否以传入项目  |
 
-## [桶 C] 规则粒度/锚点对齐习惯 (RULE_LINT_COMPOUND_SINGLE_ANCHOR)（波及 2 页）
+## [桶 C] 模型编写/规范习惯 (RULE_LINT_COMPOUND_SINGLE_ANCHOR)（波及 2 页）
 
 - **波及页面**: 应用配置（AppConfigPage）, 认证渠道账号管理（AuthChannelsPage）
-- **首败→修通**: 0 页 | **终败隔离**: 0 页
-- **处置建议**: 请复制 YAML 规则至 `.casebuilder/rules.yml` 规范模型编写习惯，并用 `all --include` 抽跑验证。
+- **首败→修通**: 1 页 | **终败隔离**: 0 页
+- **处置建议**: 请结合上方样本补充下方规则骨架，写入 `.casebuilder/rules.yml` 并用 `all --include` 抽跑验证。
 
 ### 源码对账样本
 
 | 页面 | 规则断言 | 源码原句 | 驳回/未证实理由 |
 | :--- | :--- | :--- | :--- |
-| 应用配置（AppConfigPage） | BR_012, BR_014, BR_015 | - | Wave-2 静态对齐检查命中 RULE_LINT_COMPOUND_SINGLE_ANCHOR (共 4 处) |
-| 认证渠道账号管理（AuthChannelsPage） | BR_022 | - | Wave-2 静态对齐检查命中 RULE_LINT_COMPOUND_SINGLE_ANCHOR (共 1 处) |
+| 应用配置（AppConfigPage） | BR_012, BR_014, BR_015 | - | 静态对齐检查命中 RULE_LINT_COMPOUND_SINGLE_ANCHOR (共 4 处) |
+| 认证渠道账号管理（AuthChannelsPage） | BR_022 | - | 静态对齐检查命中 RULE_LINT_COMPOUND_SINGLE_ANCHOR (共 1 处) |
 
-### 可复制规则草案（`.casebuilder/rules.yml`）
+### 规则骨架草案（`.casebuilder/rules.yml`）
 
 ```yaml
-- id: writer_custom_habit_fix
+- id: writer_rule_lint_compound_single_anchor
   role: writer
-  when: { ext: [".java", ".vue"] }
-  text: "请严格拆分为独立单句业务规则，并显式说明框架隐式约束。"
+  when: { ext: [".rs", ".tsx"] }
+  text: "TODO: 请结合上方样本在此填写 1 句项目编写规范（<=80字）"
 ```
 
-## [桶 C] 规则粒度/锚点对齐习惯 (RULE_LINT_GLOBAL_CLAIM)（波及 2 页）
+## [桶 C] 模型编写/规范习惯 (RULE_LINT_GLOBAL_CLAIM)（波及 2 页）
 
 - **波及页面**: API 密钥管理（ApiKeysPage）, 应用配置（AppConfigPage）
 - **首败→修通**: 0 页 | **终败隔离**: 0 页
-- **处置建议**: 请复制 YAML 规则至 `.casebuilder/rules.yml` 规范模型编写习惯，并用 `all --include` 抽跑验证。
+- **处置建议**: 请结合上方样本补充下方规则骨架，写入 `.casebuilder/rules.yml` 并用 `all --include` 抽跑验证。
 
 ### 源码对账样本
 
 | 页面 | 规则断言 | 源码原句 | 驳回/未证实理由 |
 | :--- | :--- | :--- | :--- |
-| API 密钥管理（ApiKeysPage） | BR_006 | - | Wave-2 静态对齐检查命中 RULE_LINT_GLOBAL_CLAIM (共 1 处) |
-| 应用配置（AppConfigPage） | BR_001 | - | Wave-2 静态对齐检查命中 RULE_LINT_GLOBAL_CLAIM (共 1 处) |
+| API 密钥管理（ApiKeysPage） | BR_006 | - | 静态对齐检查命中 RULE_LINT_GLOBAL_CLAIM (共 1 处) |
+| 应用配置（AppConfigPage） | BR_001 | - | 静态对齐检查命中 RULE_LINT_GLOBAL_CLAIM (共 1 处) |
 
-### 可复制规则草案（`.casebuilder/rules.yml`）
+### 规则骨架草案（`.casebuilder/rules.yml`）
 
 ```yaml
-- id: writer_custom_habit_fix
+- id: writer_rule_lint_global_claim
   role: writer
-  when: { ext: [".java", ".vue"] }
-  text: "请严格拆分为独立单句业务规则，并显式说明框架隐式约束。"
+  when: { ext: [".rs", ".tsx"] }
+  text: "TODO: 请结合上方样本在此填写 1 句项目编写规范（<=80字）"
 ```

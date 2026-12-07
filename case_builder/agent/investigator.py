@@ -429,7 +429,7 @@ class AgenticInvestigator:
             record = {"turn": loop_state.turn, "stage": "STAGE1_SRS", "passed": rep.passed, "memory_safe": rep.memory_safe,
                       "grounding_score": rep.grounding_score, "semantic_verified_ratio": sem_res.verified_ratio if sem_res else None,
                       "issues": list(rep.issues), "warnings": list(rep.warnings),
-                      "finding_codes": [finding.code for finding in rep.findings]}
+                      "findings": [{"code": f.code, "severity": f.severity, "stage": f.stage, "message": f.message} for f in rep.findings]}
             fb = ""
             allow_tools_next = False
             retry_kind = "default"
@@ -507,7 +507,8 @@ class AgenticInvestigator:
             s2_asset.test_cases = list(s2_out.test_cases)
             rep = CriticValidator.verify_with_context(s2_asset, live_s2_ctx)
             rec = {"turn": steps_taken, "stage": "STAGE2_CASES", "attempt": state.turn, "passed": rep.passed, "memory_safe": rep.memory_safe,
-                   "grounding_score": rep.grounding_score, "issues": list(rep.issues), "warnings": list(rep.warnings)}
+                   "grounding_score": rep.grounding_score, "issues": list(rep.issues), "warnings": list(rep.warnings),
+                   "findings": [{"code": f.code, "severity": f.severity, "stage": f.stage, "message": f.message} for f in rep.findings]}
             if not (s2_iss := rep.stage_issues("STAGE2_CASES")):
                 return GateResult(passed=True, record=rec, payload=rep)
             logger.warning("[Stage 2 Critic 驳回 第 %s/2 次] 发现 %s 个用例问题，自动重写...", state.turn, len(s2_iss))
@@ -578,7 +579,8 @@ class AgenticInvestigator:
                 stage2_error = s2_res.error_message or "Stage 2 未产出合法测试用例 JSON"
                 err_issue = f"Stage 2 测试用例生成异常: {stage2_error}"
                 critic = CriticReport(passed=False, issues=list(critic.issues) + [err_issue], warnings=list(critic.warnings), grounding_score=round(max(0.0, critic.grounding_score - 0.15), 2))
-                history.append({"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": s2_res.steps_taken or 1, "passed": False, "grounding_score": critic.grounding_score, "issues": [err_issue], "warnings": []})
+                history.append({"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": s2_res.steps_taken or 1, "passed": False, "grounding_score": critic.grounding_score, "issues": [err_issue], "warnings": [],
+                                "findings": [{"code": "STAGE2_GENERATION_ERROR", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": err_issue}]})
             elif not state.get("post_speculative_patched") and critic.passed and s2_res.gate_result and isinstance(s2_res.gate_result.payload, CriticReport):
                 s2_rep = s2_res.gate_result.payload
                 if not s2_rep.passed:

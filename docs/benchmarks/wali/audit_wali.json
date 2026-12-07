@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "project_root": "C:\\Users\\BW\\benchmarks\\wali-bench",
   "client_root": "C:\\Users\\BW\\benchmarks\\wali-bench\\.",
-  "generated_at": "2026-12-07T08:42:28",
+  "generated_at": "2026-12-07T10:01:32",
   "dialect_profile_used": null,
   "run_options": {
     "client_dir": ".",
@@ -35,53 +35,7 @@
       "ANOMALY_TRUNCATED_SLICE": 10
     }
   },
-  "clusters": [
-    {
-      "cluster_id": "INV03_ZERO_TABLE_CONVERSION",
-      "probe_id": "INV-03",
-      "severity": "HIGH",
-      "impact_score": 30,
-      "affected_entries": 10,
-      "recommended_layer": "ENGINE_HEAL",
-      "suggested_targets": [
-        "graph_slicer",
-        ".casebuilder.yml"
-      ],
-      "summary": "后端抽表转化率过低 (0/10)，XML 候选 2 份。",
-      "samples": [
-        {
-          "entry_title": "ApiKeysPage",
-          "route_path": "/ApiKeysPage",
-          "component_path": "src/pages/ApiKeysPage.tsx",
-          "detail": "命中 14 条路由但抽取 0 张表",
-          "related_files": [
-            "src-tauri/src/commands/api_key.rs",
-            "src-tauri/src/commands/auth.rs"
-          ]
-        },
-        {
-          "entry_title": "AppConfigPage",
-          "route_path": "/AppConfigPage",
-          "component_path": "src/pages/AppConfigPage.tsx",
-          "detail": "命中 11 条路由但抽取 0 张表",
-          "related_files": [
-            "src-tauri/src/commands/api_key.rs",
-            "src-tauri/src/commands/app_config.rs"
-          ]
-        },
-        {
-          "entry_title": "AuthChannelsPage",
-          "route_path": "/AuthChannelsPage",
-          "component_path": "src/pages/AuthChannelsPage.tsx",
-          "detail": "命中 20 条路由但抽取 0 张表",
-          "related_files": [
-            "src-tauri/src/commands/auth.rs",
-            "src-tauri/src/commands/channel.rs"
-          ]
-        }
-      ]
-    }
-  ],
+  "clusters": [],
   "telemetry_hotspots": [],
   "generation_telemetry": {}
 }

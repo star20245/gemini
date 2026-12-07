@@ -17,15 +17,27 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
     rules_yml.write_text("# original\n", encoding="utf-8")
 
     # 3 pages with Bucket B (SEMANTIC_CONTRADICTION via rejected_samples: 2 first-fail->fixed, 1 final draft)
-    # 3 pages with Bucket A (SEMANTIC_UNVERIFIABLE)
-    # 2 pages with Bucket C (< 3 pages, should be filtered out)
+    # 3 pages with Bucket A (SEMANTIC_UNVERIFIABLE) and 3 pages with Bucket A (ANCHOR_LINE_UNOBSERVED via findings)
+    # 2 pages with Bucket C (PSEUDO_UI_INPUT < 3 pages, should be filtered out)
     features = [
         {
             "feature_name": "Page1",
             "business_rules": [{"rule_id": "BR_001", "description": "删除需二次确认", "code_anchor": "src/service.go:10-20"}],
             "agent_metadata": {
                 "critic_passed": True,
-                "critic_history": [{"turn": 1, "passed": False, "issues": ["语义矛盾"], "finding_codes": ["SEMANTIC_CONTRADICTION"]}],
+                "critic_history": [
+                    {
+                        "turn": 1,
+                        "passed": False,
+                        "issues": ["语义矛盾", "行区间未观察"],
+                        "warnings": ["告警占位"],
+                        "findings": [
+                            {"code": "RULE_LINT_GLOBAL_CLAIM", "severity": "WARNING", "stage": "STAGE1_SRS", "message": "warning before issue"},
+                            {"code": "SEMANTIC_CONTRADICTION", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "语义矛盾"},
+                            {"code": "ANCHOR_LINE_UNOBSERVED", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "L50-L80 未观察"},
+                        ],
+                    }
+                ],
                 "rejected_samples": [
                     {
                         "rule_id": "BR_001",
@@ -44,7 +56,17 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
             "business_rules": [{"rule_id": "BR_002", "description": "批量删除提示", "code_anchor": "src/handler.go:30-45"}],
             "agent_metadata": {
                 "critic_passed": True,
-                "critic_history": [{"turn": 1, "passed": False, "issues": ["语义矛盾"], "finding_codes": ["SEMANTIC_CONTRADICTION"]}],
+                "critic_history": [
+                    {
+                        "turn": 1,
+                        "passed": False,
+                        "issues": ["语义矛盾", "行区间未观察"],
+                        "findings": [
+                            {"code": "SEMANTIC_CONTRADICTION", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "语义矛盾"},
+                            {"code": "ANCHOR_LINE_UNOBSERVED", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "L90-L120 未观察"},
+                        ],
+                    }
+                ],
                 "rejected_samples": [
                     {
                         "rule_id": "BR_002",
@@ -63,7 +85,17 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
             "business_rules": [{"rule_id": "BR_003", "description": "导出限流", "code_anchor": "src/export.go:1-10"}],
             "agent_metadata": {
                 "critic_passed": True,
-                "critic_history": [{"turn": 1, "passed": False, "issues": ["缺失锚点"], "finding_codes": ["MISSING_CODE_ANCHOR"]}],
+                "critic_history": [
+                    {
+                        "turn": 1,
+                        "passed": False,
+                        "issues": ["伪输入", "行区间未观察"],
+                        "findings": [
+                            {"code": "PSEUDO_UI_INPUT", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": "将内部状态当作用户输入"},
+                            {"code": "ANCHOR_LINE_UNOBSERVED", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "L1-L20 未观察"},
+                        ],
+                    }
+                ],
                 "semantic_verdicts": [
                     {"rule_id": "BR_003", "verdict": "UNVERIFIABLE", "reason": "未包含限流配置", "evidence_quote": ""},
                 ],
@@ -74,7 +106,16 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
             "business_rules": [],
             "agent_metadata": {
                 "critic_passed": True,
-                "critic_history": [{"turn": 1, "passed": False, "issues": ["缺失锚点"], "finding_codes": ["MISSING_CODE_ANCHOR"]}],
+                "critic_history": [
+                    {
+                        "turn": 1,
+                        "passed": False,
+                        "issues": ["伪输入"],
+                        "findings": [
+                            {"code": "PSEUDO_UI_INPUT", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": "将 loading 状态当作用户输入"},
+                        ],
+                    }
+                ],
                 "semantic_verdicts": [],
             },
         },
@@ -90,7 +131,16 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
                 "agent_metadata": {
                     "critic_passed": False,
                     "observed_files": ["src/cleanup.go"],
-                    "critic_history": [{"turn": 2, "passed": False, "issues": ["语义矛盾"], "finding_codes": ["SEMANTIC_CONTRADICTION"]}],
+                    "critic_history": [
+                        {
+                            "turn": 2,
+                            "passed": False,
+                            "issues": ["语义矛盾"],
+                            "findings": [
+                                {"code": "SEMANTIC_CONTRADICTION", "severity": "ISSUE", "stage": "STAGE1_SRS", "message": "语义矛盾"},
+                            ],
+                        }
+                    ],
                     "rejected_samples": [
                         {
                             "rule_id": "BR_005",
@@ -113,8 +163,10 @@ def test_learn_reporter_clustering_abc_and_readonly(tmp_path: Path):
     assert rep.draft_pages == 1
     keys = {c.cluster_key: c for c in rep.clusters}
     assert "A_SEMANTIC_UNVERIFIABLE" in keys
+    assert "A_ANCHOR_LINE_UNOBSERVED" in keys
     assert "B_SEMANTIC_CONTRADICTION" in keys
-    assert "C_MISSING_CODE_ANCHOR" not in keys
+    assert "C_PSEUDO_UI_INPUT" not in keys
+    assert "C_RULE_LINT_GLOBAL_CLAIM" not in keys
 
     b_cluster = keys["B_SEMANTIC_CONTRADICTION"]
     assert len(b_cluster.first_fail_then_fixed_pages) == 2

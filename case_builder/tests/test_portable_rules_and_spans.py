@@ -239,6 +239,8 @@ def test_kernel_and_diagnostics_have_no_stack_hardcoding():
         "组件模板",
         "mybatis-config",
         "B_JUDGE_AUDIT_ANNOTATION",
+        "UNOBSERVED_FILE_CITATION",
+        "finding_codes",
     )
     for fp in guarded_files:
         text = fp.read_text(encoding="utf-8")

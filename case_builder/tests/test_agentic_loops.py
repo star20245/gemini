@@ -194,6 +194,8 @@ class TestAgenticInnerLoop1(unittest.TestCase):
         self.assertEqual(len(asset.agent_metadata["critic_history"]), 2)
         self.assertFalse(asset.agent_metadata["critic_history"][0]["passed"])
         self.assertIn("NotExistFile.java", asset.agent_metadata["critic_history"][0]["issues"][0])
+        self.assertNotIn("finding_codes", asset.agent_metadata["critic_history"][0])
+        self.assertTrue(any(f["code"] == "UNOBSERVED_ANCHOR" and f["severity"] == "ISSUE" for f in asset.agent_metadata["critic_history"][0]["findings"]))
         self.assertTrue(asset.agent_metadata["critic_history"][1]["passed"])
         self.assertIsNone(mock.recorded_efforts[0])
         self.assertIsNone(mock.recorded_efforts[1])
