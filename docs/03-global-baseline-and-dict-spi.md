@@ -1,7 +1,7 @@
 # 工程全局基座与外部先验字典 SPI 扩展设计方案
 
-> **文档状态**：✅ 已落地并演进至统一事实库与验真字典链路（`BaselineDistiller` 缓存已由 `.codegraph/baseline_cache.json` 迁入 `.casebuilder/facts.json`；SQL 字典已由 `StaticRepoDictProvider` 猜列升级为 [sql_mapping.py](../case_builder/knowledge/sql_mapping.py) LLM 发现 + 数据级确定性验真 + 反向词元匹配，详见 [09 演进报告](09-agentic-architecture-evolution.md)）  
-> **关联文档**：作为 [系统总体架构设计书](01-system-architecture-guide.md) 的演进专题，与 [智能体双闭环自愈架构设计方案](02-agentic-self-healing-architecture.md) 共同构成系统“全量上下文、高保真 SRS 与可执行级用例”的设计与实现基线。
+> **文档状态**：✅ 已落地并演进至统一事实库与验真字典链路（现行态规范；`BaselineDistiller` 与 `sql_mapping` 统一缓存于 `.casebuilder/facts.json`，详见 [09 演进报告](09-agentic-architecture-evolution.md)）  
+> **关联文档**：作为 [系统总体架构设计书](01-system-architecture-guide.md) 的演进专题，与 [智能体运行期自检架构](02-agentic-self-healing-architecture.md)、[便携式规则层与离线诊断闭环](13-portable-profile-and-chronic-rule-learning.md) 共同构成全量上下文与高实证交付基线。
 
 ---
 
@@ -40,12 +40,14 @@ flowchart TD
         BaselineBuilder["BaselineDistiller\n确定性抽取 + 1次LLM浓缩(指纹缓存)"]:::p0
         BaselineCache[(".casebuilder/facts.json\nkind=baseline (SHA256)")]:::p0
 
-        RepoScan["StaticRepoDictProvider\n仓库 SQL / Enum / 常量扫描"]:::ext
+        RepoScan["StaticRepoDictProvider\nJVM/JS 枚举 + SQL 菜单/角色"]:::ext
+        SqlVerify["sql_mapping.py\nSQL 字典发现 + 确定性验真 -> facts.json"]:::ext
         SnapshotLoad["SnapshotDictProvider\n--dict-file / --context-file"]:::ext
         DictCatalog["CompositeDictProvider\n合并形成 DictCatalog"]:::p0
 
         ClientBaseline --> BaselineBuilder --> BaselineCache
         RepoScan --> DictCatalog
+        SqlVerify --> DictCatalog
         SnapshotLoad --> DictCatalog
     end
 
@@ -199,14 +201,15 @@ class IDictProvider(ABC):
         pass
 ```
 
-`PipelineOrchestrator` 内置 `CompositeDictProvider`，按**由低到高覆盖**的优先级加载字典源：
+`PipelineOrchestrator` 内置 `CompositeDictProvider` 与 `sql_mapping` 验真链路，按**由低到高覆盖**的优先级加载字典与先验元数据：
 
-1. **兜底层（零配置自动生效）：`StaticRepoDictProvider`**
-   - 通用扫描工程内的潜在静态枚举来源：
-     - `.sql` 初始化/迁移脚本中常见的字典表 `INSERT` 语句（如匹配字典主表/明细表插入模式）；
-     - 后端代码中的 `enum` / 常量字典定义（当注解或命名与前端 `dict_code` 对应时自动关联）；
-     - 前端静态 mock / 常量枚举配置文件。
-2. **外部导入层（推荐主路径）：`SnapshotDictProvider`**
+1. **静态枚举与标准 SQL 菜单/角色层（零配置自动生效）：`StaticRepoDictProvider`**
+   - 扫描仓库中的 JVM 枚举/字典文件（`.java`/`.kt`）、前端常量枚举文件（`.js`/`.ts`），并调用 `sql_mapping.extract_standard_sql_menus_and_roles` 提取标准 SQL 菜单树与角色绑定（不再靠正则硬猜 SQL 字典列名）。
+2. **SQL 字典发现与数据级验真层（`build`/`all` 默认开启，可独立运行 `discover-dicts`）：`case_builder/knowledge/sql_mapping.py`**
+   - 1 次结构化 LLM 识别 SQL 字典表（支持平表与 `parent_table` 主子表）及 `dict_code` / `item_value` / `item_label` 列；
+   - 框架无关数据级确定性验真：全量 `INSERT` 回放 + `del_flag` 过滤 + 主键基数门禁 + 值/标签倒置门禁 + 跨端源码字面存在性校验；
+   - 通过后缓存至 `.casebuilder/facts.json`（`kind="sql_dict"`，仅绑定 `.sql` Hash），随后在 `analyzer.py` 中通过 `_match_catalog_dicts_in_components` 反向词元匹配关联到各入口页面。
+3. **外部导入层（高优先级覆盖）：`SnapshotDictProvider`**
    - **轻量纯字典快照（`--dict-file <path.json>`）**：接入成本最低，只需将数据库字典表导出为标准 JSON：
      ```json
      {
@@ -219,7 +222,7 @@ class IDictProvider(ABC):
        }
      }
      ```
-   - **完整先验上下文包（`--context-file <path.json>`）**：向上兼容扩展，除了 `dictionaries` 外，还可携带无法从源码获取的外部化运行参数说明（`runtime_configs`）与系统角色术语表：
+   - **完整先验上下文包（`--context-file <path.json>`）**：向上兼容扩展，除 `dictionaries` 外，还可携带 `runtime_configs`、`menus`、`roles` 与 `workflows`：
      ```json
      {
        "dictionaries": { "...": "..." },
@@ -232,7 +235,7 @@ class IDictProvider(ABC):
        ]
      }
      ```
-3. **在线拉取彻底解耦原则**：
+4. **在线拉取彻底解耦原则**：
    - 主分析流水线（`run_builder.py`）**不直连业务数据库，也不在线请求业务环境 API**，避免引入数据库连接驱动、内网认证 Token 失效或测试库波动风险。
    - 若项目需要从测试库或字典接口自动同步，应通过外围独立导出脚本生成上述标准 JSON 文件，再作为只读快照传入流水线。
 
@@ -283,44 +286,20 @@ output_cases/
     └── ...
 ```
 
-### 5.4 现有代码审视与实现前置约束（避免落地踩坑）
+### 5.4 核心工程约束（已固化于现行流水线）
 
-对照当前 `case_builder/` 源码，实施本方案时必须同步遵守以下 5 条工程约束：
-
-1. **Stage 2 用例生成前必须完成字典与静态字段融合**：当前 `investigator.py` 在 `investigate_and_build()` 内部调用 `_generate_stage2_test_cases()`，而 `orchestrator.py` 的 `_merge_deterministic_srs()` 发生在返回之后，导致 Stage 2 看不到静态提取的字段与字典枚举。实施 Phase 1 时，需将 `ui_rules.fields + DictCatalog` 的解析前置到 `investigate_and_build()` 之前（或在进入 Stage 2 前同步回填），确保测试用例生成阶段稳定吃到字典选项。
-2. **统一单一 Markdown 渲染路径（旧模板已移除）**：`MarkdownExporter` 已移除旧版 `_render_legacy_srs_markdown`，全系统统一使用 `sub_use_cases` 标准用例模板。字典来源标签（`[字典快照]`/`[待补录字典]`）与 `DATA_DICTIONARY.md` 锚点链接直接面向 `uc.form_fields` 渲染，不再维护双模板兼容逻辑。
-3. **`--resume` 断点续跑必须持久化字典引用**：`orchestrator.py` 在 `--resume` 模式下直接从 `all_test_cases.json` 恢复已完成的 `FeatureAsset` 且不重跑静态提取。因此必须在 `FieldDictionaryEntity`（新增可选 `dict_code`）及 `FeatureAsset.agent_metadata.referenced_dict_codes` 中持久化本页引用的字典编码，确保增量运行或续跑时 `DATA_DICTIONARY.md` 与 `missing_dicts` 全量统计不断层。
-4. **Phase 0 LLM 浓缩必须懒加载，严禁阻塞 `cli.py scan`**：`cli.py` 执行 `scan` 时也会实例化 `PipelineOrchestrator`。`DictCatalog`（纯本地离线）可随初始化加载，但 `ProjectBaseline` 的工程级 LLM 浓缩必须在 `run_pipeline()` 存在待处理入口时再懒加载触发，保证 `scan` 永远纯本地零成本秒出。
-5. **同步清理残留硬编码并放宽通用后缀白名单**：
-   - `agent/toolkit.py`：清理 `IGNORE_DIRS` 中的特定历史目录名（如 `"backup-20260916"`），并将 `ALLOWED_EXTS` 补齐 `.md`、`.json`、`.tsx`、`.jsx`，以支持读取公共组件文档、前端配置与多框架组件；
-   - `agent/critic.py`：同步扩展 `FILE_REF_REGEX` 后缀范围（纳入 `.md`、`.yml`、`.yaml`、`.json`、`.tsx`、`.jsx`、`.py`、`.go`），防止合法基线锚点被误判；
-   - `orchestrator.py`：将 `_format_backend_slices` 中的特定框架方法名过滤（如 `BwResult`）抽象为可配置噪声过滤列表，彻底对齐通用性红线。
+1. **字典上下文在推理前即完成装配**：`ProjectAnalyzer` 在生成 `EntryEvidenceBundle` 时即完成 `DictCatalog` 反向词元匹配与裁剪，确保单轮一体化（`UnifiedFeatureOutput`）及共享前缀 Stage 2 稳定拿到一致的字典选项。
+2. **统一单一 Markdown 渲染路径**：`MarkdownExporter` 统一基于 `sub_use_cases` 模板渲染字典来源标签（`[字典快照]`/`[仓库枚举]`/`[待补录字典]`）与 `DATA_DICTIONARY.md` 锚点链接，无双模板兼容分支。
+3. **`--resume` 断点续跑持久化字典引用**：在 `FeatureAsset.agent_metadata.referenced_dict_codes` 与 `dict_sources` 中持久化本页引用的字典编码，确保内容寻址跳过（`profile_hash` + `evidence_hashes`）时 `DATA_DICTIONARY.md` 统计不断层。
+4. **Phase 0 LLM 浓缩严格懒加载**：`scan` / `export` / `audit` 纯离线零模型调用，不触发 `ProjectBaseline` LLM 浓缩或 `codegraph init`。
+5. **跨语言后缀与噪声过滤统一收口**：源码文件后缀与锚点正则统一收敛至 `case_builder/languages.py`，噪声后端符号通过 `.casebuilder.yml`（`backend_slicing.noise_methods`）配置化控制，杜绝框架硬编码。
 
 ---
 
-## 六、 落地实现状态与验收清单
+## 六、 落地实现模块与验收状态
 
-上述三阶段改造均已在 `case_builder/` 中完成落地（可通过 `python -m unittest discover -s case_builder/tests -v` 验证全量单元测试）：
+上述能力均已在 `case_builder/` 中完整落地（通过 `pytest -q` 全量单元测试与 4/4 `golden_fixtures` 回归门禁验证）：
 
-### Phase 1：外部与静态字典闭环 — ✅ 已落地
-- `case_builder/knowledge/base.py` 与 `dict_providers.py`：实现 `DictItem`、`DictDefinition`、`RuntimeConfigSpec`、`DictCatalog`、`IDictProvider`、`StaticRepoDictProvider`、`SnapshotDictProvider` 与 `CompositeDictProvider`；
-- `case_builder/model/entities.py`、`cli.py`、`orchestrator.py`、`agent/investigator.py`：新增 `--dict-file` 与 Stage 1/2 字典前置融合，在 `agent_metadata` 持久化 `referenced_dict_codes` 与 `dict_sources` 以兼容 `--resume`；
-- `case_builder/exporter/markdown_exporter.py`：移除旧版 Markdown 模板，在统一用例模板的 `uc.form_fields` 自动追加来源标签与跳转链接，并生成 `DATA_DICTIONARY.md`（含未解析编码清单）。
-
-### Phase 2：工程全局基座 `ProjectBaseline` — ✅ 已落地
-- `case_builder/client/base.py` 与 `vue_adapter.py`：新增 `ProjectBaseline` / `BaselineSourceBundle` 与可选钩子 `discover_baseline_sources` / `extract_project_baseline`（含确定性 `state_action_index` 提取）；
-- `case_builder/knowledge/baseline_distiller.py`：实现 Phase 0 一次性 LLM 浓缩与 `.casebuilder/facts.json`（`kind="baseline"`）SHA-256 指纹缓存；
-- `case_builder/orchestrator.py`、`agent/toolkit.py`、`agent/critic.py`、`exporter/markdown_exporter.py`：实现 `scan` 零 LLM 懒加载、单页 Prompt 轻量化注入、基线锚点白名单放行、通用后缀清理与 `GLOBAL_BASELINE.md` 导出。
-
-### Phase 3：先验上下文包与文档回写同步 — ✅ 已落地
-- `case_builder/cli.py` 与 `orchestrator.py`：支持 `--context-file` 加载 `dictionaries`、`runtime_configs`、`menus` 与 `roles`；
-- `case_builder/tests/test_dict_provider.py` 与 `test_project_baseline.py`：补齐 Phase 1~3 全链路单元测试；
-- 同步更新 [01-system-architecture-guide.md](01-system-architecture-guide.md)、本文档与 [README.md](../README.md)。
-
-### Phase 4：运行时元数据统一扩展（菜单树 + 角色防幻觉 + 低代码壳穿透）— ✅ 已落地
-- **标准内部模型解耦（`case_builder/knowledge/base.py`）**：在 `DictCatalog` 中新增 `MenuNode`、`RoleBinding` 与 `WorkflowSpec`，使下游 `Orchestrator`、`CriticValidator` 与 `MarkdownExporter` 与具体业务系统的表名/架构彻底解耦；
-- **双轨零侵入扩展（`case_builder/knowledge/dict_providers.py`）**：
-  - **轨道 A（外部快照）**：`--context-file` 平滑支持 `menus`（兼容扁平 `id/parent_id` 列表与嵌套 `children` 树）与 `roles`（兼容 `menu->roles` 映射与角色对象列表），对接任意第三方权限/门户系统零改码；
-  - **轨道 B（仓库零配置语义识别）**：`StaticRepoDictProvider` 升级平衡括号 SQL 元组解析器（兼容 `NOW()`/`CONCAT()` 嵌套函数、MySQL `\'` 转义与 `#` 注释），不硬编码表名，支持字典主子表 `dict_id` 外键关联、菜单表限定 `UPDATE` 回放与角色-菜单关联表解析；
-- **角色防幻觉与 Critic 纠偏（`agent/investigator.py`、`agent/critic.py`）**：隔离纯源码 `source_corpus`（消除提示词反面示例自投毒）、逐词核查混合参与者与越权角色、放宽工具单次预算至 `8000` 字符、将 Stage 2 纳入 Critic 自修正闭环并注入 `sub_use_cases` 摘要；
-- **全栈 Phase 0 基座与增量变更刷新（`knowledge/baseline_distiller.py`、`orchestrator.py`、`cli.py`）**：Phase 0 补齐后端全局横切基座扫描（`@RestControllerAdvice`/安全过滤器/数据权限/`application.yml` 脱敏），支持 `--changed-since <git-ref>` 增量刷新受影响功能模块，并确保 `scan`/`export` 纯离线不触发 `codegraph init`。
+- **字典与 SQL 验真链路**：`case_builder/knowledge/base.py`（`DictCatalog` / `MenuNode` / `RoleBinding` / `WorkflowSpec`）、`dict_providers.py`（`StaticRepoDictProvider` / `SnapshotDictProvider` / `CompositeDictProvider`）、`sql_parser.py`、`sql_mapping.py`（`discover-dicts` + `.casebuilder/facts.json` `kind="sql_dict"` 缓存）与 `analyzer.py` 反向词元匹配。
+- **全栈全局基座 `ProjectBaseline`**：`case_builder/client/base.py`、`vue_adapter.py` 与 `knowledge/baseline_distiller.py`（前后端横切基座扫描、SHA-256 指纹缓存至 `.casebuilder/facts.json` `kind="baseline"`、单页 `<500` 字摘要注入与 `GLOBAL_BASELINE.md` 导出）。
+- **先验上下文与增量刷新**：`cli.py` 支持 `--dict-file`、`--context-file`、`--no-sql-dicts` 与 `--changed-since <git-ref>` 增量刷新；`MarkdownExporter` 同步产出 `GLOBAL_BASELINE.md` 与 `DATA_DICTIONARY.md`（含未解析编码清单）。

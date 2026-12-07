@@ -5,53 +5,40 @@
 
 ---
 
-## 一、 演进背景：为什么“线上单步自愈”仍需多轮人工审查？
+## 一、 设计背景与四层职责边界
 
-在某企业级多模块知识库仓与传统业务工程的真实压测与四轮深度盲点修复后，我们发现了一个关键事实：仅靠单页运行期异常检测无法系统性暴露全仓级解析与方言长尾问题。
-
-对四轮修复的数十项问题做根因归类，可以清晰拆分为两类：
-
-| 问题类别 | 占比 | 典型真实案例（Batch 1–4） | 现有内循环 II 无法自动解决的本质原因 |
-| :--- | :---: | :--- | :--- |
-| **一、新仓库语法/框架“方言长尾”** | ~65% | `${PREFIX}/detail` 常量前缀拼接、`loadDict("Module$Enum")` 与 `codeList` 字典调用、`this.formlist = [...]`、`src/components/**/index.js` 桶文件薄壳、`*_mysql.xml` 厂商后缀 Mapper | 1. **探针未覆盖即静默失效**：如命中 190 条路由却抽表为 0（抽表转化率 0%）、`POST {param}/detail` 前缀被占位符吞掉，均未触发任何异常信号。<br>2. **单轮单页视野过窄**：`AdapterMaintainer` 仅拿到当前 1 个组件的截断片段，无法跨文件读取 `assistantApis.js` / `*_mysql.xml`，也无法跨模块修改 `graph_slicer.py`。<br>3. **用正则对抗编程语言**：每接一个新仓库就往核心适配器叠正则，变成“打地鼠（Whack-a-Mole）”。 |
-| **二、流水线工程与协议级 Bug** | ~35% | Critic #7 拿 Role Prompt 污染 `source_corpus`、`provider.py` 遇嵌套 ```` ```mermaid ```` 截断 JSON、2.78 MB 巨型 XML 独占 18 KB 预算饿死 Controller、`git status --porcelain` 吞掉前导空格、并发 `.tmp` 竞争 | 1. **非单页局部问题**：需要全局预算观测、端到端追踪与跨模块架构分析。<br>2. **缺少跨仓回归门禁**：仅重跑当前 1 页 + 既有单元测试，无法验证全局指标是否真的提升且未引起其他项目退化。 |
-
-### 核心设计原则：四层职责边界
-
-为了不再陷入“一边跑业务一边盲打正则补丁”的恶性循环，必须划清**配置、运行时兜底、离线自演化、人工把关**四层边界：
+面对不同企业仓库的路由前缀、API 封装、字典调用与切片预算差异，如果仅靠单页运行期补查或在核心代码里不断堆正则，会陷入“打地鼠（Whack-a-Mole）”且缺乏跨仓回归门禁。因此系统将**结构性方言、运行时补查、离线诊断与人工把关**清晰拆分为四层（业务语义规范另由 [docs/13](13-portable-profile-and-chronic-rule-learning.md) 的 `.casebuilder/rules.yml` 承载）：
 
 | 层次 | 负责解决什么问题 | 是否改核心源码 | 典型示例 |
 | :--- | :--- | :---: | :--- |
-| **Layer 0：项目方言配置（`.casebuilder.yml`）** | 70% 的新项目差异（命名约定、网关前缀、字典函数名、壳组件标签、XML 后缀、噪声方法） | **否**（自动生成项目配置） | `loadDict` / `queryDictByCode`、`*_mysql.xml`、`this.formlist`、网关前缀映射 |
-| **Layer 1：运行时兜底（Inner Loop I）** | 15% 极其罕见、仅出现 1~2 次的页面动态写法 | **否**（多轮只读工具补查） | 复杂动态权限表达式、特殊拼装子组件、长文件尾部逻辑 |
-| **Layer 2：离线体检、诊断与黄金基准门禁（`audit` + `learn`）** | 15% 真正通用的解析/切片算法缺口、高频错归因与指标退化型 Bug | **按桶归口**（A 桶改引擎 / B、C 桶写 `.casebuilder/rules.yml`） | 模板常量 URL 展开、`code2req learn` A/B/C 分桶、4 套 Golden Fixtures 回归门禁 |
-| **Layer 3：人工架构把关（Human-in-the-Loop）** | 安全边界、并发原语、裁判规则（Critic/Audit）、领域模型演进 | **是**（人工主导 + 审阅合入） | AST 安全策略、密钥脱敏规则、`CriticValidator` 校验口径、PR 最终 Merge |
+| **Layer 0：结构性方言配置（`.casebuilder.yml`）** | 大多数项目的结构命名差异（网关前缀、字典函数名、壳组件标签、XML 后缀、噪声方法） | **否**（`code2req profile` 自动生成） | `loadDict` / `queryDictByCode`、`*_mysql.xml`、网关前缀映射 |
+| **Layer 1：运行时兜底（Inner Loop I）** | 仅出现 1~2 次的页面动态写法与跨文件长链路 | **否**（多轮只读工具补查） | 复杂动态权限表达式、特殊拼装子组件、长文件尾部逻辑 |
+| **Layer 2：离线体检、诊断与黄金基准门禁（`audit` + `learn`）** | 真正的通用解析/切片算法缺口、跨页高频错归因与指标退化 | **按桶归口**（A 桶改引擎 / B、C 桶写 `.casebuilder/rules.yml`） | 模板常量 URL 展开、`code2req learn` A/B/C 分桶、4 套 Golden Fixtures 回归门禁 |
+| **Layer 3：人工架构把关（Human-in-the-Loop）** | 安全边界、并发原语、裁判规则（Critic/Audit）、领域模型演进 | **是**（人工主导 + 审阅合入） | 密钥脱敏规则、`CriticValidator` 校验口径、核心引擎变更 |
 
 ---
 
-## 二、 目标全景架构：三层自治演化闭环
+## 二、 总体架构：体检、方言配置与黄金基准门禁
 
-整体架构在现有 `case_builder` 之上，将“发现（Audit）”、“配置降维（Profile）”与“离线修复（Heal）”解耦为独立可验证的工程闭环：
+整体架构在 `case_builder` 之上，将“全仓发现（`audit`）”、“结构方言降维（`profile`）”与“黄金基准回归门禁（`golden_fixtures`）”解耦为独立可验证的工程闭环：
 
 ```mermaid
 flowchart TD
     classDef cfg fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e;
     classDef audit fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f;
-    classDef heal fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#88123e;
     classDef gate fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d;
-    classDef lock fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#1e293b;
 
-    subgraph L0 ["Layer 0: 防打地鼠降维层 (Project Dialect & AST)"]
+    subgraph L0 ["Layer 0: 结构方言降维层 (Project Dialect & AST)"]
         direction LR
-        Profiler["Phase 0 方言探测器\ncase_builder profile"]:::cfg
-        YamlCfg[".casebuilder.yml\n声明式项目方言契约"]:::cfg
-        Engine["确定性核心引擎\nVueAdapter / PathNormalizer / GraphSlicer"]:::cfg
+        Profiler["Phase 0 方言探测器\ncode2req profile"]:::cfg
+        YamlCfg[".casebuilder.yml\n声明式结构方言契约"]:::cfg
+        Engine["确定性核心引擎\nGeneric/Vue Adapter / PathNormalizer / GraphSlicer"]:::cfg
         Profiler -->|"抽样 + Audit 自验"| YamlCfg --> Engine
     end
 
     subgraph L1 ["Layer 1: 全仓自动发现层 (Autonomous Audit & Telemetry)"]
         direction LR
-        AuditCmd["全仓体检探针\ncase_builder audit (零LLM/10s级)"]:::audit
+        AuditCmd["全仓体检探针\ncode2req audit (零LLM/10s级)"]:::audit
         Telemetry["产后运行遥测\nInnerLoop I 热点补查 / Critic 驳回分布"]:::audit
         Cluster["根因指纹聚类引擎\n按 impact_score 排序 Top-K"]:::audit
         Report[("audit_report.json\n指标快照 + Top-K 根因样本")]:::audit
@@ -64,7 +51,7 @@ flowchart TD
     subgraph L2 ["Layer 2: 黄金基准回归门禁 (Golden Benchmark Gate)"]
         direction TB
         Golden["4 套 Golden Fixtures\ncompare_audit_reports 零退化校验"]:::gate
-        Human["人工 1 分钟 Review &amp; 引擎微调"]:::gate
+        Human["人工审阅 / 引擎修复 / learn 分桶闭环"]:::gate
         Report --> Golden --> Human
     end
 ```
@@ -112,9 +99,9 @@ impact_score = affected_entry_count * severity_weight (HIGH=3, MEDIUM=2, LOW=1)
 ```
 
 典型指纹归一化规则：
-- 未匹配 URL 集群：将具体末端动作替换为通配，提取前 2 段路径特征，如 `UNMATCHED_PREFIX:{param}/*`、`UNMATCHED_PREFIX:/system/permssionConfig/*`；
-- 抽表断链集群：提取未抽表的 Controller/DAO 后缀特征与仓库 XML 文件名模式，如 `ZERO_TABLE_WITH_XML_SUFFIX:*_mysql.xml`；
-- 前端漏抓集群：提取高频未识别调用名或标签特征，如 `UNCAPTURED_DICT_FN:loadDict`、`UNPENETRATED_SHELL:<x-page>`。
+- 未匹配 URL 集群：将具体末端动作替换为通配，提取前 2 段路径特征，如 `INV01_PARAM_PREFIX_URL`、`INV01_LOW_ROUTE_MATCH_RATE`；
+- 预算与留存率集群：识别调用树扇出爆炸、切片超预算与核心后端代码留存率偏低（`INV04_FANOUT_OR_BUDGET_OVERFLOW`、`INV04_CONTROLLER_STARVATION`）；
+- 前端调用/薄壳集群：聚合 `ANOMALY_ZERO_API`、`ANOMALY_PARTIAL_API_LOSS`、`ANOMALY_SHELL_COMPONENT` 等结构异常并指向 `client_adapter` 或 `.casebuilder.yml`。
 
 ### 3.4 `audit_report.json` 核心数据模型（`case_builder/audit/models.py`）
 
@@ -144,7 +131,7 @@ class AuditMetrics(BaseModel):
 
 
 class SampleEvidence(BaseModel):
-    """最小脱敏/定位样本，供人工或离线 Healer 复现"""
+    """最小脱敏/定位样本，供人工排障或基准复现"""
     entry_title: str
     route_path: str
     component_path: str
@@ -216,7 +203,7 @@ project:
 
 routing:
   gateway_prefixes:                         # 额外网关/微服务前缀剥离
-    - "/knowledgebasemodule"
+    - "/svc-prefix"
     - "/api"
   context_paths: []                         # 后端 ContextPath 补齐/剥离
   strip_suffixes: [".do", ".action"]        # 请求后缀归一化
@@ -260,7 +247,7 @@ python run_builder.py profile --project /path/to/new_repo --write
 
 执行流程（**仅 1 次受限 LLM 调用 + 纯本地 `audit` 闭环验证**）：
 1. **初始体检**：先以默认配置跑一遍 `audit`（记为 `before_metrics`）。
-2. **高信噪比抽样**：从仓库抽样 5~10 个最具代表性的文件（路由入口、`vue.config.js`/`vite.config.*`、`src/api/` 下 2 个文件、2 个未提取出字段的 `.vue` 文件、2 个 `resources/mapper/*.xml` 文件名列表）。
+2. **高信噪比抽样**：从仓库抽样最具代表性的文件（路由入口、`vue.config.js`/`vite.config.*`、`src/api/` 封装文件、零调用或薄壳入口组件、后端配置/映射文件名列表）。
 3. **LLM 提炼草案**：提示模型基于真实抽样片段输出严格符合 `ProjectDialectProfile` Schema 的 `.casebuilder.yml` 候选（严禁凭空编造未出现在样本中的配置）。
 4. **本地闭环复验**：加载候选 `.casebuilder.yml` 重跑一遍 `audit`（记为 `after_metrics`），对比指标：
    - 仅保留使指标**严格改善且无退化**的配置段；
