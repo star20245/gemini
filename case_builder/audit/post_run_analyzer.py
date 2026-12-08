@@ -4,7 +4,6 @@ from __future__ import annotations
 import collections
 import datetime
 import json
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -88,7 +87,7 @@ def summarize_assets_semantic_health(assets: List[Dict[str, Any]]) -> Dict[str, 
                 continue
             non_inferred_count += 1
             rid_u = str(r.get("rule_id") or f"BR_{idx:03d}").strip().upper()
-            if verdicts and rid_u not in verdict_ids:
+            if verdict_ids and rid_u not in verdict_ids:
                 anchor_only_unchecked += 1
 
         page_omitted: List[str] = []
@@ -126,7 +125,7 @@ def summarize_assets_semantic_health(assets: List[Dict[str, Any]]) -> Dict[str, 
             if str(f.get("code") or "") in _SEMANTIC_SKIP_CODES
         })
 
-        missing_verdicts = non_inferred_count > 0 and (not verdicts or ratio is None)
+        missing_verdicts = non_inferred_count > 0 and (not verdict_ids or ratio is None)
         if skip_codes or page_omitted or page_degraded or missing_verdicts:
             incomplete_pages.append({
                 "page": page_name,
@@ -170,16 +169,21 @@ def summarize_assets_semantic_health(assets: List[Dict[str, Any]]) -> Dict[str, 
     }
 
 
-def _normalize_log_template(msg: str) -> str:
+def _redact_paths_in_text(msg: str) -> str:
     s = (msg or "").strip()
     s = _WIN_PATH_RE.sub("<PATH>", s)
     s = _UNIX_PATH_RE.sub("<PATH>", s)
+    return s
+
+
+def _normalize_log_template(msg: str) -> str:
+    s = _redact_paths_in_text(msg)
     s = _HEX_RE.sub("<HEX>", s)
     s = _NUM_RE.sub("<N>", s)
     return s[:140]
 
 
-def analyze_run_log(log_path: Optional[Path]) -> Dict[str, Any]:
+def analyze_run_log(log_path: Optional[Path], *, redact_paths: bool = False) -> Dict[str, Any]:
     """Parse run.log and cluster normalized WARNING / ERROR templates."""
     if log_path is None or not log_path.is_file():
         return {
@@ -206,14 +210,15 @@ def analyze_run_log(log_path: Optional[Path]) -> Dict[str, Any]:
                     continue
                 level, body = m.group(1), m.group(2).strip()
                 tpl = _normalize_log_template(body)
+                sample = _redact_paths_in_text(body)[:160] if redact_paths else body[:160]
                 if level == "WARNING":
                     warning_count += 1
                     warn_counts[tpl] += 1
-                    warn_samples.setdefault(tpl, body[:160])
+                    warn_samples.setdefault(tpl, sample)
                 else:
                     error_count += 1
                     err_counts[tpl] += 1
-                    err_samples.setdefault(tpl, body[:160])
+                    err_samples.setdefault(tpl, sample)
     except OSError:
         return {
             "present": False,
@@ -366,7 +371,7 @@ def analyze_run_output(
     summary = summary if isinstance(summary, dict) else {}
 
     eff_log_path = Path(log_path) if log_path else (out_dir / "run.log")
-    log_stats = analyze_run_log(eff_log_path)
+    log_stats = analyze_run_log(eff_log_path, redact_paths=redact_paths)
 
     sem_health = summarize_assets_semantic_health(passed_assets)
 
@@ -401,6 +406,8 @@ def analyze_run_output(
     # Delivery metrics
     s_entries = summary.get("entries") or {}
     s_quality = summary.get("quality") or {}
+    skipped_resume = int(s_entries.get("skipped_resume") or 0)
+    resumed_run = skipped_resume > 0
     passed_cnt = len(passed_assets)
     draft_cnt = len(draft_assets)
     failed_cnt = int(s_entries.get("failed")) if s_entries.get("failed") is not None else draft_cnt
@@ -530,6 +537,8 @@ def analyze_run_output(
             "mode": str(summary.get("mode") or "unknown"),
             "workers": summary.get("workers"),
             "elapsed_seconds": summary.get("elapsed_seconds"),
+            "resumed_run": resumed_run,
+            "skipped_resume": skipped_resume,
         },
         "delivery": {
             "total_pages": total_pages,
@@ -565,17 +574,25 @@ def analyze_run_output(
     }
 
     if baseline_path is not None:
-        base_obj = _load_json_safe(Path(baseline_path))
-        if isinstance(base_obj, dict):
-            comp = compare_post_run_reports(base_obj, report)
-            comp["baseline_path"] = "<redacted>" if redact_paths else Path(baseline_path).as_posix()
-            report["comparison"] = comp
+        bp = Path(baseline_path)
+        if not bp.is_file():
+            raise FileNotFoundError(f"Baseline file not found: {bp}")
+        try:
+            base_obj = json.loads(bp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Invalid baseline JSON ({bp}): {exc}") from exc
+        if not isinstance(base_obj, dict):
+            raise ValueError(f"Baseline JSON must be an object: {bp}")
+        comp = compare_post_run_reports(base_obj, report)
+        comp["baseline_path"] = "<redacted>" if redact_paths else bp.as_posix()
+        report["comparison"] = comp
 
     return report
 
 
 def format_console_health_line(report: Dict[str, Any]) -> str:
     """Format a concise 1-line post-run health summary for CLI stdout."""
+    meta = report.get("meta") or {}
     deliv = report.get("delivery") or {}
     sem = report.get("semantic_health") or {}
     eff = report.get("efficiency_and_billing") or {}
@@ -589,6 +606,8 @@ def format_console_health_line(report: Dict[str, Any]) -> str:
         f"盲审不完整通过页={inc}/{deliv.get('passed_pages', 0)}",
         f"截断/重试={usage.get('length_truncations', 0)}/{usage.get('retries', 0)}",
     ]
+    if meta.get("resumed_run"):
+        parts.append(f"续跑切片(跳过{meta.get('skipped_resume', 0)}页)")
     if gap != 0:
         parts.append(f"账单差值={gap:+d}")
     if log_st.get("present"):
@@ -615,6 +634,14 @@ def format_post_run_markdown(report: Dict[str, Any]) -> str:
         "",
         f"- **产物目录**: `{meta.get('output_dir', '')}` | **模式**: `{meta.get('mode', '-')}` | **并发**: `{meta.get('workers', '-')}` | **墙钟**: `{meta.get('elapsed_seconds', '-')}s`",
         "",
+    ]
+    if meta.get("resumed_run"):
+        lines.extend([
+            f"> **注意**：本次为 `--resume` 续跑（跳过 `{meta.get('skipped_resume', 0)}` 页），账单（calls/tokens/墙钟）与 Critic 首过率仅反映本次续跑切片，交付与盲审指标为全量汇总。",
+            "",
+        ])
+
+    lines.extend([
         "## 一、核心指标总览",
         "",
         "| 维度 | 指标 | 数值 |",
@@ -627,7 +654,7 @@ def format_post_run_markdown(report: Dict[str, Any]) -> str:
         f"| **用量与账单** | 调用数 / 总 Token / 截断 / 重试 | `{usage.get('calls', 0)}` 次（账单差值 `{eff.get('billing_call_gap', 0):+d}`）· `{(usage.get('total_tokens') or 0) / 1e6:.2f}M` · 截断 `{usage.get('length_truncations', 0)}` · 重试 `{usage.get('retries', 0)}` |",
         f"| **缓存与推理** | Prompt 缓存命中率 / 推理 Token 占比 | `{_pct(eff.get('prompt_cache_hit_rate'))}` / `{_pct(eff.get('reasoning_token_share'))}` |",
         "",
-    ]
+    ])
 
     if alerts:
         lines.extend(["## 二、自动体检告警", ""])

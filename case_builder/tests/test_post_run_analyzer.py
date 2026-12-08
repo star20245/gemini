@@ -10,6 +10,7 @@ import pytest
 from case_builder.audit.post_run_analyzer import (
     analyze_run_output,
     compare_post_run_reports,
+    format_console_health_line,
     format_post_run_markdown,
 )
 from case_builder.cli import main as cli_main
@@ -312,3 +313,95 @@ def test_orchestrator_writes_run_log_and_semantic_summary_fields(tmp_path: Path)
     assert q["semantic_supported_rules"] == 1
     assert q["semantic_verified_ratio"] == 1.0
     assert q["semantic_incomplete_pages"] == 0
+
+
+def test_analyze_missing_or_invalid_baseline_raises(tmp_path: Path):
+    out_dir = tmp_path / "run_out"
+    _build_sample_output_dir(out_dir)
+
+    with pytest.raises(FileNotFoundError):
+        analyze_run_output(out_dir, baseline_path=tmp_path / "does_not_exist.json")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        analyze_run_output(out_dir, baseline_path=bad_json)
+
+    list_json = tmp_path / "list.json"
+    list_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        analyze_run_output(out_dir, baseline_path=list_json)
+
+
+def test_analyze_redact_paths_scrubs_log_samples(tmp_path: Path):
+    out_dir = tmp_path / "redact_out"
+    out_dir.mkdir()
+    (out_dir / "all_test_cases.json").write_text("[]", encoding="utf-8")
+    (out_dir / "run.log").write_text(
+        "\n".join([
+            r"16:00:05 [WARNING] [Worker] 读取失败 C:\Users\alice\secret\Foo.java",
+            "16:00:06 [ERROR] [Worker] 解析异常 /home/alice/secret/bar.py",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    redacted = analyze_run_output(out_dir, redact_paths=True)["log_analysis"]
+    warn_sample = redacted["top_warnings"][0]["sample"]
+    err_sample = redacted["top_errors"][0]["sample"]
+    assert "<PATH>" in warn_sample and "alice" not in warn_sample and "Foo.java" not in warn_sample
+    assert "<PATH>" in err_sample and "alice" not in err_sample and "bar.py" not in err_sample
+
+    raw = analyze_run_output(out_dir, redact_paths=False)["log_analysis"]
+    assert "Foo.java" in raw["top_warnings"][0]["sample"]
+    assert "bar.py" in raw["top_errors"][0]["sample"]
+
+
+def test_analyze_srs_body_only_verdict_marks_page_incomplete(tmp_path: Path):
+    out_dir = tmp_path / "srs_only_out"
+    out_dir.mkdir()
+    (out_dir / "all_test_cases.json").write_text(
+        json.dumps([
+            {
+                "feature_name": "仅正文盲审页",
+                "menu_path": "/srs-only",
+                "business_rules": [
+                    {"rule_id": "BR_001", "code_anchor": "Svc.java:10"},
+                    {"rule_id": "BR_002", "code_anchor": "Svc.java:20"},
+                ],
+                "agent_metadata": {
+                    "critic_passed": True,
+                    "semantic_verified_ratio": 0.0,
+                    "semantic_verdicts": [
+                        {"rule_id": "SRS_BODY", "verdict": "SUPPORTED", "reason": "正文通过"},
+                    ],
+                },
+            }
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    sem = analyze_run_output(out_dir)["semantic_health"]
+    assert sem["incomplete_passed_page_count"] == 1
+    assert sem["incomplete_passed_pages"][0]["page"] == "仅正文盲审页"
+    assert sem["anchor_only_unchecked_rules"] == 0
+
+
+def test_analyze_marks_resumed_run_slice_metadata_and_markdown(tmp_path: Path):
+    out_dir = tmp_path / "resume_out"
+    out_dir.mkdir()
+    (out_dir / "all_test_cases.json").write_text("[]", encoding="utf-8")
+    (out_dir / "run_summary.json").write_text(
+        json.dumps({
+            "mode": "full",
+            "workers": 4,
+            "elapsed_seconds": 88.3,
+            "entries": {"total": 62, "skipped_resume": 60, "succeeded": 2, "failed": 0},
+            "usage": {"calls": 22, "total_tokens": 400000, "retries": 0, "length_truncations": 0},
+            "quality": {"critic_evaluated": 2, "critic_first_pass": 1, "avg_steps": 4.5},
+        }),
+        encoding="utf-8",
+    )
+    rep = analyze_run_output(out_dir)
+    assert rep["meta"]["resumed_run"] is True
+    assert rep["meta"]["skipped_resume"] == 60
+    assert "续跑切片(跳过60页)" in format_console_health_line(rep)
+    assert "本次续跑切片" in format_post_run_markdown(rep)
