@@ -1,0 +1,93 @@
+{
+  "generated_at": "2026-12-08T05:31:54.111415+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 4,
+  "elapsed_seconds": 88.3,
+  "entries": {
+    "total": 62,
+    "skipped_resume": 59,
+    "succeeded": 3,
+    "failed": 0
+  },
+  "usage": {
+    "calls": 28,
+    "prompt_tokens": 337383,
+    "completion_tokens": 36148,
+    "total_tokens": 373531,
+    "retries": 0,
+    "length_truncations": 0,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 3,
+    "critic_rejected": 0,
+    "critic_first_pass": 3,
+    "critic_final_pass": 3,
+    "avg_steps": 4.33
+  },
+  "failed_entries": [],
+  "top_slow_entries": [
+    {
+      "entry": "企业知识库 -> 问答助手（演示）",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/demo/",
+      "duration_ms": 64125,
+      "steps": 3
+    },
+    {
+      "entry": "可发起表单流程",
+      "route": "/security/flowable/bwActLaunchForm/",
+      "duration_ms": 52922,
+      "steps": 5
+    },
+    {
+      "entry": "企业知识库 -> 评测运行报告",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalReport/",
+      "duration_ms": 49686,
+      "steps": 5
+    }
+  ],
+  "llm_stage_breakdown": {
+    "EXPLORE": {
+      "calls": 10,
+      "elapsed_ms": 31979,
+      "prompt_tokens": 145885,
+      "completion_tokens": 1858,
+      "reasoning_tokens": 0,
+      "cached_tokens": 42496
+    },
+    "SYNTHESIZE": {
+      "calls": 3,
+      "elapsed_ms": 76513,
+      "prompt_tokens": 57964,
+      "completion_tokens": 18300,
+      "reasoning_tokens": 0,
+      "cached_tokens": 28160
+    },
+    "SEMANTIC": {
+      "calls": 11,
+      "elapsed_ms": 62165,
+      "prompt_tokens": 46399,
+      "completion_tokens": 6735,
+      "reasoning_tokens": 0,
+      "cached_tokens": 2944
+    },
+    "STAGE2": {
+      "calls": 3,
+      "elapsed_ms": 47859,
+      "prompt_tokens": 77477,
+      "completion_tokens": 7286,
+      "reasoning_tokens": 0,
+      "cached_tokens": 41600
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": false,
+    "model_calls": 1,
+    "note": ""
+  }
+}
