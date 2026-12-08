@@ -30,6 +30,8 @@
    以 `.codegraph/` / `.casebuilder/` / `output_cases/` 三大目录为轴，逐阶段梳理 CLI 入口、产出文件路径与读写缓存属性及下游消费方。
 10. **[Tier-2 语义盲审耗时与成本优化实验手册](docs/16-semantic-verifier-optimization-experiments.md)**  
    基于 `git worktree` 单变量隔离的 P1→P3 实证实验设计，量化 `SemanticEvidenceVerifier` 的耗时与 Token 成本优化路径。
+11. **[版本测评数据集与产后日志分析指南](docs/17-release-eval-and-log-analysis.md)**  
+   整合日常快检与开源跨栈/企业仓发版测评集，规范 `run.log` 自动落盘与 `code2req analyze --baseline` 产后健康审计与回归对比闭环。
 
 ---
 
@@ -66,7 +68,8 @@ code_to_requirements/
 │   ├── 13-portable-profile-and-chronic-rule-learning.md       # 便携式 4 字段规则层、内核去定制化与三栈基准报告
 │   ├── 14-live-viewer-and-artifact-map.md                     # 全链路阶段与产物地图
 │   ├── 15-core-boundary-realignment-and-refactor-assessment.md # 通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计
-│   └── 16-semantic-verifier-optimization-experiments.md       # Tier-2 语义盲审耗时与成本优化实验手册
+│   ├── 16-semantic-verifier-optimization-experiments.md       # Tier-2 语义盲审耗时与成本优化实验手册
+│   └── 17-release-eval-and-log-analysis.md                    # 版本测评数据集与产后日志分析指南
 ├── skills/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
@@ -165,6 +168,9 @@ python run_builder.py all --project /path/to/your_project --framework generic --
 
 # 7. 只读离线诊断闭环 (0 LLM，从 all_test_cases.json + drafts/ 聚类高频错并输出 A/B/C 报告)
 python run_builder.py learn --assets /path/to/your_project/output_cases/all_test_cases.json --min-pages 3
+
+# 8. 产后健康审计与日志分析 (0 LLM，审计盲审完整性、账单一致性、run.log 告警并支持 --baseline 版本对比)
+python run_builder.py analyze --output-dir /path/to/your_project/output_cases --baseline docs/benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json
 
 # 8. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \

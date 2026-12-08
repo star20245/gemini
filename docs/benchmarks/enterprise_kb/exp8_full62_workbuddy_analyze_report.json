@@ -1,0 +1,179 @@
+{
+  "meta": {
+    "generated_at": "2026-12-08T08:43:32.898900+00:00",
+    "output_dir": "<redacted>",
+    "project_root": "<redacted>",
+    "mode": "full",
+    "workers": 4,
+    "elapsed_seconds": 88.3
+  },
+  "delivery": {
+    "total_pages": 62,
+    "passed_pages": 62,
+    "draft_pages": 0,
+    "failed_entries_count": 0,
+    "pass_rate": 1.0,
+    "critic_evaluated": 3,
+    "critic_first_pass": 3,
+    "critic_first_pass_rate": 1.0,
+    "avg_steps": 4.33
+  },
+  "semantic_health": {
+    "total_rules": 999,
+    "inferred_rules": 2,
+    "anchor_only_unchecked_rules": 1,
+    "checked_rules": 996,
+    "supported_rules": 975,
+    "unverifiable_rules": 21,
+    "contradicted_rules": 0,
+    "degraded_rules": 0,
+    "omitted_rules": 0,
+    "rule_verified_ratio": 0.9789,
+    "page_avg_verified_ratio": 0.9795,
+    "incomplete_passed_page_count": 0,
+    "incomplete_passed_pages": [],
+    "lowest_verified_pages": [
+      {
+        "page": "企业知识库 -> 知识健康",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/overview/",
+        "ratio": 0.84,
+        "rules": 19,
+        "checked": 19
+      },
+      {
+        "page": "企业知识库 -> 授权列表",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AuditList/auditIndex/",
+        "ratio": 0.87,
+        "rules": 15,
+        "checked": 15
+      },
+      {
+        "page": "企业知识库 -> 评测运行报告",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalReport/",
+        "ratio": 0.9,
+        "rules": 10,
+        "checked": 10
+      },
+      {
+        "page": "敏感词管理",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/System/SensitiveWord/sensitive/",
+        "ratio": 0.9,
+        "rules": 20,
+        "checked": 20
+      },
+      {
+        "page": "业务模块流程",
+        "route": "/security/flowable/bwActModule/",
+        "ratio": 0.93,
+        "rules": 15,
+        "checked": 15
+      }
+    ]
+  },
+  "quality_signals": {
+    "first_fail_then_fixed_pages": 11,
+    "first_round_contradictions_caught": 6,
+    "stage2_invalidated_pages": 6,
+    "rule_lint_totals": {
+      "RULE_LINT_MISSING_CONST_DEF": 51,
+      "RULE_LINT_GLOBAL_CLAIM": 36,
+      "RULE_LINT_COMPOUND_SINGLE_ANCHOR": 65
+    },
+    "applied_rules_pages": 0,
+    "applied_rule_counts": {}
+  },
+  "efficiency_and_billing": {
+    "usage": {
+      "calls": 28,
+      "prompt_tokens": 337383,
+      "completion_tokens": 36148,
+      "total_tokens": 373531,
+      "retries": 0,
+      "length_truncations": 0,
+      "json_repairs": 0
+    },
+    "stage_calls_sum": 27,
+    "billing_call_gap": 1,
+    "prompt_cache_hit_rate": 0.3515,
+    "reasoning_token_share": 0.0,
+    "llm_stage_breakdown": {
+      "EXPLORE": {
+        "calls": 10,
+        "elapsed_ms": 31979,
+        "prompt_tokens": 145885,
+        "completion_tokens": 1858,
+        "reasoning_tokens": 0,
+        "cached_tokens": 42496
+      },
+      "SYNTHESIZE": {
+        "calls": 3,
+        "elapsed_ms": 76513,
+        "prompt_tokens": 57964,
+        "completion_tokens": 18300,
+        "reasoning_tokens": 0,
+        "cached_tokens": 28160
+      },
+      "SEMANTIC": {
+        "calls": 11,
+        "elapsed_ms": 62165,
+        "prompt_tokens": 46399,
+        "completion_tokens": 6735,
+        "reasoning_tokens": 0,
+        "cached_tokens": 2944
+      },
+      "STAGE2": {
+        "calls": 3,
+        "elapsed_ms": 47859,
+        "prompt_tokens": 77477,
+        "completion_tokens": 7286,
+        "reasoning_tokens": 0,
+        "cached_tokens": 41600
+      }
+    },
+    "top_slow_entries": [
+      {
+        "entry": "企业知识库 -> 问答助手（演示）",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/demo/",
+        "duration_ms": 64125,
+        "steps": 3
+      },
+      {
+        "entry": "可发起表单流程",
+        "route": "/security/flowable/bwActLaunchForm/",
+        "duration_ms": 52922,
+        "steps": 5
+      },
+      {
+        "entry": "企业知识库 -> 评测运行报告",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalReport/",
+        "duration_ms": 49686,
+        "steps": 5
+      }
+    ]
+  },
+  "log_analysis": {
+    "present": false,
+    "total_lines": 0,
+    "warning_count": 0,
+    "error_count": 0,
+    "top_warnings": [],
+    "top_errors": []
+  },
+  "alerts": [
+    {
+      "severity": "MEDIUM",
+      "code": "BILLING_STAGE_GAP",
+      "message": "账单口径差异：usage.calls=28，各阶段汇总=27（差值 +1）。"
+    },
+    {
+      "severity": "LOW",
+      "code": "ANCHOR_ONLY_UNCHECKED_RULES",
+      "message": "有 1 条非推演规则未进入盲审（通常因缺少行号/符号无法抽片段）。"
+    },
+    {
+      "severity": "LOW",
+      "code": "STAGE2_INVALIDATIONS",
+      "message": "6 页在 Stage 1 PATCH 后触发了投机 Stage 2 失效重跑。"
+    }
+  ]
+}

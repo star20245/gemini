@@ -154,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[root_project, root_knowledge],
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / learn / discover-dicts")
+    subparsers = parser.add_subparsers(dest="command", help="子命令: scan / build / all / export / audit / profile / learn / analyze / discover-dicts")
 
     dicts_parser = subparsers.add_parser(
         "discover-dicts", parents=[_make_project_parser(False, False, False), llm_opts],
@@ -216,6 +216,18 @@ def build_parser() -> argparse.ArgumentParser:
     learn_parser.add_argument("--assets", default="output_cases/all_test_cases.json", help="已生成的 all_test_cases.json 路径")
     learn_parser.add_argument("--min-pages", type=int, default=3, help="高频错聚类最小跨页阈值 (默认 3)")
 
+    analyze_parser = subparsers.add_parser(
+        "analyze",
+        parents=[sub_project_min],
+        help="只读产后健康与日志分析器：审计盲审完整性、账单一致性、run.log 告警聚类并支持 --baseline 版本对比",
+    )
+    analyze_parser.add_argument("--output-dir", default=None, help="待分析的构建产物目录 (默认 <project>/output_cases)")
+    analyze_parser.add_argument("--log", default=None, help="可选：自定义 run.log 路径 (默认 <output-dir>/run.log)")
+    analyze_parser.add_argument("--baseline", default=None, help="可选：上版 analyze_report.json 或 run_summary.json 路径，执行版本对比")
+    analyze_parser.add_argument("--json-out", default=None, help="可选：将结构化分析报告 JSON 写入指定路径")
+    analyze_parser.add_argument("--redact-paths", action="store_true", default=False, help="脱敏报告中的本机路径，便于入库归档")
+    analyze_parser.add_argument("--fail-on-regression", action="store_true", default=False, help="与基线对比出现退化（或无基线时存在 HIGH 告警）时返回退出码 1")
+
     return parser
 
 
@@ -266,6 +278,42 @@ def main(argv: Optional[Sequence[str]] = None):
         out_p = Path(args.output) if getattr(args, "output", None) else (assets_p.parent / "learn_report.md")
         rep = analyze_learning_report(assets_p, min_pages=getattr(args, "min_pages", 3), output_path=out_p)
         print(f"\n[Learn] 扫描 {rep.total_pages} 页（含 drafts {rep.draft_pages} 页），聚出 {len(rep.clusters)} 项高频错 -> {out_p}")
+        return
+
+    if args.command == "analyze":
+        from pathlib import Path
+        from .audit.post_run_analyzer import (
+            analyze_run_output,
+            format_console_health_line,
+            write_post_run_reports,
+        )
+
+        target_dir = Path(args.output_dir) if getattr(args, "output_dir", None) else (Path(args.project) / "output_cases")
+        report = analyze_run_output(
+            target_dir,
+            log_path=getattr(args, "log", None),
+            baseline_path=getattr(args, "baseline", None),
+            redact_paths=bool(getattr(args, "redact_paths", False)),
+        )
+        md_out = Path(args.output) if getattr(args, "output", None) else (target_dir / "analyze_report.md")
+        json_out = Path(args.json_out) if getattr(args, "json_out", None) else None
+        write_post_run_reports(report, md_path=md_out, json_path=json_out)
+        print(f"\n[Analyze] {format_console_health_line(report)}")
+        if alerts := report.get("alerts") or []:
+            print(f"[Analyze] 自动告警 ({len(alerts)} 项):")
+            for al in alerts[:6]:
+                print(f"  - [{al['severity']}] {al['code']}: {al['message']}")
+        if comp := report.get("comparison"):
+            print(f"[Analyze] 基线对比: {'PASS' if comp.get('passed') else 'REGRESSION'}")
+            for reg in comp.get("regressions") or []:
+                print(f"  * 退化: {reg}")
+        print(f"[Analyze] 报告已输出 -> {md_out}" + (f" | JSON -> {json_out}" if json_out else ""))
+        if getattr(args, "fail_on_regression", False):
+            comp = report.get("comparison")
+            if comp is not None and not comp.get("passed"):
+                sys.exit(1)
+            if comp is None and any(a.get("severity") == "HIGH" for a in (report.get("alerts") or [])):
+                sys.exit(1)
         return
 
     if args.command == "audit":

@@ -12,6 +12,7 @@ from .agent.evidence_ledger import EvidenceLedger
 from .agent.investigator import AgenticInvestigator
 from .agent.toolkit import LocalCodeGraphToolkit
 from .analyzer import ProjectAnalyzer
+from .audit.post_run_analyzer import summarize_assets_semantic_health
 from .client.base import ClientEntry, ProjectBaseline
 from .config import EntryEvidenceBundle, PipelineConfig
 from .exporter.markdown_exporter import MarkdownExporter
@@ -696,6 +697,10 @@ class PipelineOrchestrator:
             )[:5]
         ]
 
+        sem_health = summarize_assets_semantic_health([
+            a.model_dump(include={"feature_name", "menu_path", "business_rules", "agent_metadata"})
+            for a in generated_assets
+        ])
         summary_path = os.path.join(self.output_dir, "run_summary.json")
         summary_payload: Dict[str, Any] = {
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -716,6 +721,10 @@ class PipelineOrchestrator:
                 "critic_first_pass": first_pass_cnt,
                 "critic_final_pass": final_pass_cnt,
                 "avg_steps": avg_steps,
+                "semantic_checked_rules": sem_health["checked_rules"],
+                "semantic_supported_rules": sem_health["supported_rules"],
+                "semantic_verified_ratio": sem_health["rule_verified_ratio"],
+                "semantic_incomplete_pages": sem_health["incomplete_passed_page_count"],
             },
             "failed_entries": failed_entries,
             "top_slow_entries": top_slow,
@@ -753,7 +762,15 @@ class PipelineOrchestrator:
             )
             print(f"  - 分阶段耗时: {stage_desc}")
         if evaluated:
-            print(f"  - 质量概览: Critic 首过 {first_pass_cnt}/{len(evaluated)} | 终过 {final_pass_cnt}/{len(evaluated)} | 平均轮次 {avg_steps}")
+            ratio_txt = f"{sem_health['rule_verified_ratio'] * 100:.1f}%" if sem_health["rule_verified_ratio"] is not None else "-"
+            print(
+                f"  - 质量概览: Critic 首过 {first_pass_cnt}/{len(evaluated)} | 终过 {final_pass_cnt}/{len(evaluated)} | "
+                f"平均轮次 {avg_steps} | 规则实证 {sem_health['supported_rules']}/{sem_health['checked_rules']} ({ratio_txt}) | "
+                f"盲审不完整页 {sem_health['incomplete_passed_page_count']}"
+            )
+        run_log_path = os.path.join(self.output_dir, "run.log")
+        if os.path.isfile(run_log_path):
+            print(f"  - 运行日志: {run_log_path} (可用 `code2req analyze --output-dir {self.output_dir}` 做深度日志分析)")
         print(f"  - 总览文档: {self.repository.catalog_path}")
         if os.path.isfile(self.repository.global_baseline_path):
             print(f"  - 全局基线: {self.repository.global_baseline_path}")
@@ -797,6 +814,21 @@ class PipelineOrchestrator:
 
         generated_assets: List[FeatureAsset] = []
         rejected_assets: List[FeatureAsset] = []
+
+        pkg_logger = logging.getLogger("case_builder")
+        file_handler: Optional[logging.FileHandler] = None
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+            file_handler = logging.FileHandler(os.path.join(self.output_dir, "run.log"), mode="w", encoding="utf-8")
+            file_handler.setLevel(logging.INFO)
+            file_handler.setFormatter(logging.Formatter(
+                fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+                datefmt="%H:%M:%S",
+            ))
+            pkg_logger.addHandler(file_handler)
+        except OSError as exc:
+            logger.warning("[Orchestrator] 创建 run.log 失败: %s", exc)
+            file_handler = None
 
         def record_failure(entry: ClientEntry, exc: Exception) -> None:
             record = {"entry": entry.entry_title, "route": entry.route_path, "error": str(exc)}
@@ -848,5 +880,11 @@ class PipelineOrchestrator:
                             record_failure(entry, e)
         finally:
             self.repository.export_summary_bundle(cumulative_dict, project_baseline=baseline)
+            if file_handler is not None:
+                pkg_logger.removeHandler(file_handler)
+                try:
+                    file_handler.close()
+                except Exception:
+                    pass
 
         return self._finish_pipeline_run(plan, generated_assets, rejected_assets)
