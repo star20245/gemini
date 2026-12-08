@@ -1,6 +1,6 @@
 ---
 name: code2req
-description: 使用 Code2Req CLI（`code2req` / `run_builder.py`）对前后端全栈项目（Vue 2/3 及 React/Tauri/Rust/Go/Python 等跨栈工程）执行索引、离线扫描体检、SQL 字典发现、需求文档/测试用例生成及 `learn` 只读离线诊断闭环。当用户要求扫描项目、生成需求规格（SRS）、端到端测试用例或复盘批跑错因时使用。
+description: 使用 Code2Req CLI（`code2req` / `run_builder.py`）对前后端全栈项目（Vue 2/3 及 React/Tauri/Rust/Go/Python 等跨栈工程）执行索引、离线扫描体检、SQL 字典发现、需求文档/测试用例生成，以及 `analyze` 产后日志健康审计与 `learn` 只读离线诊断闭环。当用户要求扫描项目、生成需求规格（SRS）、端到端测试用例或复盘批跑质量与错因时使用。
 ---
 
 # Code2Req 标准驱动流程
@@ -41,10 +41,14 @@ python run_builder.py all --project "<目标工程>" --include "/核心模块/" 
 ```bash
 python run_builder.py all --project "<目标工程>" --include "/核心模块/" --mode full --resume --max-critic-retries 2
 ```
-- 完成后向用户汇总交付目录 `<目标工程>/output_cases/` 下的 `README.md`、`GLOBAL_BASELINE.md`、`DATA_DICTIONARY.md`、`all_test_cases.json`、`run_summary.json` 及 `features/*.md`。
+- 完成后向用户汇总交付目录 `<目标工程>/output_cases/` 下的 `README.md`、`GLOBAL_BASELINE.md`、`DATA_DICTIONARY.md`、`all_test_cases.json`、`run_summary.json`、`run.log` 及 `features/*.md`。
 
-## 5. 产后只读离线诊断（`learn`）与 4 字段规则层
-批量跑完后，可运行 0-LLM 只读诊断报告器复盘跨页高频错（小样本可调 `--min-pages 2`）：
+## 5. 产后健康审计（`analyze`）与离线诊断（`learn`）
+批量跑完后，**先运行 0-LLM `analyze`** 做整次运行健康与日志复盘（0 门槛，1 页漏审/截断/账单差值/日志报错也会暴露；有历史基线时可加 `--baseline <上版.json>`）：
+```bash
+python run_builder.py analyze --output-dir "<目标工程>/output_cases"
+```
+若需进一步复盘跨页高频业务错并沉淀规则，再运行 0-LLM 只读诊断报告器（小样本可调 `--min-pages 2`）：
 ```bash
 python run_builder.py learn --assets "<目标工程>/output_cases/all_test_cases.json" --min-pages 3
 ```
