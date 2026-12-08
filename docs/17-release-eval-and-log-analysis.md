@@ -4,6 +4,19 @@
 
 ---
 
+## 零、测评资产存放边界（仓库内 vs 本地外部仓）
+
+不要将第三方大型被测源码仓、内部业务仓或原始运行产物提交到 `code_to_requirements` 仓库中，按以下两层分离管理：
+
+| 资产层 | 存放位置 | 是否入 Git | 内容 |
+| :--- | :--- | :---: | :--- |
+| **仓库内轻量测试集** | `case_builder/tests/`<br>`case_builder/tests/golden_fixtures/`<br>`case_builder/tests/semantic_fixtures/` | 是 | 全量单测、4 套 0-LLM 跨栈黄金假仓、6 用例盲审冻结集 |
+| **仓库内脱敏基线** | `docs/benchmarks/{ruoyi,wali,enterprise_kb}/` | 是 | `run_summary.json`、`analyze_report.{json,md}`、`audit_*.json`（路径均已 `--redact-paths` 脱敏） |
+| **本机外部被测仓** | `<benchmarks_root>/repos/{ruoyi-bench,wali-bench,enterprise-kb}` | **否** | 真实端到端靶场源码（`ruoyi-bench` 按 [docs/13 §4.2](13-portable-profile-and-chronic-rule-learning.md) `git clone --depth 1` 拉取并锁死版本；其余可用目录联接指向本地已有仓库） |
+| **本机原始运行产物** | `<benchmarks_root>/runs/<version_tag>/` | **否** | 含完整 `run.log`、`all_test_cases.json`、`drafts/` 等，供本地复盘与 `code2req analyze` 分析 |
+
+---
+
 ## 一、两步版本测评数据集（零新配置，全复用既有资产）
 
 为避免跨版本对比被模型波动或样本漂移污染，所有端到端测评必须遵循两条纪律：
