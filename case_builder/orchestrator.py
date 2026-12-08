@@ -363,9 +363,6 @@ class PipelineOrchestrator:
                 ledger.register_range(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
             if entry.component_path and entry.component_path.replace("\\", "/") not in sb_files:
                 ledger.register_range(entry.component_path, origin="initial")
-            for agg_comp in ui_rules.aggregated_components:
-                if agg_comp.replace("\\", "/") not in sb_files:
-                    ledger.register_range(agg_comp, origin="initial")
         else:
             ledger.register_range(entry.component_path, origin="initial")
             for agg_comp in ui_rules.aggregated_components:
@@ -480,7 +477,8 @@ class PipelineOrchestrator:
         asset.agent_metadata["critic_gate_version"] = critic_report.gate_version
         asset.agent_metadata["critic_issues"] = list(critic_report.issues)
         asset.agent_metadata["baseline_used"] = not baseline.is_empty()
-        asset.agent_metadata["evidence_hashes"] = self.fact_store.compute_file_hashes(toolkit.get_observed_files())
+        hash_files = set(toolkit.get_observed_files()) | set(ui_rules.aggregated_components or ())
+        asset.agent_metadata["evidence_hashes"] = self.fact_store.compute_file_hashes(hash_files)
         asset.agent_metadata["profile_hash"] = self.analyzer.profile_hash
         if menu_code:
             asset.agent_metadata["menu_code"] = menu_code

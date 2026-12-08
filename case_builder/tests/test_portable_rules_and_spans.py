@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from case_builder.agent.critic import EvidenceContext, ObservedSourceIndex
+from case_builder.agent.critic import CriticValidator, EvidenceContext, ObservedSourceIndex
 from case_builder.agent.semantic_verifier import (
     SEMANTIC_VERIFIER_SYSTEM_PROMPT,
     SemanticEvidenceVerifier,
@@ -329,6 +329,32 @@ def test_changed_since_tracks_generic_imported_helpers_and_no_false_ledger_regis
     observed = prep["toolkit"].get_observed_files()
     assert "src/pages/ApiKeysPage.tsx" in observed
     assert "src/pages/config.js" not in observed
+    # Local imported helper was never inlined into source_blocks, so it must not be
+    # falsely registered as fully observed.
+    assert "src/lib/keyRules.ts" not in observed
+
+    # Tier-1 gate: citing an unobserved sub-component must be rejected instead of
+    # letting the model guess line numbers.
+    asset = FeatureAsset(
+        feature_name="API Keys",
+        menu_path="/api-keys",
+        api_endpoint="GET /api/keys",
+        business_rules=[
+            BusinessRuleEntity(
+                rule_id="BR_001",
+                rule_type="VALIDATION",
+                tier="CLIENT_UI",
+                code_anchor="src/lib/keyRules.ts:1",
+                description="API Key 最大长度限制",
+            )
+        ],
+    )
+    rep = CriticValidator.verify_with_context(
+        asset,
+        prep["bundle"].evidence_context.with_updates(require_test_cases=False),
+    )
+    assert not rep.passed
+    assert "UNOBSERVED_ANCHOR" in {f.code for f in rep.findings}
 
     # VerifiedFactStore should not strip "web/" when client_root is project root
     (tmp_path / "foo.ts").write_text("export const x = 1;\n", encoding="utf-8")

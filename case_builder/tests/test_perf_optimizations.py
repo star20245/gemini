@@ -769,5 +769,130 @@ class TestPerfOptimizations(unittest.TestCase):
             self.assertIn("已回退保留上一轮草稿", asset.agent_metadata["patch_abort_reason"])
 
 
+    def test_semantic_cascade_preserves_pass1_contradiction_when_pass2_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Svc.java").write_text("void a() {}\nvoid b() {}\n", encoding="utf-8")
+            rules = [
+                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r1", code_anchor="Svc.java:1", grounding_type="源码实证"),
+                BusinessRuleEntity(rule_id="BR_2", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r2", code_anchor="Svc.java:2", grounding_type="源码实证"),
+            ]
+            asset = FeatureAsset(feature_name="级联保护", menu_path="/cas", api_endpoint="POST /cas", business_rules=rules)
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+
+            class _Pass2GatewayFailProvider(IModelProvider):
+                def __init__(self):
+                    self.calls = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    self.calls += 1
+                    # Pass 1 使用 reasoning_effort="none"，Pass 2 使用 None。
+                    if reasoning_effort is None:
+                        raise GatewayRequestError("gateway rejected payload: bad parameter")
+                    verdicts = [
+                        {"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "void a() {}"},
+                        {"rule_id": "BR_2", "verdict": "CONTRADICTED", "reason": "条件写反", "evidence_quote": "void b() {}"},
+                    ]
+                    raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+
+            res = SemanticEvidenceVerifier.verify(asset, ctx, _Pass2GatewayFailProvider(), mode="strict")
+            self.assertEqual(res.contradicted_count, 1)
+            contradictions = [f for f in res.findings if f.code == "SEMANTIC_CONTRADICTION"]
+            self.assertEqual(len(contradictions), 1)
+            self.assertEqual(contradictions[0].severity, "ISSUE")
+
+    def test_semantic_cascade_normalizes_rule_id_case_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Svc.java").write_text("void a() {}\nvoid b() {}\n", encoding="utf-8")
+            rules = [
+                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r1", code_anchor="Svc.java:1", grounding_type="源码实证"),
+                BusinessRuleEntity(rule_id="BR_2", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r2", code_anchor="Svc.java:2", grounding_type="源码实证"),
+            ]
+            asset = FeatureAsset(feature_name="级联大小写", menu_path="/case", api_endpoint="POST /case", business_rules=rules)
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+
+            # (a) Pass 1 返回小写 br_2 且为 SUPPORTED：归一化后视为已支持，不升级、不重复调用 Pass 2。
+            calls_a: List[Any] = []
+
+            class _LowerSupportedProvider(IModelProvider):
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    payload = json.loads(messages[1]["content"])
+                    calls_a.append(([r["rule_id"] for r in (payload.get("rules") or [])], reasoning_effort))
+                    verdicts = [
+                        {"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "void a() {}"},
+                        {"rule_id": "br_2", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "void b() {}"},
+                    ]
+                    raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+
+            res_a = SemanticEvidenceVerifier.verify(asset, ctx, _LowerSupportedProvider(), mode="strict")
+            self.assertEqual(res_a.supported_count, 2)
+            self.assertEqual(len(calls_a), 1)
+
+            # (b) Pass 1 返回小写 br_2 且为 UNVERIFIABLE：升级后 Pass 2 返回 BR_2 CONTRADICTED，
+            #     最终以 Pass 2 矛盾结论为准，Pass 1 小写降级裁决不得覆盖。
+            calls_b: List[Any] = []
+
+            class _LowerUnverifiableProvider(IModelProvider):
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    payload = json.loads(messages[1]["content"])
+                    calls_b.append(([r["rule_id"] for r in (payload.get("rules") or [])], reasoning_effort))
+                    if reasoning_effort == "none":
+                        verdicts = [
+                            {"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "void a() {}"},
+                            {"rule_id": "br_2", "verdict": "UNVERIFIABLE", "reason": "证据不足", "evidence_quote": ""},
+                        ]
+                    else:
+                        verdicts = [
+                            {"rule_id": "BR_2", "verdict": "CONTRADICTED", "reason": "确认矛盾", "evidence_quote": "void b() {}"},
+                        ]
+                    raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+
+            res_b = SemanticEvidenceVerifier.verify(asset, ctx, _LowerUnverifiableProvider(), mode="strict")
+            self.assertEqual(res_b.contradicted_count, 1)
+            self.assertTrue(any(f.code == "SEMANTIC_CONTRADICTION" and "BR_2" in f.message for f in res_b.findings))
+
+    def test_semantic_gateway_error_does_not_bisect_or_duplicate_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Svc.java").write_text(
+                "\n".join([f"void m{i}() {{}}" for i in range(1, 20)]) + "\n",
+                encoding="utf-8",
+            )
+            rules = [
+                BusinessRuleEntity(
+                    rule_id=f"BR_{i}", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                    description=f"规则 {i}", code_anchor=f"Svc.java:{i}", grounding_type="源码实证",
+                )
+                for i in range(1, 9)
+            ]
+            asset = FeatureAsset(
+                feature_name="网关失败", menu_path="/gw", api_endpoint="POST /gw",
+                sub_use_cases=[SubUseCaseSpec(use_case_name="提交", scene_type="FORM", case_business_rules="提交校验")],
+                business_rules=rules,
+            )
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+
+            class _GatewayErrorProvider(IModelProvider):
+                def __init__(self):
+                    self.calls = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    self.calls += 1
+                    raise GatewayRequestError("gateway rejected payload: bad parameter")
+
+            prov = _GatewayErrorProvider()
+            res = SemanticEvidenceVerifier.verify(asset, ctx, prov, mode="strict")
+            # Pass 1 一次 + Pass 2 一次，绝不因二分拆批放大到 8+ 次。
+            self.assertLessEqual(prov.calls, 2)
+            batch_skipped = [f for f in res.findings if f.code == "SEMANTIC_BATCH_SKIPPED"]
+            self.assertEqual(len(batch_skipped), 8)
+            self.assertEqual(res.omitted_count, 8)
+
+
 if __name__ == "__main__":
     unittest.main()

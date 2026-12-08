@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ..model.entities import CodeAnchor, FeatureAsset
-from ..model.provider import IModelProvider, llm_call_stage
+from ..model.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..rules import ProjectRule, format_rules_prompt, load_rules, match_rules
 from ..utils import LLMBaseModel
 from .critic import CriticFinding, EvidenceContext, ObservedSourceIndex
@@ -508,16 +508,11 @@ class SemanticEvidenceVerifier:
     @staticmethod
     def _single_rule_skip(item: RuleEvidenceItem, exc: Exception) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
         logger.warning("[SemanticVerifier] 规则 %s 复验降级跳过: %s", item.rule_id, exc)
-        reason = f"局部降级: 单条复验截断或异常 ({type(exc).__name__})"
+        reason = f"局部降级: 单条复验截断或异常 ({type(exc).__name__}): {str(exc)[:120]}"
         verdict = RuleSemanticVerdict(rule_id=item.rule_id, reason=reason, evidence_quote="", verdict="UNVERIFIABLE")
-        finding = CriticFinding(
-            code="SEMANTIC_BATCH_SKIPPED",
-            severity="WARNING",
-            stage="STAGE1_SRS",
-            blocks_memory=True,
-            message=f"规则 {item.rule_id} 语义复验截断或异常，已局部降级为无法证实并阻断写入记忆 ({type(exc).__name__}): {str(exc)[:120]}",
-        )
-        return [verdict], [finding]
+        # 唯一一条 SEMANTIC_BATCH_SKIPPED finding 统一由 _evaluate() 依据“局部降级”生成，
+        # 此处不再重复产出，避免同一规则出现重复 finding。
+        return [verdict], []
 
     @classmethod
     def _batch_max_tokens(cls, is_micro: bool, rule_count: int) -> int:
@@ -587,6 +582,20 @@ class SemanticEvidenceVerifier:
             )
             return list(out.verdicts), []
         except Exception as exc:
+            if isinstance(exc, GatewayRequestError):
+                # 网关请求被拒绝或重试耗尽时，重试同样的 payload 只会放大故障（二分拆批会把
+                # 1 次失败放大到 O(n) 次调用），因此这里快速退化：逐条局部降级，不做二分。
+                if task.is_body_only:
+                    return [], [cls._body_skip_finding(exc)]
+                degraded_verdicts: List[RuleSemanticVerdict] = []
+                degraded_findings: List[CriticFinding] = []
+                for item in task.rule_items:
+                    vs, fs = cls._single_rule_skip(item, exc)
+                    degraded_verdicts.extend(vs)
+                    degraded_findings.extend(fs)
+                if task.include_body and task.srs_claims:
+                    degraded_findings.append(cls._body_skip_finding(exc))
+                return degraded_verdicts, degraded_findings
             if task.is_body_only:
                 return [], [cls._body_skip_finding(exc)]
             if task.include_body and task.srs_claims:
@@ -721,14 +730,20 @@ class SemanticEvidenceVerifier:
             extra_findings = list(p1_findings)
 
             if norm_mode == "strict":
-                p1_by_id = {v.rule_id: v for v in p1_verdicts if v.rule_id != "SRS_BODY"}
+                # rule_id 归一化（去空白+大写）后再比较，避免大小写不一致导致级联误升级/吞掉 Pass 2 结论。
+                p1_by_id = {
+                    (v.rule_id or "").strip().upper(): v
+                    for v in p1_verdicts
+                    if (v.rule_id or "").strip().upper() != "SRS_BODY"
+                }
                 escalate_items = [
                     it for it in delta_items
-                    if (it.rule_id not in p1_by_id) or (p1_by_id[it.rule_id].verdict in ("CONTRADICTED", "UNVERIFIABLE"))
+                    if ((it.rule_id or "").strip().upper() not in p1_by_id)
+                    or (p1_by_id[(it.rule_id or "").strip().upper()].verdict in ("CONTRADICTED", "UNVERIFIABLE"))
                 ]
                 escalate_body = bool(
                     include_body and srs_claims and (
-                        any(v.rule_id == "SRS_BODY" and v.verdict == "CONTRADICTED" for v in p1_verdicts)
+                        any((v.rule_id or "").strip().upper() == "SRS_BODY" and v.verdict == "CONTRADICTED" for v in p1_verdicts)
                         or any(f.code == "SEMANTIC_BODY_CHECK_SKIPPED" for f in p1_findings)
                     )
                 )
@@ -739,16 +754,49 @@ class SemanticEvidenceVerifier:
                     )
                     if p2_tasks:
                         p2_verdicts, p2_findings = _run_batch(p2_tasks, effort=None)
-                        esc_ids = {it.rule_id for it in escalate_items}
+                        esc_ids = {(it.rule_id or "").strip().upper() for it in escalate_items}
                         kept_p1 = [
                             v for v in p1_verdicts
-                            if (v.rule_id not in esc_ids) and not (escalate_body and v.rule_id == "SRS_BODY")
+                            if ((v.rule_id or "").strip().upper() not in esc_ids)
+                            and not (escalate_body and (v.rule_id or "").strip().upper() == "SRS_BODY")
                         ]
-                        all_verdicts = kept_p1 + p2_verdicts
+
+                        p2_by_id = {
+                            (v.rule_id or "").strip().upper(): v
+                            for v in p2_verdicts
+                            if (v.rule_id or "").strip().upper() != "SRS_BODY"
+                        }
+                        # 最坏结论优先：Pass 1 已判 CONTRADICTED 的规则，若 Pass 2 缺失该规则或
+                        # 仅返回“局部降级”的 UNVERIFIABLE，则保留 Pass 1 的矛盾结论，避免被降级覆盖。
+                        preserved_p1: List[RuleSemanticVerdict] = []
+                        preserved_ids: Set[str] = set()
+                        for uid in esc_ids:
+                            p1_v = p1_by_id.get(uid)
+                            if p1_v is None or p1_v.verdict != "CONTRADICTED":
+                                continue
+                            p2_v = p2_by_id.get(uid)
+                            if p2_v is None or (
+                                p2_v.verdict == "UNVERIFIABLE" and "局部降级" in (p2_v.reason or "")
+                            ):
+                                preserved_p1.append(p1_v)
+                                preserved_ids.add(uid)
+                        filtered_p2 = [
+                            v for v in p2_verdicts
+                            if (v.rule_id or "").strip().upper() not in preserved_ids
+                        ]
+
+                        # SRS_BODY 同理：Pass 1 已发现正文矛盾，而 Pass 2 因异常跳过核验时，保留 Pass 1 结论。
+                        preserved_body: List[RuleSemanticVerdict] = []
+                        if escalate_body and any(f.code == "SEMANTIC_BODY_CHECK_SKIPPED" for f in p2_findings):
+                            preserved_body = [
+                                v for v in p1_verdicts
+                                if (v.rule_id or "").strip().upper() == "SRS_BODY" and v.verdict == "CONTRADICTED"
+                            ]
+
+                        all_verdicts = kept_p1 + filtered_p2 + preserved_p1 + preserved_body
                         kept_findings = [
                             f for f in p1_findings
                             if not (escalate_body and f.code == "SEMANTIC_BODY_CHECK_SKIPPED")
-                            and not (f.code == "SEMANTIC_BATCH_SKIPPED" and any(rid in f.message for rid in esc_ids))
                         ]
                         extra_findings = kept_findings + p2_findings
             combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput(verdicts=all_verdicts))
