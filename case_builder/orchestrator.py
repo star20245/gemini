@@ -819,13 +819,16 @@ class PipelineOrchestrator:
         file_handler: Optional[logging.FileHandler] = None
         try:
             os.makedirs(self.output_dir, exist_ok=True)
-            file_handler = logging.FileHandler(os.path.join(self.output_dir, "run.log"), mode="w", encoding="utf-8")
+            log_mode = "a" if resume else "w"
+            file_handler = logging.FileHandler(os.path.join(self.output_dir, "run.log"), mode=log_mode, encoding="utf-8")
             file_handler.setLevel(logging.INFO)
             file_handler.setFormatter(logging.Formatter(
                 fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
                 datefmt="%H:%M:%S",
             ))
             pkg_logger.addHandler(file_handler)
+            if resume:
+                logger.info("[Orchestrator] --- RESUME RUN ---")
         except OSError as exc:
             logger.warning("[Orchestrator] 创建 run.log 失败: %s", exc)
             file_handler = None
