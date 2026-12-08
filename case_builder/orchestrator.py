@@ -1,6 +1,7 @@
 import datetime
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -129,6 +130,8 @@ class PipelineOrchestrator:
 
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
+        self._timings_lock = threading.Lock()
+        self._run_extra_timings: List[Dict[str, Any]] = []
 
         self.investigator = (
             AgenticInvestigator(
@@ -502,19 +505,35 @@ class PipelineOrchestrator:
         if self.investigator is None:
             raise ValueError("构建业务规则与测试用例需要配置模型")
         llm_timings: List[Dict[str, Any]] = []
-        with record_llm_timings(llm_timings):
-            prep = self._prepare_feature_bundle(entry)
-            asset, critic_report = self.investigator.investigate_bundle(
-                prep["bundle"],
-                prep["toolkit"],
-                mode=self.mode,
-            )
+        try:
+            with record_llm_timings(llm_timings):
+                prep = self._prepare_feature_bundle(entry)
+                asset, critic_report = self.investigator.investigate_bundle(
+                    prep["bundle"],
+                    prep["toolkit"],
+                    mode=self.mode,
+                )
+        except Exception:
+            # 构建中途失败时资产不会返回，必须把已产生的 LLM 调用并入运行账单，避免漏计。
+            if llm_timings:
+                with self._timings_lock:
+                    self._run_extra_timings.extend(llm_timings)
+            raise
         return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
 
-    @staticmethod
-    def _is_sub_entry(e: ClientEntry) -> bool:
-        low_all = f"{e.route_path or ''} {e.entry_title or ''}".lower()
-        return any(k in low_all for k in ("detail", "edit", "add", "report", "详情", "编辑", "报告"))
+    _SUB_ENTRY_WORD_REGEX = re.compile(r"(?:^|[^a-z0-9])(?:detail|edit|add|report)(?:[^a-z0-9]|$)")
+    _SUB_ENTRY_CAMEL_REGEX = re.compile(r"(?:Detail|Edit|Add|Report)(?:[^a-z]|$)")
+    _SUB_ENTRY_CN_KEYS = ("详情", "编辑", "报告")
+
+    @classmethod
+    def _is_sub_entry(cls, e: ClientEntry) -> bool:
+        raw_all = f"{e.route_path or ''} {e.entry_title or ''}"
+        low_all = raw_all.lower()
+        return bool(
+            cls._SUB_ENTRY_WORD_REGEX.search(low_all)
+            or cls._SUB_ENTRY_CAMEL_REGEX.search(raw_all)
+            or any(k in raw_all for k in cls._SUB_ENTRY_CN_KEYS)
+        )
 
     def _plan_pipeline_run(
         self,
@@ -525,6 +544,8 @@ class PipelineOrchestrator:
     ) -> Optional[Dict[str, Any]]:
         run_t0 = time.monotonic()
         self.last_failed_entries = []
+        with self._timings_lock:
+            self._run_extra_timings = []
         usage_before = self._model_usage()
 
         entries = self.scan_entries()
@@ -602,8 +623,10 @@ class PipelineOrchestrator:
             mode_desc,
         )
 
+        baseline_timings: List[Dict[str, Any]] = []
         if pending_entries:
-            baseline = self._ensure_project_baseline()
+            with record_llm_timings(baseline_timings):
+                baseline = self._ensure_project_baseline()
         else:
             baseline = self.project_baseline or BaselineDistiller.build_or_load(
                 project_root=self.project_root,
@@ -617,6 +640,9 @@ class PipelineOrchestrator:
                 use_cache=self.config.use_memory,
             )
             logger.info("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
+        if baseline_timings:
+            with self._timings_lock:
+                self._run_extra_timings.extend(baseline_timings)
         if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, self.repository.global_baseline_path)
         return {
@@ -694,7 +720,9 @@ class PipelineOrchestrator:
             "failed_entries": failed_entries,
             "top_slow_entries": top_slow,
         }
-        all_timings = [
+        with self._timings_lock:
+            extra_timings = list(self._run_extra_timings)
+        all_timings = extra_timings + [
             t
             for a in evaluated
             for t in ((a.agent_metadata or {}).get("llm_timings") or [])

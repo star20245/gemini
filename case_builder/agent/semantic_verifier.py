@@ -176,10 +176,34 @@ class SemanticEvidenceVerifier:
         return merged
 
     @classmethod
-    def extract_items(cls, asset: FeatureAsset, ctx: EvidenceContext, radius: int = 8, max_lines: int = 60) -> List[RuleEvidenceItem]:
+    def extract_items(
+        cls,
+        asset: FeatureAsset,
+        ctx: EvidenceContext,
+        radius: int = 8,
+        max_lines: int = 60,
+        *,
+        sources: Optional[ObservedSourceIndex] = None,
+    ) -> List[RuleEvidenceItem]:
         if not asset.business_rules:
             return []
-        sources = ObservedSourceIndex(ctx)
+        own_sources = sources is None
+        if sources is None:
+            sources = ObservedSourceIndex(ctx)
+        try:
+            return cls._extract_items_impl(asset, sources, radius=radius, max_lines=max_lines)
+        finally:
+            if own_sources:
+                sources.close()
+
+    @classmethod
+    def _extract_items_impl(
+        cls,
+        asset: FeatureAsset,
+        sources: ObservedSourceIndex,
+        radius: int = 8,
+        max_lines: int = 60,
+    ) -> List[RuleEvidenceItem]:
         items: List[RuleEvidenceItem] = []
         for idx, rule in enumerate(asset.business_rules, 1):
             anchor = rule.anchor
@@ -267,10 +291,12 @@ class SemanticEvidenceVerifier:
         route_path: str = "",
         component_path: str = "",
         include_user_rules: Optional[bool] = None,
+        sources: Optional[ObservedSourceIndex] = None,
     ) -> Tuple[str, List[RuleEvidenceItem], Dict[str, RuleSemanticVerdict], List[RuleEvidenceItem], bool, List[Dict[str, Any]], str, str, ObservedSourceIndex]:
         norm_mode = (mode or "strict").strip().lower()
-        sources = ObservedSourceIndex(ctx)
-        items = cls.extract_items(asset, ctx, radius=radius)
+        if sources is None:
+            sources = ObservedSourceIndex(ctx)
+        items = cls.extract_items(asset, ctx, radius=radius, sources=sources)
         if not items:
             return norm_mode, [], {}, [], False, [], "", "", sources
 
@@ -711,7 +737,39 @@ class SemanticEvidenceVerifier:
         component_path: str = "",
         include_user_rules: Optional[bool] = None,
     ) -> SemanticVerificationResult:
-        norm_mode, items, reusable, delta_items, include_body, srs_claims, supp_ctx, judge_rules_prompt, sources = cls._prepare(
+        # 单次盲审内只构造一次 ObservedSourceIndex，并复用其 SQLite 连接，退出时必定释放句柄。
+        with ObservedSourceIndex(ctx) as sources:
+            return cls._verify_with_sources(
+                asset, ctx, model_provider, mode, radius,
+                previous_result=previous_result,
+                changed_rule_ids=changed_rule_ids,
+                recheck_body=recheck_body,
+                rules=rules,
+                route_path=route_path,
+                component_path=component_path,
+                include_user_rules=include_user_rules,
+                sources=sources,
+            )
+
+    @classmethod
+    def _verify_with_sources(
+        cls,
+        asset: FeatureAsset,
+        ctx: EvidenceContext,
+        model_provider: Optional[IModelProvider],
+        mode: str = "strict",
+        radius: int = 8,
+        *,
+        previous_result: Optional[SemanticVerificationResult] = None,
+        changed_rule_ids: Optional[Set[str]] = None,
+        recheck_body: bool = True,
+        rules: Optional[Sequence[ProjectRule]] = None,
+        route_path: str = "",
+        component_path: str = "",
+        include_user_rules: Optional[bool] = None,
+        sources: ObservedSourceIndex,
+    ) -> SemanticVerificationResult:
+        norm_mode, items, reusable, delta_items, include_body, srs_claims, supp_ctx, judge_rules_prompt, _sources = cls._prepare(
             asset, ctx, mode, radius,
             previous_result=previous_result,
             changed_rule_ids=changed_rule_ids,
@@ -720,6 +778,7 @@ class SemanticEvidenceVerifier:
             route_path=route_path,
             component_path=component_path,
             include_user_rules=include_user_rules,
+            sources=sources,
         )
         if norm_mode == "off" or model_provider is None or not items:
             return SemanticVerificationResult()

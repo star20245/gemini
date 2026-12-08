@@ -90,7 +90,8 @@ class BaselineDistiller:
             h.update(rel.replace("\\", "/").encode("utf-8"))
             if full := cls._resolve_baseline_file(base_proj, client_root, rel):
                 try:
-                    h.update(open(full, "rb").read())
+                    with open(full, "rb") as f:
+                        h.update(f.read())
                 except Exception:
                     pass
         return h.hexdigest()
@@ -128,7 +129,8 @@ class BaselineDistiller:
                 if total_chars >= cls.MAX_TOTAL_CHARS or not (full := cls._resolve_baseline_file(base_proj, client_root, rel)):
                     continue
                 try:
-                    content = open(full, "r", encoding="utf-8", errors="ignore").read().strip()
+                    with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read().strip()
                 except Exception:
                     continue
                 if not content:

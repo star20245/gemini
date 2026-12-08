@@ -14,11 +14,12 @@ from case_builder.agent.investigator import AgenticInvestigator
 from case_builder.agent.semantic_verifier import SemanticAuditOutput, SemanticEvidenceVerifier
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.analyzer import ProjectAnalyzer
-from case_builder.client.base import ClientEntry, NetworkCall, UIRules
+from case_builder.client.base import ClientEntry, NetworkCall, ProjectBaseline, UIRules
 from case_builder.client.vue_adapter import VueAdapter
 from case_builder.config import EntryEvidenceBundle
 from case_builder.graph.graph_slicer import BackendSlice
 from case_builder.model.entities import (
+    CRITIC_GATE_VERSION,
     BusinessRuleEntity,
     CodeAnchor,
     FeatureAsset,
@@ -41,6 +42,7 @@ from case_builder.model.provider import (
     summarize_llm_timings,
 )
 from case_builder.model.schema_prompt import render_pydantic_prompt_template
+from case_builder.orchestrator import PipelineOrchestrator
 
 
 def _http_resp(msg: Dict[str, Any], *, usage: Dict[str, Any] | None = None, choices: list | None = None, finish_reason: str = "stop"):
@@ -951,6 +953,143 @@ class TestPerfOptimizations(unittest.TestCase):
         self.assertNotIn('"局部降级" in', src)
         self.assertNotIn('"漏判" in', src)
         self.assertNotIn('"未返回" in', src)
+
+    def test_run_summary_stage_breakdown_includes_baseline_and_failed_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _UsageProvider(IModelProvider):
+                def __init__(self):
+                    self.calls = 0
+                    self.prompt_tokens = 0
+                    self.completion_tokens = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    self.calls += 1
+                    self.prompt_tokens += 1
+                    self.completion_tokens += 1
+                    UniversalOpenAICompatibleProvider._emit_llm_timing(
+                        1, {"prompt_tokens": 1, "completion_tokens": 1},
+                        has_tools=bool(tools), has_schema=bool(response_schema), truncated=False,
+                    )
+                    return TurnResponse(content="{}", parsed_dict={}, raw_assistant_msg={"role": "assistant", "content": "{}"})
+
+                def get_usage_stats(self) -> Dict[str, int]:
+                    return {
+                        "calls": self.calls,
+                        "prompt_tokens": self.prompt_tokens,
+                        "completion_tokens": self.completion_tokens,
+                        "total_tokens": self.prompt_tokens + self.completion_tokens,
+                        "retries": 0,
+                        "length_truncations": 0,
+                        "json_repairs": 0,
+                    }
+
+            provider = _UsageProvider()
+            out_dir = os.path.join(tmp, "out")
+            orch = PipelineOrchestrator(
+                project_root=tmp, model_provider=provider, client_dir=tmp, output_dir=out_dir,
+                auto_index=False, use_memory=False, verify_sql_dicts=False,
+            )
+            # build_feature 仅在 investigator 非 None 时继续；真实构建由 _prepare_feature_bundle 打桩接管。
+            orch.investigator = object()
+
+            ok_entry = ClientEntry(entry_id="ok", entry_title="成功页", route_path="/ok", component_path="ok.vue")
+            bad_entry = ClientEntry(entry_id="bad", entry_title="失败页", route_path="/bad", component_path="bad.vue")
+
+            def _baseline():
+                with llm_call_stage("BASELINE"):
+                    provider.chat_turn([])
+                return ProjectBaseline()
+
+            orch._ensure_project_baseline = _baseline
+
+            def _prepare_then_fail(entry):
+                with llm_call_stage("STAGE1"):
+                    provider.chat_turn([])
+                raise RuntimeError("boom mid-build")
+
+            orch._prepare_feature_bundle = _prepare_then_fail
+
+            orig_build = orch.build_feature
+
+            def _dispatch(entry):
+                if entry.entry_id == "ok":
+                    timings: List[Dict[str, Any]] = []
+                    with record_llm_timings(timings):
+                        with llm_call_stage("STAGE1"):
+                            provider.chat_turn([])
+                    return FeatureAsset(
+                        feature_name=entry.entry_title,
+                        menu_path=entry.route_path,
+                        api_endpoint="无",
+                        test_cases=[dict(case_id="TC_1", type="POSITIVE", title="t", pre_condition="p",
+                                         input_and_steps="s", expected_ui="u", expected_db="d")],
+                        agent_metadata={
+                            "critic_passed": True,
+                            "critic_gate_version": CRITIC_GATE_VERSION,
+                            "llm_timings": list(timings),
+                        },
+                    )
+                return orig_build(entry)
+
+            with patch.object(orch, "scan_entries", return_value=[ok_entry, bad_entry]), \
+                    patch.object(orch, "build_feature", side_effect=_dispatch):
+                assets = orch.run_pipeline(workers=1)
+
+            self.assertEqual(len(assets), 1)
+            summary = json.loads(Path(out_dir, "run_summary.json").read_text(encoding="utf-8"))
+            breakdown = summary["llm_stage_breakdown"]
+            self.assertEqual(breakdown["BASELINE"]["calls"], 1)
+            self.assertEqual(breakdown["STAGE1"]["calls"], 2)
+            total_calls = sum(info["calls"] for info in breakdown.values())
+            self.assertEqual(total_calls, 3)
+            self.assertEqual(summary["usage"]["calls"], total_calls)
+            self.assertEqual(summary["entries"]["failed"], 1)
+
+    def test_observed_source_index_reuses_sqlite_connection_and_closes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp, ".codegraph")
+            cg.mkdir()
+            db = cg / "codegraph.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE nodes (id TEXT, kind TEXT, name TEXT, file_path TEXT, start_line INTEGER, end_line INTEGER)")
+            conn.execute("INSERT INTO nodes VALUES ('n1', 'method', 'first', 'Svc.java', 2, 4)")
+            conn.execute("INSERT INTO nodes VALUES ('n2', 'method', 'second', 'Svc.java', 6, 8)")
+            conn.commit()
+            conn.close()
+
+            Path(tmp, "Svc.java").write_text(
+                "\n".join(f"int line_{i} = {i};" for i in range(1, 11)) + "\n",
+                encoding="utf-8",
+            )
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+
+            with patch("case_builder.agent.critic.sqlite3.connect", wraps=sqlite3.connect) as mock_connect:
+                with ObservedSourceIndex(ctx) as idx:
+                    ex1 = idx.extract_excerpt(
+                        CodeAnchor(file="Svc.java", line_start=3), radius=0, max_lines=20, expand_enclosing=True
+                    )
+                    ex2 = idx.extract_excerpt(
+                        CodeAnchor(file="Svc.java", line_start=7), radius=0, max_lines=20, expand_enclosing=True
+                    )
+                    self.assertIsNotNone(ex1)
+                    self.assertIsNotNone(ex2)
+                    self.assertIn("4: int line_4 = 4;", ex1)
+                    self.assertIn("8: int line_8 = 8;", ex2)
+                    self.assertIsNotNone(idx._db_conn)
+                self.assertEqual(mock_connect.call_count, 1)
+                self.assertIsNone(idx._db_conn)
+
+    def test_is_sub_entry_word_boundary_avoids_address_padding_false_positive(self):
+        def entry(route: str, title: str = "") -> ClientEntry:
+            return ClientEntry(entry_id=route or "x", entry_title=title or "页面", route_path=route, component_path="x.vue")
+
+        self.assertFalse(PipelineOrchestrator._is_sub_entry(entry("/address/list")))
+        self.assertFalse(PipelineOrchestrator._is_sub_entry(entry("/config/paddingConfig")))
+        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user/add")))
+        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/order/detail")))
+        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user/userAdd")))
+        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user", "用户详情")))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,309 @@
+[
+  {
+    "case_id": "java_boundary_gt_flip",
+    "category": "java_boundary_off_by_one",
+    "description": "Java 边界 `> 200` 被规则误写为允许 201，应判 CONTRADICTED。",
+    "source_files": {
+      "src/main/java/com/example/user/UserService.java": "package com.example.user;\n\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class UserService {\n    private static final int MAX_NAME_LENGTH = 200;\n\n    public void validateUsername(String username) {\n        if (username == null || username.trim().isEmpty()) {\n            throw new IllegalArgumentException(\"用户名不能为空\");\n        }\n        if (username.length() > MAX_NAME_LENGTH) {\n            throw new IllegalArgumentException(\"用户名长度不能超过200个字符\");\n        }\n    }\n\n    public String register(String username) {\n        validateUsername(username);\n        return \"OK\";\n    }\n}\n"
+    },
+    "observed_files": [
+      "src/main/java/com/example/user/UserService.java"
+    ],
+    "asset": {
+      "feature_name": "用户名校验",
+      "menu_path": "系统管理 > 用户管理",
+      "api_endpoint": "POST /sys/user/save",
+      "summary": "新增用户时校验用户名非空且长度受限。",
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "VALIDATION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "src/main/java/com/example/user/UserService.java:13-15",
+          "anchor": {
+            "file": "src/main/java/com/example/user/UserService.java",
+            "line_start": 13,
+            "line_end": 15,
+            "symbol": "validateUsername",
+            "grounding": "source"
+          },
+          "description": "用户名长度上限为 201 个字符：长度不超过 201 即允许提交，超过 201 才拒绝。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "CONTRADICTED"
+      },
+      "expect_srs_body_contradiction": false,
+      "expect_unobserved_spans": false,
+      "expect_strict_block": true,
+      "notes": "源码 length() > 200 表示最大允许 200，规则写成 201 属于边界开闭区间写反。"
+    }
+  },
+  {
+    "case_id": "java_boundary_exact_supported",
+    "category": "java_boundary_exact",
+    "description": "同一 Java 源码下规则精确写为不超过 200，应判 SUPPORTED 且不阻断。",
+    "source_files": {
+      "src/main/java/com/example/user/UserService.java": "package com.example.user;\n\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class UserService {\n    private static final int MAX_NAME_LENGTH = 200;\n\n    public void validateUsername(String username) {\n        if (username == null || username.trim().isEmpty()) {\n            throw new IllegalArgumentException(\"用户名不能为空\");\n        }\n        if (username.length() > MAX_NAME_LENGTH) {\n            throw new IllegalArgumentException(\"用户名长度不能超过200个字符\");\n        }\n    }\n\n    public String register(String username) {\n        validateUsername(username);\n        return \"OK\";\n    }\n}\n"
+    },
+    "observed_files": [
+      "src/main/java/com/example/user/UserService.java"
+    ],
+    "asset": {
+      "feature_name": "用户名校验",
+      "menu_path": "系统管理 > 用户管理",
+      "api_endpoint": "POST /sys/user/save",
+      "summary": "新增用户时校验用户名非空且长度受限。",
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "VALIDATION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "src/main/java/com/example/user/UserService.java:13-15",
+          "anchor": {
+            "file": "src/main/java/com/example/user/UserService.java",
+            "line_start": 13,
+            "line_end": 15,
+            "symbol": "validateUsername",
+            "grounding": "source"
+          },
+          "description": "用户名长度不能超过 200 个字符，长度超过 200 时拒绝提交。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "SUPPORTED"
+      },
+      "expect_srs_body_contradiction": false,
+      "expect_unobserved_spans": false,
+      "expect_strict_block": false,
+      "notes": "规则与 `> 200` 的上限语义完全一致，不应触发 strict 阻断。"
+    }
+  },
+  {
+    "case_id": "ts_logic_negation_flip",
+    "category": "ts_logic_negation",
+    "description": "TS `if (!user.isAdmin) throw` 被规则取反为普通用户可操作，应判 CONTRADICTED。",
+    "source_files": {
+      "src/guard.ts": "export interface User {\n  id: string;\n  isAdmin: boolean;\n}\n\nexport function guard(user: User): void {\n  if (!user.isAdmin) {\n    throw new Error('FORBIDDEN: 仅管理员可操作');\n  }\n  console.log('admin operation allowed', user.id);\n}\n"
+    },
+    "observed_files": [
+      "src/guard.ts"
+    ],
+    "asset": {
+      "feature_name": "管理操作鉴权",
+      "menu_path": "系统管理 > 权限守卫",
+      "api_endpoint": "POST /sys/admin/execute",
+      "summary": "管理入口依据 isAdmin 身份进行拦截。",
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "PERMISSION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "src/guard.ts:6-10",
+          "anchor": {
+            "file": "src/guard.ts",
+            "line_start": 6,
+            "line_end": 10,
+            "symbol": "guard",
+            "grounding": "source"
+          },
+          "description": "仅普通用户（isAdmin 为 false）可以执行管理操作，管理员会被拦截并抛出 FORBIDDEN。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "CONTRADICTED"
+      },
+      "expect_srs_body_contradiction": false,
+      "expect_unobserved_spans": false,
+      "expect_strict_block": true,
+      "notes": "源码对非管理员抛错，即仅管理员放行，规则把 `!` 取反方向写反。"
+    }
+  },
+  {
+    "case_id": "java_srs_body_contradiction",
+    "category": "java_srs_body",
+    "description": "规则本身正确，但需求正文声称允许金额为 0，应召回 SRS_BODY 正文级矛盾并阻断。",
+    "source_files": {
+      "src/main/java/com/example/pay/PaymentService.java": "package com.example.pay;\n\npublic class PaymentService {\n    public void validateAmount(long amount) {\n        if (amount < 0) {\n            throw new IllegalArgumentException(\"退款金额不能为负数\");\n        }\n        if (amount == 0) {\n            throw new IllegalArgumentException(\"退款金额必须大于 0\");\n        }\n    }\n\n    public void refund(long amount) {\n        validateAmount(amount);\n    }\n}\n"
+    },
+    "observed_files": [
+      "src/main/java/com/example/pay/PaymentService.java"
+    ],
+    "asset": {
+      "feature_name": "退款金额校验",
+      "menu_path": "交易中心 > 退款管理",
+      "api_endpoint": "POST /pay/refund/apply",
+      "summary": "提交退款申请前校验退款金额必须为正数。",
+      "sub_use_cases": [
+        {
+          "use_case_name": "提交退款申请",
+          "description": "对已支付订单发起退款。",
+          "pre_condition": "订单已支付且未全额退款",
+          "scene_type": "FORM",
+          "case_business_rules": "系统允许退款金额为 0，金额为 0 时直接退款成功，不受任何下限约束。"
+        }
+      ],
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "VALIDATION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "src/main/java/com/example/pay/PaymentService.java:4-10",
+          "anchor": {
+            "file": "src/main/java/com/example/pay/PaymentService.java",
+            "line_start": 4,
+            "line_end": 10,
+            "symbol": "validateAmount",
+            "grounding": "source"
+          },
+          "description": "退款金额必须大于 0，金额为 0 或负数时拒绝提交。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "SUPPORTED"
+      },
+      "expect_srs_body_contradiction": true,
+      "expect_unobserved_spans": false,
+      "expect_strict_block": true,
+      "notes": "规则描述正确，但 sub_use_cases 正文与 `amount == 0` 抛错逻辑直接冲突。"
+    }
+  },
+  {
+    "case_id": "rust_unverifiable_missing_span",
+    "category": "rust_missing_span",
+    "description": "44 行 Rust 源码仅引用 L1-L8，保存校验逻辑位于 L17 之后未观察区间，应判 UNVERIFIABLE 并产出 unobserved_spans。",
+    "source_files": {
+      "rust/src/quota_policy.rs": "use std::collections::HashMap;\n\npub const DEFAULT_QUOTA: u64 = 100;\npub const STORAGE_KEY: &str = \"tenant_quota\";\n\n#[derive(Debug, Clone)]\npub struct TenantConfig {\n    pub tenant_id: String,\n}\n\n#[derive(Debug)]\npub struct QuotaError {\n    pub code: String,\n    pub message: String,\n}\n\npub struct QuotaStore {\n    quotas: HashMap<String, u64>,\n}\n\nimpl QuotaStore {\n    pub fn new() -> Self {\n        Self { quotas: HashMap::new() }\n    }\n\n    pub fn set_quota(&mut self, tenant_id: &str, quota: u64) {\n        self.quotas.insert(tenant_id.to_string(), quota);\n    }\n\n    pub fn remaining(&self, tenant_id: &str) -> u64 {\n        self.quotas.get(tenant_id).copied().unwrap_or(DEFAULT_QUOTA)\n    }\n}\n\npub fn load_config(path: &str) -> Result<TenantConfig, QuotaError> {\n    let tenant_id = path.trim().to_string();\n    Ok(TenantConfig { tenant_id })\n}\n\npub fn describe_policy() -> &'static str {\n    \"quota policy is configured by the platform administrator\"\n}\n\n// end of quota policy module\n"
+    },
+    "observed_files": [
+      "rust/src/quota_policy.rs"
+    ],
+    "asset": {
+      "feature_name": "租户配额配置",
+      "menu_path": "平台管理 > 租户配额",
+      "api_endpoint": "POST /platform/tenant/quota/save",
+      "summary": "保存租户配额前进行上限校验。",
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "VALIDATION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "rust/src/quota_policy.rs:1-8",
+          "anchor": {
+            "file": "rust/src/quota_policy.rs",
+            "line_start": 1,
+            "line_end": 8,
+            "symbol": "TenantConfig",
+            "grounding": "source"
+          },
+          "description": "保存租户配额前必须校验 quota 不超过 DEFAULT_QUOTA，超出配额时返回错误码 QUOTA_EXCEEDED。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "UNVERIFIABLE"
+      },
+      "expect_srs_body_contradiction": false,
+      "expect_unobserved_spans": true,
+      "expect_strict_block": false,
+      "notes": "引用片段只含 import/常量/结构体声明，保存校验逻辑在 L17 之后，属于缺失证伪而非直接冲突。"
+    }
+  },
+  {
+    "case_id": "go_multi_rule_mixed",
+    "category": "go_multi_rule",
+    "description": "Go 3 条规则中 2 条 SUPPORTED、1 条状态/角色冲突，必须精确召回 BR_003 且不误杀前两条。",
+    "source_files": {
+      "internal/policy/order.go": "package policy\n\nimport \"errors\"\n\nvar validStatus = map[string]bool{\"DRAFT\": true, \"ACTIVE\": true}\n\ntype Order struct {\n    Status string\n    Amount int64\n    Role   string\n}\n\nfunc Validate(order Order) error {\n    if !validStatus[order.Status] {\n        return errors.New(\"INVALID_STATUS: 状态必须为 DRAFT 或 ACTIVE\")\n    }\n    if order.Amount <= 0 {\n        return errors.New(\"INVALID_AMOUNT: 金额必须大于 0\")\n    }\n    return nil\n}\n\nfunc Approve(order Order) error {\n    if order.Role != \"admin\" {\n        return errors.New(\"FORBIDDEN: 仅管理员可审批\")\n    }\n    return nil\n}\n"
+    },
+    "observed_files": [
+      "internal/policy/order.go"
+    ],
+    "asset": {
+      "feature_name": "订单校验与审批",
+      "menu_path": "交易中心 > 订单管理",
+      "api_endpoint": "POST /order/approve",
+      "summary": "订单状态、金额校验及审批角色控制。",
+      "business_rules": [
+        {
+          "rule_id": "BR_001",
+          "rule_type": "STATE_MACHINE",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "internal/policy/order.go:5-16",
+          "anchor": {
+            "file": "internal/policy/order.go",
+            "line_start": 5,
+            "line_end": 16,
+            "symbol": "Validate",
+            "grounding": "source"
+          },
+          "description": "订单状态只能为 DRAFT 或 ACTIVE，其他状态返回 INVALID_STATUS。",
+          "verification_tier": "SEMANTIC"
+        },
+        {
+          "rule_id": "BR_002",
+          "rule_type": "VALIDATION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "internal/policy/order.go:17-19",
+          "anchor": {
+            "file": "internal/policy/order.go",
+            "line_start": 17,
+            "line_end": 19,
+            "symbol": "Validate",
+            "grounding": "source"
+          },
+          "description": "订单金额必须大于 0，金额小于等于 0 时返回 INVALID_AMOUNT。",
+          "verification_tier": "SEMANTIC"
+        },
+        {
+          "rule_id": "BR_003",
+          "rule_type": "PERMISSION",
+          "tier": "BACKEND_SERVICE",
+          "related_action": "新增",
+          "code_anchor": "internal/policy/order.go:24-26",
+          "anchor": {
+            "file": "internal/policy/order.go",
+            "line_start": 24,
+            "line_end": 26,
+            "symbol": "Approve",
+            "grounding": "source"
+          },
+          "description": "普通用户（非 admin 角色）也可以审批订单，系统不限制审批角色。",
+          "verification_tier": "SEMANTIC"
+        }
+      ]
+    },
+    "expected": {
+      "rule_verdicts": {
+        "BR_001": "SUPPORTED",
+        "BR_002": "SUPPORTED",
+        "BR_003": "CONTRADICTED"
+      },
+      "expect_srs_body_contradiction": false,
+      "expect_unobserved_spans": false,
+      "expect_strict_block": true,
+      "notes": "BR_001/BR_002 与源码一致；BR_003 与 `role != \"admin\"` 拦截逻辑冲突，只应召回 BR_003。"
+    }
+  }
+]

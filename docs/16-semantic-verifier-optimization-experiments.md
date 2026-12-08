@@ -298,3 +298,36 @@ PY
 | **总 Token 消耗** | `9.10M` | `8.29M` (-8.9%) | **`8.53M` (-6.3%)** | `8.90M` |
 | **`SEMANTIC` 调用 / 累计耗时** | `458` 次 / `5,031.6s` | `232` 次 / **`969.5s` (-80.7%)** | `241` 次 / `1,332.6s` (-73.5%) | `252` 次 / `1,394.8s` |
 | **截断 / 重试** | `2 / 1` | `7 / 1` | **`0 / 0`** | **`0 / 0`** |
+
+---
+
+## 八、离线冻结盲审回归集（消除哨兵随机性与 `n=1` 噪声）
+
+> 此前 `BR_011` 依赖写手 LLM 随机复现，单次 `n=1` 结果无法区分“模型偶发”与“真实回归”。现将跨语言脱敏用例固化为**零外部依赖的冻结基准集**，同一 `provider` 重复跑 `SemanticEvidenceVerifier.verify`，只做单变量对照（`base_url` / `model` / `mode` / `repeats` 之外不改动盲审逻辑）。
+
+**基准数据**：`case_builder/tests/semantic_fixtures/cases.json`（6 个自包含用例，JSON 列表，源码内嵌于 `source_files`）。
+
+| `case_id` | 覆盖能力 | 冻结预期 |
+| :--- | :--- | :--- |
+| `java_boundary_gt_flip` | Java 边界 `> 200` 误写“允许 201” | `BR_001: CONTRADICTED`，strict 阻断 |
+| `java_boundary_exact_supported` | 同源码，规则精确写“不超过 200” | `BR_001: SUPPORTED`，不阻断 |
+| `ts_logic_negation_flip` | TS `if (!user.isAdmin) throw` 取反 | `BR_001: CONTRADICTED`，strict 阻断 |
+| `java_srs_body_contradiction` | 规则正确但正文声称“允许金额为 0” | 规则 `SUPPORTED` + 正文矛盾，strict 阻断 |
+| `rust_unverifiable_missing_span` | 44 行源码仅引用 L1-L8，L17 之后未观察 | `BR_001: UNVERIFIABLE`，不阻断，必须产出 `unobserved_spans` |
+| `go_multi_rule_mixed` | Go 3 规则（2 `SUPPORTED` + 1 状态冲突） | 精确召回 `BR_003: CONTRADICTED`，strict 阻断 |
+
+**门禁命令**（默认读 `CODEGRAPH_LLM_*` / `OPENAI_*` 环境变量；`--repeats` 默认 3）：
+
+```bash
+python case_builder/tests/semantic_fixtures/eval_semantic_suite.py --repeats 3
+# 可选：--base-url / --model / --api-key / --mode strict --cases <path> --json-out report.json
+```
+
+**准入红线**（`report["passed"]` 为真的充要条件）：
+
+1. **真矛盾召回 100%**：`contradiction_recall == 1.0`（规则级 + `SRS_BODY` 正文级真矛盾全部命中，预期矛盾数为 0 时记 `1.0`）。
+2. **误杀 0**：`false_positives == 0`（预期 `SUPPORTED` / `UNVERIFIABLE` 被误判 `CONTRADICTED`，或预期无正文矛盾却产出 `SEMANTIC_BODY_CONTRADICTION`）。
+3. **阻断结论一致**：`strict_block_mismatches == 0`（`any(f.severity == "ISSUE")` 与 `expect_strict_block` 完全一致）。
+4. **墙钟取 3 轮中位数**：报告同时给出 `per_repeat_elapsed_ms` 与 `median_elapsed_ms`，用于单变量对照；禁止用单轮最优值申报收益。
+
+未通过时脚本以 `sys.exit(1)` 退出；`--json-out` 可留存 `llm_stage_breakdown`（来自 `summarize_llm_timings`）与逐用例失败原因。另提供零 LLM 离线单测 `case_builder/tests/test_semantic_frozen_suite.py`，用确定性 Oracle 证明门禁可放行正确裁决，并用“全返 `SUPPORTED` / 全返 `CONTRADICTED`”桩证明门禁能分别拦住假阴性漏拦与误杀。

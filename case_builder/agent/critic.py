@@ -111,6 +111,9 @@ class ObservedSourceIndex:
         self.by_name: Dict[Path, Set[Path]] = defaultdict(set)
         self.observed_ranges: Dict[Path, Optional[List[Tuple[int, int]]]] = {}
         self._lines_cache: Dict[Path, List[str]] = {}
+        self._db_conn: Optional[sqlite3.Connection] = None
+        self._enclosing_cache: Dict[Tuple[Path, int], Optional[Tuple[int, int]]] = {}
+        self._in_context = False
 
         paths = {Path(p.replace("\\", "/")) for p in ctx.observed_files if p}
         qualified = {p for p in paths if p.parent != Path(".")}
@@ -133,6 +136,35 @@ class ObservedSourceIndex:
                     self.observed_ranges[tgt] = list(ranges)
                 elif self.observed_ranges[tgt] is not None:
                     self.observed_ranges[tgt].extend(ranges)
+
+    def close(self) -> None:
+        """Close any cached read-only SQLite connection held by this index."""
+        if self._db_conn is not None:
+            try:
+                self._db_conn.close()
+            except Exception:
+                pass
+            finally:
+                self._db_conn = None
+
+    def __enter__(self) -> "ObservedSourceIndex":
+        self._in_context = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        # 退出上下文时必定释放 SQLite 句柄，避免 Windows 下临时目录文件锁冲突。
+        self._in_context = False
+        self.close()
+        return False
+
+    def _connect(self) -> Optional[sqlite3.Connection]:
+        if self._db_path is None:
+            return None
+        if self._in_context:
+            if self._db_conn is None:
+                self._db_conn = sqlite3.connect(str(self._db_path))
+            return self._db_conn
+        return sqlite3.connect(str(self._db_path))
 
     def _register(self, path: Path) -> None:
         self.observed.add(path)
@@ -291,32 +323,42 @@ class ObservedSourceIndex:
         return False, merged
 
     def _find_enclosing_node(self, source: Path, line_no: int) -> Optional[Tuple[int, int]]:
+        cache_key = (source, line_no)
+        if cache_key in self._enclosing_cache:
+            return self._enclosing_cache[cache_key]
         if self._db_path is None or self.project_root is None:
+            self._enclosing_cache[cache_key] = None
             return None
         try:
             rel = source.relative_to(self.project_root).as_posix()
         except ValueError:
             rel = source.as_posix()
         conn = None
+        persistent = self._in_context
         try:
-            conn = sqlite3.connect(str(self._db_path))
+            conn = self._connect()
+            if conn is None:
+                self._enclosing_cache[cache_key] = None
+                return None
             row = conn.execute(
                 "SELECT start_line, end_line FROM nodes WHERE kind IN ('method','function','constructor','route') "
                 "AND start_line <= ? AND end_line >= ? AND (replace(file_path,'\\','/') = ? OR replace(file_path,'\\','/') LIKE ?) "
                 "ORDER BY (end_line - start_line) ASC LIMIT 1",
                 (line_no, line_no, rel, f"%/{source.name}"),
             ).fetchone()
+            result: Optional[Tuple[int, int]] = None
             if row and row[0] and row[1] and int(row[1]) >= int(row[0]):
-                return int(row[0]), int(row[1])
+                result = (int(row[0]), int(row[1]))
+            self._enclosing_cache[cache_key] = result
+            return result
         except Exception:
             return None
         finally:
-            if conn is not None:
+            if conn is not None and not persistent:
                 try:
                     conn.close()
                 except Exception:
                     pass
-        return None
 
     def extract_excerpt(self, anchor: Optional[CodeAnchor], radius: int = 5, max_lines: int = 40, *, expand_enclosing: bool = False) -> Optional[str]:
         if not self.on_disk or anchor is None or not anchor.file or anchor.grounding == "inferred":
@@ -379,9 +421,15 @@ def check_non_empty_core(asset: FeatureAsset, ctx: EvidenceContext) -> List[Crit
     return out
 
 
-def _evaluate_anchor_grounding(asset: FeatureAsset, ctx: EvidenceContext) -> Tuple[List[CriticFinding], int, int, int]:
+def _evaluate_anchor_grounding(
+    asset: FeatureAsset,
+    ctx: EvidenceContext,
+    sources: Optional[ObservedSourceIndex] = None,
+) -> Tuple[List[CriticFinding], int, int, int]:
     findings: List[CriticFinding] = []
-    sources, total_anchors, grounded_anchors, source_rule_count = ObservedSourceIndex(ctx), 0, 0, 0
+    if sources is None:
+        sources = ObservedSourceIndex(ctx)
+    total_anchors, grounded_anchors, source_rule_count = 0, 0, 0
     reject = lambda code, msg: findings.append(CriticFinding(code=code, severity="ISSUE", stage="STAGE1_SRS", message=msg, blocks_memory=True))
 
     for i, rule in enumerate(asset.business_rules, 1):
@@ -559,44 +607,45 @@ class CriticValidator:
 
     @classmethod
     def verify_with_context(cls, asset: FeatureAsset, context: EvidenceContext, rules: Optional[Sequence[CriticRule]] = None) -> CriticReport:
-        findings, tot, ok, src_rule_cnt = [], 0, 0, None
-        for rule_fn in (tuple(rules) if rules is not None else cls.DEFAULT_RULES):
-            if rule_fn is check_anchor_grounding:
-                rf, t_cnt, o_cnt, sr_cnt = _evaluate_anchor_grounding(asset, context)
-                tot, ok, src_rule_cnt = tot + t_cnt, ok + o_cnt, sr_cnt
-                findings.extend(rf)
-            else:
-                findings.extend(rule_fn(asset, context))
-        if src_rule_cnt is not None and asset.business_rules and src_rule_cnt == 0:
-            if context.has_high_anomalies:
-                findings.append(CriticFinding(
-                    code="HIGH_ANOMALY_ALL_INFERRED", severity="ISSUE", stage="STAGE1_SRS", blocks_memory=True,
-                    message="页面存在高优先级静态盲区，但全部业务规则均为【契约推演】且缺乏真实业务源码锚点，请先使用工具定位并精读真实组件/接口源码后再输出。",
-                ))
-            else:
-                findings.append(CriticFinding(
-                    code="ALL_RULES_INFERRED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
-                    message="全部业务规则均为【契约推演】，缺乏源码实证锚点，暂不写入实证记忆。",
-                ))
-        from .rule_lint import run_rule_lint
+        with ObservedSourceIndex(context) as sources:
+            findings, tot, ok, src_rule_cnt = [], 0, 0, None
+            for rule_fn in (tuple(rules) if rules is not None else cls.DEFAULT_RULES):
+                if rule_fn is check_anchor_grounding:
+                    rf, t_cnt, o_cnt, sr_cnt = _evaluate_anchor_grounding(asset, context, sources=sources)
+                    tot, ok, src_rule_cnt = tot + t_cnt, ok + o_cnt, sr_cnt
+                    findings.extend(rf)
+                else:
+                    findings.extend(rule_fn(asset, context))
+            if src_rule_cnt is not None and asset.business_rules and src_rule_cnt == 0:
+                if context.has_high_anomalies:
+                    findings.append(CriticFinding(
+                        code="HIGH_ANOMALY_ALL_INFERRED", severity="ISSUE", stage="STAGE1_SRS", blocks_memory=True,
+                        message="页面存在高优先级静态盲区，但全部业务规则均为【契约推演】且缺乏真实业务源码锚点，请先使用工具定位并精读真实组件/接口源码后再输出。",
+                    ))
+                else:
+                    findings.append(CriticFinding(
+                        code="ALL_RULES_INFERRED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
+                        message="全部业务规则均为【契约推演】，缺乏源码实证锚点，暂不写入实证记忆。",
+                    ))
+            from .rule_lint import run_rule_lint
 
-        lint_findings, lint_summary = run_rule_lint(asset, context)
-        findings.extend(lint_findings)
-        issues = [f.message for f in findings if f.severity == "ISSUE"]
-        warnings = [f.message for f in findings if f.severity == "WARNING"]
-        score = round(ok / tot, 2) if tot > 0 else 0.0
-        if issues:
-            score = round(max(0.0, score - 0.15 * len(issues)), 2)
-        passed = len(issues) == 0
-        return CriticReport(
-            passed=passed,
-            memory_safe=passed and not any(f.blocks_memory for f in findings),
-            issues=issues,
-            warnings=warnings,
-            findings=findings,
-            grounding_score=score,
-            rule_lint_summary=lint_summary,
-        )
+            lint_findings, lint_summary = run_rule_lint(asset, context, sources=sources)
+            findings.extend(lint_findings)
+            issues = [f.message for f in findings if f.severity == "ISSUE"]
+            warnings = [f.message for f in findings if f.severity == "WARNING"]
+            score = round(ok / tot, 2) if tot > 0 else 0.0
+            if issues:
+                score = round(max(0.0, score - 0.15 * len(issues)), 2)
+            passed = len(issues) == 0
+            return CriticReport(
+                passed=passed,
+                memory_safe=passed and not any(f.blocks_memory for f in findings),
+                issues=issues,
+                warnings=warnings,
+                findings=findings,
+                grounding_score=score,
+                rule_lint_summary=lint_summary,
+            )
 
     @classmethod
     def verify(
