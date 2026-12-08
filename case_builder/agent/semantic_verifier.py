@@ -538,10 +538,13 @@ class SemanticEvidenceVerifier:
         is_body_only: bool = False,
         judge_rules_prompt: str = "",
         rule_count: int = 0,
+        effort: Optional[str] = None,
+        use_effort_override: bool = False,
     ) -> SemanticAuditOutput:
         max_tok = cls._batch_max_tokens(is_micro, rule_count)
         base_prompt = SRS_BODY_VERIFIER_SYSTEM_PROMPT if is_body_only else SEMANTIC_VERIFIER_SYSTEM_PROMPT
         sys_prompt = f"{base_prompt}\n\n{judge_rules_prompt}" if judge_rules_prompt else base_prompt
+        req_effort = effort if use_effort_override else (None if norm_mode == "strict" else "none")
         with llm_call_stage("SEMANTIC"):
             turn = model_provider.chat_turn(
                 messages=[
@@ -550,7 +553,7 @@ class SemanticEvidenceVerifier:
                 ],
                 temperature=0.0,
                 max_tokens=max_tok,
-                reasoning_effort=None if norm_mode == "strict" else "none",
+                reasoning_effort=req_effort,
                 response_schema=SemanticAuditOutput,
             )
         if turn.truncated or turn.parsed_dict is None:
@@ -565,6 +568,9 @@ class SemanticEvidenceVerifier:
         norm_mode: str,
         all_items: List[RuleEvidenceItem],
         sources: Optional[ObservedSourceIndex] = None,
+        *,
+        effort: Optional[str] = None,
+        use_effort_override: bool = False,
     ) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
         payload = cls._serialize_task_payload(task, all_items=all_items)
         try:
@@ -576,6 +582,8 @@ class SemanticEvidenceVerifier:
                 is_body_only=task.is_body_only,
                 judge_rules_prompt=task.judge_rules_prompt,
                 rule_count=len(task.rule_items),
+                effort=effort,
+                use_effort_override=use_effort_override,
             )
             return list(out.verdicts), []
         except Exception as exc:
@@ -600,8 +608,14 @@ class SemanticEvidenceVerifier:
                     judge_rules_prompt=task.judge_rules_prompt,
                     ref_items=body_refs,
                 )
-                v1, f1 = cls._execute_task_isolated_sync(model_provider, rule_sub, norm_mode, all_items, sources)
-                v2, f2 = cls._execute_task_isolated_sync(model_provider, body_sub, norm_mode, all_items, sources)
+                v1, f1 = cls._execute_task_isolated_sync(
+                    model_provider, rule_sub, norm_mode, all_items, sources,
+                    effort=effort, use_effort_override=use_effort_override,
+                )
+                v2, f2 = cls._execute_task_isolated_sync(
+                    model_provider, body_sub, norm_mode, all_items, sources,
+                    effort=effort, use_effort_override=use_effort_override,
+                )
                 return v1 + v2, f1 + f2
             if len(task.rule_items) > 1:
                 mid = len(task.rule_items) // 2
@@ -623,8 +637,14 @@ class SemanticEvidenceVerifier:
                     "[SemanticVerifier] 微批 (%s 条规则) 复验失败，二分拆分为 %s+%s 重试: %s",
                     len(task.rule_items), len(left.rule_items), len(right.rule_items), exc,
                 )
-                vl, fl = cls._execute_task_isolated_sync(model_provider, left, norm_mode, all_items, sources)
-                vr, fr = cls._execute_task_isolated_sync(model_provider, right, norm_mode, all_items, sources)
+                vl, fl = cls._execute_task_isolated_sync(
+                    model_provider, left, norm_mode, all_items, sources,
+                    effort=effort, use_effort_override=use_effort_override,
+                )
+                vr, fr = cls._execute_task_isolated_sync(
+                    model_provider, right, norm_mode, all_items, sources,
+                    effort=effort, use_effort_override=use_effort_override,
+                )
                 return vl + vr, fl + fr
             if len(task.rule_items) == 1:
                 return cls._single_rule_skip(task.rule_items[0], exc)
@@ -669,23 +689,68 @@ class SemanticEvidenceVerifier:
         extra_findings: List[CriticFinding] = []
         all_verdicts: List[RuleSemanticVerdict] = []
         try:
-            if len(tasks) == 1:
-                vs, fs = cls._execute_task_isolated_sync(model_provider, tasks[0], norm_mode, items, sources)
-                all_verdicts.extend(vs)
-                extra_findings.extend(fs)
-            else:
-                with ThreadPoolExecutor(max_workers=min(cls.MAX_PARALLEL_BATCHES, len(tasks))) as pool:
-                    futs = [
-                        pool.submit(
-                            contextvars.copy_context().run,
-                            cls._execute_task_isolated_sync, model_provider, t, norm_mode, items, sources,
-                        )
-                        for t in tasks
-                    ]
-                    for fut in futs:
-                        vs, fs = fut.result()
-                        all_verdicts.extend(vs)
-                        extra_findings.extend(fs)
+            def _run_batch(batch_tasks: List[_VerificationTask], effort: Optional[str]) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
+                b_verdicts: List[RuleSemanticVerdict] = []
+                b_findings: List[CriticFinding] = []
+                if len(batch_tasks) == 1:
+                    vs, fs = cls._execute_task_isolated_sync(
+                        model_provider, batch_tasks[0], norm_mode, items, sources,
+                        effort=effort, use_effort_override=True,
+                    )
+                    b_verdicts.extend(vs)
+                    b_findings.extend(fs)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(cls.MAX_PARALLEL_BATCHES, len(batch_tasks))) as pool:
+                        futs = [
+                            pool.submit(
+                                contextvars.copy_context().run,
+                                cls._execute_task_isolated_sync, model_provider, t, norm_mode, items, sources,
+                                effort=effort, use_effort_override=True,
+                            )
+                            for t in batch_tasks
+                        ]
+                        for fut in futs:
+                            vs, fs = fut.result()
+                            b_verdicts.extend(vs)
+                            b_findings.extend(fs)
+                return b_verdicts, b_findings
+
+            # Pass 1: fast screening with reasoning_effort="none"
+            p1_verdicts, p1_findings = _run_batch(tasks, effort="none")
+            all_verdicts = list(p1_verdicts)
+            extra_findings = list(p1_findings)
+
+            if norm_mode == "strict":
+                p1_by_id = {v.rule_id: v for v in p1_verdicts if v.rule_id != "SRS_BODY"}
+                escalate_items = [
+                    it for it in delta_items
+                    if (it.rule_id not in p1_by_id) or (p1_by_id[it.rule_id].verdict in ("CONTRADICTED", "UNVERIFIABLE"))
+                ]
+                escalate_body = bool(
+                    include_body and srs_claims and (
+                        any(v.rule_id == "SRS_BODY" and v.verdict == "CONTRADICTED" for v in p1_verdicts)
+                        or any(f.code == "SEMANTIC_BODY_CHECK_SKIPPED" for f in p1_findings)
+                    )
+                )
+                if escalate_items or escalate_body:
+                    p2_tasks = cls._build_verification_tasks(
+                        items, escalate_items, escalate_body, srs_claims, supp_ctx,
+                        judge_rules_prompt=judge_rules_prompt, sources=sources,
+                    )
+                    if p2_tasks:
+                        p2_verdicts, p2_findings = _run_batch(p2_tasks, effort=None)
+                        esc_ids = {it.rule_id for it in escalate_items}
+                        kept_p1 = [
+                            v for v in p1_verdicts
+                            if (v.rule_id not in esc_ids) and not (escalate_body and v.rule_id == "SRS_BODY")
+                        ]
+                        all_verdicts = kept_p1 + p2_verdicts
+                        kept_findings = [
+                            f for f in p1_findings
+                            if not (escalate_body and f.code == "SEMANTIC_BODY_CHECK_SKIPPED")
+                            and not (f.code == "SEMANTIC_BATCH_SKIPPED" and any(rid in f.message for rid in esc_ids))
+                        ]
+                        extra_findings = kept_findings + p2_findings
             combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput(verdicts=all_verdicts))
             res = cls._evaluate(items, combined, norm_mode)
             if extra_findings:

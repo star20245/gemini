@@ -636,6 +636,12 @@ class TestPerfOptimizations(unittest.TestCase):
                         verdicts = [{"rule_id": "BR_10", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m10() {}"}]
                         raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
                         return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+                    if rids == ["BR_1", "BR_11"]:
+                        return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
+                    if rids == ["BR_1"]:
+                        verdicts = [{"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "条件写反", "evidence_quote": "void m1() {}"}]
+                        raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                        return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
                     if rids == ["BR_11"]:
                         return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
                     return TurnResponse(content='{"verdicts":[]}', parsed_dict={"verdicts": []}, raw_assistant_msg={"role": "assistant", "content": '{"verdicts":[]}'})
@@ -653,6 +659,40 @@ class TestPerfOptimizations(unittest.TestCase):
         self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 8), 16384)
         self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 12), 16384)
         self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(False, 2), 16384)
+
+    def test_semantic_two_stage_cascade_escalates_only_flagged_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Svc.java").write_text("void a() {}\nvoid b() {}\n", encoding="utf-8")
+            rules = [
+                BusinessRuleEntity(rule_id="BR_1", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r1", code_anchor="Svc.java:1", grounding_type="源码实证"),
+                BusinessRuleEntity(rule_id="BR_2", rule_type="VALIDATION", tier="BACKEND_SERVICE", description="r2", code_anchor="Svc.java:2", grounding_type="源码实证"),
+            ]
+            asset = FeatureAsset(feature_name="级联盲审", menu_path="/cas", api_endpoint="POST /cas", business_rules=rules)
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+            calls: List[Tuple[List[str], Optional[str]]] = []
+
+            class _CascadeProvider(IModelProvider):
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    payload = json.loads(messages[1]["content"])
+                    rids = [r["rule_id"] for r in (payload.get("rules") or [])]
+                    calls.append((rids, reasoning_effort))
+                    if reasoning_effort == "none":
+                        verdicts = [
+                            {"rule_id": "BR_1", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "void a() {}"},
+                            {"rule_id": "BR_2", "verdict": "CONTRADICTED", "reason": "疑似矛盾", "evidence_quote": "void b() {}"},
+                        ]
+                    else:
+                        verdicts = [
+                            {"rule_id": "BR_2", "verdict": "CONTRADICTED", "reason": "确认矛盾", "evidence_quote": "void b() {}"},
+                        ]
+                    raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
+
+            res = SemanticEvidenceVerifier.verify(asset, ctx, _CascadeProvider(), mode="strict")
+            self.assertEqual(calls, [(["BR_1", "BR_2"], "none"), (["BR_2"], None)])
+            self.assertEqual(res.supported_count, 1)
+            self.assertEqual(res.contradicted_count, 1)
 
     def test_loop_truncation_does_not_pollute_history_messages(self):
         with tempfile.TemporaryDirectory() as tmp:
