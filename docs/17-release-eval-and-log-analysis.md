@@ -24,7 +24,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **1. RuoYi（开源）** | Vue 3 + Java + MyBatis<br>（存量加速层 + 动态菜单 + SQL 字典） | `user / dept / role / dict / post`（5 入口/8 页，含 `post` 金丝雀） | `python run_builder.py all --project <ruoyi-bench> --framework vue --include-standalone --no-user-rules --include "system/user/index,system/dept/index,system/role/index,system/dict/index,system/post/index" --output <out> --workers 2` | [exp3a_honest_run_summary.json](benchmarks/ruoyi/exp3a_honest_run_summary.json)<br>[exp3b_rules_run_summary.json](benchmarks/ruoyi/exp3b_rules_run_summary.json) |
 | **2. WaLiAPI（开源）** | Tauri 2 + React TS + Rust<br>（通用底座 + 跨层 IPC + 大文件区间诚实性） | `ApiKeysPage / ChannelsPage / AuthChannelsPage / AppConfigPage`（4 页） | `python run_builder.py all --project <wali-bench> --framework generic --client-dir . --no-user-rules --include "ApiKeysPage,ChannelsPage,AuthChannelsPage,AppConfigPage" --output <out> --workers 2` | [exp4_wali_smoke_run_summary.json](benchmarks/wali/exp4_wali_smoke_run_summary.json) |
-| **3. 企业仓哨兵 / 全量** | Vue 2.6 + 多模块 Java<br>（真实生产复杂度与大仓并发压测） | 6 页核心哨兵集（见 [docs/16 §2.3](16-semantic-verifier-optimization-experiments.md)）或全量 62 页 | `python run_builder.py all --project <enterprise-kb> --no-user-rules --workers 4 --output <out>`（小批加 `--include "$EXP_INCLUDE"`） | [exp8_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json) |
+| **3. 企业仓哨兵 / 全量** | Vue 2.6 + 多模块 Java<br>（真实生产复杂度与大仓并发压测） | 6 页核心哨兵集（见 [docs/16 §2.3](16-semantic-verifier-optimization-experiments.md)）或全量 62 页 | `python run_builder.py all --project <enterprise-kb> --no-user-rules --workers 4 --output <out>`（小批加 `--include "$EXP_INCLUDE"`） | [exp9_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.json) |
 
 ---
 
@@ -83,11 +83,12 @@ python run_builder.py analyze --output-dir <output_dir> --redact-paths \
 | **RuoYi Exp 3b（+极简规则）** | `azh-dsf-4.1` | 8 / 8 (100%) | 7/8 (87.5%) | 129/140 (92.1%) | — | 381.7 | 85 / 1.19M | 0 / 0 |
 | **WaLiAPI Exp 4（跨栈零规则）** | `azh-dsf-4.1` | 4 / 4 (100%) | 2/4 (50.0%) | 62/71 (87.3%) | — | 285.4 | 52 / 0.56M | 1 / 0 |
 | **enterprise-kb Exp 7（62 页）** | `azh-dsf-4.1` | 61 / 62 (98.4%) | 46/62 (74.2%) | 985/1048 (94.0%) | — | 1,681.6 | 723 / 9.10M | 2 / 1 |
-| **enterprise-kb Exp 8（62 页，基线锚点）** | `workbuddy-dsf-4.1` | **62 / 62 (100%)** | **48/61 (78.7%)**（首轮） | **975/996 (97.9%)** | **0 / 62** | **1,188.2** + 88.3 | 511 + 28 / 8.90M | **0 / 0** |
+| **enterprise-kb Exp 8（62 页）** | `workbuddy-dsf-4.1` | **62 / 62 (100%)** | 48/61 (78.7%)（首轮） | 975/996 (97.9%) | **0 / 62** | 1,188.2 + 88.3 | 511 + 28 / 8.90M | **0 / 0** |
+| **enterprise-kb Exp 9（`3d81d8b` 加固后，最新基线）** | `workbuddy-dsf-4.1` | **62 / 62 (100%)** | **52/61 (85.2%)**（首轮） | **989/1015 (97.4%)** | **0 / 62** | 1,431.0 + 213.9 | **501 + 22 / 8.76M** | **0 / 0** |
 
 ### 2. `code2req analyze` 实跑基线留档（2026-12-08）
 
-- **标准基线 JSON**：[exp8_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.md)）
-  - 62/62 全部通过，规则实证率 **97.9% (975/996)**，盲审不完整通过页 **0/62**，截断/重试 **0/0**，仅 1 条无行号规则（`ANCHOR_ONLY_UNCHECKED_RULES`）与 6 页 Stage 2 失效重跑。
-  - 注：该目录 `run_summary.json` 对应续跑 3 页账单（`28` 次调用、`88.3s`），`analyze` 已自动捕获到修复前遗留的 `+1` 账单差值（`BASELINE` 阶段，已在 `6c6f79a` 修复）。
-- **对照验证（`wlt-dsf.4.1` 62 页批次 vs 上述基线）**：`code2req analyze --baseline` 自动拦截 `REGRESSION`，精确标出 3 项退化：`pass_rate` `1.0 → 0.9032`、盲审不完整通过页 `0 → 2`（`SEMANTIC_OMITTED`）、`length_truncations` `0 → 7`。
+- **最新标准基线（Exp 9 · `3d81d8b`）**：[exp9_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.md) | [首轮 62 页脱敏账单](benchmarks/enterprise_kb/exp9_enterprise_kb_full62_run_summary.json)）
+  - 首轮通过 **60/62**（较 Exp 8 首轮 +1 页）、Critic 首过率 **52/61 (85.2%)**（较 Exp 8 提升 **+6.5pp**），首轮调用 **501** 次（较 Exp 8 降 10 次）、总 Token **8.33M**（降 0.20M），且 `usage.calls == sum(stage_calls)` **账单差值为 `0`**；
+  - 2 页 `--resume` 后累计 **62/62 (100%)**，规则实证 **989/1015 (97.4%)**，盲审不完整通过页 **0/62**、无行号未审规则 **0**、截断/重试 **0/0**，相对 Exp 8 基线对比 **PASS**（0 HIGH / 0 MEDIUM 告警）。
+- **Exp 8 历史对照留档**：[exp8_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.md)）；另实测用 Exp 8 对比 `wlt-dsf.4.1` 批次时，`code2req analyze --baseline` 准确拦截 `REGRESSION`（`pass_rate` `1.0 → 0.9032`、盲审不完整页 `0 → 2`、`length_truncations` `0 → 7`）。

@@ -1,0 +1,145 @@
+{
+  "generated_at": "2026-12-08T09:24:42.195790+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 4,
+  "elapsed_seconds": 1430.95,
+  "entries": {
+    "total": 62,
+    "skipped_resume": 0,
+    "succeeded": 60,
+    "failed": 2
+  },
+  "usage": {
+    "calls": 501,
+    "prompt_tokens": 7469472,
+    "completion_tokens": 855680,
+    "total_tokens": 8325152,
+    "retries": 0,
+    "length_truncations": 0,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 61,
+    "critic_rejected": 1,
+    "critic_first_pass": 52,
+    "critic_final_pass": 60,
+    "avg_steps": 3.11,
+    "semantic_checked_rules": 980,
+    "semantic_supported_rules": 955,
+    "semantic_verified_ratio": 0.9745,
+    "semantic_incomplete_pages": 0
+  },
+  "failed_entries": [
+    {
+      "entry": "企业知识库 -> 巡检配置",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/config/",
+      "error": "7 validation errors for TestCaseEntity\ncase_id\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\ntype\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\ntitle\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\npre_condition\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\ninput_and_steps\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\nexpected_ui\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing\nexpected_db\n  Field required [type=missing, input_value={'case_name': '默认列...围为全部知识库'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing"
+    },
+    {
+      "entry": "企业知识库 -> 检索链路追溯",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/retrieveLinkTrace/",
+      "error": "规则 BR_001 的源码文件 'knowledgebasemodule/src/main/resources/mybatis/sqlmap/knowledgebasemodule/m/model/searchrecord_mysql.xml' 未能唯一对应本轮观察到的文件。",
+      "draft_file": "drafts/bd8211997d76ea0e6388fa1eecdb99fb4935c234316db6ec8b1a0e7333b67059.json"
+    }
+  ],
+  "top_slow_entries": [
+    {
+      "entry": "企业知识库 -> 演示（问答助手列表与编排）",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/demo/",
+      "duration_ms": 245968,
+      "steps": 4
+    },
+    {
+      "entry": "企业知识库 -> 新版详情页",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/roDetail/",
+      "duration_ms": 189734,
+      "steps": 5
+    },
+    {
+      "entry": "企业知识库 -> 检索评测任务列表",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalIndex/",
+      "duration_ms": 179436,
+      "steps": 3
+    },
+    {
+      "entry": "企业知识库 - MCP服务详情",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/MCPServe/mcpDetail/",
+      "duration_ms": 177061,
+      "steps": 4
+    },
+    {
+      "entry": "企业知识库 -> 应用授权（授权列表）",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AuditList/auditIndex/",
+      "duration_ms": 148297,
+      "steps": 3
+    }
+  ],
+  "llm_stage_breakdown": {
+    "BASELINE": {
+      "calls": 1,
+      "elapsed_ms": 12297,
+      "prompt_tokens": 9658,
+      "completion_tokens": 1796,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0
+    },
+    "EXPLORE": {
+      "calls": 122,
+      "elapsed_ms": 438325,
+      "prompt_tokens": 2697088,
+      "completion_tokens": 26531,
+      "reasoning_tokens": 0,
+      "cached_tokens": 1081472
+    },
+    "SYNTHESIZE": {
+      "calls": 62,
+      "elapsed_ms": 3092502,
+      "prompt_tokens": 1392755,
+      "completion_tokens": 473549,
+      "reasoning_tokens": 0,
+      "cached_tokens": 449152
+    },
+    "SEMANTIC": {
+      "calls": 237,
+      "elapsed_ms": 1585066,
+      "prompt_tokens": 1079702,
+      "completion_tokens": 156113,
+      "reasoning_tokens": 0,
+      "cached_tokens": 81792
+    },
+    "STAGE2": {
+      "calls": 65,
+      "elapsed_ms": 1381956,
+      "prompt_tokens": 1948865,
+      "completion_tokens": 176159,
+      "reasoning_tokens": 0,
+      "cached_tokens": 737664
+    },
+    "PATCH": {
+      "calls": 9,
+      "elapsed_ms": 102762,
+      "prompt_tokens": 333326,
+      "completion_tokens": 21137,
+      "reasoning_tokens": 0,
+      "cached_tokens": 177536
+    },
+    "API_MAP": {
+      "calls": 5,
+      "elapsed_ms": 17889,
+      "prompt_tokens": 8078,
+      "completion_tokens": 395,
+      "reasoning_tokens": 0,
+      "cached_tokens": 1152
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "verified",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": false,
+    "model_calls": 1,
+    "note": ""
+  }
+}

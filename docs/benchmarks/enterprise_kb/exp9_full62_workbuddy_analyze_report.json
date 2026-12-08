@@ -1,0 +1,230 @@
+{
+  "meta": {
+    "generated_at": "2026-12-08T09:37:31.250046+00:00",
+    "output_dir": "<redacted>",
+    "project_root": "<redacted>",
+    "mode": "full",
+    "workers": 4,
+    "elapsed_seconds": 213.92
+  },
+  "delivery": {
+    "total_pages": 62,
+    "passed_pages": 62,
+    "draft_pages": 0,
+    "failed_entries_count": 0,
+    "pass_rate": 1.0,
+    "critic_evaluated": 2,
+    "critic_first_pass": 1,
+    "critic_first_pass_rate": 0.5,
+    "avg_steps": 4.5
+  },
+  "semantic_health": {
+    "total_rules": 1017,
+    "inferred_rules": 2,
+    "anchor_only_unchecked_rules": 0,
+    "checked_rules": 1015,
+    "supported_rules": 989,
+    "unverifiable_rules": 26,
+    "contradicted_rules": 0,
+    "degraded_rules": 0,
+    "omitted_rules": 0,
+    "rule_verified_ratio": 0.9744,
+    "page_avg_verified_ratio": 0.9737,
+    "incomplete_passed_page_count": 0,
+    "incomplete_passed_pages": [],
+    "lowest_verified_pages": [
+      {
+        "page": "企业知识库 -> API服务",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AppInterfaceService/appInterfaceService/",
+        "ratio": 0.8,
+        "rules": 15,
+        "checked": 15
+      },
+      {
+        "page": "企业知识库 -> 敏感词管理",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/System/SensitiveWord/sensitive/",
+        "ratio": 0.86,
+        "rules": 14,
+        "checked": 14
+      },
+      {
+        "page": "问答助手",
+        "route": "/chat/:id",
+        "ratio": 0.87,
+        "rules": 15,
+        "checked": 15
+      },
+      {
+        "page": "知识健康总览",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/overview/",
+        "ratio": 0.88,
+        "rules": 26,
+        "checked": 26
+      },
+      {
+        "page": "企业知识库 -> 评测运行报告",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalReport/",
+        "ratio": 0.89,
+        "rules": 9,
+        "checked": 9
+      }
+    ]
+  },
+  "quality_signals": {
+    "first_fail_then_fixed_pages": 9,
+    "first_round_contradictions_caught": 7,
+    "stage2_invalidated_pages": 6,
+    "rule_lint_totals": {
+      "RULE_LINT_MISSING_CONST_DEF": 62,
+      "RULE_LINT_GLOBAL_CLAIM": 38,
+      "RULE_LINT_COMPOUND_SINGLE_ANCHOR": 39
+    },
+    "applied_rules_pages": 0,
+    "applied_rule_counts": {}
+  },
+  "efficiency_and_billing": {
+    "usage": {
+      "calls": 22,
+      "prompt_tokens": 393605,
+      "completion_tokens": 45146,
+      "total_tokens": 438751,
+      "retries": 0,
+      "length_truncations": 0,
+      "json_repairs": 0
+    },
+    "stage_calls_sum": 22,
+    "billing_call_gap": 0,
+    "prompt_cache_hit_rate": 0.4098,
+    "reasoning_token_share": 0.0,
+    "llm_stage_breakdown": {
+      "EXPLORE": {
+        "calls": 5,
+        "elapsed_ms": 21449,
+        "prompt_tokens": 122281,
+        "completion_tokens": 1220,
+        "reasoning_tokens": 0,
+        "cached_tokens": 79488
+      },
+      "SYNTHESIZE": {
+        "calls": 2,
+        "elapsed_ms": 121528,
+        "prompt_tokens": 50027,
+        "completion_tokens": 15424,
+        "reasoning_tokens": 0,
+        "cached_tokens": 17920
+      },
+      "SEMANTIC": {
+        "calls": 10,
+        "elapsed_ms": 60780,
+        "prompt_tokens": 52088,
+        "completion_tokens": 8463,
+        "reasoning_tokens": 0,
+        "cached_tokens": 5248
+      },
+      "STAGE2": {
+        "calls": 3,
+        "elapsed_ms": 64750,
+        "prompt_tokens": 82927,
+        "completion_tokens": 8217,
+        "reasoning_tokens": 0,
+        "cached_tokens": 2176
+      },
+      "PATCH": {
+        "calls": 2,
+        "elapsed_ms": 34795,
+        "prompt_tokens": 86282,
+        "completion_tokens": 11822,
+        "reasoning_tokens": 0,
+        "cached_tokens": 56448
+      }
+    },
+    "top_slow_entries": [
+      {
+        "entry": "企业知识库 -> 巡检配置",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/config/",
+        "duration_ms": 205984,
+        "steps": 6
+      },
+      {
+        "entry": "企业知识库 -> 检索链路追溯",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/retrieveLinkTrace/",
+        "duration_ms": 50421,
+        "steps": 3
+      }
+    ]
+  },
+  "log_analysis": {
+    "present": true,
+    "total_lines": 36,
+    "warning_count": 2,
+    "error_count": 0,
+    "top_warnings": [
+      {
+        "template": "[AgenticLoop 门禁驳回 修正 <N>/<N>] ### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]",
+        "count": 2,
+        "sample": "[AgenticLoop 门禁驳回 修正 1/2] ### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]"
+      }
+    ],
+    "top_errors": []
+  },
+  "alerts": [
+    {
+      "severity": "LOW",
+      "code": "STAGE2_INVALIDATIONS",
+      "message": "6 页在 Stage 1 PATCH 后触发了投机 Stage 2 失效重跑。"
+    }
+  ],
+  "comparison": {
+    "passed": true,
+    "regressions": [],
+    "improvements": [],
+    "deltas": {
+      "pass_rate": {
+        "baseline": 1.0,
+        "current": 1.0,
+        "delta": 0.0
+      },
+      "critic_first_pass_rate": {
+        "baseline": 1.0,
+        "current": 0.5,
+        "delta": -0.5
+      },
+      "rule_verified_ratio": {
+        "baseline": 0.9789,
+        "current": 0.9744,
+        "delta": -0.0045
+      },
+      "incomplete_passed_page_count": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "length_truncations": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "retries": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "elapsed_seconds": {
+        "baseline": 88.3,
+        "current": 213.92,
+        "delta": 125.62
+      },
+      "calls": {
+        "baseline": 28,
+        "current": 22,
+        "delta": -6
+      },
+      "total_tokens": {
+        "baseline": 373531,
+        "current": 438751,
+        "delta": 65220
+      }
+    },
+    "baseline_path": "<redacted>"
+  }
+}
