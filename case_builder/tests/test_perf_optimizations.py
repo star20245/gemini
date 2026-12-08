@@ -335,8 +335,8 @@ class TestPerfOptimizations(unittest.TestCase):
                         "feature_name": "测试", "menu_path": "/t", "api_endpoint": "POST /t",
                         "sub_use_cases": [{"use_case_name": "表单", "scene_type": "FORM", "case_business_rules": "校验"}],
                         "business_rules": [
-                            {"rule_id": f"BR_{i}", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": f"Svc.java:{i}", "description": f"rule {i}"}
-                            for i in range(1, 5)
+                            {"rule_id": f"BR_{i}", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": f"Svc.java:{min(i, 4)}", "description": f"rule {i}"}
+                            for i in range(1, 10)
                         ],
                     }
                     raw = json.dumps(srs, ensure_ascii=False)
@@ -514,7 +514,7 @@ class TestPerfOptimizations(unittest.TestCase):
                     code_anchor=f"App.java:{i}",
                     grounding_type="源码实证",
                 )
-                for i in range(1, 5)
+                for i in range(1, 10)
             ]
             asset = FeatureAsset(
                 feature_name="测试页",
@@ -552,7 +552,7 @@ class TestPerfOptimizations(unittest.TestCase):
 
             prov = StubProvider()
             res_sync = SemanticEvidenceVerifier.verify(asset, ctx, prov, mode="strict")
-            self.assertEqual(res_sync.supported_count, 4)
+            self.assertEqual(res_sync.supported_count, 9)
             self.assertEqual(res_sync.verified_ratio, 1.0)
             body_skips = [f for f in res_sync.findings if f.code == "SEMANTIC_BODY_CHECK_SKIPPED"]
             self.assertEqual(len(body_skips), 1)
@@ -604,7 +604,7 @@ class TestPerfOptimizations(unittest.TestCase):
                     code_anchor=f"Svc.java:{i}",
                     grounding_type="源码实证",
                 )
-                for i in range(1, 7)
+                for i in range(1, 12)
             ]
             asset = FeatureAsset(feature_name="微批隔离", menu_path="/iso", api_endpoint="POST /iso", business_rules=rules)
             ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
@@ -614,35 +614,45 @@ class TestPerfOptimizations(unittest.TestCase):
                               reasoning_effort=None, *, response_schema=None):
                     payload = json.loads(messages[1]["content"])
                     rids = [r["rule_id"] for r in (payload.get("rules") or [])]
-                    if rids == ["BR_1", "BR_2", "BR_3"]:
+                    if rids == [f"BR_{i}" for i in range(1, 9)]:
                         verdicts = [
                             {"rule_id": "BR_1", "verdict": "CONTRADICTED", "reason": "条件写反", "evidence_quote": "void m1() {}"},
-                            {"rule_id": "BR_2", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m2() {}"},
-                            {"rule_id": "BR_3", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m3() {}"},
+                            *[
+                                {"rule_id": f"BR_{i}", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": f"void m{i}() {{}}"}
+                                for i in range(2, 9)
+                            ],
                         ]
                         raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
                         return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
-                    if rids == ["BR_4", "BR_5", "BR_6"]:
+                    if rids == ["BR_9", "BR_10", "BR_11"]:
                         return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
-                    if rids == ["BR_4"]:
-                        verdicts = [{"rule_id": "BR_4", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m4() {}"}]
+                    if rids == ["BR_9"]:
+                        verdicts = [{"rule_id": "BR_9", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m9() {}"}]
                         raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
                         return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
-                    if rids == ["BR_5", "BR_6"]:
+                    if rids == ["BR_10", "BR_11"]:
                         return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
-                    if rids == ["BR_5"]:
-                        verdicts = [{"rule_id": "BR_5", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m5() {}"}]
+                    if rids == ["BR_10"]:
+                        verdicts = [{"rule_id": "BR_10", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "void m10() {}"}]
                         raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
                         return TurnResponse(content=raw, parsed_dict={"verdicts": verdicts}, raw_assistant_msg={"role": "assistant", "content": raw})
-                    if rids == ["BR_6"]:
+                    if rids == ["BR_11"]:
                         return TurnResponse(content="", parsed_dict=None, truncated=True, raw_assistant_msg={"role": "assistant", "content": ""})
                     return TurnResponse(content='{"verdicts":[]}', parsed_dict={"verdicts": []}, raw_assistant_msg={"role": "assistant", "content": '{"verdicts":[]}'})
 
             res = SemanticEvidenceVerifier.verify(asset, ctx, _IsolatedProvider(), mode="strict")
             self.assertEqual(res.contradicted_count, 1)
             self.assertTrue(any(f.code == "SEMANTIC_CONTRADICTION" and "BR_1" in f.message for f in res.findings))
-            self.assertTrue(any(f.code == "SEMANTIC_BATCH_SKIPPED" and "BR_6" in f.message for f in res.findings))
+            self.assertTrue(any(f.code == "SEMANTIC_BATCH_SKIPPED" and "BR_11" in f.message for f in res.findings))
             self.assertNotIn("SEMANTIC_VERIFIER_SKIPPED", {f.code for f in res.findings})
+
+    def test_semantic_batch_max_tokens_scales_with_rule_count(self):
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 0), 8192)
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 3), 8192)
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 5), 10240)
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 8), 16384)
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(True, 12), 16384)
+        self.assertEqual(SemanticEvidenceVerifier._batch_max_tokens(False, 2), 16384)
 
     def test_loop_truncation_does_not_pollute_history_messages(self):
         with tempfile.TemporaryDirectory() as tmp:

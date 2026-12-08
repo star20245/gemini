@@ -105,7 +105,8 @@ SRS_BODY_VERIFIER_SYSTEM_PROMPT = """你是一个独立、冷酷的代码实证�
 class SemanticEvidenceVerifier:
     """Zero-history, low-temperature micro-batch parallel evidence-to-claim verifier."""
 
-    RULE_BATCH_SIZE = 3
+    RULE_BATCH_SIZE = 8
+    DEFAULT_MICRO_BATCH_SIZE = 3
     MICRO_BATCH_MAX_TOKENS = 8192
     MAX_PARALLEL_BATCHES = 5
     MAX_ANCHORS_PER_RULE = 6
@@ -519,6 +520,14 @@ class SemanticEvidenceVerifier:
         return [verdict], [finding]
 
     @classmethod
+    def _batch_max_tokens(cls, is_micro: bool, rule_count: int) -> int:
+        if not is_micro:
+            return 16384
+        if rule_count <= cls.DEFAULT_MICRO_BATCH_SIZE:
+            return cls.MICRO_BATCH_MAX_TOKENS
+        return min(16384, max(cls.MICRO_BATCH_MAX_TOKENS, rule_count * 2048))
+
+    @classmethod
     def _run_single_sync(
         cls,
         model_provider: IModelProvider,
@@ -528,8 +537,9 @@ class SemanticEvidenceVerifier:
         *,
         is_body_only: bool = False,
         judge_rules_prompt: str = "",
+        rule_count: int = 0,
     ) -> SemanticAuditOutput:
-        max_tok = cls.MICRO_BATCH_MAX_TOKENS if is_micro else 16384
+        max_tok = cls._batch_max_tokens(is_micro, rule_count)
         base_prompt = SRS_BODY_VERIFIER_SYSTEM_PROMPT if is_body_only else SEMANTIC_VERIFIER_SYSTEM_PROMPT
         sys_prompt = f"{base_prompt}\n\n{judge_rules_prompt}" if judge_rules_prompt else base_prompt
         with llm_call_stage("SEMANTIC"):
@@ -565,6 +575,7 @@ class SemanticEvidenceVerifier:
                 task.is_micro,
                 is_body_only=task.is_body_only,
                 judge_rules_prompt=task.judge_rules_prompt,
+                rule_count=len(task.rule_items),
             )
             return list(out.verdicts), []
         except Exception as exc:
