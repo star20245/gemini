@@ -215,7 +215,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     learn_parser.add_argument("--assets", default="output_cases/all_test_cases.json", help="已生成的 all_test_cases.json 路径")
     learn_parser.add_argument("--min-pages", type=int, default=3, help="高频错聚类最小跨页阈值 (默认 3)")
-    learn_parser.add_argument("--no-user-rules", action="store_true", default=False, help="隔离本机全局共享规则 (~/.casebuilder/rules/*.yml)")
 
     return parser
 

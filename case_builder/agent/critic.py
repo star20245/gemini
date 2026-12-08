@@ -38,9 +38,7 @@ class CriticReport(BaseModel):
     rule_lint_summary: Dict[str, Any] = Field(default_factory=dict, description="Wave-2 规则-锚点对齐静态 Lint 统计")
 
     def stage_issues(self, stage: str) -> List[str]:
-        if self.findings:
-            return [f.message for f in self.findings if f.severity == "ISSUE" and f.stage == stage]
-        return [iss for iss in self.issues if "test_cases" in iss or "测试用例" in iss] if stage == "STAGE2_CASES" else list(self.issues)
+        return [f.message for f in self.findings if f.severity == "ISSUE" and f.stage == stage]
 
 
 @dataclass

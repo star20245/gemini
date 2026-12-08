@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from case_builder.cli import build_parser
 from case_builder.profile import analyze_learning_report
 from case_builder.rules import load_rules
 
@@ -245,3 +248,47 @@ def test_learn_reporter_cross_stack_unique_ids_and_loadable_yaml(tmp_path: Path)
         "writer_rule_lint_compound_single_anchor",
         "writer_rule_lint_global_claim",
     }
+
+
+def test_learn_menu_path_fallback_and_cli_no_dead_flag(tmp_path: Path):
+    # 缺少 feature_name 时应回退到 menu_path（而非已废弃的 entry_path）
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    assets = out_dir / "all_test_cases.json"
+    assets.write_text(
+        json.dumps(
+            [
+                {
+                    "menu_path": "系统管理/用户管理",
+                    "entry_path": "DEAD_ENTRY_PATH",
+                    "business_rules": [
+                        {"rule_id": "BR_001", "description": "删除需确认", "code_anchor": "src/user.go:10-20"}
+                    ],
+                    "agent_metadata": {
+                        "critic_passed": True,
+                        "critic_history": [
+                            {
+                                "turn": 1,
+                                "passed": False,
+                                "findings": [
+                                    {"code": "PSEUDO_UI_INPUT", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": "伪输入"},
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rep = analyze_learning_report(assets, min_pages=1)
+    pages = {p for c in rep.clusters for p in c.pages}
+    assert "系统管理/用户管理" in pages
+    assert "DEAD_ENTRY_PATH" not in pages
+
+    # learn 子命令的空壳参数 --no-user-rules 已清理；build/all 仍保留
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["learn", "--no-user-rules"])
+    assert build_parser().parse_args(["all", "--no-user-rules"]).no_user_rules is True

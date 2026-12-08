@@ -249,7 +249,7 @@ class PipelineOrchestrator:
         return self.project_baseline
 
     def _prepare_feature_bundle(self, entry: ClientEntry) -> Dict[str, Any]:
-        """构建单入口证据包、证据账本与只读工具箱（供同步/异步复用）"""
+        """构建单入口证据包、证据账本与只读工具箱"""
         ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports = self.analyzer.extract_and_slice(
             entry,
             fact_store=self.fact_store if self.config.use_memory else None,

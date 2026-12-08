@@ -4,12 +4,21 @@ import unittest
 from pathlib import Path
 
 from case_builder.agent.critic import (
+    CriticFinding,
+    CriticReport,
     CriticValidator,
     EvidenceContext,
     check_actor_grounding,
     check_pseudo_ui_inputs,
 )
-from case_builder.agent.investigator import AGENTIC_SYSTEM_PROMPT, InvestigatorStage1Output
+from case_builder.agent.investigator import (
+    AGENTIC_SYSTEM_PROMPT,
+    AgenticInvestigator,
+    InvestigatorStage1Output,
+    _apply_verification_tiers,
+)
+from case_builder.agent.loop import GateResult, LoopResult
+from case_builder.agent.semantic_verifier import RuleSemanticVerdict, SemanticVerificationResult
 from case_builder.client.base import ClientEntry, NetworkCall
 from case_builder.facts import VerifiedFactStore
 from case_builder.model.entities import (
@@ -240,6 +249,93 @@ class TestP2CriticAndSchema(unittest.TestCase):
             self.assertTrue(rep_recall.passed)
             self.assertTrue(rep_recall.memory_safe)
             self.assertIn("MISSING_WRITE_ENDPOINT", {f.code for f in rep_recall.findings})
+
+    def test_finalize_stage2_error_and_failure_preserve_stage1_findings(self):
+        """_finalize 合并 Stage 2 异常/驳回时不得丢弃 Stage 1 Tier-2 findings 与 rule_lint_summary"""
+        class _Toolkit:
+            def get_observed_files(self):
+                return set()
+
+            def get_tool_queried_files(self):
+                return set()
+
+        inv = AgenticInvestigator.__new__(AgenticInvestigator)
+        inv.semantic_critic = "strict"
+
+        sem_msg = "规则 BR_001 语义无法证实: 证据不足"
+        lint_summary = {"total_warnings": 2, "by_code": {"RULE_LINT_GLOBAL_CLAIM": {"count": 2}}}
+        stage1_rep = CriticReport(
+            passed=True,
+            warnings=[sem_msg],
+            findings=[CriticFinding(code="SEMANTIC_UNVERIFIABLE", severity="WARNING", stage="STAGE1_SRS",
+                                    blocks_memory=True, message=sem_msg)],
+            grounding_score=0.85,
+            rule_lint_summary=lint_summary,
+        )
+        asset = FeatureAsset(feature_name="演示", menu_path="/demo", api_endpoint="POST /demo/save")
+
+        def finalize(s2_res: LoopResult):
+            loop_res = LoopResult(output=None, gate_result=GateResult(passed=True, payload=stage1_rep))
+            return inv._finalize(
+                loop_res, {"asset": asset, "sem": None}, [], _Toolkit(), set(), "full",
+                s2_res, None, "",
+            )
+
+        # (a) Stage 2 生成报错：保留 Stage 1 findings / rule_lint_summary，并追加生成异常 finding
+        _, rep_err = finalize(LoopResult(error_message="gateway timeout", output=None))
+        codes = {f.code for f in rep_err.findings}
+        self.assertIn("SEMANTIC_UNVERIFIABLE", codes)
+        self.assertIn("STAGE2_GENERATION_ERROR", codes)
+        self.assertFalse(rep_err.passed)
+        self.assertFalse(rep_err.memory_safe)
+        self.assertEqual(rep_err.stage_issues("STAGE2_CASES"), ["Stage 2 测试用例生成异常: gateway timeout"])
+        self.assertEqual(rep_err.rule_lint_summary, lint_summary)
+        # 历史快照未被原地污染
+        self.assertEqual(len(stage1_rep.findings), 1)
+
+        # (b) Stage 2 Critic 驳回：按 finding 合并而非整对象替换
+        pseudo_msg = "TC_1 将 loading 设置为 true 属伪 UI 输入"
+        s2_rep = CriticReport(
+            passed=False,
+            issues=[pseudo_msg],
+            findings=[CriticFinding(code="PSEUDO_UI_INPUT", severity="ISSUE", stage="STAGE2_CASES",
+                                    message=pseudo_msg)],
+            rule_lint_summary={"total_warnings": 0},
+        )
+        _, rep_rej = finalize(LoopResult(output=object(), gate_result=GateResult(passed=False, payload=s2_rep)))
+        codes = {f.code for f in rep_rej.findings}
+        self.assertIn("SEMANTIC_UNVERIFIABLE", codes)
+        self.assertIn("PSEUDO_UI_INPUT", codes)
+        self.assertFalse(rep_rej.passed)
+        self.assertFalse(rep_rej.memory_safe)
+        self.assertEqual(rep_rej.stage_issues("STAGE2_CASES"), [pseudo_msg])
+        self.assertEqual(rep_rej.rule_lint_summary, lint_summary)
+        self.assertEqual(len(stage1_rep.findings), 1)
+
+    def test_apply_verification_tiers_aligns_default_br_id_and_whitespace(self):
+        """空 rule_id 与带空白/小写 rule_id 均应按 BR_{idx:03d} 归一化匹配 SUPPORTED"""
+        asset = FeatureAsset(
+            feature_name="演示",
+            menu_path="/demo",
+            api_endpoint="POST /demo/save",
+            business_rules=[
+                BusinessRuleEntity(rule_id="", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                                   code_anchor="Demo.java:1", description="空 rule_id"),
+                BusinessRuleEntity(rule_id=" br_002 ", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                                   code_anchor="Demo.java:2", description="空白小写 rule_id"),
+                BusinessRuleEntity(rule_id="BR_003", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                                   code_anchor="Demo.java:3", description="未 SUPPORTED"),
+            ],
+        )
+        sem_res = SemanticVerificationResult(verdicts=[
+            RuleSemanticVerdict(rule_id="BR_001", verdict="SUPPORTED"),
+            RuleSemanticVerdict(rule_id="BR_002", verdict="SUPPORTED"),
+        ])
+        _apply_verification_tiers(asset, sem_res)
+        tiers = [r.verification_tier for r in asset.business_rules]
+        self.assertEqual(tiers[0], "SEMANTIC")
+        self.assertEqual(tiers[1], "SEMANTIC")
+        self.assertEqual(tiers[2], "ANCHOR")
 
     def test_single_source_of_truth_prompt_schemas_stay_in_sync_with_pydantic(self):
         """验证三大核心 Prompt 中的输出 JSON 模板均由 Pydantic 单一数据源自动生成，不再发生字段漂移"""

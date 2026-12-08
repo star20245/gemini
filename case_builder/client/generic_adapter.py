@@ -78,7 +78,8 @@ class GenericClientAdapter(IClientAdapter):
         aliases: List[Tuple[str, List[str]]] = []
         if cfg_path:
             try:
-                raw = open(cfg_path, "r", encoding="utf-8", errors="ignore").read()
+                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
                 data = json.loads(cls._strip_jsonc(raw))
                 co = data.get("compilerOptions") if isinstance(data, dict) else None
                 if isinstance(co, dict):

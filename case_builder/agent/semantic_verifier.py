@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 from pydantic import BaseModel, Field
 
@@ -29,7 +29,9 @@ class RuleEvidenceItem(BaseModel):
     code_excerpt: str = ""
 
 
-class RuleSemanticVerdict(BaseModel):
+class _LlmRuleSemanticVerdict(BaseModel):
+    """面向 LLM 的规则语义裁决 Schema（仅暴露可被模型生成的字段）。"""
+
     rule_id: str = Field(description="待核验 rule_id，或正文矛盾固定填 SRS_BODY")
     reason: str = Field(default="", description="中文判定理由；若 CONTRADICTED 须指出源码与规则/正文的明确冲突")
     evidence_quote: str = Field(default="", description="核对依据的源码原句；若 CONTRADICTED 须原样摘抄冲突源码行")
@@ -37,8 +39,35 @@ class RuleSemanticVerdict(BaseModel):
     unsupported_clauses: List[str] = Field(default_factory=list, description="仅当 verdict 为 UNVERIFIABLE 时填写未证实子句（最多 3 条，每条<=80字）")
 
 
+class RuleSemanticVerdict(_LlmRuleSemanticVerdict):
+    """系统内部裁决：在 LLM 字段之外叠加系统专属的结构化状态标记。"""
+
+    degraded: bool = Field(default=False, description="是否因截断或调用异常触发局部降级")
+    omitted: bool = Field(default=False, description="是否因盲审器漏判未返回而由系统兜底填充")
+
+
 class SemanticAuditOutput(LLMBaseModel):
-    verdicts: List[RuleSemanticVerdict] = Field(default_factory=list)
+    # 仅引用 _LlmRuleSemanticVerdict，确保送给大模型的 JSON Schema 不泄露内部状态字段。
+    verdicts: List[_LlmRuleSemanticVerdict] = Field(default_factory=list)
+
+
+def _as_internal_verdict(item: Any) -> RuleSemanticVerdict:
+    """把任意来源的裁决条目归一化为内部 RuleSemanticVerdict，并隔离模型伪造的状态字段。"""
+    if isinstance(item, RuleSemanticVerdict):
+        return item
+    if isinstance(item, _LlmRuleSemanticVerdict):
+        return RuleSemanticVerdict(**item.model_dump(), degraded=False, omitted=False)
+    if isinstance(item, dict):
+        llm_v = _LlmRuleSemanticVerdict.model_validate(item)
+        return RuleSemanticVerdict(**llm_v.model_dump(), degraded=False, omitted=False)
+    raise ValueError(f"不支持的语义裁决条目类型: {type(item).__name__}")
+
+
+def _as_internal_verdicts(parsed: Any) -> List[RuleSemanticVerdict]:
+    """兼容 SemanticAuditOutput / 裁决序列两种入参，统一转换为内部裁决列表。"""
+    if isinstance(parsed, SemanticAuditOutput):
+        return [_as_internal_verdict(v) for v in parsed.verdicts]
+    return [_as_internal_verdict(v) for v in parsed]
 
 
 class SemanticVerificationResult(BaseModel):
@@ -252,8 +281,7 @@ class SemanticEvidenceVerifier:
             changed_u = {rid.strip().upper() for rid in changed_rule_ids if rid and rid.strip()}
             omitted_u = {rid.strip().upper() for rid in (previous_result.omitted_rule_ids or []) if rid and rid.strip()}
             for v in previous_result.verdicts:
-                rsn = v.reason or ""
-                if "漏判" in rsn or "未返回" in rsn or "局部降级" in rsn:
+                if v.degraded or v.omitted:
                     omitted_u.add((v.rule_id or "").strip().upper())
             for v in previous_result.verdicts:
                 vid = (v.rule_id or "").strip().upper()
@@ -379,30 +407,37 @@ class SemanticEvidenceVerifier:
         return tasks
 
     @staticmethod
-    def _parse_semantic_output(raw: Any) -> SemanticAuditOutput:
+    def _parse_semantic_output(raw: Any) -> List[RuleSemanticVerdict]:
         if isinstance(raw, SemanticAuditOutput):
-            return raw
-        if not isinstance(raw, dict) or not isinstance(raw.get("verdicts"), list):
+            return [_as_internal_verdict(v) for v in raw.verdicts]
+        if isinstance(raw, list):
+            raw_items: List[Any] = raw
+        elif isinstance(raw, dict) and isinstance(raw.get("verdicts"), list):
+            raw_items = list(raw["verdicts"])
+        else:
             raise ValueError("Tier-2 盲审响应缺少合法 verdicts 列表")
         valid_verdicts: List[RuleSemanticVerdict] = []
-        for idx, item in enumerate(raw["verdicts"]):
+        for idx, item in enumerate(raw_items):
             try:
-                valid_verdicts.append(RuleSemanticVerdict.model_validate(item))
+                # 先按面向 LLM 的 Schema 严格校验，再叠加系统状态，避免模型通过 JSON 夹带状态字段。
+                llm_v = _LlmRuleSemanticVerdict.model_validate(item)
+                valid_verdicts.append(RuleSemanticVerdict(**llm_v.model_dump(), degraded=False, omitted=False))
             except Exception as exc:
                 logger.warning("[SemanticVerifier] 忽略格式异常的单项 verdict[%s]: %s", idx, exc)
-        return SemanticAuditOutput(verdicts=valid_verdicts)
+        return valid_verdicts
 
     @staticmethod
     def _combine_with_reusable(
         items: List[RuleEvidenceItem],
         reusable: Dict[str, RuleSemanticVerdict],
-        fresh: SemanticAuditOutput,
-    ) -> SemanticAuditOutput:
+        fresh: Union[SemanticAuditOutput, Sequence[RuleSemanticVerdict]],
+    ) -> List[RuleSemanticVerdict]:
+        fresh_verdicts = _as_internal_verdicts(fresh)
         if not reusable:
-            return fresh
+            return fresh_verdicts
         verdicts: List[RuleSemanticVerdict] = []
-        fresh_map = {(v.rule_id or "").strip().upper(): v for v in fresh.verdicts}
-        for v in fresh.verdicts:
+        fresh_map = {(v.rule_id or "").strip().upper(): v for v in fresh_verdicts}
+        for v in fresh_verdicts:
             if (v.rule_id or "").strip().upper() == "SRS_BODY":
                 verdicts.append(v)
         for it in items:
@@ -411,17 +446,17 @@ class SemanticEvidenceVerifier:
                 verdicts.append(fresh_map[uid])
             elif uid in reusable:
                 verdicts.append(reusable[uid])
-        return SemanticAuditOutput(verdicts=verdicts)
+        return verdicts
 
     @staticmethod
-    def _evaluate(items: List[RuleEvidenceItem], parsed: SemanticAuditOutput, norm_mode: str) -> SemanticVerificationResult:
+    def _evaluate(items: List[RuleEvidenceItem], parsed: Union[SemanticAuditOutput, Sequence[RuleSemanticVerdict]], norm_mode: str) -> SemanticVerificationResult:
         known = {it.rule_id.upper(): it.rule_id for it in items}
         imap = {it.rule_id.upper(): it for it in items}
         findings, verdicts, ex_map, omitted_ids, unv_clauses = [], [], {}, [], {}
         sup, con, unv, omitted, seen = 0, 0, 0, 0, set()
         sev = "ISSUE" if norm_mode == "strict" else "WARNING"
 
-        for v in parsed.verdicts:
+        for v in _as_internal_verdicts(parsed):
             rid_u = (v.rule_id or "").strip().upper()
             if rid_u == "SRS_BODY":
                 if v.verdict == "CONTRADICTED":
@@ -451,7 +486,7 @@ class SemanticEvidenceVerifier:
                 findings.append(CriticFinding(code="SEMANTIC_CONTRADICTION", severity=sev, stage="STAGE1_SRS", blocks_memory=True, message=msg))
             else:
                 unv += 1
-                if "局部降级" in (nv.reason or ""):
+                if nv.degraded:
                     omitted += 1
                     omitted_ids.append(orig_id)
                     findings.append(CriticFinding(
@@ -472,7 +507,7 @@ class SemanticEvidenceVerifier:
             omitted += 1
             unv += 1
             omitted_ids.append(orig_id)
-            verdicts.append(RuleSemanticVerdict(rule_id=orig_id, reason="盲审器未返回该规则的判定结果", evidence_quote="", verdict="UNVERIFIABLE"))
+            verdicts.append(RuleSemanticVerdict(rule_id=orig_id, reason="盲审器未返回该规则的判定结果", evidence_quote="", verdict="UNVERIFIABLE", omitted=True))
             findings.append(CriticFinding(code="SEMANTIC_OMITTED", severity="WARNING", stage="STAGE1_SRS", blocks_memory=True,
                                           message=f"规则 {orig_id} 在 Tier-2 语义盲审中被漏判，已标记为无法证实并阻断写入记忆。"))
 
@@ -509,8 +544,8 @@ class SemanticEvidenceVerifier:
     def _single_rule_skip(item: RuleEvidenceItem, exc: Exception) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
         logger.warning("[SemanticVerifier] 规则 %s 复验降级跳过: %s", item.rule_id, exc)
         reason = f"局部降级: 单条复验截断或异常 ({type(exc).__name__}): {str(exc)[:120]}"
-        verdict = RuleSemanticVerdict(rule_id=item.rule_id, reason=reason, evidence_quote="", verdict="UNVERIFIABLE")
-        # 唯一一条 SEMANTIC_BATCH_SKIPPED finding 统一由 _evaluate() 依据“局部降级”生成，
+        verdict = RuleSemanticVerdict(rule_id=item.rule_id, reason=reason, evidence_quote="", verdict="UNVERIFIABLE", degraded=True)
+        # 唯一一条 SEMANTIC_BATCH_SKIPPED finding 统一由 _evaluate() 依据结构化 degraded 标记生成，
         # 此处不再重复产出，避免同一规则出现重复 finding。
         return [verdict], []
 
@@ -535,7 +570,7 @@ class SemanticEvidenceVerifier:
         rule_count: int = 0,
         effort: Optional[str] = None,
         use_effort_override: bool = False,
-    ) -> SemanticAuditOutput:
+    ) -> List[RuleSemanticVerdict]:
         max_tok = cls._batch_max_tokens(is_micro, rule_count)
         base_prompt = SRS_BODY_VERIFIER_SYSTEM_PROMPT if is_body_only else SEMANTIC_VERIFIER_SYSTEM_PROMPT
         sys_prompt = f"{base_prompt}\n\n{judge_rules_prompt}" if judge_rules_prompt else base_prompt
@@ -580,7 +615,7 @@ class SemanticEvidenceVerifier:
                 effort=effort,
                 use_effort_override=use_effort_override,
             )
-            return list(out.verdicts), []
+            return list(out), []
         except Exception as exc:
             if isinstance(exc, GatewayRequestError):
                 # 网关请求被拒绝或重试耗尽时，重试同样的 payload 只会放大故障（二分拆批会把
@@ -693,7 +728,7 @@ class SemanticEvidenceVerifier:
             judge_rules_prompt=judge_rules_prompt, sources=sources,
         )
         if not tasks:
-            combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput())
+            combined = cls._combine_with_reusable(items, reusable, [])
             return cls._evaluate(items, combined, norm_mode)
         extra_findings: List[CriticFinding] = []
         all_verdicts: List[RuleSemanticVerdict] = []
@@ -775,9 +810,7 @@ class SemanticEvidenceVerifier:
                             if p1_v is None or p1_v.verdict != "CONTRADICTED":
                                 continue
                             p2_v = p2_by_id.get(uid)
-                            if p2_v is None or (
-                                p2_v.verdict == "UNVERIFIABLE" and "局部降级" in (p2_v.reason or "")
-                            ):
+                            if p2_v is None or p2_v.degraded:
                                 preserved_p1.append(p1_v)
                                 preserved_ids.add(uid)
                         filtered_p2 = [
@@ -799,7 +832,7 @@ class SemanticEvidenceVerifier:
                             if not (escalate_body and f.code == "SEMANTIC_BODY_CHECK_SKIPPED")
                         ]
                         extra_findings = kept_findings + p2_findings
-            combined = cls._combine_with_reusable(items, reusable, SemanticAuditOutput(verdicts=all_verdicts))
+            combined = cls._combine_with_reusable(items, reusable, all_verdicts)
             res = cls._evaluate(items, combined, norm_mode)
             if extra_findings:
                 existing = {(f.code, f.severity, f.message) for f in res.findings}

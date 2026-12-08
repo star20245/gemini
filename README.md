@@ -26,6 +26,10 @@
    确立“重图谱、薄通用、`VueAdapter` 冻结为存量加速层”架构，清空内核与外围诊断器的栈硬编码，落地裁判可见区间诚实性（区分直接冲突与缺失证伪）、3 条语言无关 `rule_lint`、投机 Stage 2 签名失效重跑、4 字段扁平规则层（`.casebuilder/rules.yml`）与纯结构化只读离线诊断器（`code2req learn`），并附 RuoYi（Exp 1–3）、WaLiAPI Tauri+React+Rust（Exp 4）及脱敏企业多模块仓（Exp 5）三套实测基准。
 8. **[通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计](docs/15-core-boundary-realignment-and-refactor-assessment.md)**  
    彻底切断加速层向通用内核的残留外溢，收敛同步线程池单轨执行（移除异步双轨镜像与 `httpx`），将通用 JS/TS API 封装静态追踪下沉至共享底座并加固 `GenericClientAdapter`。
+9. **[全链路阶段与产物地图](docs/14-live-viewer-and-artifact-map.md)**  
+   以 `.codegraph/` / `.casebuilder/` / `output_cases/` 三大目录为轴，逐阶段梳理 CLI 入口、产出文件路径与读写缓存属性及下游消费方。
+10. **[Tier-2 语义盲审耗时与成本优化实验手册](docs/16-semantic-verifier-optimization-experiments.md)**  
+   基于 `git worktree` 单变量隔离的 P1→P3 实证实验设计，量化 `SemanticEvidenceVerifier` 的耗时与 Token 成本优化路径。
 
 ---
 
@@ -36,7 +40,7 @@
 ![数据架构全景图](docs/assets/data-architecture.svg)
 
 - **双通道跨层对齐**：通道 A 通过 `PathNormalizer` 抹平 `/api`、ContextPath、`.do` 后缀及路径参数差异并执行 SQLite 递归 CTE 切片；通道 B 直接消费 CodeGraph 合成的跨层调用边（`tier='client→server'`），支持 HTTP / Tauri IPC / Event / RPC。
-- **单轮一体化 + 共享前缀回退**：`--mode full` 默认基于 `UnifiedFeatureOutput` 单轮产出 SRS 与测试用例；若未产齐用例则自动接续 Stage 1 会话前缀（`<= 60K` 字符复用 KV-Cache）进入 Stage 2 补全。
+- **单轮一体化 + 共享前缀回退**：`--mode full` 默认基于 `UnifiedFeatureOutput` 单轮产出 SRS 与测试用例；若未产齐用例则自动接续 Stage 1 会话前缀（`<= 140K` 字符复用 KV-Cache）进入 Stage 2 补全。
 - **同步单轨并发内核**：统一通过 `PipelineOrchestrator.run_pipeline`（`ThreadPoolExecutor` + `requests.Session` 连接池 + 网关并发信号量）调度全链路执行。
 - **三层实证门禁与交付隔离**：Tier-1 `CriticValidator`（v4，8 条规则 + 行区间账本 + 3 条语言无关 `rule_lint`）+ Tier-2 `SemanticEvidenceVerifier`（零历史封闭方法盲审 + 裁判可见区间诚实性 + `unsupported_clauses` 子句缺口）+ Tier-3 `IVerifier` SPI；未通过门禁的资产隔离落盘 `drafts/<sha256>.json`，投机 Stage 2 检测到 Stage 1 签名变更时自动失效重跑。
 - **便携式 4 字段规则层与只读离线诊断**：项目语义规范收口至 `.casebuilder/rules.yml`（`id`/`role`/`when`/`text`，未命中 0 字符注入，支持 `--no-user-rules` 隔离）；产后可通过 0-LLM `code2req learn` 基于结构化信号（`rejected_samples`、`semantic_verdicts`、`rule_lint`、`critic_history.findings`）输出 A/B/C 分桶诊断报告与唯一 ID 规则骨架。
@@ -60,7 +64,9 @@ code_to_requirements/
 │   ├── 05-verified-memory-and-adaptive-agent.md               # 实证项目记忆、自适应调查与三速学习闭环
 │   ├── 09-agentic-architecture-evolution.md                   # 智能体架构全面演进与实测报告 (Phase 1–7)
 │   ├── 13-portable-profile-and-chronic-rule-learning.md       # 便携式 4 字段规则层、内核去定制化与三栈基准报告
-│   └── 15-core-boundary-realignment-and-refactor-assessment.md # 通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计
+│   ├── 14-live-viewer-and-artifact-map.md                     # 全链路阶段与产物地图
+│   ├── 15-core-boundary-realignment-and-refactor-assessment.md # 通用内核边界归位、同步单轨收敛与 JS/TS API 追踪下沉设计
+│   └── 16-semantic-verifier-optimization-experiments.md       # Tier-2 语义盲审耗时与成本优化实验手册
 ├── skills/
 │   └── code2req/
 │       └── SKILL.md                                           # 供 AI 编程助手自动驱动本 CLI 的标准 Skill 规范
@@ -204,7 +210,7 @@ python run_builder.py discover-dicts --project /path/to/project --refresh
 | `--workers` / `--resume` | `build`/`all`：批量构建并发线程数；断点续跑（基于 `profile_hash` + `evidence_hashes` 内容寻址跳过） | `3` / `False` |
 | `--max-steps` / `--max-critic-retries` | `build`/`all`：内循环 I 最大总步数（`1` 为单轮直出）与 Critic 独立修正配额 | `5` / `1` |
 | `--no-memory` / `--clear-memory` / `--memory-file` | `build`/`all`：禁用、清空重建或指定 `.casebuilder/facts.json` 路径 | `False` / `None` |
-| `--no-user-rules` | `build`/`all`/`learn`：隔离本机全局共享规则 `~/.casebuilder/rules/*.yml`（等价于环境变量 `CASEBUILDER_NO_USER_RULES=1`） | `False` |
+| `--no-user-rules` | `build`/`all`：隔离本机全局共享规则 `~/.casebuilder/rules/*.yml`（等价于环境变量 `CASEBUILDER_NO_USER_RULES=1`） | `False` |
 | `--assets` / `--min-pages` | `learn`（及 `audit --assets`）：指定 `all_test_cases.json` 路径与高频错聚类最小跨页阈值 | `output_cases/all_test_cases.json` / `3` |
 | `--dict-file` / `--context-file` | `scan`/`build`/`all`/`export`/`audit`：外部字典快照或综合先验上下文包 JSON | `None` |
 | `--output` | 交付资产输出目录或体检报告输出路径 | `<project>/output_cases` |

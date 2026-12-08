@@ -100,7 +100,7 @@ def _call_signature(tc: ToolCall) -> str:
 
 
 class AgentLoop:
-    """Multi-turn explore -> synthesize -> gate verification loop (sync & native async)."""
+    """Multi-turn explore -> synthesize -> gate verification loop (sync)."""
 
     def __init__(
         self, model_provider: IModelProvider, tools: ToolRegistry, final_schema: Type[BaseModel],

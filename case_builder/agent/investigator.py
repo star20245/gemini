@@ -169,14 +169,15 @@ AGENTIC_FULL_SYSTEM_PROMPT = _PROMPT_BODY.format(
 
 
 def _apply_verification_tiers(asset: FeatureAsset, sem_res: Optional[SemanticVerificationResult]) -> None:
-    supported = {v.rule_id for v in (sem_res.verdicts if sem_res else []) if v.verdict == "SUPPORTED"}
+    supported = {(v.rule_id or "").strip().upper() for v in (sem_res.verdicts if sem_res else []) if v.verdict == "SUPPORTED"}
     for idx, rule in enumerate(asset.business_rules, 1):
         if rule.verification_tier == "EXECUTED":
             continue
         atxt = (rule.code_anchor or "").strip()
+        rid_u = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
         if "契约推演" in atxt or (not atxt and rule.anchor is None):
             rule.verification_tier = "INFERRED"
-        elif (rule.rule_id or f"BR_{idx}") in supported or (rule.rule_id and rule.rule_id in supported):
+        elif rid_u in supported:
             rule.verification_tier = "SEMANTIC"
         else:
             rule.verification_tier = "ANCHOR"
@@ -548,7 +549,12 @@ class AgenticInvestigator:
         tool_queried_files: set, mode: str, s2_res: Optional[LoopResult], stage2_shared_prefix: Optional[bool], stage2_skipped_reason: str,
     ) -> Tuple[FeatureAsset, CriticReport]:
         asset: FeatureAsset = state["asset"] if state["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
-        critic: CriticReport = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False, issues=["未执行校验"])
+        critic: CriticReport = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(
+            passed=False,
+            issues=["未执行校验"],
+            findings=[CriticFinding(code="CRITIC_NOT_RUN", severity="ISSUE", stage="STAGE1_SRS", message="未执行校验", blocks_memory=True)],
+        )
+        critic = critic.model_copy(deep=True)
         history = list(loop_res.gate_history)
         stage2_error = ""
         if s2_res is not None:
@@ -558,20 +564,32 @@ class AgenticInvestigator:
             if s2_res.error_message or s2_res.output is None:
                 stage2_error = s2_res.error_message or "Stage 2 未产出合法测试用例 JSON"
                 err_issue = f"Stage 2 测试用例生成异常: {stage2_error}"
-                critic = CriticReport(passed=False, issues=list(critic.issues) + [err_issue], warnings=list(critic.warnings), grounding_score=round(max(0.0, critic.grounding_score - 0.15), 2))
+                err_finding = CriticFinding(
+                    code="STAGE2_GENERATION_ERROR", severity="ISSUE", stage="STAGE2_CASES",
+                    blocks_memory=True, message=err_issue,
+                )
+                _merge_findings(critic, [err_finding])
                 history.append({"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": s2_res.steps_taken or 1, "passed": False, "grounding_score": critic.grounding_score, "issues": [err_issue], "warnings": [],
                                 "findings": [{"code": "STAGE2_GENERATION_ERROR", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": err_issue}]})
             elif not state.get("post_speculative_patched") and critic.passed and s2_res.gate_result and isinstance(s2_res.gate_result.payload, CriticReport):
                 s2_rep = s2_res.gate_result.payload
                 if not s2_rep.passed:
-                    critic = s2_rep
+                    existing_keys = {(f.code, f.severity, f.stage, f.message) for f in critic.findings}
+                    new_s2_findings = [f for f in s2_rep.findings if (f.code, f.severity, f.stage, f.message) not in existing_keys]
+                    if not s2_rep.findings and s2_rep.issues:
+                        known_msgs = {f.message for f in critic.findings}
+                        new_s2_findings = [
+                            CriticFinding(code="STAGE2_CASES_ISSUE", severity="ISSUE", stage="STAGE2_CASES", message=iss)
+                            for iss in s2_rep.issues if iss not in known_msgs
+                        ]
+                    _merge_findings(critic, new_s2_findings)
                 elif s2_rep.warnings:
-                    existing_w = set(critic.warnings)
-                    for f in s2_rep.findings:
-                        if f.severity == "WARNING" and f.message not in existing_w:
-                            critic.findings.append(f)
-                            critic.warnings.append(f.message)
-                            existing_w.add(f.message)
+                    existing_keys = {(f.code, f.severity, f.stage, f.message) for f in critic.findings}
+                    new_warnings = [
+                        f for f in s2_rep.findings
+                        if f.severity == "WARNING" and (f.code, f.severity, f.stage, f.message) not in existing_keys
+                    ]
+                    _merge_findings(critic, new_warnings)
 
         sem: Optional[SemanticVerificationResult] = state["sem"]
         meta: Dict[str, Any] = {

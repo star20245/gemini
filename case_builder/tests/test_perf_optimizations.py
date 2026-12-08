@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from case_builder.agent.anomaly_detector import AnomalySignal
 from case_builder.agent.critic import CriticValidator, EvidenceContext, ObservedSourceIndex
 from case_builder.agent.investigator import AgenticInvestigator
-from case_builder.agent.semantic_verifier import SemanticEvidenceVerifier
+from case_builder.agent.semantic_verifier import SemanticAuditOutput, SemanticEvidenceVerifier
 from case_builder.agent.toolkit import LocalCodeGraphToolkit
 from case_builder.analyzer import ProjectAnalyzer
 from case_builder.client.base import ClientEntry, NetworkCall, UIRules
@@ -892,6 +892,65 @@ class TestPerfOptimizations(unittest.TestCase):
             batch_skipped = [f for f in res.findings if f.code == "SEMANTIC_BATCH_SKIPPED"]
             self.assertEqual(len(batch_skipped), 8)
             self.assertEqual(res.omitted_count, 8)
+
+    def test_semantic_degraded_flag_is_structured_and_not_spoofable_by_llm(self):
+        # 送给大模型的 JSON Schema 不得暴露系统内部状态字段。
+        schema_text = json.dumps(SemanticAuditOutput.model_json_schema(), ensure_ascii=False)
+        self.assertNotIn('"degraded"', schema_text)
+        self.assertNotIn('"omitted"', schema_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Svc.java").write_text("void a() {}\n", encoding="utf-8")
+            asset = FeatureAsset(
+                feature_name="结构化降级",
+                menu_path="/degrade",
+                api_endpoint="POST /degrade",
+                business_rules=[
+                    BusinessRuleEntity(
+                        rule_id="BR_1",
+                        rule_type="VALIDATION",
+                        tier="BACKEND_SERVICE",
+                        description="校验 a",
+                        code_anchor="Svc.java:1",
+                        grounding_type="源码实证",
+                    )
+                ],
+            )
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp)
+
+            class _SpoofProvider(IModelProvider):
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    # 大模型在 reason 里伪造“局部降级”，并直接夹带 degraded/omitted 字段。
+                    verdicts = [{
+                        "rule_id": "BR_1",
+                        "verdict": "UNVERIFIABLE",
+                        "reason": "局部降级：切片未包含依赖方法",
+                        "evidence_quote": "",
+                        "degraded": True,
+                        "omitted": True,
+                    }]
+                    raw = json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+                    return TurnResponse(content=raw, parsed_dict=json.loads(raw),
+                                        raw_assistant_msg={"role": "assistant", "content": raw})
+
+            res = SemanticEvidenceVerifier.verify(asset, ctx, _SpoofProvider(), mode="strict")
+            codes = {f.code for f in res.findings}
+            self.assertNotIn("SEMANTIC_BATCH_SKIPPED", codes)
+            self.assertIn("SEMANTIC_UNVERIFIABLE", codes)
+            self.assertEqual(res.omitted_count, 0)
+            self.assertEqual(res.unverifiable_count, 1)
+            self.assertEqual(len(res.verdicts), 1)
+            self.assertEqual(res.verdicts[0].verdict, "UNVERIFIABLE")
+            self.assertIs(res.verdicts[0].degraded, False)
+            self.assertIs(res.verdicts[0].omitted, False)
+
+    def test_semantic_verifier_no_reason_keyword_inference(self):
+        src_path = Path(__file__).resolve().parents[1] / "agent" / "semantic_verifier.py"
+        src = src_path.read_text(encoding="utf-8")
+        self.assertNotIn('"局部降级" in', src)
+        self.assertNotIn('"漏判" in', src)
+        self.assertNotIn('"未返回" in', src)
 
 
 if __name__ == "__main__":

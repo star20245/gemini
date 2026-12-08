@@ -53,7 +53,8 @@ class VerifiedFactStore:
                 self._ledger = FactLedger()
                 return
             try:
-                raw = open(self.facts_path, "r", encoding="utf-8").read()
+                with open(self.facts_path, "r", encoding="utf-8") as f:
+                    raw = f.read()
                 if raw.strip():
                     data = json.loads(raw)
                     if isinstance(data, dict) and isinstance(data.get("facts"), dict):
@@ -197,7 +198,8 @@ class VerifiedFactStore:
         lessons: List[FeedbackLesson] = []
         if os.path.isfile(self.human_feedback_path):
             try:
-                raw = open(self.human_feedback_path, "r", encoding="utf-8", errors="ignore").read()
+                with open(self.human_feedback_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
                 cleaned = re.sub(r"<!--[\s\S]*?-->", "", raw)
                 for raw_line in cleaned.splitlines():
                     line = raw_line.strip()

@@ -208,7 +208,7 @@ def analyze_learning_report(
             entry["samples"].append(sample)
 
     for feat in features:
-        page_name = str(feat.get("feature_name") or feat.get("entry_path") or "unknown")
+        page_name = str(feat.get("feature_name") or feat.get("menu_path") or "unknown")
         page_exts = _extract_page_code_exts(feat)
         meta = feat.get("agent_metadata") or {}
         is_draft = bool(feat.get("_is_draft")) or not bool(meta.get("critic_passed", True))
