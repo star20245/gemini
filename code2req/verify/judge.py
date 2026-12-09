@@ -21,7 +21,7 @@ from ..deliver.schema import (
     _LlmVerdict,
     parse_model_list_resilient,
 )
-from ..runtime.llm import GatewayRequestError, IModelProvider, llm_call_stage
+from ..runtime.llm import GatewayRequestError, IModelProvider, current_entry_label, llm_call_stage
 from ..substrate.workspace import ProjectRule, format_rules_prompt, match_rules
 from .critic import EvidenceContext, ObservedSourceIndex
 
@@ -74,6 +74,11 @@ SRS_BODY_SYSTEM_PROMPT = """你是一个独立、严谨的代码实证审计裁�
 2. 若无明确冲突，直接返回 `{"verdicts": []}`。
 3. 严禁因 `unobserved_spans` 存在未观察区间而按“未见到即不存在”误判冲突。
 4. 仅输出合法 JSON `{"verdicts": [...]}`。"""
+
+
+def _entry_tag() -> str:
+    lbl = current_entry_label()
+    return f"[{lbl}] " if lbl else ""
 
 
 def _to_internal_verdict(item: Any) -> SemanticVerdict:
@@ -299,7 +304,7 @@ class SemanticJudge:
             raise ValueError("Tier-2 盲审响应缺少合法 verdicts 列表")
         parsed = parse_model_list_resilient(raw_items, _LlmVerdict, field_name="verdicts")
         if parsed.has_errors:
-            logger.warning("[SemanticJudge] 忽略畸形 verdict (%s/%s): %s", parsed.invalid_count, len(raw_items), "; ".join(parsed.errors))
+            logger.warning("[Judge] %s忽略畸形 verdict (%s/%s): %s", _entry_tag(), parsed.invalid_count, len(raw_items), "; ".join(parsed.errors))
         return [SemanticVerdict(**v.model_dump(), degraded=False, omitted=False) for v in parsed.valid_items]
 
     @classmethod
@@ -557,7 +562,6 @@ class SemanticJudge:
         if not items:
             return SemanticReport()
 
-        # Incremental reuse of verified rules across PATCH turns (pure structured flags)
         reusable: Dict[str, SemanticVerdict] = {}
         delta_items = items
         include_body = True
@@ -593,12 +597,12 @@ class SemanticJudge:
             reused = [reusable[it.rule_id.upper()] for it in items if it.rule_id.upper() in reusable]
             return cls._evaluate(items, reused, norm_mode)
 
+        tag = _entry_tag()
         try:
             use_cascade = (norm_mode == "strict" and cascade)
             pass1_effort = "none" if (use_cascade or norm_mode != "strict") else None
             all_verdicts, extra_findings = cls._run_tasks(provider, tasks, items, sources, effort=pass1_effort)
 
-            # P2-b Pass 2 escalation for flagged rules / body contradictions / omissions (zero fail-open)
             if use_cascade:
                 p1_by_id: Dict[str, SemanticVerdict] = {}
                 p1_body_contradictions: List[SemanticVerdict] = []
@@ -621,6 +625,10 @@ class SemanticJudge:
                 )
                 esc_items = [it for it in delta_items if it.rule_id.upper() in escalate_ids]
                 if esc_items or (escalate_body and srs_claims):
+                    logger.info(
+                        "[Judge] %sP2-b 升级严格复验: %s/%s 条规则%s",
+                        tag, len(esc_items), len(delta_items), " + SRS正文" if escalate_body else "",
+                    )
                     p2_tasks = cls._build_tasks(
                         items, esc_items, bool(escalate_body and srs_claims), srs_claims, supp_ctx, judge_rules_prompt, sources
                     )
@@ -643,7 +651,6 @@ class SemanticJudge:
                             continue
                         p1_v = p1_by_id.get(uid)
                         p2_v = p2_by_id.get(uid)
-                        # Fail-closed guard: preserve Pass 1 CONTRADICTED if Pass 2 failed or degraded
                         if p1_v is not None and p1_v.verdict == "CONTRADICTED" and (p2_v is None or p2_v.degraded):
                             merged_verdicts.append(p1_v)
                         elif p2_v is not None:
@@ -663,7 +670,6 @@ class SemanticJudge:
                         f for f in extra_findings if not (escalate_body and f.code == "SEMANTIC_BODY_CHECK_SKIPPED")
                     ] + p2_findings
 
-            # Combine fresh + reusable verdicts
             fresh_map = {(v.rule_id or "").strip().upper(): v for v in all_verdicts if (v.rule_id or "").strip().upper() != "SRS_BODY"}
             combined: List[SemanticVerdict] = [v for v in all_verdicts if (v.rule_id or "").strip().upper() == "SRS_BODY"]
             for it in items:
@@ -680,9 +686,14 @@ class SemanticJudge:
                     if (f.code, f.severity, f.message) not in existing:
                         res.findings.append(f)
                         existing.add((f.code, f.severity, f.message))
+
+            logger.info(
+                "[Judge] %s盲审完成: SUPPORTED=%s/%s | CONTRADICTED=%s | UNVERIFIABLE=%s | OMITTED=%s",
+                tag, res.supported_count, res.checked_count, res.contradicted_count, res.unverifiable_count, res.omitted_count,
+            )
             return res
         except Exception as exc:
-            logger.warning("[SemanticJudge] Tier-2 语义盲审异常跳过: %s", exc)
+            logger.warning("[Judge] %sTier-2 语义盲审异常跳过: %s", tag, exc)
             return SemanticReport(
                 checked_count=len(items),
                 omitted_count=len(items),

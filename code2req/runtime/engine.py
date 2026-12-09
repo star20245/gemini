@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -27,10 +26,9 @@ from ..deliver.schema import (
     stage1_json_schema,
 )
 from ..substrate.codegraph import BackendSlice, CodeGraphStore
-from ..substrate.discovery import ClientDiscoverer, ClientEntry, EntryEvidence, NetworkCall, PathNormalizer
+from ..substrate.discovery import ClientDiscoverer, ClientEntry, EntryEvidence, PathNormalizer
 from ..substrate.workspace import (
     ProjectConfig,
-    ProjectRule,
     RepoIndex,
     fence_language_for_path,
     format_rules_prompt,
@@ -51,8 +49,8 @@ from .llm import (
     RunTelemetry,
     SchemaSpec,
     ToolCall,
-    TurnResponse,
     bind_run_telemetry,
+    current_entry_label,
     llm_call_stage,
     record_llm_timings,
     summarize_llm_timings,
@@ -233,6 +231,8 @@ class _BoundedLoop:
         cum_tool_chars = 0
         format_retries = 0
         patch_active = False
+        lbl = current_entry_label()
+        tag = f"[{lbl}] " if lbl else ""
 
         for turn_no in range(1, max(1, cfg.max_total_turns) + 1):
             result.steps_taken = turn_no
@@ -285,6 +285,8 @@ class _BoundedLoop:
                 has_ready = any(c.name == READY_TO_DRAFT_TOOL for c in turn.tool_calls)
                 if any(c.name != READY_TO_DRAFT_TOOL for c in turn.tool_calls):
                     result.tool_turns += 1
+                    tnames = [tc.name for tc in turn.tool_calls[: cfg.max_calls_per_turn] if tc.name != READY_TO_DRAFT_TOOL]
+                    logger.info("[Loop] %sStep %s/%s | 调工具 (%s/%s): %s", tag, turn_no, cfg.max_total_turns, result.tool_turns, eff_max_tools, ", ".join(tnames))
 
                 runnable: List[int] = []
                 dup_flags: Dict[int, bool] = {}
@@ -332,6 +334,7 @@ class _BoundedLoop:
                     messages.append(folded)
                 format_retries += 1
                 msg_txt = "模型响应达到 max_tokens 长度上限被截断，拒绝采信残缺 JSON"
+                logger.warning("[Loop] %sStep %s/%s 输出截断 (%s/%s)", tag, turn_no, cfg.max_total_turns, format_retries, cfg.max_format_retries)
                 result.gate_history.append({
                     "turn": turn_no, "stage": "LENGTH_TRUNCATED", "passed": False, "grounding_score": 0.0,
                     "issues": [msg_txt], "warnings": [],
@@ -355,6 +358,7 @@ class _BoundedLoop:
                     continue
                 format_retries += 1
                 msg_txt = "响应正文未包含合法 JSON 对象"
+                logger.warning("[Loop] %sStep %s/%s 未输出合法 JSON (%s/%s)", tag, turn_no, cfg.max_total_turns, format_retries, cfg.max_format_retries)
                 result.gate_history.append({
                     "turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0,
                     "issues": [msg_txt], "warnings": [],
@@ -392,6 +396,10 @@ class _BoundedLoop:
                         messages[-1] = folded
                 compact_err = format_validation_error(exc, raw_data=turn.parsed_dict, root_model=active_model)
                 format_retries += 1
+                logger.warning(
+                    "[Loop] %sStep %s/%s Schema 校验失败 (%s/%s): %s",
+                    tag, turn_no, cfg.max_total_turns, format_retries, cfg.max_format_retries, compact_err.splitlines()[0][:140],
+                )
                 result.gate_history.append({
                     "turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0,
                     "issues": [compact_err[:300]], "warnings": [],
@@ -442,6 +450,11 @@ class _BoundedLoop:
             can_re_explore = bool(
                 gate_res.allow_tools and explore_tools is not None and result.tool_turns < (cfg.max_tool_turns + result.extra_tool_turns_granted)
             )
+            first_iss = (gate_res.record.get("issues") or [""])[0][:120] if isinstance(gate_res.record, dict) else ""
+            logger.warning(
+                "[Loop] %sStep %s/%s 门禁驳回 (kind=%s, 补查=%s): %s",
+                tag, turn_no, cfg.max_total_turns, gate_res.retry_kind, can_re_explore, first_iss,
+            )
             phase = "EXPLORE" if can_re_explore else "SYNTHESIZE"
             patch_active = bool(
                 self.patch_model and self.patch_merger and result.output is not None
@@ -476,7 +489,7 @@ class EntryBundle:
     entry: ClientEntry
     client_evidence: EntryEvidence
     backend_slices: List[BackendSlice]
-    anomalies: List[Tuple[str, str, str]]  # (code, severity, message)
+    anomalies: List[Tuple[str, str, str]]
     toolkit: ReadOnlyToolkit
     evidence_context: EvidenceContext
     user_prompt: str
@@ -549,7 +562,6 @@ class Engine:
                 if node.code_snippet and key not in unique:
                     unique[key] = (node.depth, node.kind, node.name, node.code_snippet)
 
-        # Merge adjacent <= 30 line snippets in same file to eliminate line black holes
         merged: Dict[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]] = {}
         by_file: Dict[str, List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str]]]] = {}
         for k, v in sorted(unique.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
@@ -598,7 +610,6 @@ class Engine:
             included_ranges.setdefault(fp, []).append((sln, kept_end))
             used_chars += len(blk)
 
-        # Anti-bait call-tree overview: never emit :start-end for non-inlined nodes
         overview: List[str] = []
         for kind_tag, payload in summary_entries:
             if kind_tag == "raw":
@@ -630,7 +641,6 @@ class Engine:
         seen_route_ids: Set[str] = set()
 
         with self.codegraph:
-            # Channel A: HTTP route alignment
             for call in ev.network_calls:
                 matched = self.normalizer.match_route(call.method, call.path, routes)
                 if matched and matched.node_id not in seen_route_ids:
@@ -639,7 +649,6 @@ class Engine:
                 elif not matched and not self.normalizer.is_ignored(call.path):
                     slices.append(BackendSlice(matched=False, route_method=call.method, route_path=call.path))
 
-            # Channel B: CodeGraph cross-tier edges (IPC / RPC / Event / HTTP)
             client_files = [entry.component_path, *ev.aggregated_components, *ev.unresolved_api_imports.keys()]
             client_rel_proj: List[str] = []
             for cf in client_files:
@@ -653,7 +662,6 @@ class Engine:
 
         backend_text, included_ranges = self._format_backend_slices(slices)
 
-        # Register exact admitted spans into EvidenceLedger
         ledger = EvidenceLedger(self.project_root, self.discoverer.client_root, repo_index=self.repo_index)
         for sp in ev.source_spans:
             ledger.register_range(sp.rel_path, start_line=sp.start_line, end_line=sp.end_line, origin="initial")
@@ -672,7 +680,6 @@ class Engine:
             focus_dir=os.path.dirname(entry.component_path),
         )
 
-        # Lightweight deterministic anomaly detection
         anomalies: List[Tuple[str, str, str]] = []
         if ev.unresolved_api_imports:
             anomalies.append(("ANOMALY_PARTIAL_API_LOSS", "HIGH", f"存在未静态解析的 API 导入: {list(ev.unresolved_api_imports.keys())[:3]}"))
@@ -817,12 +824,17 @@ class Engine:
     ) -> EntryOutcome:
         t0 = time.monotonic()
         page_timings: List[Dict[str, Any]] = []
+        label = (entry.entry_title or entry.route_path or entry.entry_id)[:28]
 
-        with telemetry_entry_scope(entry.entry_id), record_llm_timings(page_timings):
+        with telemetry_entry_scope(entry.entry_id, label=label), record_llm_timings(page_timings):
             bundle = self.prepare_bundle(entry, routed_components=routed_components)
+            matched_be = sum(1 for s in bundle.backend_slices if s.matched)
+            logger.info(
+                "[Prepare] [%s] 前端调用=%s | 后端切片=%s(命中=%s) | 异常=%s",
+                label, len(bundle.client_evidence.network_calls), len(bundle.backend_slices), matched_be, len(bundle.anomalies),
+            )
             registry = bundle.toolkit.build_registry()
 
-            # Stage 1 mutable local state (scoped strictly inside run_entry)
             last_sem: Optional[SemanticReport] = None
             changed_rules: Optional[Set[str]] = None
             body_changed = True
@@ -847,7 +859,6 @@ class Engine:
 
             def _stage1_gate(draft: FeatureAsset, st: LoopState) -> GateResult:
                 nonlocal last_sem, changed_rules, body_changed
-                # Discard malformed unrequested test_cases if model emitted them in Stage 1
                 if not draft.test_cases and isinstance(st.raw_final_dict, dict) and isinstance(st.raw_final_dict.get("test_cases"), list):
                     raw_tcs = st.raw_final_dict["test_cases"]
                     if raw_tcs:
@@ -954,8 +965,9 @@ class Engine:
             history = list(s1_res.gate_history)
             stage2_error = ""
 
-            # Linear Stage 2: only runs when Stage 1 passes both Tier-1 and Tier-2 gates
             if self.cfg.mode == "full" and critic.passed and not asset.test_cases:
+                ratio_txt = f"{last_sem.verified_ratio * 100:.0f}%" if (last_sem and last_sem.verified_ratio is not None) else "-"
+                logger.info("[Stage2] [%s] Stage 1 通过 (%s 规则, 实证=%s)，开始生成测试用例", label, len(asset.business_rules), ratio_txt)
                 tcs, s2_rep, s2_hist, stage2_error = self._run_stage2(asset, s1_res, bundle)
                 history.extend(s2_hist)
                 if tcs:
@@ -965,7 +977,6 @@ class Engine:
                 elif s2_rep.warnings:
                     merge_findings(critic, [f for f in s2_rep.findings if f.severity == "WARNING"])
 
-            # Enrich deterministic permissions discovered statically
             for perm in bundle.client_evidence.permissions:
                 if perm not in asset.permissions:
                     asset.permissions.append(perm)
@@ -1026,11 +1037,11 @@ class Engine:
         t0 = time.monotonic()
 
         def _worker(entry: ClientEntry) -> EntryOutcome:
-            with bind_run_telemetry(telemetry), telemetry_entry_scope(entry.entry_id):
+            with bind_run_telemetry(telemetry), telemetry_entry_scope(entry.entry_id, label=entry.entry_title):
                 try:
                     return self.run_entry(entry, routed_components=routed_map)
                 except Exception as exc:
-                    logger.error("[Engine] 处理 %s 异常: %s", entry.entry_title, exc)
+                    logger.error("[Engine] [%s] 处理异常: %s", entry.entry_title, exc)
                     return EntryOutcome(
                         entry=entry, asset=None, critic_report=ensure_critic_report(None),
                         semantic_report=None, passed=False, error=str(exc),

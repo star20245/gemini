@@ -62,6 +62,14 @@ _ACTIVE_RUN_TELEMETRY: contextvars.ContextVar[Optional[RunTelemetry]] = contextv
 _ACTIVE_ENTRY_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_CODE2REQ_ACTIVE_ENTRY_ID", default="__global__"
 )
+_ACTIVE_ENTRY_LABEL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_CODE2REQ_ACTIVE_ENTRY_LABEL", default=""
+)
+
+
+def current_entry_label() -> str:
+    """Return the active human-readable entry label propagated across contextvars/threads."""
+    return _ACTIVE_ENTRY_LABEL.get()
 
 
 @contextmanager
@@ -93,13 +101,16 @@ def bind_run_telemetry(telemetry: Optional[RunTelemetry]) -> Iterator[Optional[R
 
 
 @contextmanager
-def telemetry_entry_scope(entry_id: str) -> Iterator[str]:
+def telemetry_entry_scope(entry_id: str, *, label: str = "") -> Iterator[str]:
     norm = (entry_id or "__global__").strip() or "__global__"
-    tok = _ACTIVE_ENTRY_ID.set(norm)
+    disp = (label or ("" if norm == "__global__" else norm)).strip()[:28]
+    tok_id = _ACTIVE_ENTRY_ID.set(norm)
+    tok_lbl = _ACTIVE_ENTRY_LABEL.set(disp)
     try:
         yield norm
     finally:
-        _ACTIVE_ENTRY_ID.reset(tok)
+        _ACTIVE_ENTRY_LABEL.reset(tok_lbl)
+        _ACTIVE_ENTRY_ID.reset(tok_id)
 
 
 def summarize_llm_timings(timings: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
@@ -371,7 +382,8 @@ class OpenAICompatibleProvider(IModelProvider):
             if truncated:
                 self.total_length_truncations += 1
         if truncated:
-            logger.warning("[LLM] 模型响应因达到 max_tokens=%s 被截断。", max_tokens)
+            tag = f"[{lbl}] " if (lbl := _ACTIVE_ENTRY_LABEL.get()) else ""
+            logger.warning("[LLM] %s模型响应因达到 max_tokens=%s 被截断。", tag, max_tokens)
 
         return choice.get("message") or {}, truncated, {
             "prompt_tokens": p_tok,
@@ -411,7 +423,8 @@ class OpenAICompatibleProvider(IModelProvider):
                 reason = type(exc).__name__
 
             backoff = min(2 ** attempt, 16) if http_status in (429, 502, 503, 504) else min(2 ** (attempt - 1), 8)
-            logger.info("[LLM] %s，%ss 后重试原请求 (%s/%s)", reason, backoff, attempt + 1, effective_retries)
+            tag = f"[{lbl}] " if (lbl := _ACTIVE_ENTRY_LABEL.get()) else ""
+            logger.warning("[LLM] %s%s，%ss 后重试 (%s/%s)", tag, reason, backoff, attempt + 1, effective_retries)
             self._record_retry()
             time.sleep(backoff)
         raise GatewayRequestError("调用大模型网关失败")
@@ -425,16 +438,24 @@ class OpenAICompatibleProvider(IModelProvider):
         has_schema: bool,
         truncated: bool,
         at_token_limit: bool = False,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         stage = _LLM_CALL_STAGE.get()
         p_tok = int(usage.get("prompt_tokens") or 0)
         c_tok = int(usage.get("completion_tokens") or 0)
         r_tok = int(usage.get("reasoning_tokens") or 0)
         cached_tok = int(usage.get("cached_tokens") or 0)
+
+        tag = f"[{lbl}] " if (lbl := _ACTIVE_ENTRY_LABEL.get()) else ""
+        stage_disp = f"{stage}({reasoning_effort})" if reasoning_effort else stage
+        cache_txt = f" cache={cached_tok * 100 // p_tok}%" if (p_tok > 0 and cached_tok > 0) else ""
+        think_txt = f" think={r_tok}" if r_tok > 0 else ""
+        trunc_txt = " [TRUNCATED]" if truncated else ""
         logger.info(
-            "[LLM] stage=%s | %sms | in=%s(cached=%s) out=%s(think=%s) | tools=%s schema=%s",
-            stage, elapsed_ms, p_tok, cached_tok, c_tok, r_tok, has_tools, has_schema,
+            "[LLM] %s%s | %.1fs | in=%s%s out=%s%s%s",
+            tag, stage_disp, elapsed_ms / 1000.0, p_tok, cache_txt, c_tok, think_txt, trunc_txt,
         )
+
         sink = _LLM_TIMING_SINK.get()
         telemetry = _ACTIVE_RUN_TELEMETRY.get()
         if sink is not None or telemetry is not None:
@@ -477,7 +498,6 @@ class OpenAICompatibleProvider(IModelProvider):
             except ValueError:
                 continue
 
-        # Fallback: json_repair on raw or fenced snippet
         for cand in candidates:
             try:
                 repaired = json_repair.loads(cand)
@@ -529,7 +549,8 @@ class OpenAICompatibleProvider(IModelProvider):
         if max_tokens > 0 and completion_tokens >= max_tokens and (repaired or parsed is None or not content.strip()):
             with self._usage_lock:
                 self.total_length_truncations += 1
-            logger.warning("[LLM] 输出触及 max_tokens=%s 且 JSON 残缺，强制判定为截断。", max_tokens)
+            tag = f"[{lbl}] " if (lbl := _ACTIVE_ENTRY_LABEL.get()) else ""
+            logger.warning("[LLM] %s输出触及 max_tokens=%s 且 JSON 残缺，强制判定为截断。", tag, max_tokens)
             return TurnResponse(content=content, parsed_dict=None, raw_assistant_msg=raw_msg, truncated=True)
 
         return TurnResponse(content=content, parsed_dict=parsed, raw_assistant_msg=raw_msg, truncated=False)
@@ -559,5 +580,6 @@ class OpenAICompatibleProvider(IModelProvider):
             has_schema="response_format" in payload,
             truncated=turn.truncated,
             at_token_limit=bool(max_tokens > 0 and c_tok >= max_tokens),
+            reasoning_effort=reasoning_effort,
         )
         return turn

@@ -98,7 +98,6 @@ class AssetStore:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            # Backward compat if an old asset used agent_metadata
             if "metadata" not in item and isinstance(item.get("agent_metadata"), dict):
                 item = {**item, "metadata": item["agent_metadata"]}
             try:
@@ -204,7 +203,6 @@ class AssetStore:
 
         with self._lock:
             atomic_write_json(draft_p, draft_obj.model_dump())
-            # Retract stale passed feature files so rejected runs never serve outdated docs
             stale_paths = [
                 self.features_dir / f"{slug}.md",
                 self.features_dir / f"{slug}.json",
@@ -281,7 +279,7 @@ class AssetStore:
             handler = logging.FileHandler(self.run_log_path, mode="a" if resume else "w", encoding="utf-8")
             handler.setLevel(logging.INFO)
             handler.setFormatter(logging.Formatter(
-                fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+                fmt="%(asctime)s [%(levelname)s] %(message)s",
                 datefmt="%H:%M:%S",
             ))
             if pkg_logger.getEffectiveLevel() > logging.INFO:

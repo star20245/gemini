@@ -154,40 +154,66 @@ def execute_run(
     t0 = time.monotonic()
     outcomes: List[EntryOutcome] = []
     failed_records: List[Dict[str, Any]] = []
-    fail_lock = threading.Lock()
+    state_lock = threading.Lock()
+    done_count = 0
+    total_pending = len(pending)
 
     with store.open_run_log(resume=resume), bind_run_telemetry(telemetry):
-        def _process_one(entry: ClientEntry) -> EntryOutcome:
-            with bind_run_telemetry(telemetry), telemetry_entry_scope(entry.entry_id):
+        logger.info(
+            "[Run] 开始执行: 总入口=%s | 续跑跳过=%s | 待处理=%s | mode=%s | workers=%s | semantic=%s",
+            len(all_entries), skipped_resume, total_pending, engine.cfg.mode, max(1, int(workers)), engine.cfg.semantic_mode,
+        )
+
+        def _process_one(idx: int, entry: ClientEntry) -> EntryOutcome:
+            nonlocal done_count
+            label = (entry.entry_title or entry.route_path or entry.entry_id)[:28]
+            logger.info("[%s/%s] 开始: %s (%s)", idx, total_pending, entry.entry_title, entry.route_path)
+            with bind_run_telemetry(telemetry), telemetry_entry_scope(entry.entry_id, label=label):
                 try:
                     out = engine.run_entry(entry, routed_components=routed_map)
+                    with state_lock:
+                        done_count += 1
+                        cur_done = done_count
                     if out.passed and out.asset is not None:
                         ev_hashes = store.compute_evidence_hashes(
                             out.asset.metadata.get("observed_files") or (),
                             engine.repo_index,
                         )
                         store.commit_feature(entry, out.asset, evidence_hashes=ev_hashes, cumulative=cumulative)
+                        ratio = (out.asset.metadata or {}).get("semantic_verified_ratio")
+                        ratio_s = f"{ratio * 100:.0f}%" if isinstance(ratio, (int, float)) else "-"
+                        logger.info(
+                            "✓ [%s/%s] [%s] 通过: %s 规则, %s 用例 | 实证=%s | 步数=%s | %.1fs",
+                            cur_done, total_pending, label,
+                            len(out.asset.business_rules), len(out.asset.test_cases),
+                            ratio_s, (out.asset.metadata or {}).get("steps_taken", 0), out.duration_ms / 1000.0,
+                        )
                     else:
                         dp = store.quarantine_draft(entry, out.asset, out.critic_report, reason=out.error, cumulative=cumulative)
-                        with fail_lock:
+                        with state_lock:
                             failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": out.error, "draft_file": str(dp)})
-                        logger.error("✗ [%s] 门禁未通过: %s", entry.entry_title, out.error)
+                        logger.error(
+                            "✗ [%s/%s] [%s] 门禁未通过 (%.1fs): %s",
+                            cur_done, total_pending, label, out.duration_ms / 1000.0, out.error,
+                        )
                     return out
                 except Exception as exc:
                     rep = ensure_critic_report(None)
                     dp = store.quarantine_draft(entry, None, rep, reason=str(exc), cumulative=cumulative)
-                    with fail_lock:
+                    with state_lock:
+                        done_count += 1
+                        cur_done = done_count
                         failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(exc), "draft_file": str(dp)})
-                    logger.error("✗ [%s] 处理异常: %s", entry.entry_title, exc)
+                    logger.error("✗ [%s/%s] [%s] 处理异常: %s", cur_done, total_pending, label, exc)
                     return EntryOutcome(entry=entry, asset=None, critic_report=rep, semantic_report=None, passed=False, error=str(exc))
 
         eff_workers = max(1, int(workers))
         if eff_workers == 1 or len(pending) <= 1:
-            for e in pending:
-                outcomes.append(_process_one(e))
+            for idx, e in enumerate(pending, 1):
+                outcomes.append(_process_one(idx, e))
         else:
             with ThreadPoolExecutor(max_workers=min(eff_workers, len(pending))) as pool:
-                fut_map = {pool.submit(_process_one, e): i for i, e in enumerate(pending)}
+                fut_map = {pool.submit(_process_one, idx, e): idx - 1 for idx, e in enumerate(pending, 1)}
                 ordered: Dict[int, EntryOutcome] = {}
                 for fut in as_completed(fut_map):
                     ordered[fut_map[fut]] = fut.result()
@@ -237,14 +263,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true", default=False, help="输出调试日志")
     sub = parser.add_subparsers(dest="command", required=True, help="子命令: scan | run | export | doctor")
 
-    # 1. scan
     p_scan = sub.add_parser("scan", help="0-LLM 扫描入口、后端路由对齐与前缀建议")
     p_scan.add_argument("--project", default=".", help="目标工程根目录")
     p_scan.add_argument("--client-dir", default=None, help="前端目录（默认自动探测）")
     p_scan.add_argument("--framework", choices=("auto", "generic", "vue"), default="auto")
     p_scan.add_argument("--include-standalone", action="store_true", default=False)
 
-    # 2. run
     p_run = sub.add_parser("run", help="执行端到端需求与测试用例生成（支持单页过滤、并发与续跑）")
     p_run.add_argument("--project", default=".", help="目标工程根目录")
     p_run.add_argument("--client-dir", default=None)
@@ -267,12 +291,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=int, default=360)
     p_run.add_argument("--max-retries", type=int, default=3)
 
-    # 3. export
     p_exp = sub.add_parser("export", help="0-LLM 从 all_test_cases.json 重渲染全部 Markdown/CSV 交付件")
     p_exp.add_argument("--project", default=".")
     p_exp.add_argument("--output", default=None, help="产物目录（默认 <project>/output_cases）")
 
-    # 4. doctor
     p_doc = sub.add_parser("doctor", help="0-LLM 统一离线诊断（--pre 静态体检 | --post 产后审计 | --learn 错因分桶 | --golden 黄金基准）")
     p_doc.add_argument("--project", default=".")
     p_doc.add_argument("--client-dir", default=None)
@@ -297,7 +319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+        format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
         stream=sys.stderr,
     )
