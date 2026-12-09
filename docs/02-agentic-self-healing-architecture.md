@@ -222,7 +222,6 @@ classDiagram
         +AgenticInvestigator investigator
         +VerifiedFactStore fact_store
         +build_feature(entry) FeatureAsset
-        +abuild_feature(entry) FeatureAsset
         +run_pipeline(...)
     }
 

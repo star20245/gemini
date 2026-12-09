@@ -48,7 +48,7 @@
 
   <!-- Layer 5 Container: y=690..836 (h=146) -->
   <rect x="25" y="690" width="1030" height="146" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
-  <text x="37" y="705" font-size="11" font-weight="bold" fill="#64748b">5. 交付隔离闸门、多端资产、事件流与离线闭环层 (Delivery, Events &amp; Learn)</text>
+  <text x="37" y="705" font-size="11" font-weight="bold" fill="#64748b">5. 交付隔离闸门、多端资产、运行日志与产后审计层 (Delivery, Analyze &amp; Learn)</text>
 
   <!-- Feedback Channel Container: y=864..916 (h=52) -->
   <rect x="25" y="864" width="1030" height="52" rx="8" fill="#fdf2f8" stroke="#ec4899" stroke-dasharray="5,3" stroke-width="1.1"/>
