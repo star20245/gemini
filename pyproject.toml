@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "code-to-requirements"
-version = "1.0.0"
-description = "基于 CodeGraph 代码拓扑图谱与智能体双闭环的端到端业务规则与测试用例自动构建系统"
+version = "3.0.0"
+description = "基于 CodeGraph 代码拓扑图谱与精简实证智能体的端到端业务规则与测试用例构建系统"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -23,3 +23,6 @@ case-builder = "case_builder.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["case_builder*"]
+
+[tool.pytest.ini_options]
+testpaths = ["case_builder/tests"]

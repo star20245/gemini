@@ -1,0 +1,90 @@
+"""Tests for workspace layer: RepoIndex, PathNormalizer, and GraphStore."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from case_builder.workspace import GraphStore, PathNormalizer, RepoIndex
+
+
+def test_repo_index_caching_and_freshness(tmp_path: Path):
+    f = tmp_path / "src" / "app.ts"
+    f.parent.mkdir(parents=True)
+    f.write_text("line1\nline2\n", encoding="utf-8")
+
+    idx = RepoIndex(str(tmp_path))
+    assert idx.line_count("src/app.ts") == 2
+    hashes = idx.compute_hashes(["src/app.ts"])
+    assert "src/app.ts" in hashes
+    assert idx.is_fresh(hashes)
+
+    # Modify file and verify freshness invalidates
+    f.write_text("line1\nline2\nline3\n", encoding="utf-8")
+    assert not idx.is_fresh(hashes)
+    assert idx.line_count("src/app.ts") == 3
+
+
+def test_path_normalizer_prefixes_suffixes_and_params(tmp_path: Path):
+    (tmp_path / "vite.config.ts").write_text(
+        "export default { server: { proxy: { '/gw-api': { target: 'http://localhost:8080' } } } }",
+        encoding="utf-8",
+    )
+    (tmp_path / "application.yml").write_text("server:\n  servlet:\n    context-path: /erp\n", encoding="utf-8")
+
+    norm = PathNormalizer.from_project(str(tmp_path))
+    routes = [
+        {"id": "r1", "method": "POST", "path": "/erp/order/save", "file_path": "OrderController.java", "start_line": 10},
+        {"id": "r2", "method": "GET", "path": "/order/{id}/detail", "file_path": "OrderController.java", "start_line": 20},
+    ]
+
+    hit1 = norm.find_best_route_match("/gw-api/order/save.do", "POST", routes)
+    assert hit1 is not None and hit1["id"] == "r1"
+
+    hit2 = norm.find_best_route_match("/api/order/${orderId}/detail", "GET", routes)
+    assert hit2 is not None and hit2["id"] == "r2"
+
+
+def test_graph_store_route_cte_cross_tier_and_enclosing(tmp_path: Path):
+    cg_dir = tmp_path / ".codegraph"
+    cg_dir.mkdir()
+    db_path = cg_dir / "codegraph.db"
+
+    src_dir = tmp_path / "src"
+    (src_dir / "pages").mkdir(parents=True)
+    (src_dir / "backend").mkdir(parents=True)
+    (src_dir / "pages" / "Orders.tsx").write_text("import { invoke } from '@tauri-apps/api';\nexport function load() { return invoke('list_orders'); }\n", encoding="utf-8")
+    (src_dir / "backend" / "orders.rs").write_text("pub fn list_orders() {\n    query_db();\n}\npub fn query_db() {\n    // SELECT * FROM t_orders\n}\n", encoding="utf-8")
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("fe:1", "function", "load", "load", "src/pages/Orders.tsx", "tsx", 2, 2),
+            ("be:1", "function", "list_orders", "list_orders", "src/backend/orders.rs", "rust", 1, 3),
+            ("be:2", "function", "query_db", "query_db", "src/backend/orders.rs", "rust", 4, 6),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        ("fe:1", "be:1", "calls", json.dumps({"tier": "client→server", "channel": "ipc", "command": "list_orders"})),
+    )
+    conn.execute("INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)", ("be:1", "be:2", "calls", None))
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    targets = store.discover_cross_tier_targets(["src/pages/Orders.tsx"])
+    assert len(targets) == 1
+    assert targets[0]["method"] == "IPC"
+    assert targets[0]["path"] == "list_orders"
+
+    bslice = store.slice_by_symbol(targets[0])
+    assert bslice.matched
+    names = {n.name for n in bslice.call_tree}
+    assert {"list_orders", "query_db"} <= names
+
+    enc = store.find_enclosing_node("src/backend/orders.rs", 2)
+    assert enc == (1, 3)

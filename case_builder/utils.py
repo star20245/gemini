@@ -2,11 +2,9 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple, TypeVar, Union, get_args, get_origin
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, get_args, get_origin
 
 from pydantic import BaseModel, model_validator
-
-TModel = TypeVar("TModel", bound=BaseModel)
 
 DEFAULT_IGNORE_DIRS = frozenset({
     "node_modules",
@@ -155,31 +153,6 @@ def safe_resolve_within(
             continue
         return str(base_res), cand.relative_to(base_res).as_posix(), str(cand)
     return None
-
-
-def merge_pydantic_models(base: TModel, extra: TModel) -> TModel:
-    """泛型递归合并两个同类型 Pydantic 模型（list 保序去重，标量取非空优先 base，dict 递归合并）"""
-    def _merge_val(a: Any, b: Any) -> Any:
-        if isinstance(a, dict) and isinstance(b, dict):
-            merged: Dict[str, Any] = {}
-            for k in a.keys():
-                merged[k] = _merge_val(a[k], b.get(k))
-            for k in b.keys():
-                if k not in a:
-                    merged[k] = b[k]
-            return merged
-        if isinstance(a, list) and isinstance(b, list):
-            seen = set()
-            out = []
-            for x in a + b:
-                if x and x not in seen:
-                    seen.add(x)
-                    out.append(x)
-            return out
-        return a if a not in (None, "") else b
-
-    merged_dict = _merge_val(base.model_dump(), extra.model_dump())
-    return type(base).model_validate(merged_dict)
 
 
 def render_numbered_lines(
