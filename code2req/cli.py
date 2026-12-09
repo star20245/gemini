@@ -6,6 +6,7 @@ import datetime
 import logging
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -31,15 +32,31 @@ from .runtime.llm import (
     telemetry_entry_scope,
 )
 from .substrate.discovery import ClientDiscoverer, ClientEntry
-from .substrate.workspace import load_project_config
+from .substrate.workspace import atomic_write_json, load_project_config
+from .verify.critic import ensure_critic_report
 
 logger = logging.getLogger(__name__)
 
 
 def _default_llm_env() -> Tuple[str, str, str]:
-    base_url = os.environ.get("CODE2REQ_LLM_BASE_URL") or os.environ.get("CODEGRAPH_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:8000/v1"
-    model = os.environ.get("CODE2REQ_LLM_MODEL") or os.environ.get("CODEGRAPH_LLM_MODEL") or os.environ.get("OPENAI_MODEL") or ""
-    api_key = os.environ.get("CODE2REQ_LLM_API_KEY") or os.environ.get("CODEGRAPH_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    base_url = (
+        os.environ.get("CODE2REQ_LLM_BASE_URL")
+        or os.environ.get("CODEGRAPH_LLM_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "http://127.0.0.1:8000/v1"
+    )
+    model = (
+        os.environ.get("CODE2REQ_LLM_MODEL")
+        or os.environ.get("CODEGRAPH_LLM_MODEL")
+        or os.environ.get("OPENAI_MODEL")
+        or ""
+    )
+    api_key = (
+        os.environ.get("CODE2REQ_LLM_API_KEY")
+        or os.environ.get("CODEGRAPH_LLM_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or ""
+    )
     return base_url, model, api_key
 
 
@@ -137,6 +154,7 @@ def execute_run(
     t0 = time.monotonic()
     outcomes: List[EntryOutcome] = []
     failed_records: List[Dict[str, Any]] = []
+    fail_lock = threading.Lock()
 
     with store.open_run_log(resume=resume), bind_run_telemetry(telemetry):
         def _process_one(entry: ClientEntry) -> EntryOutcome:
@@ -151,16 +169,15 @@ def execute_run(
                         store.commit_feature(entry, out.asset, evidence_hashes=ev_hashes, cumulative=cumulative)
                     else:
                         dp = store.quarantine_draft(entry, out.asset, out.critic_report, reason=out.error, cumulative=cumulative)
-                        failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": out.error, "draft_file": str(dp)})
+                        with fail_lock:
+                            failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": out.error, "draft_file": str(dp)})
                         logger.error("✗ [%s] 门禁未通过: %s", entry.entry_title, out.error)
                     return out
                 except Exception as exc:
-                    dp = store.quarantine_draft(entry, None, out_rep := engine.run_entries([], workers=1)[0] if False else None, reason=str(exc), cumulative=cumulative) if False else None
-                    from .verify.critic import ensure_critic_report
-
                     rep = ensure_critic_report(None)
                     dp = store.quarantine_draft(entry, None, rep, reason=str(exc), cumulative=cumulative)
-                    failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(exc), "draft_file": str(dp)})
+                    with fail_lock:
+                        failed_records.append({"entry": entry.entry_title, "route": entry.route_path, "error": str(exc), "draft_file": str(dp)})
                     logger.error("✗ [%s] 处理异常: %s", entry.entry_title, exc)
                     return EntryOutcome(entry=entry, asset=None, critic_report=rep, semantic_report=None, passed=False, error=str(exc))
 
@@ -380,11 +397,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[Doctor/Learn] 扫描 {lrep.total_pages} 页（含 drafts {lrep.draft_pages}），聚出 {len(lrep.clusters)} 项 -> {out_md}")
             return 0
 
-        # Default to --pre static audit
         rep = run_pre_audit(args.project, client_dir=args.client_dir, framework=args.framework)
         if args.json_out:
-            from .substrate.workspace import atomic_write_json
-
             atomic_write_json(args.json_out, rep)
         print(f"[Doctor/Pre] entries={rep['metrics']['total_entries']} | routes={rep['metrics']['registered_routes']} | clusters={len(rep['clusters'])}")
         if args.fail_on_regression and any(c.get("severity") == "HIGH" for c in rep["clusters"]):
