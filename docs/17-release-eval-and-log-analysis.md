@@ -98,10 +98,13 @@ python run_builder.py analyze --output-dir <output_dir> --redact-paths \
 | **enterprise-kb Exp 7（62 页）** | `azh-dsf-4.1` | 61 / 62 (98.4%) | 46/62 (74.2%) | 985/1048 (94.0%) | — | 1,681.6 | 723 / 9.10M | 2 / 1 |
 | **enterprise-kb Exp 8（62 页）** | `workbuddy-dsf-4.1` | **62 / 62 (100%)** | 48/61 (78.7%)（首轮） | 975/996 (97.9%) | **0 / 62** | 1,188.2 + 88.3 | 511 + 28 / 8.90M | **0 / 0** |
 | **enterprise-kb Exp 9（`3d81d8b` 加固后，最新基线）** | `workbuddy-dsf-4.1` | **62 / 62 (100%)** | **52/61 (85.2%)**（首轮） | **989/1015 (97.4%)** | **0 / 62** | 1,431.0 + 213.9 | **501 + 22 / 8.76M** | **0 / 0** |
+| **enterprise-kb Exp 10（`cb3ba88` 模型对照）** | `deepseek-v4.1-flash` | **62 / 62 (100%)**（2 次续跑） | 43/62 (69.3%)（首轮） | 1003/1033 (97.1%) | 2 / 62 | 1,352.2 + 224.9 + 240.1 | 484 + 73 + 10 / 9.78M | 5 / 0 |
 
-### 2. `code2req analyze` 实跑基线留档（2026-12-08）
+### 2. `code2req analyze` 实跑基线留档（2026-12-08 ~ 12-09）
 
 - **最新标准基线（Exp 9 · `3d81d8b`）**：[exp9_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.md) | [首轮 62 页脱敏账单](benchmarks/enterprise_kb/exp9_enterprise_kb_full62_run_summary.json)）
   - 首轮通过 **60/62**（较 Exp 8 首轮 +1 页）、Critic 首过率 **52/61 (85.2%)**（较 Exp 8 提升 **+6.5pp**），首轮调用 **501** 次（较 Exp 8 降 10 次）、总 Token **8.33M**（降 0.20M），且 `usage.calls == sum(stage_calls)` **账单差值为 `0`**；
   - 2 页 `--resume` 后累计 **62/62 (100%)**，规则实证 **989/1015 (97.4%)**，盲审不完整通过页 **0/62**、无行号未审规则 **0**、截断/重试 **0/0**，相对 Exp 8 基线对比 **PASS**（0 HIGH / 0 MEDIUM 告警）。
+- **模型横向对照（Exp 10 · `cb3ba88` · `deepseek-v4.1-flash`）**：[exp10_full62_ds_v41_flash_analyze_report.json](benchmarks/enterprise_kb/exp10_full62_ds_v41_flash_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp10_full62_ds_v41_flash_analyze_report.md) | [首轮 62 页脱敏账单](benchmarks/enterprise_kb/exp10_enterprise_kb_full62_ds_v41_flash_run_summary.json)）
+  - 验证 `OBS-01` 修复后 62/62 全部进入 Critic（无 Schema 击穿）；首轮通过 **53/62 (85.5%)**、Critic 首过 **43/62 (69.3%)**，经 2 轮 `--resume`（9 页→8/9、1 页→1/1）达成 **62/62 (100%)**，规则实证 **1003/1033 (97.1%)**，但存在 **2** 页盲审漏判（3 条规则）与 **5** 次 `max_tokens` 截断。
 - **Exp 8 历史对照留档**：[exp8_full62_workbuddy_analyze_report.json](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json)（[Markdown 报告](benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.md)）；另实测用 Exp 8 对比 `wlt-dsf.4.1` 批次时，`code2req analyze --baseline` 准确拦截 `REGRESSION`（`pass_rate` `1.0 → 0.9032`、盲审不完整页 `0 → 2`、`length_truncations` `0 → 7`）。

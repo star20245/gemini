@@ -1,0 +1,317 @@
+{
+  "meta": {
+    "generated_at": "2026-12-09T01:17:51.469055+00:00",
+    "output_dir": "<redacted>",
+    "project_root": "<redacted>",
+    "mode": "full",
+    "workers": 1,
+    "elapsed_seconds": 240.11,
+    "resumed_run": true,
+    "skipped_resume": 61
+  },
+  "delivery": {
+    "total_pages": 62,
+    "passed_pages": 62,
+    "draft_pages": 0,
+    "failed_entries_count": 0,
+    "pass_rate": 1.0,
+    "critic_evaluated": 1,
+    "critic_first_pass": 0,
+    "critic_first_pass_rate": 0.0,
+    "avg_steps": 4.0
+  },
+  "semantic_health": {
+    "total_rules": 1035,
+    "inferred_rules": 2,
+    "anchor_only_unchecked_rules": 0,
+    "checked_rules": 1033,
+    "supported_rules": 1003,
+    "unverifiable_rules": 30,
+    "contradicted_rules": 0,
+    "degraded_rules": 0,
+    "omitted_rules": 3,
+    "rule_verified_ratio": 0.971,
+    "page_avg_verified_ratio": 0.9703,
+    "incomplete_passed_page_count": 2,
+    "incomplete_passed_pages": [
+      {
+        "page": "企业知识库 -> 知识图谱卡片列表",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Graph/kgGraphList/",
+        "rules": 16,
+        "checked": 16,
+        "ratio": 0.81,
+        "skip_codes": [
+          "SEMANTIC_OMITTED"
+        ],
+        "omitted_rules": [
+          "BR_008",
+          "BR_009"
+        ],
+        "degraded_rules": []
+      },
+      {
+        "page": "检索运营（检索记录列表与详情）",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/roIndex/",
+        "rules": 19,
+        "checked": 19,
+        "ratio": 0.89,
+        "skip_codes": [
+          "SEMANTIC_OMITTED"
+        ],
+        "omitted_rules": [
+          "BR_019"
+        ],
+        "degraded_rules": []
+      }
+    ],
+    "lowest_verified_pages": [
+      {
+        "page": "企业知识库 -> 知识统计",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeStatistics/ksIndex/",
+        "ratio": 0.73,
+        "rules": 15,
+        "checked": 15
+      },
+      {
+        "page": "企业知识库 -> 知识图谱卡片列表",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Graph/kgGraphList/",
+        "ratio": 0.81,
+        "rules": 16,
+        "checked": 16
+      },
+      {
+        "page": "企业知识库 -> API服务",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AppInterfaceService/appInterfaceService/",
+        "ratio": 0.87,
+        "rules": 15,
+        "checked": 15
+      },
+      {
+        "page": "企业知识库 -> 标准问答列表",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/StandardBin/standardQueAnswList/",
+        "ratio": 0.88,
+        "rules": 16,
+        "checked": 16
+      },
+      {
+        "page": "检索运营（检索记录列表与详情）",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/roIndex/",
+        "ratio": 0.89,
+        "rules": 19,
+        "checked": 19
+      }
+    ]
+  },
+  "quality_signals": {
+    "first_fail_then_fixed_pages": 13,
+    "first_round_contradictions_caught": 5,
+    "stage2_invalidated_pages": 4,
+    "rule_lint_totals": {
+      "RULE_LINT_GLOBAL_CLAIM": 36,
+      "RULE_LINT_MISSING_CONST_DEF": 55,
+      "RULE_LINT_COMPOUND_SINGLE_ANCHOR": 38
+    },
+    "applied_rules_pages": 0,
+    "applied_rule_counts": {}
+  },
+  "efficiency_and_billing": {
+    "usage": {
+      "calls": 10,
+      "prompt_tokens": 198346,
+      "completion_tokens": 34534,
+      "total_tokens": 232880,
+      "retries": 0,
+      "length_truncations": 1,
+      "json_repairs": 0
+    },
+    "stage_calls_sum": 10,
+    "billing_call_gap": 0,
+    "prompt_cache_hit_rate": 0.8447,
+    "reasoning_token_share": 0.4275,
+    "llm_stage_breakdown": {
+      "EXPLORE": {
+        "calls": 2,
+        "elapsed_ms": 6234,
+        "prompt_tokens": 64630,
+        "completion_tokens": 446,
+        "reasoning_tokens": 129,
+        "cached_tokens": 62464
+      },
+      "SYNTHESIZE": {
+        "calls": 2,
+        "elapsed_ms": 139172,
+        "prompt_tokens": 72630,
+        "completion_tokens": 22765,
+        "reasoning_tokens": 7262,
+        "cached_tokens": 66560
+      },
+      "SEMANTIC": {
+        "calls": 5,
+        "elapsed_ms": 88596,
+        "prompt_tokens": 19314,
+        "completion_tokens": 8043,
+        "reasoning_tokens": 6466,
+        "cached_tokens": 2304
+      },
+      "STAGE2": {
+        "calls": 1,
+        "elapsed_ms": 27109,
+        "prompt_tokens": 41772,
+        "completion_tokens": 3280,
+        "reasoning_tokens": 905,
+        "cached_tokens": 36224
+      }
+    },
+    "top_slow_entries": [
+      {
+        "entry": "企业知识库 -> 知识文件库",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libFile/",
+        "duration_ms": 231641,
+        "steps": 4
+      }
+    ]
+  },
+  "log_analysis": {
+    "present": true,
+    "total_lines": 976,
+    "warning_count": 36,
+    "error_count": 10,
+    "top_warnings": [
+      {
+        "template": "[AgenticLoop 门禁驳回 修正 <N>/<N>] ### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]",
+        "count": 21,
+        "sample": "[AgenticLoop 门禁驳回 修正 1/1] ### [Critic 裁判驳回意见 - 请基于上一轮草稿立即修正以下问题]"
+      },
+      {
+        "template": "[Stage <N> 已跳过] Stage <N> SRS 未通过 Critic 门禁 (<N> 个问题)。",
+        "count": 10,
+        "sample": "[Stage 2 已跳过] Stage 1 SRS 未通过 Critic 门禁 (1 个问题)。"
+      },
+      {
+        "template": "[ModelProvider] 模型响应因达到 max_tokens=<N> 被截断。",
+        "count": 5,
+        "sample": "[ModelProvider] 模型响应因达到 max_tokens=16384 被截断。"
+      }
+    ],
+    "top_errors": [
+      {
+        "template": "✗ [企业知识库 -> 知识文件库] 处理失败: 未生成任何业务规则 (business_rules 为空)。",
+        "count": 2,
+        "sample": "✗ [企业知识库 -> 知识文件库] 处理失败: 未生成任何业务规则 (business_rules 为空)。"
+      },
+      {
+        "template": "✗ [企业知识库 -> api详情] 处理失败: 未生成任何业务规则 (business_rules 为空)。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> api详情] 处理失败: 未生成任何业务规则 (business_rules 为空)。"
+      },
+      {
+        "template": "✗ [企业知识库 -> mcp详情] 处理失败: 未生成任何业务规则 (business_rules 为空)。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> mcp详情] 处理失败: 未生成任何业务规则 (business_rules 为空)。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 授权列表] 处理失败: 规则 BR_003 的源码文件 'index.vue' 未能唯一对应本轮观察到的文件。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 授权列表] 处理失败: 规则 BR_003 的源码文件 'index.vue' 未能唯一对应本轮观察到的文件。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 知识库调试] 处理失败: 规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 知识库调试] 处理失败: 规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 知识切片] 处理失败: 未生成任何业务规则 (business_rules 为空)。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 知识切片] 处理失败: 未生成任何业务规则 (business_rules 为空)。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 评测任务详情] 处理失败: 规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 评测任务详情] 处理失败: 规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 评测运行报告] 处理失败: 未生成任何业务规则 (business_rules 为空)。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 评测运行报告] 处理失败: 未生成任何业务规则 (business_rules 为空)。"
+      }
+    ]
+  },
+  "alerts": [
+    {
+      "severity": "MEDIUM",
+      "code": "TRUNCATION_OR_RETRY_DETECTED",
+      "message": "本次运行存在截断 (1) 或网关重试 (0)。"
+    },
+    {
+      "severity": "MEDIUM",
+      "code": "SEMANTIC_INCOMPLETE_PASSED",
+      "message": "2 个已通过页存在盲审漏判/降级/正文跳过或缺失。"
+    },
+    {
+      "severity": "MEDIUM",
+      "code": "LOG_ERRORS_DETECTED",
+      "message": "run.log 捕获 10 条 ERROR 日志。"
+    },
+    {
+      "severity": "LOW",
+      "code": "STAGE2_INVALIDATIONS",
+      "message": "4 页在 Stage 1 PATCH 后触发了投机 Stage 2 失效重跑。"
+    }
+  ],
+  "comparison": {
+    "passed": false,
+    "regressions": [
+      "盲审不完整通过页增加: 0 -> 2 (+2)",
+      "length_truncations 增加: 0 -> 1 (+1)"
+    ],
+    "improvements": [],
+    "deltas": {
+      "pass_rate": {
+        "baseline": 1.0,
+        "current": 1.0,
+        "delta": 0.0
+      },
+      "critic_first_pass_rate": {
+        "baseline": 0.5,
+        "current": 0.0,
+        "delta": -0.5
+      },
+      "rule_verified_ratio": {
+        "baseline": 0.9744,
+        "current": 0.971,
+        "delta": -0.0034
+      },
+      "incomplete_passed_page_count": {
+        "baseline": 0,
+        "current": 2,
+        "delta": 2
+      },
+      "length_truncations": {
+        "baseline": 0,
+        "current": 1,
+        "delta": 1
+      },
+      "retries": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "elapsed_seconds": {
+        "baseline": 213.92,
+        "current": 240.11,
+        "delta": 26.19
+      },
+      "calls": {
+        "baseline": 22,
+        "current": 10,
+        "delta": -12
+      },
+      "total_tokens": {
+        "baseline": 438751,
+        "current": 232880,
+        "delta": -205871
+      }
+    },
+    "baseline_path": "<redacted>"
+  }
+}

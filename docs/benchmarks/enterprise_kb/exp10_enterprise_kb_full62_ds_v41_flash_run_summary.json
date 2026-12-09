@@ -1,0 +1,188 @@
+{
+  "generated_at": "2026-12-09T01:04:44.487842+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 5,
+  "elapsed_seconds": 1352.2,
+  "entries": {
+    "total": 62,
+    "skipped_resume": 0,
+    "succeeded": 53,
+    "failed": 9
+  },
+  "usage": {
+    "calls": 484,
+    "prompt_tokens": 7373909,
+    "completion_tokens": 918344,
+    "total_tokens": 8292253,
+    "retries": 0,
+    "length_truncations": 3,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 62,
+    "critic_rejected": 9,
+    "critic_first_pass": 43,
+    "critic_final_pass": 53,
+    "avg_steps": 3.39,
+    "semantic_checked_rules": 893,
+    "semantic_supported_rules": 866,
+    "semantic_verified_ratio": 0.9698,
+    "semantic_incomplete_pages": 2
+  },
+  "failed_entries": [
+    {
+      "entry": "企业知识库 -> api详情",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AppInterfaceService/appInterfaceDetail/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/908b787e4cf7cfd3aa1e3a81edb55b300d3e6315311a2987b1d3aec4b104853f.json"
+    },
+    {
+      "entry": "企业知识库 -> mcp详情",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/MCPServe/mcpDetail/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/3f086559cab59a5c177a130dea4e1f44ee970a779ab0ae781af1d5950017cd67.json"
+    },
+    {
+      "entry": "企业知识库 -> 授权列表",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AuditList/auditIndex/",
+      "error": "规则 BR_003 的源码文件 'index.vue' 未能唯一对应本轮观察到的文件。",
+      "draft_file": "drafts/64357f9a780293ad2cf309ab3578af325daf0ed5ff8b7c5f7dba1e7fa93adfdf.json"
+    },
+    {
+      "entry": "企业知识库 -> 知识库调试",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libDebug/",
+      "error": "规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。",
+      "draft_file": "drafts/11d14d06bcef237b32436a178ae6060cb44e929253fac303d6bc94aa195efb2e.json"
+    },
+    {
+      "entry": "企业知识库 -> 知识文件库",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libFile/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/8571b7fc4c8c152f44fc0088d70c71a3bd129cb68f0699f323f92344c5c6bffd.json"
+    },
+    {
+      "entry": "企业知识库 -> 知识切片",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/libSlice/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/71eec3714268c64da879dc849ac45c51c38f3e8a6c10a8899d81ba966ab3a22f.json"
+    },
+    {
+      "entry": "企业知识库 -> 评测任务详情",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalDetail/",
+      "error": "规则 BR_001 缺少可核验的源码位置，请补查并引用实际文件。",
+      "draft_file": "drafts/bfb21103e1351957937f8bfdc029d50745e882f0a3587ad6c66a643ba445708b.json"
+    },
+    {
+      "entry": "企业知识库 -> 评测运行报告",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/Evaluation/evalReport/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/86e15cf24cdd1eaa4c050dc9453fb5c63cb4ef4677914737befa4f7f1be19932.json"
+    },
+    {
+      "entry": "企业知识库 -> 标签列表",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/System/TagManage/tagList/",
+      "error": "未生成任何业务规则 (business_rules 为空)。",
+      "draft_file": "drafts/d29f0f027bc61c6a0a8a354fab2d58613a81cfd647dd47617f678f5165f545ce.json"
+    }
+  ],
+  "top_slow_entries": [
+    {
+      "entry": "表单流程权限",
+      "route": "/security/flowable/bwActFormUser/",
+      "duration_ms": 204436,
+      "steps": 2
+    },
+    {
+      "entry": "企业知识库 -> 标准问答列表",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/StandardBin/standardQueAnswList/",
+      "duration_ms": 185967,
+      "steps": 3
+    },
+    {
+      "entry": "企业知识库 -> 用户管理",
+      "route": "/EntKnowledgeBase/System/UserManage/userManage/",
+      "duration_ms": 183750,
+      "steps": 3
+    },
+    {
+      "entry": "弱口令的数据库",
+      "route": "/security/weakcode/bwWeakpwd/",
+      "duration_ms": 173438,
+      "steps": 2
+    },
+    {
+      "entry": "企业知识库 -> 权限管理",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Application/AuditList/auditManager/",
+      "duration_ms": 163328,
+      "steps": 4
+    }
+  ],
+  "llm_stage_breakdown": {
+    "BASELINE": {
+      "calls": 1,
+      "elapsed_ms": 47984,
+      "prompt_tokens": 9683,
+      "completion_tokens": 4970,
+      "reasoning_tokens": 3496,
+      "cached_tokens": 9600
+    },
+    "EXPLORE": {
+      "calls": 131,
+      "elapsed_ms": 583546,
+      "prompt_tokens": 2923755,
+      "completion_tokens": 53210,
+      "reasoning_tokens": 11694,
+      "cached_tokens": 1324416
+    },
+    "SYNTHESIZE": {
+      "calls": 71,
+      "elapsed_ms": 3519393,
+      "prompt_tokens": 1592665,
+      "completion_tokens": 542078,
+      "reasoning_tokens": 158446,
+      "cached_tokens": 340992
+    },
+    "SEMANTIC": {
+      "calls": 211,
+      "elapsed_ms": 1482239,
+      "prompt_tokens": 925781,
+      "completion_tokens": 129546,
+      "reasoning_tokens": 59142,
+      "cached_tokens": 89984
+    },
+    "STAGE2": {
+      "calls": 57,
+      "elapsed_ms": 1331863,
+      "prompt_tokens": 1656951,
+      "completion_tokens": 181669,
+      "reasoning_tokens": 29210,
+      "cached_tokens": 971904
+    },
+    "PATCH": {
+      "calls": 8,
+      "elapsed_ms": 66200,
+      "prompt_tokens": 256996,
+      "completion_tokens": 6523,
+      "reasoning_tokens": 554,
+      "cached_tokens": 127360
+    },
+    "API_MAP": {
+      "calls": 5,
+      "elapsed_ms": 9092,
+      "prompt_tokens": 8078,
+      "completion_tokens": 348,
+      "reasoning_tokens": 0,
+      "cached_tokens": 1152
+    }
+  },
+  "sql_dictionary_discovery": {
+    "status": "unconfirmed",
+    "fingerprint": "1bff9203e6e83dd115b054ca4fd41218d41f6583680a9c052df6384c4f89ec3b",
+    "accepted": {},
+    "rejected": {},
+    "cache_hit": false,
+    "model_calls": 1,
+    "note": ""
+  }
+}
