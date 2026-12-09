@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -74,7 +75,7 @@ class BackendSlice:
 
 
 class CodeGraphStore:
-    """Thread-safe, nested-context read-only SQLite wrapper over .codegraph/codegraph.db."""
+    """Thread-safe, per-thread nested-context read-only SQLite wrapper over .codegraph/codegraph.db."""
 
     MAX_SLICE_NODES = 35
     MAX_SNIPPET_LINES = 80
@@ -89,31 +90,42 @@ class CodeGraphStore:
         self.project_root = Path(project_root).resolve()
         self.db_path = Path(db_path).resolve() if db_path else (self.project_root / ".codegraph" / "codegraph.db")
         self.repo_index = repo_index or RepoIndex(self.project_root)
-        self._conn: Optional[sqlite3.Connection] = None
-        self._context_depth = 0
+        # SQLite connections are thread-affine; isolate connection & nesting depth per thread.
+        self._local = threading.local()
+        self._meta_lock = threading.Lock()
         self._fts_supported: Optional[bool] = None
         self._edge_metadata_supported: Optional[bool] = None
         self._enclosing_cache: Dict[Tuple[str, int], Optional[Tuple[int, int]]] = {}
+
+    @property
+    def _conn(self) -> Optional[sqlite3.Connection]:
+        return getattr(self._local, "conn", None)
+
+    @property
+    def _context_depth(self) -> int:
+        return int(getattr(self._local, "depth", 0))
 
     def is_indexed(self) -> bool:
         return self.db_path.is_file()
 
     def close(self) -> None:
-        if self._conn is not None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
             finally:
-                self._conn = None
+                self._local.conn = None
 
     def __enter__(self) -> "CodeGraphStore":
-        self._context_depth += 1
+        self._local.depth = self._context_depth + 1
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        self._context_depth = max(0, self._context_depth - 1)
-        if self._context_depth == 0:
+        depth = max(0, self._context_depth - 1)
+        self._local.depth = depth
+        if depth == 0:
             self.close()
         return False
 
@@ -130,9 +142,11 @@ class CodeGraphStore:
         if not self.is_indexed():
             return None
         if self._context_depth > 0:
-            if self._conn is None:
-                self._conn = self._open_readonly(self.db_path)
-            return self._conn
+            conn = getattr(self._local, "conn", None)
+            if conn is None:
+                conn = self._open_readonly(self.db_path)
+                self._local.conn = conn
+            return conn
         return self._open_readonly(self.db_path)
 
     def _run_query(self, fn):
@@ -150,8 +164,9 @@ class CodeGraphStore:
                     pass
 
     def has_fts5(self) -> bool:
-        if self._fts_supported is not None:
-            return self._fts_supported
+        with self._meta_lock:
+            if self._fts_supported is not None:
+                return self._fts_supported
 
         def _check(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
@@ -159,19 +174,24 @@ class CodeGraphStore:
             ).fetchone()
             return row is not None
 
-        self._fts_supported = bool(self._run_query(_check))
-        return self._fts_supported
+        supported = bool(self._run_query(_check))
+        with self._meta_lock:
+            self._fts_supported = supported
+        return supported
 
     def has_edge_metadata(self) -> bool:
-        if self._edge_metadata_supported is not None:
-            return self._edge_metadata_supported
+        with self._meta_lock:
+            if self._edge_metadata_supported is not None:
+                return self._edge_metadata_supported
 
         def _check(conn: sqlite3.Connection) -> bool:
             cols = {row[1].lower() for row in conn.execute("PRAGMA table_info(edges)").fetchall()}
             return "metadata" in cols
 
-        self._edge_metadata_supported = bool(self._run_query(_check))
-        return self._edge_metadata_supported
+        supported = bool(self._run_query(_check))
+        with self._meta_lock:
+            self._edge_metadata_supported = supported
+        return supported
 
     @staticmethod
     def _parse_route_name(name: str) -> Tuple[str, str]:
@@ -418,8 +438,9 @@ class CodeGraphStore:
     def find_enclosing_node(self, rel_path: str, line_no: int) -> Optional[Tuple[int, int]]:
         norm = (rel_path or "").replace("\\", "/").lstrip("./")
         key = (norm, int(line_no))
-        if key in self._enclosing_cache:
-            return self._enclosing_cache[key]
+        with self._meta_lock:
+            if key in self._enclosing_cache:
+                return self._enclosing_cache[key]
 
         def _query(conn: sqlite3.Connection) -> Optional[Tuple[int, int]]:
             bname = os.path.basename(norm)
@@ -436,5 +457,6 @@ class CodeGraphStore:
             return None
 
         res = self._run_query(_query)
-        self._enclosing_cache[key] = res
+        with self._meta_lock:
+            self._enclosing_cache[key] = res
         return res

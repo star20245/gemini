@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
 from unittest.mock import patch
@@ -147,6 +149,22 @@ def test_codegraph_readonly_nested_context_routes_cross_tier_and_cte_slicing(tmp
             assert outer._conn is not None
         assert mock_conn.call_count == 1
         assert store._conn is None
+
+    # Concurrent multi-threaded access must isolate SQLite connections per thread
+    barrier = threading.Barrier(4)
+
+    def _worker(_i: int) -> int:
+        with store:
+            routes_local = store.list_routes()
+            barrier.wait(timeout=5)
+            assert store._conn is not None
+            enc = store.find_enclosing_node("src/Svc.java", 3)
+            assert enc == (2, 4)
+            return len(routes_local)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        counts = list(pool.map(_worker, range(4)))
+    assert counts == [1, 1, 1, 1]
 
 
 def test_discovery_aliases_suffix_guard_dedup_and_path_normalizer(tmp_path: Path):
