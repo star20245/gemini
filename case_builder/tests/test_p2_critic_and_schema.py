@@ -364,6 +364,41 @@ class TestP2CriticAndSchema(unittest.TestCase):
         for tc_field in TestCaseEntity.model_fields:
             self.assertIn(f'"{tc_field}"', TESTCASE_SYSTEM_PROMPT)
 
+    def test_stage1_to_feature_asset_discards_malformed_extra_test_cases(self):
+        """OBS-01: Stage 1 额外附带畸形 test_cases 时应安全丢弃交由 Stage 2，不击穿 gate/investigator。"""
+        s1 = InvestigatorStage1Output(
+            feature_name="巡检配置",
+            menu_path="/ops/health/config",
+            api_endpoint="GET /health/config",
+        )
+        malformed_raw = {
+            "feature_name": "巡检配置",
+            "menu_path": "/ops/health/config",
+            "api_endpoint": "GET /health/config",
+            "test_cases": [
+                {"case_name": "默认列表展示", "scope": "全部知识库"},
+            ],
+        }
+        asset = s1.to_feature_asset(raw_dict=malformed_raw)
+        self.assertEqual(asset.test_cases, [])
+
+        valid_raw = {
+            "test_cases": [
+                {
+                    "case_id": "TC_001",
+                    "type": "POSITIVE",
+                    "title": "保存配置成功",
+                    "pre_condition": "已登录管理员",
+                    "input_and_steps": "提交合法表单",
+                    "expected_ui": "提示保存成功",
+                    "expected_db": "配置表新增一条记录",
+                }
+            ]
+        }
+        valid_asset = s1.to_feature_asset(raw_dict=valid_raw)
+        self.assertEqual(len(valid_asset.test_cases), 1)
+        self.assertEqual(valid_asset.test_cases[0].case_id, "TC_001")
+
 
 if __name__ == "__main__":
     unittest.main()

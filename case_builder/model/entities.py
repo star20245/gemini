@@ -1,9 +1,12 @@
+import logging
 import re
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from ..languages import CODE_FILE_PATTERN
 from ..utils import LLMBaseModel
+
+logger = logging.getLogger(__name__)
 
 
 class AccessControlSpec(LLMBaseModel):
@@ -285,13 +288,18 @@ class Stage1SrsOutput(LLMBaseModel):
 
     def to_feature_asset(self, *, raw_dict: Optional[Dict[str, Any]] = None) -> "FeatureAsset":
         asset = FeatureAsset(**self.model_dump())
-        if isinstance(raw_dict, dict):
+        if not asset.test_cases and isinstance(raw_dict, dict):
             raw_tcs = raw_dict.get("test_cases")
             if isinstance(raw_tcs, list) and raw_tcs:
-                asset.test_cases = [
-                    tc if isinstance(tc, TestCaseEntity) else TestCaseEntity.model_validate(tc)
-                    for tc in raw_tcs
-                ]
+                try:
+                    asset.test_cases = [
+                        tc if isinstance(tc, TestCaseEntity) else TestCaseEntity.model_validate(tc)
+                        for tc in raw_tcs
+                    ]
+                except (ValidationError, TypeError, ValueError) as exc:
+                    # Stage 1 Schema 未约束 test_cases 结构；若模型额外附带畸形用例，整批丢弃交由 Stage 2 正式生成。
+                    logger.warning("[Stage1SrsOutput] 忽略未请求且不符合 TestCaseEntity 的 test_cases 附带字段: %s", str(exc).splitlines()[0])
+                    asset.test_cases = []
         return asset
 
 
