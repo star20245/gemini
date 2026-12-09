@@ -608,7 +608,8 @@ class ClientDiscoverer:
         self.repo_index = repo_index if (repo_index and os.path.realpath(repo_index.root) == self.client_root) else RepoIndex(self.client_root)
         req_fw = (framework or self.config.framework or "auto").strip().lower()
         self.framework = self._detect_framework() if req_fw == "auto" else req_fw
-        self._cache_lock = threading.Lock()
+        # Reentrant lock: _get_global_component_map() calls resolve_import_path() -> _load_ts_aliases().
+        self._cache_lock = threading.RLock()
         self._alias_cache: Optional[Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]]] = None
         self._global_comp_cache: Optional[Dict[str, str]] = None
 
