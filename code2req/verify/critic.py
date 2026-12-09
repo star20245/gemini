@@ -680,18 +680,18 @@ def run_rule_lint(
         # 3. RULE_LINT_MISSING_CONST_DEF
         if _NUMBER_RE.search(desc) and refs and sources.on_disk:
             for ref in refs[:2]:
-                ex = sources.extract_excerpt(ref, radius=4, max_lines=30, expand_enclosing=False) or ""
-                consts = [c for c in _CONST_NAME_RE.findall(ex) if c not in _CONST_BLACKLIST]
-                if not consts:
-                    continue
                 f_path = sources.match(ref.file)
                 lines = sources.read_lines(f_path) if f_path is not None else None
                 if not lines:
                     continue
-                s_ln = ref.line_start or 1
-                e_ln = ref.line_end or s_ln
+                s_ln = max(1, ref.line_start or 1)
+                e_ln = min(len(lines), ref.line_end or s_ln)
+                anchor_text = "\n".join(lines[s_ln - 1: e_ln])
+                consts = list(dict.fromkeys(c for c in _CONST_NAME_RE.findall(anchor_text) if c not in _CONST_BLACKLIST))
+                if not consts:
+                    continue
                 for cname in consts[:3]:
-                    def_pat = re.compile(rf"\b(?:final\s+|const\s+|let\s+|var\s+|pub\s+const\s+)?{re.escape(cname)}\s*[:=]")
+                    def_pat = re.compile(rf"\b{re.escape(cname)}\s*[:=](?!=)")
                     hit_ln = next((i for i, ln in enumerate(lines, 1) if def_pat.search(ln)), None)
                     if hit_ln is not None and not (s_ln - 2 <= hit_ln <= e_ln + 2):
                         _add("RULE_LINT_MISSING_CONST_DEF", rid, f"[RULE_LINT_MISSING_CONST_DEF] 规则 {rid} 引用常量 {cname}（定义于 {ref.file}:{hit_ln}），当前锚点未覆盖其定义行。")

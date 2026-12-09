@@ -210,28 +210,43 @@ def test_discovery_aliases_suffix_guard_dedup_and_path_normalizer(tmp_path: Path
     assert norm.match_route("GET", "/prod-api/v1/users", [be_route]) == be_route
 
 
-def test_discovery_vue_auto_detect_router_and_sfc_api_tracing(tmp_path: Path):
+def test_discovery_vue_auto_detect_router_dynamic_shell_and_sfc_api_tracing(tmp_path: Path):
     (tmp_path / "src" / "router").mkdir(parents=True)
-    (tmp_path / "src" / "views" / "user").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "shell").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "detail").mkdir(parents=True)
+    (tmp_path / "src" / "components" / "global").mkdir(parents=True)
     (tmp_path / "src" / "api").mkdir(parents=True)
 
     (tmp_path / "package.json").write_text('{"dependencies": {"vue": "^3.4.0"}}\n', encoding="utf-8")
     (tmp_path / "src" / "api" / "user.js").write_text(
         "import request from '@/utils/request';\n"
-        "export const fetchUsers = (p) => request({ url: '/sys/user/list', method: 'get', params: p });\n",
+        "const PREFIX = '/sys/user';\n"
+        "export const fetchUsers = (p) => request({ url: `${PREFIX}/list`, method: 'get', params: p });\n"
+        "export const saveUser = (d) => request({ url: PREFIX + '/save', method: 'post', data: d });\n",
         encoding="utf-8",
     )
-    (tmp_path / "src" / "views" / "user" / "index.vue").write_text(
+    (tmp_path / "src" / "views" / "detail" / "index.vue").write_text(
         "<template><button v-hasPermi=\"'sys:user:list'\">查询</button></template>\n"
         "<script setup>\n"
-        "import { fetchUsers } from '@/api/user';\n"
-        "fetchUsers({});\n"
+        "import { fetchUsers, saveUser } from '@/api/user';\n"
+        "fetchUsers({}); saveUser({});\n"
         "</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "components" / "global" / "index.js").write_text(
+        "import userDetail from '@/views/detail/index.vue';\n"
+        "const comps = { userDetail };\n"
+        "export default { install(Vue) { Object.keys(comps).forEach(k => Vue.component(k, comps[k])); } };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "shell" / "index.vue").write_text(
+        '<template><div><component is="userDetail"></component></div></template>\n'
+        "<script>export default {}</script>\n",
         encoding="utf-8",
     )
     (tmp_path / "src" / "router" / "index.js").write_text(
         "export default [\n"
-        "  { path: '/sys/user', meta: { title: '用户管理' }, component: () => import('@/views/user/index.vue') }\n"
+        "  { path: '/sys/user', meta: { title: '用户管理' }, component: () => import('@/views/shell/index.vue') }\n"
         "];\n",
         encoding="utf-8",
     )
@@ -244,7 +259,11 @@ def test_discovery_vue_auto_detect_router_and_sfc_api_tracing(tmp_path: Path):
     assert entries[0].entry_title == "用户管理"
 
     ev = disc.extract_entry_evidence(entries[0])
-    assert [(c.method, c.path, c.callee_name) for c in ev.network_calls] == [("GET", "/sys/user/list", "fetchUsers")]
+    assert "src/views/detail/index.vue" in ev.aggregated_components
+    assert {(c.method, c.path, c.callee_name) for c in ev.network_calls} == {
+        ("GET", "/sys/user/list", "fetchUsers"),
+        ("POST", "/sys/user/save", "saveUser"),
+    }
     assert ev.permissions == ["sys:user:list"]
 
 

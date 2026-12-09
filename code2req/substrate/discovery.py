@@ -218,6 +218,13 @@ _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
 _HTTP_CLIENT_NAMES = frozenset({"request", "axios", "http", "service", "defhttp"})
 _DIRECT_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
+_DYN_COMP_RE = re.compile(
+    r"""<component\b[^>]*?(?::is\s*=\s*["']'([A-Za-z0-9_-]+)'["']|(?<!:)\bis\s*=\s*["']([A-Za-z0-9_-]+)["'])""",
+    re.I,
+)
+_GLOBAL_COMP_REG_RE = re.compile(
+    r"""\.component\s*\(\s*['"]([A-Za-z0-9_-]+)['"]\s*,\s*([A-Za-z_$][\w$]*)"""
+)
 
 try:
     import tree_sitter
@@ -602,6 +609,7 @@ class ClientDiscoverer:
         req_fw = (framework or self.config.framework or "auto").strip().lower()
         self.framework = self._detect_framework() if req_fw == "auto" else req_fw
         self._alias_cache: Optional[Tuple[str, List[Tuple[str, List[str]]]]] = None
+        self._global_comp_cache: Optional[Dict[str, str]] = None
 
     def _detect_client_root(self, explicit: Optional[str]) -> str:
         if explicit:
@@ -662,6 +670,41 @@ class ClientDiscoverer:
             break
         self._alias_cache = (base_url, aliases)
         return self._alias_cache
+
+    @staticmethod
+    def _norm_comp_key(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+    def _get_global_component_map(self) -> Dict[str, str]:
+        """Lazily index standard Vue.component / app.component global registrations."""
+        if self._global_comp_cache is not None:
+            return self._global_comp_cache
+        mapping: Dict[str, str] = {}
+        subdir = "src" if os.path.isdir(os.path.join(self.client_root, "src")) else None
+        for item in self.repo_index.all_files(subdir=subdir, exts=(".js", ".ts")):
+            txt = self.repo_index.read_text(item.abs_path) or ""
+            if ".component(" not in txt:
+                continue
+            imp = extract_es_imports(txt)
+            local_map: Dict[str, str] = {}
+            for ident, mod in imp["default_or_ns"]:
+                resolved = self.resolve_import_path(item.rel_path, mod)
+                if resolved:
+                    local_map[ident] = resolved
+            for mod, pairs in imp["named"]:
+                resolved = self.resolve_import_path(item.rel_path, mod)
+                if resolved:
+                    for orig, alias in pairs:
+                        local_map[alias or orig] = resolved
+            for m in _GLOBAL_COMP_REG_RE.finditer(txt):
+                reg_name, ident = m.group(1), m.group(2)
+                if ident in local_map:
+                    mapping[self._norm_comp_key(reg_name)] = local_map[ident]
+            for ident, resolved in local_map.items():
+                if resolved.lower().endswith(_SFC_EXTS):
+                    mapping.setdefault(self._norm_comp_key(ident), resolved)
+        self._global_comp_cache = mapping
+        return mapping
 
     def resolve_import_path(self, from_rel: str, mod_spec: str) -> Optional[str]:
         """Resolve relative or tsconfig/jsconfig alias import within client_root sandbox."""
@@ -872,6 +915,17 @@ class ClientDiscoverer:
 
         routed = routed_components or {}
         raw_children, _ = self._resolve_local_imports(comp_rel, entry_text)
+        shell_targets: List[str] = []
+        if comp_rel.lower().endswith(_SFC_EXTS):
+            dyn_names = [next(g for g in m.groups() if g) for m in _DYN_COMP_RE.finditer(entry_text)]
+            if dyn_names:
+                gmap = self._get_global_component_map()
+                for cname in dyn_names:
+                    tgt = gmap.get(self._norm_comp_key(cname))
+                    if tgt and tgt != comp_rel and tgt not in raw_children:
+                        raw_children.append(tgt)
+                        shell_targets.append(tgt)
+
         for child in raw_children:
             if child != comp_rel and child in routed:
                 ctitle, croute = routed[child]
@@ -879,12 +933,19 @@ class ClientDiscoverer:
             else:
                 ev.aggregated_components.append(child)
 
-        # Render numbered source snippet for entry component
+        # Render numbered source snippet for entry component (+ dynamic shell targets if any)
         lines = entry_text.splitlines()
         rendered, end_ln, trunc = render_numbered_lines(lines, start_line=1, char_budget=self.MAX_SNIPPET_CHARS)
         if rendered:
             ev.raw_snippets.append(f"### 入口源码 ({comp_rel})\n```\n{rendered}\n```")
             ev.source_spans.append(SourceSpan(rel_path=comp_rel, title="入口源码", start_line=1, end_line=end_ln, truncated=trunc))
+
+        for stgt in shell_targets[:2]:
+            if stgt in ev.aggregated_components and (stxt := self.repo_index.read_text(stgt)):
+                s_rend, s_end, s_trunc = render_numbered_lines(stxt.splitlines(), start_line=1, char_budget=3000)
+                if s_rend:
+                    ev.raw_snippets.append(f"### 动态挂载目标源码 ({stgt})\n```\n{s_rend}\n```")
+                    ev.source_spans.append(SourceSpan(rel_path=stgt, title="动态挂载目标源码", start_line=1, end_line=s_end, truncated=s_trunc))
 
         # Trace inline HTTP calls and imported API modules across entry + first-level non-routed children
         calls: List[NetworkCall] = []

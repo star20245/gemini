@@ -2,29 +2,24 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
-import pytest
 import requests
 
 from code2req.deliver.schema import (
     BusinessRule,
-    CodeAnchor,
     CriticFinding,
     CriticReport,
     FeatureAsset,
     SemanticAuditOutput,
-    SemanticVerdict,
-    SubUseCase,
     TestCase,
+    TestCaseBatch,
 )
 from code2req.runtime.engine import Engine, EngineConfig
 from code2req.runtime.llm import (
-    GatewayRequestError,
     IModelProvider,
     OpenAICompatibleProvider,
     RunTelemetry,
@@ -34,17 +29,16 @@ from code2req.runtime.llm import (
     llm_call_stage,
     summarize_llm_timings,
     telemetry_entry_scope,
+    GatewayRequestError,
 )
-from code2req.runtime.tools import EvidenceLedger, ReadOnlyToolkit
+from code2req.runtime.tools import ReadOnlyToolkit
 from code2req.substrate.discovery import ClientEntry
 from code2req.verify.critic import (
     CriticValidator,
     EvidenceContext,
     ObservedSourceIndex,
-    apply_verification_tiers,
     ensure_critic_report,
     merge_findings,
-    run_rule_lint,
 )
 from code2req.verify.judge import SemanticJudge
 
@@ -132,24 +126,27 @@ def test_critic_grounding_bridge_rule_lint_pseudo_ui_and_report_merger(tmp_path:
     svc = tmp_path / "Svc.java"
     svc.write_text(
         "\n".join([
-            "class Svc {",
-            "  private static final int MAX_LEN = 200;",
-            "  void a() {",
-            "    if (x < 0) throw new RuntimeException();",
-            "  }",
-            "",
-            "  // trivial comment bridge",
-            "  void b() {",
-            "    if (name.length() > MAX_LEN) throw new RuntimeException();",
-            "  }",
-            "}",
+            "class Svc {",                                               # L1
+            "  private static final int MAX_LEN = 200;",                 # L2
+            "  // header note 1",                                        # L3
+            "  // header note 2",                                        # L4
+            "  // header note 3",                                        # L5
+            "  void a() {",                                              # L6
+            "    if (x < 0) throw new RuntimeException();",              # L7
+            "  }",                                                       # L8
+            "",                                                          # L9
+            "  // trivial comment bridge",                               # L10
+            "  void b() {",                                              # L11
+            "    if (name.length() > MAX_LEN) throw new RuntimeException();",  # L12
+            "  }",                                                       # L13
+            "}",                                                         # L14
         ]) + "\n",
         encoding="utf-8",
     )
 
     ctx = EvidenceContext(
         observed_files={"Svc.java"},
-        observed_ranges={"Svc.java": [(3, 5), (8, 10)]},
+        observed_ranges={"Svc.java": [(6, 8), (11, 13)]},
         project_root=str(tmp_path),
         require_test_cases=True,
     )
@@ -159,7 +156,7 @@ def test_critic_grounding_bridge_rule_lint_pseudo_ui_and_report_merger(tmp_path:
         business_rules=[
             BusinessRule(
                 rule_id="BR_001",
-                code_anchor="Svc.java:3-9",
+                code_anchor="Svc.java:6-12",
                 description="所有接口必须校验名称长度不超过 200；并且非空；同时记录审计日志",
             )
         ],
@@ -174,12 +171,12 @@ def test_critic_grounding_bridge_rule_lint_pseudo_ui_and_report_merger(tmp_path:
 
     rep = CriticValidator.verify(asset, ctx)
     codes = {f.code for f in rep.findings}
-    # Line range (3-9) bridged across blank + comment line -> anchor grounding PASSES!
+    # Line range (6-12) bridged across blank + comment line -> anchor grounding PASSES!
     assert "ANCHOR_LINE_UNOBSERVED" not in codes
     # Pseudo UI input blocks Stage 2
     assert "PSEUDO_UI_INPUT" in codes
     assert rep.passed is False
-    # Dangling rule ref + 3 language-agnostic rule_lint warnings
+    # Dangling rule ref + 3 language-agnostic rule_lint warnings (MAX_LEN defined at L2 outside L6-12 ±2)
     assert "DANGLING_RULE_REF" in codes
     assert {"RULE_LINT_GLOBAL_CLAIM", "RULE_LINT_COMPOUND_SINGLE_ANCHOR", "RULE_LINT_MISSING_CONST_DEF"}.issubset(codes)
 
