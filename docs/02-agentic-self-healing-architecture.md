@@ -108,9 +108,9 @@ flowchart TD
 
 `AgenticInvestigator` 基于 `AgentLoop` 和 `ToolRegistry` 运行。注册表从 Pydantic 参数模型生成原生 OpenAI `tools` 描述，校验参数后执行工具。网关回传的每个 `tool_call_id` 都有对应结果，包括额度用尽、重复调用或同批被截停的请求；单轮严格遵守 `tools` XOR `response_format` 互斥。
 
-收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON，再交给对应门禁（Tier-1 结构化 Critic + 3 条语言无关 `rule_lint` + Tier-2 `SemanticEvidenceVerifier` 封闭方法级盲审与裁判可见区间诚实性校验，驳回时将磁盘源码原文、`rule_lint` 告警及 `unsupported_clauses` 子句缺口一并搭车内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars=1800`、`max_history_tool_chars=14000`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余预算内重新调用工具查证。
+收到完整终稿时，`AgentLoop` 先用该阶段的 Pydantic 模型校验 JSON（若发生校验失败或输出截断，通过 `schema_guard.format_validation_error` 按父路径聚合缺失字段并提示未定义键名进行紧凑回灌，并将 `LENGTH_TRUNCATED` / `SCHEMA_INVALID_JSON` / `SCHEMA_VALIDATION_ERROR` 作为结构化 `findings` 落盘），再交给对应门禁（Tier-1 结构化 Critic + 3 条语言无关 `rule_lint` + Tier-2 `SemanticEvidenceVerifier` 封闭方法级盲审与裁判可见区间诚实性校验，驳回时将磁盘源码原文、`rule_lint` 告警及 `unsupported_clauses` 子句缺口一并搭车内联至反馈）。上下文保持 Append-Only 前缀稳定以保护 KV-Cache，并通过单次工具输出软截断（`soft_tool_output_chars=1800`、`max_history_tool_chars=14000`）与探索预算控制上下文长度；若探索轮模型以自然语言收尾（未发工具调用亦非 JSON），`AgentLoop` 直接平滑切入下一轮 `response_schema` 终稿态而不误扣门禁重试配额；驳回后允许在剩余预算内重新调用工具查证。
 
-`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化输出菜单、子用例、接口、表结构、业务规则与测试用例，并支持投机并行 Stage 2（若 Stage 1 修正导致最终资产签名变更，自动作废投机 Stage 2 缓存并重跑）；若 Stage 1 通过 Critic 但尚未产出 `test_cases`，则 Stage 2 自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 60,000` 字符命中前缀 KV-Cache，超限降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`）生成带 `related_rules` 的测试用例。
+`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化输出菜单、子用例、接口、表结构、业务规则与测试用例，并支持投机并行 Stage 2（若 Stage 1 修正导致最终资产签名变更，自动作废投机 Stage 2 缓存并重跑）；若 Stage 1 通过 Critic 但尚未产出 `test_cases`，则 Stage 2 自动接续 Stage 1 的 `messages` 前缀（`STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，`<= 140,000` 字符命中前缀 KV-Cache，超限降级为独立摘要会话 `TESTCASE_SYSTEM_PROMPT`，`Stage2Loop` 配额 `max_total_turns=3` 以保障 1 次格式纠偏 + 1 次门禁重写独立配额）生成带 `related_rules` 的测试用例。`AgenticInvestigator` 内部由 `InvestigationSession` 与 `report_merger` 解耦状态与报告合并，杜绝无 `findings` 的裸报告与 Stage 2 覆盖 Stage 1 告警。
 
 ### 3.2 受限只读工具箱（Sandboxed Read-Only Toolkit）
 
@@ -168,7 +168,7 @@ sequenceDiagram
 7. **参与者角色反向实证核查（`check_actor_grounding`）**：隔离纯源码 `source_corpus`，逐词核查参与者角色——无角色快照时禁止编造岗位名，有快照时禁止越权角色（`WARNING` + `blocks_memory=True`）。
 8. **确定性接口与库表覆盖告警（`check_deterministic_contract_coverage`）**：核对已实证 `network_calls` 与 `backend_slices.table_schemas` 是否被 `api_contracts` / `table_schemas` 覆盖，缺失时输出 `MISSING_API_CONTRACT` / `MISSING_TABLE_SCHEMA`（`WARNING`）。
 
-> 除上述 8 条规则外，Tier-1 同步执行 3 条完全语言无关的静态对齐检查（`rule_lint.py`：`RULE_LINT_GLOBAL_CLAIM`、`RULE_LINT_COMPOUND_SINGLE_ANCHOR`、`RULE_LINT_MISSING_CONST_DEF`，默认 `WARNING`，落盘 `agent_metadata.rule_lint`）。随后进入 **Tier-2 `SemanticEvidenceVerifier`**（对规则锚点封闭方法体及 `srs_claims` 执行零历史独立语义盲审，显式注入裁判可见行区间与未观察区间声明，严格区分“直接冲突判 `CONTRADICTED`”与“缺失证伪判 `UNVERIFIABLE` + `unsupported_clauses`”，零框架硬编码，按需注入命中的 `role: judge` 项目规则）与 **Tier-3 `IVerifier`** 扩展校验，确定 `BusinessRuleEntity.verification_tier`。
+> 除上述 8 条规则外，Tier-1 同步执行 3 条完全语言无关的静态对齐检查（`rule_lint.py`：`RULE_LINT_GLOBAL_CLAIM`、`RULE_LINT_COMPOUND_SINGLE_ANCHOR`、`RULE_LINT_MISSING_CONST_DEF`，默认 `WARNING`，落盘 `agent_metadata.rule_lint`）。随后进入 **Tier-2 `SemanticEvidenceVerifier`**（采用 **P2-b 两阶段级联复验**：`none` 快速筛查 + 矛盾/异常项升级 `strict` 复核，对规则锚点封闭方法体及 `srs_claims` 执行零历史独立语义盲审，显式注入裁判可见行区间与未观察区间声明，严格区分“直接冲突判 `CONTRADICTED`”与“缺失证伪判 `UNVERIFIABLE` + `unsupported_clauses`”；内部通过 `_LlmRuleSemanticVerdict` 与 `RuleSemanticVerdict` 分离，`degraded` / `omitted` 为系统独占标记以防模型通过 JSON 伪造，零框架硬编码，按需注入命中的 `role: judge` 项目规则）与 **Tier-3 `IVerifier`** 扩展校验，确定 `BusinessRuleEntity.verification_tier`。
 
 ---
 
@@ -188,13 +188,14 @@ sequenceDiagram
 | `ANOMALY_ORPHAN_BACKEND` | 前端发出 `/xxx/yyy/save.do`，全部落入 `external_slice`，但 `codegraph.db` 中存在同前缀路由 | 遇到了新的路由前缀拼接、网关重写或父类继承模式 |
 | `ANOMALY_TRUNCATED_SLICE` | 前端切片或后端 SQL 切片存在“已截断/已省略”标记 | 上下文过长被截断，提示内循环 I 通过 `read_code_lines` 按需补读 |
 
-### 4.2 离线体检、方言配置、规则诊断与黄金基准回归
+### 4.2 离线体检、方言配置、产后审计与规则诊断闭环
 
-引擎代码在运行期（`build` / `all`）严格只读；当需要排查新仓解析盲区或治理高频错时，采用四步离线闭环（详见 [docs/04](04-autonomous-audit-and-self-evolution-architecture.md) 与 [docs/13](13-portable-profile-and-chronic-rule-learning.md)）：
+引擎代码在运行期（`build` / `all`）严格只读；当需要排查新仓解析盲区或治理高频错时，采用离线闭环（详见 [docs/04](04-autonomous-audit-and-self-evolution-architecture.md) 与 [docs/13](13-portable-profile-and-chronic-rule-learning.md)）：
 1. `python run_builder.py audit --project <repo> --output audit_report.json`：零 LLM 成本计算跨栈守恒不变量（`INV-01/02/04/05/06`）与根因聚类；
 2. `python run_builder.py profile --project <repo> --write`：自动探测并生成结构方言 `.casebuilder.yml`，通过 `audit` 零退化自验后落地；
-3. `python run_builder.py learn --assets <output>/all_test_cases.json`：零 LLM 只读聚类高频错并按 **A（工具/切片）> B（裁判标尺）> C（编写习惯）** 分桶，按需将项目语义规范沉淀至 4 字段 `.casebuilder/rules.yml`；
-4. 对引擎源码本身的通用能力改进，统一在本地开发后通过 `pytest -q` 全量单测与 `audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 黄金基准验证。
+3. `code2req analyze --output-dir <out> --baseline <base>`：0 门槛产后健康审计、`run.log` 归一化聚类、`applied_rule_stats` 规则效能评估与基线回归门禁；
+4. `python run_builder.py learn --assets <output>/all_test_cases.json`：零 LLM 只读聚类高频错并按 **A（工具/切片）> B（裁判标尺）> C（编写习惯）** 分桶，按需将项目语义规范沉淀至 4 字段 `.casebuilder/rules.yml`；
+5. 对引擎源码本身的通用能力改进，统一在本地开发后通过 `pytest -q` 全量单测、`audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 黄金基准验证及冻结盲审回归门禁 `python case_builder/tests/semantic_fixtures/eval_semantic_suite.py --repeats 3`。
 
 ---
 
@@ -223,7 +224,6 @@ classDiagram
         +build_feature(entry) FeatureAsset
         +abuild_feature(entry) FeatureAsset
         +run_pipeline(...)
-        +arun_pipeline(...)
     }
 
     class ProjectAnalyzer {
@@ -276,9 +276,12 @@ classDiagram
     }
 
     PipelineOrchestrator --> ProjectAnalyzer
+    PipelineOrchestrator --> RunTelemetry
     ProjectAnalyzer --> AnomalyDetector
     PipelineOrchestrator --> AgenticInvestigator
     AgenticInvestigator --> AgentLoop
+    AgenticInvestigator --> InvestigationSession
+    AgenticInvestigator --> report_merger
     AgentLoop --> ToolRegistry
     AgenticInvestigator --> IInvestigationToolkit
     AgenticInvestigator --> CriticValidator

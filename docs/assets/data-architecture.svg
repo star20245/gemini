@@ -28,7 +28,7 @@
 
   <!-- Title & Subtitle -->
   <text x="540" y="38" font-size="16" font-weight="bold" fill="#0f172a" text-anchor="middle">Code-to-Requirements 数据架构与流转全景图（以最新源码为准 · 五层数据底座）</text>
-  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">多源原始输入 → 确定性采集验真 → 持久化与内存真源 → 预算化规则注入与三层门禁 → 交付隔离、实时事件流与离线闭环</text>
+  <text x="540" y="56" font-size="10" fill="#64748b" text-anchor="middle">多源原始输入 → 确定性采集验真 → 持久化与内存真源 → 预算化规则注入与三层门禁 → 交付隔离、运行日志与产后健康审计</text>
 
   <!-- Layer 1 Container: y=74..176 (h=102) -->
   <rect x="25" y="74" width="1030" height="102" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
@@ -178,15 +178,15 @@
 
   <rect x="382" y="544" width="315" height="104" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="539" y="562" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">AgentLoop 推理、投机 S2 与续跑</text>
-  <text x="539" y="579" font-size="9.3" fill="#581c87" text-anchor="middle">EXPLORE 4工具并发 (软预算 14K / 1.8K)</text>
-  <text x="539" y="595" font-size="9.3" fill="#581c87" text-anchor="middle">SYNTHESIZE (一体化 / 投机S2签名失效重跑)</text>
+  <text x="539" y="579" font-size="9.1" fill="#581c87" text-anchor="middle">EXPLORE 4工具并发 (软预算 14K / 1.8K · 140K前缀)</text>
+  <text x="539" y="595" font-size="9.1" fill="#581c87" text-anchor="middle">SYNTHESIZE (schema_guard 回灌 · 投机S2签名失效重跑)</text>
   <text x="539" y="611" font-size="9.3" fill="#581c87" text-anchor="middle">截断不入历史 · PATCH 局部补丁保底</text>
   <text x="539" y="627" font-size="9.1" fill="#581c87" text-anchor="middle">6条件 --resume (v4+存在+dict+profile+hashes)</text>
 
   <rect x="722" y="544" width="315" height="104" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
   <text x="879" y="562" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">三层实证门禁与结构化落账</text>
   <text x="879" y="579" font-size="9.3" fill="#831843" text-anchor="middle">Tier-1 (v4): 8规则 + 3条语言无关 rule_lint</text>
-  <text x="879" y="595" font-size="9.3" fill="#831843" text-anchor="middle">Tier-2: 零历史盲审(可见区间诚实性+子句缺口)</text>
+  <text x="879" y="595" font-size="9.0" fill="#831843" text-anchor="middle">Tier-2: P2-b级联盲审 + 结构化 degraded/omitted</text>
   <text x="879" y="611" font-size="9.3" fill="#831843" text-anchor="middle">Tier-3: IVerifier SPI → verification_tier</text>
   <text x="879" y="627" font-size="9.1" fill="#831843" text-anchor="middle">落账: findings · rejected_samples · applied_rules</text>
 
@@ -199,21 +199,21 @@
   <text x="199" y="799" font-size="9.5" fill="#14532d" text-anchor="middle">DATA_DICTIONARY.md (全量字典 + 待补录清单)</text>
 
   <rect x="382" y="716" width="315" height="106" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
-  <text x="539" y="734" font-size="11.5" font-weight="bold" fill="#166534" text-anchor="middle">结构化资产、分阶段账单与实时事件</text>
+  <text x="539" y="734" font-size="10.8" font-weight="bold" fill="#166534" text-anchor="middle">结构化资产、单一真源账单与运行日志</text>
   <text x="539" y="751" font-size="9.3" fill="#14532d" text-anchor="middle">all_test_cases.json (原子写 · --resume 底座)</text>
   <text x="539" y="767" font-size="9.3" fill="#14532d" text-anchor="middle">test_cases_matrix.csv (UTF-8 BOM Excel)</text>
-  <text x="539" y="783" font-size="9.3" fill="#14532d" text-anchor="middle">run_summary.json (分阶段耗时/Token/首过率)</text>
-  <text x="539" y="799" font-size="9.3" fill="#14532d" text-anchor="middle">run_events.jsonl → Viewer 看板 (只读尾读)</text>
+  <text x="539" y="783" font-size="9.3" fill="#14532d" text-anchor="middle">run_summary.json (RunTelemetry 零差值账单)</text>
+  <text x="539" y="799" font-size="9.1" fill="#14532d" text-anchor="middle">run.log 自动落盘 (--resume 追加)</text>
 
   <rect x="722" y="716" width="315" height="106" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
   <text x="879" y="734" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">驳回隔离舱与离线诊断闭环</text>
   <text x="879" y="751" font-size="9.3" fill="#831843" text-anchor="middle">drafts/&lt;sha256(key)&gt;.json (驳回墓碑隔离)</text>
   <text x="879" y="767" font-size="9.3" fill="#831843" text-anchor="middle">自动撤回旧版 features/* 防止脏数据污染</text>
-  <text x="879" y="783" font-size="9.3" fill="#831843" text-anchor="middle">audit --assets (INV-06 热点 &amp; 驳回统计)</text>
-  <text x="879" y="799" font-size="9.3" fill="#831843" text-anchor="middle">learn_report.md (A/B/C 分桶 + 实证后缀骨架)</text>
+  <text x="879" y="783" font-size="9.0" fill="#831843" text-anchor="middle">analyze_report.md/json (0门槛体检 + applied_rule_stats)</text>
+  <text x="879" y="799" font-size="9.3" fill="#831843" text-anchor="middle">learn_report.md (A/B/C 分桶)</text>
 
   <!-- Feedback Channel Text (inside y=864..916) -->
-  <text x="540" y="884" font-size="10" font-weight="bold" fill="#9d174d" text-anchor="middle">闭环回流：① all_test_cases.json + evidence_hashes → 下次 --resume 增量跳过   |   ② all_json + drafts/ → audit --assets (INV-06) → 方言/引擎优化</text>
+  <text x="540" y="884" font-size="9.5" font-weight="bold" fill="#9d174d" text-anchor="middle">闭环回流：① all_test_cases.json + evidence_hashes → --resume 增量跳过   |   ② code2req analyze --baseline (0门槛盲审完整性 / billing_call_gap / run.log 聚类 / applied_rule_stats)</text>
   <text x="540" y="903" font-size="10" font-weight="bold" fill="#6b21a8" text-anchor="middle">③ all_json + drafts/ (findings/rejected_samples/rule_lint) → code2req learn (0-LLM 只读 A/B/C 分桶) → 桶A修代码 / 桶B,C 人工裁决写入 .casebuilder/rules.yml</text>
 
   <!-- 4. Legend Strip (y=938..952) -->

@@ -49,7 +49,7 @@
 
   <!-- Layer 5 Container: y=748..862 (h=114) -->
   <rect x="25" y="748" width="760" height="114" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4" stroke-width="1.2"/>
-  <text x="37" y="763" font-size="11" font-weight="bold" fill="#64748b">5. 交付隔离闸门、多端导出与只读观测层 (Exporters &amp; Viewer)</text>
+  <text x="37" y="763" font-size="11" font-weight="bold" fill="#64748b">5. 交付隔离闸门、多端导出与产后审计层 (Exporters &amp; Analyze)</text>
 
   <!-- Right Side Planes (x=815..1055, w=240) -->
   <!-- Side Plane A: y=74..526 (h=452) -->
@@ -128,14 +128,14 @@
 
   <!-- Layer 1 Boxes (y=100, h=52) -->
   <rect x="42" y="100" width="228" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
-  <text x="156" y="116" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">CLI 8 子命令 (cli.py)</text>
-  <text x="156" y="131" font-size="9.5" fill="#1e3a8a" text-anchor="middle">scan · build · all · export</text>
-  <text x="156" y="145" font-size="9.2" fill="#1e3a8a" text-anchor="middle">audit · profile · learn · discover-dicts</text>
+  <text x="156" y="116" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">CLI 9 子命令 (cli.py)</text>
+  <text x="156" y="131" font-size="9.5" fill="#1e3a8a" text-anchor="middle">scan · build · all · export · audit</text>
+  <text x="156" y="145" font-size="9.0" fill="#1e3a8a" text-anchor="middle">profile · learn · analyze · discover-dicts</text>
 
   <rect x="296" y="100" width="238" height="52" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
   <text x="415" y="116" font-size="12" font-weight="bold" fill="#1e40af" text-anchor="middle">PipelineOrchestrator</text>
-  <text x="415" y="131" font-size="9.5" fill="#1e3a8a" text-anchor="middle">先锋波并发 / arun · 6条件续跑</text>
-  <text x="415" y="145" font-size="9.5" fill="#1e3a8a" text-anchor="middle">run_summary (分阶段账单统计)</text>
+  <text x="415" y="131" font-size="9.2" fill="#1e3a8a" text-anchor="middle">同步单轨 ThreadPoolExecutor · 6条件续跑</text>
+  <text x="415" y="145" font-size="9.2" fill="#1e3a8a" text-anchor="middle">RunTelemetry 单一账单真源 + run.log</text>
 
   <rect x="560" y="100" width="208" height="52" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
   <text x="664" y="116" font-size="12" font-weight="bold" fill="#1e293b" text-anchor="middle">PipelineConfig &amp; Bundle</text>
@@ -175,8 +175,8 @@
 
   <rect x="278" y="412" width="244" height="64" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="400" y="430" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">AgenticInvestigator + Loop</text>
-  <text x="400" y="447" font-size="9.3" fill="#581c87" text-anchor="middle">三档自适应 · 4工具 + ready_to_draft</text>
-  <text x="400" y="462" font-size="9.1" fill="#581c87" text-anchor="middle">Evidence/Semantic 分离重试 · PATCH 保底</text>
+  <text x="400" y="447" font-size="9.0" fill="#581c87" text-anchor="middle">InvestigationSession + report_merger</text>
+  <text x="400" y="462" font-size="8.8" fill="#581c87" text-anchor="middle">三档自适应 · 分离重试 · PATCH 保底</text>
 
   <rect x="548" y="412" width="220" height="64" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="658" y="430" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">LocalCodeGraphToolkit</text>
@@ -195,9 +195,9 @@
 
   <rect x="294" y="512" width="230" height="74" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
   <text x="409" y="530" font-size="11.5" font-weight="bold" fill="#9d174d" text-anchor="middle">Tier-2 SemanticVerifier</text>
-  <text x="409" y="546" font-size="9.2" fill="#831843" text-anchor="middle">零历史 temp=0 · 6段合并 + 微批二分</text>
-  <text x="409" y="561" font-size="9.2" fill="#831843" text-anchor="middle">可见区间诚实性 (冲突 vs 未观察)</text>
-  <text x="409" y="575" font-size="9.2" fill="#831843" text-anchor="middle">unsupported_clauses · 零栈硬编码</text>
+  <text x="409" y="546" font-size="9.0" fill="#831843" text-anchor="middle">两阶段级联 (P2-b none→strict) · temp=0</text>
+  <text x="409" y="561" font-size="9.0" fill="#831843" text-anchor="middle">结构化 degraded/omitted 防伪造状态</text>
+  <text x="409" y="575" font-size="9.0" fill="#831843" text-anchor="middle">6段合并 + 微批二分 · 零栈硬编码</text>
 
   <rect x="550" y="512" width="218" height="74" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
   <text x="659" y="530" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">EvidenceLedger &amp; IVerifier</text>
@@ -208,18 +208,18 @@
   <!-- Layer 4 Boxes (y=652, h=56) -->
   <rect x="42" y="652" width="236" height="56" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="160" y="669" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">UniversalOpenAICompatible</text>
-  <text x="160" y="685" font-size="9.3" fill="#581c87" text-anchor="middle">requests同步池 + httpx异步</text>
+  <text x="160" y="685" font-size="8.9" fill="#581c87" text-anchor="middle">requests.Session 同步连接池 + 并发信号量</text>
   <text x="160" y="699" font-size="9.1" fill="#581c87" text-anchor="middle">502/429 弹性退避重试 · 截断隔离</text>
 
   <rect x="304" y="652" width="230" height="56" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.4"/>
   <text x="419" y="669" font-size="11.5" font-weight="bold" fill="#6b21a8" text-anchor="middle">一体化 / 投机并行 Stage 2</text>
-  <text x="419" y="685" font-size="9.3" fill="#581c87" text-anchor="middle">UnifiedFeatureOutput · 60K前缀</text>
+  <text x="419" y="685" font-size="9.0" fill="#581c87" text-anchor="middle">UnifiedFeatureOutput · 140K前缀 · 3轮配额</text>
   <text x="419" y="699" font-size="9.1" fill="#581c87" text-anchor="middle">S1 签名变更自动作废重跑 Stage 2</text>
 
   <rect x="560" y="652" width="208" height="56" rx="6" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
   <text x="664" y="669" font-size="11.5" font-weight="bold" fill="#1e293b" text-anchor="middle">Schema 单一事实源</text>
   <text x="664" y="685" font-size="9.3" fill="#475569" text-anchor="middle">schema_prompt · LLMBaseModel</text>
-  <text x="664" y="699" font-size="9.1" fill="#475569" text-anchor="middle">FeaturePatchOutput 增量补丁</text>
+  <text x="664" y="699" font-size="8.9" fill="#475569" text-anchor="middle">FeaturePatchOutput · schema_guard 回灌</text>
 
   <!-- Layer 5 Boxes (y=776, h=72) -->
   <rect x="42" y="776" width="170" height="72" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.4"/>
@@ -241,10 +241,10 @@
   <text x="504" y="838" font-size="9.0" fill="#14532d" text-anchor="middle">run_summary.json</text>
 
   <rect x="604" y="776" width="164" height="72" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.4"/>
-  <text x="686" y="794" font-size="11.2" font-weight="bold" fill="#1e40af" text-anchor="middle">Live Viewer (零依赖)</text>
-  <text x="686" y="810" font-size="9.2" fill="#1e3a8a" text-anchor="middle">case_builder/viewer/</text>
-  <text x="686" y="824" font-size="9.2" fill="#1e3a8a" text-anchor="middle">HTTP 看板 + JSONL 事件</text>
-  <text x="686" y="838" font-size="9.0" fill="#1e3a8a" text-anchor="middle">只读白名单 · 进程解耦</text>
+  <text x="686" y="794" font-size="10.5" font-weight="bold" fill="#1e40af" text-anchor="middle">PostRunAnalyzer (analyze)</text>
+  <text x="686" y="810" font-size="8.8" fill="#1e3a8a" text-anchor="middle">post_run_analyzer.py · 0门槛审计</text>
+  <text x="686" y="824" font-size="8.8" fill="#1e3a8a" text-anchor="middle">run.log聚类 · applied_rule_stats</text>
+  <text x="686" y="838" font-size="8.8" fill="#1e3a8a" text-anchor="middle">--baseline 回归门禁</text>
 
   <!-- Right Side Plane A Boxes -->
   <rect x="831" y="98" width="208" height="64" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.4"/>
@@ -308,7 +308,7 @@
 
   <!-- 4. Legend Strip (y=968..982) -->
   <rect x="125" y="968" width="14" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="145" y="978" font-size="10" fill="#475569">入口/前端/看板</text>
+  <text x="145" y="978" font-size="10" fill="#475569">入口/前端/产后审计</text>
 
   <rect x="245" y="968" width="14" height="12" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
   <text x="265" y="978" font-size="10" fill="#475569">确定性切片/方言</text>

@@ -145,6 +145,7 @@ class UIRules(BaseModel):
     aggregated_components: List[str] = []  # 合并提取的子组件相对路径
     child_entry_refs: List[Dict[str, str]] = []  # 嵌套独立路由子页面引用
     referenced_dict_codes: List[str] = []  # 前端直接引用的字典编码列表
+    unresolved_shells: List[str] = []      # 未解析的外壳组件/动态引用列表
 
 class NetworkCall(BaseModel):
     """客户端发起的通用网络调用特征"""
@@ -333,9 +334,9 @@ ORDER BY ct.depth ASC;
 
 > **极简可观测与日志边界**：全部内部模块统一使用标准库 `logging.getLogger(__name__)` 输出至 `stderr`（由 `cli.py` 配置 `"case_builder"` 命名空间，并发时自动带 `[模块名]` 线程标识，支持 `-v`/`-q`）；`stdout` 仅用于用户表格与结束横幅。运行结束原子落盘 `<output>/run_summary.json`（总耗时、Token/重试/截断/修复增量、Critic 首过率/终过率/平均轮次、失败明细与 Top-5 最慢模块）。
 
-### 5.2 网关配置与同步/异步双通道
+### 5.2 网关配置与同步单轨通道
 
-`UniversalOpenAICompatibleProvider` 连接 `{base_url}/chat/completions`，同时提供同步 `chat_turn`（线程级 `requests.Session` 连接池）与异步 `achat_turn`（按事件循环 `WeakKeyDictionary` 隔离的 `httpx.AsyncClient`，支持 `async with` 自动回收）。优先读取环境变量 `CODEGRAPH_LLM_BASE_URL` / `CODEGRAPH_LLM_MODEL` / `CODEGRAPH_LLM_API_KEY`，其次回退 `OPENAI_*`（未设置时默认占位为 `http://127.0.0.1:8000/v1`、`Qoder-dsf4.1`、`""`），也可在 CLI 指定 `--base-url` / `--model` / `--api-key`。智能体通过原生 `tools` 请求工具并按调用 ID 回传结果。
+`UniversalOpenAICompatibleProvider` 连接 `{base_url}/chat/completions`，采用同步单轨 `ThreadPoolExecutor` + 线程级 `requests.Session` 连接池与并发信号量控制（`chat_turn`），配合 `502/429` 弹性退避重试与截断隔离。优先读取环境变量 `CODEGRAPH_LLM_BASE_URL` / `CODEGRAPH_LLM_MODEL` / `CODEGRAPH_LLM_API_KEY`，其次回退 `OPENAI_*`（未设置时默认占位为 `http://127.0.0.1:8000/v1`、`Qoder-dsf4.1`、`""`），也可在 CLI 指定 `--base-url` / `--model` / `--api-key`。智能体通过原生 `tools` 请求工具并按调用 ID 回传结果。
 
 ---
 
@@ -349,8 +350,10 @@ ORDER BY ct.depth ASC;
    * **附录 B**：`BusinessRuleEntity`（带 `related_action`、`code_anchor`、`VALIDATION/PERMISSION/STATE_MACHINE/CALCULATION/EXCEPTION`）与 `TestCaseEntity`（带 `related_rules` 实现用例到规则的双向追溯）。
    * **附录 C**：`agent_metadata` 智能体实证统计（源码实证 vs 契约推演、迭代轮次、工具补查轨迹）。
 > **微内核职责拆分与多协议网关演进**：
-> * **调度、配置与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、并发编排与断点恢复；跨层参数收敛于 `case_builder/config.py`（`PipelineConfig` 与 `EntryEvidenceBundle`）；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；无依赖 SQL 词法解析独立为 `case_builder/knowledge/sql_parser.py`；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
-> * **工具协议**。模型通过原生 `tools` 声明工具调用，单轮 `tools` XOR `response_format` 互斥；探索轮纯文本收尾时平滑切入结构化终稿轮，终稿 JSON 经过分阶段 Schema 校验。
+> * **调度、配置与静态分析解耦**：`PipelineOrchestrator` 专注生命周期、同步单轨 `ThreadPoolExecutor` 并发编排与断点恢复；跨层参数收敛于 `case_builder/config.py`（`PipelineConfig` 与 `EntryEvidenceBundle`）；纯静态扫描、依赖切片、`--changed-since` 增量过滤及确定性要素合并收口至 `case_builder/analyzer.py`（`ProjectAnalyzer`，由 `scan` / `audit` / `profile` / `build` 共享）；无依赖 SQL 词法解析独立为 `case_builder/knowledge/sql_parser.py`；增量持久化与离线 `export` 收口至 `case_builder/exporter/repository.py`（`AssetRepository`）。
+> * **智能体状态与报告合并解耦（`case_builder/agent/`）**：`investigation_session.py` 提供 `InvestigationSession` 强类型会话状态机；`report_merger.py` 收口 `ensure_critic_report` / `merge_findings` / `merge_stage2_outcome` / `apply_verification_tiers`，统一管理报告合并与实证分级。
+> * **工具协议与紧凑校验回灌（`case_builder/model/`）**：模型通过原生 `tools` 声明工具调用，单轮 `tools` XOR `response_format` 互斥；探索轮纯文本收尾时平滑切入结构化终稿轮，终稿 JSON 经过分阶段 Schema 校验。`schema_guard.py` 提供 `format_validation_error` 紧凑字段纠偏回灌与 `parse_model_list_resilient`；`provider.py` 中的 `RunTelemetry` 作为运行级唯一账单真源。
+> * **产后健康审计（`case_builder/audit/`）**：`post_run_analyzer.py` 支撑 `code2req analyze` 子命令，提供 0 门槛盲审完整性审计、`run.log` 归一化聚类、`applied_rule_stats` 规则集效能统计及 `--baseline` 回归门禁。
 > * **Schema 单一事实源**：`case_builder/model/schema_prompt.py` 直接读取 `entities.py` 中的 Pydantic 字段定义生成 Prompt 示例骨架，所有领域与配置模型统一继承 `case_builder/utils.py` 中的 `LLMBaseModel` 完成 `null -> 默认值` 自动容错，避免手工重复维护文档/代码两套 JSON 契约。
 
 3. **单轮一体化合成、投机 Stage 2 失效重跑与三层门禁（`--mode full | srs`）**：`--mode full` 下默认基于 `UnifiedFeatureOutput` 单轮一体化产出 SRS 与测试用例，经过 Tier-1 Critic（`CRITIC_GATE_VERSION="4"`，8 条确定性规则 + 行区间证据账本 `observed_ranges` + 3 条语言无关 `rule_lint`）与 Tier-2 `SemanticEvidenceVerifier`（封闭方法级盲审 + 裁判可见区间诚实性 + `unsupported_clauses` 子句缺口），每轮门禁结构化落盘至 `critic_history[*].findings`；若投机 Stage 2 启动后 Stage 1 资产签名发生变更，自动作废旧缓存并重跑 Stage 2（`stage2_invalidated=True`）；`--mode srs` 仅产出 SRS 资产。未通过门禁的资产由 `AssetRepository` 隔离写入 `drafts/<sha256(key)>.json` 墓碑文件并撤回旧版导出。
@@ -434,7 +437,7 @@ classDiagram
 
 ### 6.1 大模型产出物强契约定义（两阶段 JSON Schema 示例）
 
-为防止长文档单次生成截断，当前实现将大模型输出拆分为 **Stage 1（SRS 需求规格资产，见 `AGENTIC_SYSTEM_PROMPT`）** 与 **Stage 2（可追溯验收测试用例，默认复用 Stage 1 会话前缀 `STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，超长时降级 `TESTCASE_SYSTEM_PROMPT`，`--mode srs` 时跳过）**，并在代码层通过 Pydantic 模型（`case_builder/model/entities.py`）强校验：
+为防止长文档单次生成截断，当前实现将大模型输出拆分为 **Stage 1（SRS 需求规格资产，见 `AGENTIC_SYSTEM_PROMPT`）** 与 **Stage 2（可追溯验收测试用例，当共享前缀 `<= 140,000` 字符时默认复用 Stage 1 会话前缀 `STAGE2_FOLLOWUP_PROMPT_TEMPLATE`，超长时降级 `TESTCASE_SYSTEM_PROMPT`，`Stage2Loop` 配额 `max_total_turns=3`，`--mode srs` 时跳过）**，并在代码层通过 Pydantic 模型（`case_builder/model/entities.py`）强校验：
 
 #### Stage 1：功能需求规格资产（`FeatureAsset`）
 ```json
@@ -542,4 +545,4 @@ classDiagram
 1. **统一索引**：在目标全栈仓库根目录运行 `codegraph init`（已有 `.codegraph/` 索引则用 `codegraph sync`），生成跨层代码拓扑图库。
 2. **离线体检与方言适配**：运行 `python run_builder.py scan` 与 `audit`（非 Vue 跨栈工程传入 `--framework generic`，前端在根目录时加 `--client-dir .`），必要时通过 `profile --offline --write` 生成结构方言 `.casebuilder.yml`。
 3. **注入模型配置**：配置 `CODEGRAPH_LLM_BASE_URL`、`CODEGRAPH_LLM_MODEL`、`CODEGRAPH_LLM_API_KEY`（或通过 CLI 参数传入）。
-4. **触发分析与产后闭环**：运行 `build` / `all` 产出 SRS 与测试用例；批量跑完后可运行只读 `code2req learn` 做 A/B/C 诊断分桶，按需将项目语义规范沉淀到 4 字段 `.casebuilder/rules.yml`。
+4. **触发分析与产后闭环**：运行 `build` / `all` 产出 SRS 与测试用例；批量跑完后先运行 `code2req analyze --output-dir <out> [--baseline <base>]` 完成 0 门槛健康审计与基线回归对比，再运行只读 `code2req learn` 做 A/B/C 诊断分桶，按需将项目语义规范沉淀到 4 字段 `.casebuilder/rules.yml`。

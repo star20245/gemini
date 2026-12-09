@@ -69,7 +69,7 @@ python run_builder.py analyze --output-dir <output_dir> --redact-paths \
 ```
 
 > **与 `code2req learn` 的职责边界**：
-> - `code2req analyze` 看**整次运行是否健康**（0 门槛，哪怕只有 1 页漏审/截断/账单差值/日志报错也会暴露，并支持 `--baseline` 版本对比）；
+> - `code2req analyze` 看**整次运行是否健康**（0 门槛，哪怕只有 1 页漏审/截断/账单差值/日志报错也会暴露，支持 `applied_rule_stats` 规则集效能统计表及 `--baseline` 版本对比）；
 > - `code2req learn` 看**跨 ≥ 3 页的共性业务错因**（A/B/C 分桶并生成 `.casebuilder/rules.yml` 规则骨架）。
 
 ### 3. 自动告警分级速查
