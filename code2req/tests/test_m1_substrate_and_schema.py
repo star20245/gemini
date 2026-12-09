@@ -21,15 +21,14 @@ from code2req.deliver.schema import (
     apply_patch,
     format_validation_error,
     parse_model_list_resilient,
+    render_prompt_skeleton,
     stage1_json_schema,
 )
 from code2req.substrate.codegraph import CodeGraphStore, RouteInfo
 from code2req.substrate.discovery import ClientDiscoverer, PathNormalizer
 from code2req.substrate.workspace import (
     ENV_NO_USER_RULES,
-    ProjectRule,
     RepoIndex,
-    RuleCondition,
     format_rules_prompt,
     is_path_within,
     load_project_config,
@@ -211,6 +210,44 @@ def test_discovery_aliases_suffix_guard_dedup_and_path_normalizer(tmp_path: Path
     assert norm.match_route("GET", "/prod-api/v1/users", [be_route]) == be_route
 
 
+def test_discovery_vue_auto_detect_router_and_sfc_api_tracing(tmp_path: Path):
+    (tmp_path / "src" / "router").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "user").mkdir(parents=True)
+    (tmp_path / "src" / "api").mkdir(parents=True)
+
+    (tmp_path / "package.json").write_text('{"dependencies": {"vue": "^3.4.0"}}\n', encoding="utf-8")
+    (tmp_path / "src" / "api" / "user.js").write_text(
+        "import request from '@/utils/request';\n"
+        "export const fetchUsers = (p) => request({ url: '/sys/user/list', method: 'get', params: p });\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "user" / "index.vue").write_text(
+        "<template><button v-hasPermi=\"'sys:user:list'\">查询</button></template>\n"
+        "<script setup>\n"
+        "import { fetchUsers } from '@/api/user';\n"
+        "fetchUsers({});\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "router" / "index.js").write_text(
+        "export default [\n"
+        "  { path: '/sys/user', meta: { title: '用户管理' }, component: () => import('@/views/user/index.vue') }\n"
+        "];\n",
+        encoding="utf-8",
+    )
+
+    disc = ClientDiscoverer(str(tmp_path), framework="auto")
+    assert disc.framework == "vue"
+    entries = disc.discover_entries()
+    assert len(entries) == 1
+    assert entries[0].route_path == "/sys/user"
+    assert entries[0].entry_title == "用户管理"
+
+    ev = disc.extract_entry_evidence(entries[0])
+    assert [(c.method, c.path, c.callee_name) for c in ev.network_calls] == [("GET", "/sys/user/list", "fetchUsers")]
+    assert ev.permissions == ["sys:user:list"]
+
+
 def test_schema_canonical_asset_patch_guard_and_optional_list_unwrap():
     # Comma & semicolon multi-anchor parsing
     anchors = CodeAnchor.parse_all("src/A.vue:10-15,25-30; src/Svc.java:40-50 (save)")
@@ -224,6 +261,7 @@ def test_schema_canonical_asset_patch_guard_and_optional_list_unwrap():
     assert "test_cases" not in s1_schema["properties"]
     assert "metadata" not in s1_schema["properties"]
     assert "business_rules" in s1_schema["properties"]
+    assert "case_id" in render_prompt_skeleton(TestCaseBatch)
 
     # LLM semantic verdict schema must never expose internal degraded/omitted flags
     sem_schema_txt = json.dumps(SemanticAuditOutput.model_json_schema(), ensure_ascii=False)

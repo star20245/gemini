@@ -7,7 +7,8 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .codegraph import RouteInfo
 from .workspace import ProjectConfig, RepoIndex, is_path_within, render_numbered_lines
@@ -614,10 +615,10 @@ class ClientDiscoverer:
         return self.project_root
 
     def _detect_framework(self) -> str:
-        pkg = os.path.join(self.client_root, "package.json")
-        if os.path.isfile(pkg):
+        pkg = Path(self.client_root) / "package.json"
+        if pkg.is_file():
             try:
-                data = json.loads(Path(pkg).read_text(encoding="utf-8", errors="ignore"))
+                data = json.loads(pkg.read_text(encoding="utf-8", errors="ignore"))
                 deps = {**(data.get("dependencies") or {}), **(data.get("devDependencies") or {})}
                 if any(k == "vue" or k == "nuxt" or k.startswith("@vue/") for k in deps):
                     return "vue"
