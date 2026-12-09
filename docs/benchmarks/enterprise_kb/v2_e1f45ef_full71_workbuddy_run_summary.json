@@ -1,0 +1,117 @@
+{
+  "generated_at": "2026-12-09T10:28:00.308863+00:00",
+  "project_root": "<redacted>/enterprise-kb",
+  "mode": "full",
+  "workers": 5,
+  "elapsed_seconds": 529.83,
+  "entries": {
+    "total": 71,
+    "skipped_resume": 0,
+    "passed": 64,
+    "failed": 7
+  },
+  "usage": {
+    "calls": 511,
+    "prompt_tokens": 2048063,
+    "completion_tokens": 344846,
+    "total_tokens": 2392909,
+    "retries": 0,
+    "length_truncations": 0,
+    "json_repairs": 0
+  },
+  "quality": {
+    "critic_evaluated": 68,
+    "critic_rejected": 4,
+    "critic_first_pass": 51,
+    "semantic_checked_rules": 568,
+    "semantic_supported_rules": 534,
+    "semantic_verified_ratio": 0.9401,
+    "semantic_incomplete_pages": 0
+  },
+  "failed_entries": [
+    {
+      "entry": "企业知识库 -> 知识库分类树",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Common/cTree/",
+      "error": "规则 BR_010 与源码语义矛盾: 规则称仅接收单个 Long 型 id，但源码中方法入参为 @RequestBody KnowledgeBaseModuleDeleteCategoryDto 对象，仅从对象中取出 getId() 转发，入参形态与规则描述不符。",
+      "draft_file": "<redacted>/drafts/174b1a5c885efad33a46c94070f43d45f6b1cb61b1ea7d550b1c29cc329662dd.json"
+    },
+    {
+      "entry": "企业知识库 -> 创建知识库",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Main/createKlLib/",
+      "error": "规则 BR_012 与源码语义矛盾: 规则声称该接口“无入参 DTO”，但源码 L79 方法签名明确声明了 @RequestBody KnowledgeBaseModuleGetSelectGraphListDto 入参，存在直接反向证据。",
+      "draft_file": "<redacted>/drafts/eaa6e9955dbdae4c15b89c2fd8ea0de88e4221fd76d22c9c78f863b4f52b11bb.json"
+    },
+    {
+      "entry": "企业知识库 -> 知识健康",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/overview/",
+      "error": "规则 BR_002 的源码文件 'knowledgebasemodule/src/main/java/com/bw/knowledgebasemodule/health/service/HealthOverviewQueryService.java' 未能唯一对应本轮观察到的文件。",
+      "draft_file": "<redacted>/drafts/26ad1c99bf964cecfead297ae36ef1de892095b9faede22e6993fee8b93fd8aa.json"
+    },
+    {
+      "entry": "企业知识库 -> 问答助手详情页",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/QAAssistant/assistantDetail/",
+      "error": "最终输出 Schema 校验失败: - business_rules[12].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', 'CALCULATION' or 'EXCEPTION'",
+      "draft_file": "<redacted>/drafts/1781402493808ed511a6132eec21e6cb77f8c3d494ad49e04b5c0dbfd9ff5c03.json"
+    },
+    {
+      "entry": "企业知识库 -> 标签列表",
+      "route": "/EntKnowledgeBase/KnowledgeBaseModule/System/TagManage/tagList/",
+      "error": "规则 BR_009 与源码语义矛盾: 规则声称 tagName 在实体模型中声明为全局唯一（应带唯一约束），但代码片段 L29 仅为 `private String tagName;`，无 @Column(unique=true)、@Table(uniqueConstraints) 或唯一性约束注解；tagGroup 字段声明为 TagGroupEnum 类型与规则一致，但“全局唯一”这一核心约束在可见片段中被直接反证（注释写“全局唯一”而字段无任何约束实现）。",
+      "draft_file": "<redacted>/drafts/d29f0f027bc61c6a0a8a354fab2d58613a81cfd647dd47617f678f5165f545ce.json"
+    },
+    {
+      "entry": "系统管理 -> 弱口令的数据库",
+      "route": "/security/weakcode/bwWeakpwd/",
+      "error": "响应正文未包含合法 JSON 对象",
+      "draft_file": "<redacted>/drafts/de14d775f4dd81494d9fe363d4cc67c51e9746d1fafab0a1ef03df82812ee953.json"
+    },
+    {
+      "entry": "流程资源管理",
+      "route": "/security/flowable/bwActResource/",
+      "error": "最终输出 Schema 校验失败: - business_rules[2].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', 'CALCULATION' or 'EXCEPTION'",
+      "draft_file": "<redacted>/drafts/d14b47154d5aaf3488953fc983372d46873c4a455a7f1e488cc8fa4bbc9a9942.json"
+    }
+  ],
+  "llm_stage_breakdown": {
+    "SYNTHESIZE": {
+      "calls": 86,
+      "elapsed_ms": 1135041,
+      "prompt_tokens": 589712,
+      "completion_tokens": 197498,
+      "reasoning_tokens": 0,
+      "cached_tokens": 71424
+    },
+    "SEMANTIC": {
+      "calls": 347,
+      "elapsed_ms": 1070704,
+      "prompt_tokens": 680225,
+      "completion_tokens": 32792,
+      "reasoning_tokens": 0,
+      "cached_tokens": 73472
+    },
+    "STAGE2": {
+      "calls": 65,
+      "elapsed_ms": 770223,
+      "prompt_tokens": 624615,
+      "completion_tokens": 112442,
+      "reasoning_tokens": 0,
+      "cached_tokens": 274944
+    },
+    "PATCH": {
+      "calls": 9,
+      "elapsed_ms": 26921,
+      "prompt_tokens": 119738,
+      "completion_tokens": 1617,
+      "reasoning_tokens": 0,
+      "cached_tokens": 28928
+    },
+    "EXPLORE": {
+      "calls": 4,
+      "elapsed_ms": 11106,
+      "prompt_tokens": 33773,
+      "completion_tokens": 497,
+      "reasoning_tokens": 0,
+      "cached_tokens": 1536
+    }
+  }
+}

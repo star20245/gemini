@@ -1,0 +1,255 @@
+{
+  "meta": {
+    "generated_at": "2026-12-09T10:28:11.387672+00:00",
+    "output_dir": "<redacted>",
+    "project_root": "<redacted>",
+    "mode": "full",
+    "workers": 5,
+    "elapsed_seconds": 529.83,
+    "resumed_run": false,
+    "skipped_resume": 0
+  },
+  "delivery": {
+    "total_pages": 71,
+    "passed_pages": 64,
+    "draft_pages": 7,
+    "failed_entries_count": 7,
+    "pass_rate": 0.9014,
+    "critic_evaluated": 68,
+    "critic_first_pass": 51,
+    "critic_first_pass_rate": 0.75
+  },
+  "semantic_health": {
+    "total_rules": 568,
+    "inferred_rules": 0,
+    "anchor_only_unchecked_rules": 0,
+    "checked_rules": 568,
+    "supported_rules": 534,
+    "unverifiable_rules": 34,
+    "contradicted_rules": 0,
+    "degraded_rules": 0,
+    "omitted_rules": 0,
+    "rule_verified_ratio": 0.9401,
+    "page_avg_verified_ratio": 0.9441,
+    "incomplete_passed_page_count": 0,
+    "incomplete_passed_pages": [],
+    "lowest_verified_pages": [
+      {
+        "page": "知识健康巡检配置",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/config/",
+        "ratio": 0.62,
+        "rules": 8,
+        "checked": 8
+      },
+      {
+        "page": "知识健康巡检报告",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeHealth/runReport/",
+        "ratio": 0.67,
+        "rules": 12,
+        "checked": 12
+      },
+      {
+        "page": "知识统计",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/KnowledgeStatistics/ksIndex/",
+        "ratio": 0.7,
+        "rules": 10,
+        "checked": 10
+      },
+      {
+        "page": "企业知识库检索运营主页面",
+        "route": "/EntKnowledgeBase/KnowledgeBaseModule/Operations/SearchOperations/soIndex/",
+        "ratio": 0.78,
+        "rules": 9,
+        "checked": 9
+      },
+      {
+        "page": "问答助手（分享链接访问）",
+        "route": "/chat/:id",
+        "ratio": 0.79,
+        "rules": 14,
+        "checked": 14
+      }
+    ]
+  },
+  "quality_signals": {
+    "first_fail_then_fixed_pages": 14,
+    "first_round_contradictions_caught": 11,
+    "rule_lint_totals": {
+      "RULE_LINT_MISSING_CONST_DEF": 8,
+      "RULE_LINT_COMPOUND_SINGLE_ANCHOR": 87,
+      "RULE_LINT_GLOBAL_CLAIM": 23
+    },
+    "applied_rules_pages": 0,
+    "applied_rule_counts": {},
+    "applied_rule_stats": {}
+  },
+  "efficiency_and_billing": {
+    "usage": {
+      "calls": 511,
+      "prompt_tokens": 2048063,
+      "completion_tokens": 344846,
+      "total_tokens": 2392909,
+      "retries": 0,
+      "length_truncations": 0,
+      "json_repairs": 0
+    },
+    "stage_calls_sum": 511,
+    "billing_call_gap": 0,
+    "prompt_cache_hit_rate": 0.2199,
+    "reasoning_token_share": 0.0,
+    "llm_stage_breakdown": {
+      "SYNTHESIZE": {
+        "calls": 86,
+        "elapsed_ms": 1135041,
+        "prompt_tokens": 589712,
+        "completion_tokens": 197498,
+        "reasoning_tokens": 0,
+        "cached_tokens": 71424
+      },
+      "SEMANTIC": {
+        "calls": 347,
+        "elapsed_ms": 1070704,
+        "prompt_tokens": 680225,
+        "completion_tokens": 32792,
+        "reasoning_tokens": 0,
+        "cached_tokens": 73472
+      },
+      "STAGE2": {
+        "calls": 65,
+        "elapsed_ms": 770223,
+        "prompt_tokens": 624615,
+        "completion_tokens": 112442,
+        "reasoning_tokens": 0,
+        "cached_tokens": 274944
+      },
+      "PATCH": {
+        "calls": 9,
+        "elapsed_ms": 26921,
+        "prompt_tokens": 119738,
+        "completion_tokens": 1617,
+        "reasoning_tokens": 0,
+        "cached_tokens": 28928
+      },
+      "EXPLORE": {
+        "calls": 4,
+        "elapsed_ms": 11106,
+        "prompt_tokens": 33773,
+        "completion_tokens": 497,
+        "reasoning_tokens": 0,
+        "cached_tokens": 1536
+      }
+    }
+  },
+  "log_analysis": {
+    "present": true,
+    "total_lines": 518,
+    "warning_count": 0,
+    "error_count": 7,
+    "top_warnings": [],
+    "top_errors": [
+      {
+        "template": "✗ [企业知识库 -> 知识库分类树] 门禁未通过: 规则 BR_010 与源码语义矛盾: 规则称仅接收单个 Long 型 id，但源码中方法入参为 @RequestBody KnowledgeBaseModuleDeleteCategoryDto 对象，仅从对象中取出 getI",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 知识库分类树] 门禁未通过: 规则 BR_010 与源码语义矛盾: 规则称仅接收单个 Long 型 id，但源码中方法入参为 @RequestBody KnowledgeBaseModuleDeleteCategoryDto 对象，仅从对象中取出 getId() 转发，入参形态与规则描述不符。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 创建知识库] 门禁未通过: 规则 BR_012 与源码语义矛盾: 规则声称该接口“无入参 DTO”，但源码 L79 方法签名明确声明了 @RequestBody KnowledgeBaseModuleGetSelectGraphListDto 入参，存在直",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 创建知识库] 门禁未通过: 规则 BR_012 与源码语义矛盾: 规则声称该接口“无入参 DTO”，但源码 L79 方法签名明确声明了 @RequestBody KnowledgeBaseModuleGetSelectGraphListDto 入参，存在直接反向证据。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 知识健康] 门禁未通过: 规则 BR_002 的源码文件 'knowledgebasemodule<PATH>' 未能唯一对应本轮观察到的文件。",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 知识健康] 门禁未通过: 规则 BR_002 的源码文件 'knowledgebasemodule<PATH>' 未能唯一对应本轮观察到的文件。"
+      },
+      {
+        "template": "✗ [企业知识库 -> 问答助手详情页] 门禁未通过: 最终输出 Schema 校验失败: - business_rules[<N>].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', ",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 问答助手详情页] 门禁未通过: 最终输出 Schema 校验失败: - business_rules[12].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', 'CALCULATION' or 'EXC"
+      },
+      {
+        "template": "✗ [企业知识库 -> 标签列表] 门禁未通过: 规则 BR_009 与源码语义矛盾: 规则声称 tagName 在实体模型中声明为全局唯一（应带唯一约束），但代码片段 L29 仅为 `private String tagName;`，无 @Column(unique=true)",
+        "count": 1,
+        "sample": "✗ [企业知识库 -> 标签列表] 门禁未通过: 规则 BR_009 与源码语义矛盾: 规则声称 tagName 在实体模型中声明为全局唯一（应带唯一约束），但代码片段 L29 仅为 `private String tagName;`，无 @Column(unique=true)、@Table(uniqueConstr"
+      },
+      {
+        "template": "✗ [系统管理 -> 弱口令的数据库] 门禁未通过: 响应正文未包含合法 JSON 对象",
+        "count": 1,
+        "sample": "✗ [系统管理 -> 弱口令的数据库] 门禁未通过: 响应正文未包含合法 JSON 对象"
+      },
+      {
+        "template": "✗ [流程资源管理] 门禁未通过: 最终输出 Schema 校验失败: - business_rules[<N>].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', 'CALCULATI",
+        "count": 1,
+        "sample": "✗ [流程资源管理] 门禁未通过: 最终输出 Schema 校验失败: - business_rules[2].rule_type: Input should be 'VALIDATION', 'PERMISSION', 'STATE_MACHINE', 'CALCULATION' or 'EXCEPTION'"
+      }
+    ]
+  },
+  "alerts": [
+    {
+      "severity": "HIGH",
+      "code": "DELIVERY_REJECTED_OR_FAILED",
+      "message": "存在 7 个 drafts 隔离页 / 7 个失败入口。"
+    },
+    {
+      "severity": "MEDIUM",
+      "code": "LOG_ERRORS_DETECTED",
+      "message": "run.log 捕获 7 条 ERROR 日志。"
+    }
+  ],
+  "comparison": {
+    "passed": false,
+    "regressions": [
+      "pass_rate 下降: 1.0 -> 0.9014 (-0.0986)",
+      "rule_verified_ratio 下降: 0.9744 -> 0.9401 (-0.0343)"
+    ],
+    "improvements": [],
+    "deltas": {
+      "pass_rate": {
+        "baseline": 1.0,
+        "current": 0.9014,
+        "delta": -0.0986
+      },
+      "critic_first_pass_rate": {
+        "baseline": 0.5,
+        "current": 0.75,
+        "delta": 0.25
+      },
+      "rule_verified_ratio": {
+        "baseline": 0.9744,
+        "current": 0.9401,
+        "delta": -0.0343
+      },
+      "incomplete_passed_page_count": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "length_truncations": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "retries": {
+        "baseline": 0,
+        "current": 0,
+        "delta": 0
+      },
+      "elapsed_seconds": {
+        "baseline": 213.92,
+        "current": 529.83,
+        "delta": 315.91
+      },
+      "calls": {
+        "baseline": 22,
+        "current": 511,
+        "delta": 489
+      },
+      "total_tokens": {
+        "baseline": 438751,
+        "current": 2392909,
+        "delta": 1954158
+      }
+    },
+    "baseline_path": "<redacted>"
+  }
+}
