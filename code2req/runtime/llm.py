@@ -25,6 +25,7 @@ SchemaSpec = Union[Type[BaseModel], Tuple[str, Dict[str, Any]]]
 
 logger = logging.getLogger(__name__)
 
+_SCHEMA_CACHE_LOCK = threading.Lock()
 _SCHEMA_CACHE: Dict[Type[BaseModel], Dict[str, Any]] = {}
 _TIMING_LOCK = threading.Lock()
 _LLM_TIMING_SINK: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar(
@@ -153,11 +154,13 @@ def _strip_schema_titles(node: Any) -> Any:
 
 
 def _cached_json_schema(schema_model: Type[BaseModel]) -> Dict[str, Any]:
-    cached = _SCHEMA_CACHE.get(schema_model)
-    if cached is None:
-        cached = _strip_schema_titles(schema_model.model_json_schema())
-        _SCHEMA_CACHE[schema_model] = cached
-    return cached
+    with _SCHEMA_CACHE_LOCK:
+        cached = _SCHEMA_CACHE.get(schema_model)
+        if cached is not None:
+            return cached
+    built = _strip_schema_titles(schema_model.model_json_schema())
+    with _SCHEMA_CACHE_LOCK:
+        return _SCHEMA_CACHE.setdefault(schema_model, built)
 
 
 class _TransientEmptyChoicesError(ValueError):
@@ -336,7 +339,6 @@ class OpenAICompatibleProvider(IModelProvider):
         if reasoning_effort is not None:
             payload["reasoning_effort"] = reasoning_effort
 
-        # Strict mutual exclusion: tools XOR response_format
         if tools:
             payload["tools"] = tools
             if tool_choice:

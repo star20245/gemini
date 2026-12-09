@@ -1,9 +1,11 @@
 """Clean linear agentic engine: Prepare -> Explore/Draft/Patch -> Dual-Tier Verify -> Linear Stage 2."""
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -304,7 +306,15 @@ class _BoundedLoop:
                 pre: Dict[int, Any] = {}
                 if len(runnable) >= 2 and all((sp := self.tools.get(turn.tool_calls[i - 1].name)) and sp.parallel_safe for i in runnable):
                     with ThreadPoolExecutor(max_workers=min(4, len(runnable))) as pool:
-                        futs = {i: pool.submit(self.tools.execute, turn.tool_calls[i - 1].name, turn.tool_calls[i - 1].arguments) for i in runnable}
+                        futs = {
+                            i: pool.submit(
+                                contextvars.copy_context().run,
+                                self.tools.execute,
+                                turn.tool_calls[i - 1].name,
+                                turn.tool_calls[i - 1].arguments,
+                            )
+                            for i in runnable
+                        }
                         pre = {i: f.result() for i, f in futs.items()}
 
                 for idx, tc in enumerate(turn.tool_calls, 1):
@@ -509,7 +519,7 @@ class EntryOutcome:
 
 
 class Engine:
-    """Linear, evidence-grounded feature synthesis & verification engine."""
+    """Thread-safe linear, evidence-grounded feature synthesis & verification engine."""
 
     def __init__(
         self,
@@ -531,17 +541,22 @@ class Engine:
         self.repo_index = RepoIndex(self.project_root)
         self.codegraph = codegraph or CodeGraphStore(self.project_root, repo_index=self.repo_index)
         self.discoverer = discoverer or ClientDiscoverer(
-            self.project_root, config=self.project_config, repo_index=None
+            self.project_root, config=self.project_config, repo_index=self.repo_index
         )
         self.normalizer = normalizer or PathNormalizer.auto_detect(
             self.project_root, self.discoverer.client_root, config=self.project_config, repo_index=self.repo_index
         )
-        self._routes_cache: Optional[List[Any]] = None
+        self._routes_lock = threading.Lock()
+        self._routes_cache: Optional[Tuple[Any, ...]] = None
 
-    def _get_routes(self):
-        if self._routes_cache is None:
-            self._routes_cache = self.codegraph.list_routes()
-        return self._routes_cache
+    def _get_routes(self) -> Tuple[Any, ...]:
+        cached = self._routes_cache
+        if cached is not None:
+            return cached
+        with self._routes_lock:
+            if self._routes_cache is None:
+                self._routes_cache = tuple(self.codegraph.list_routes())
+            return self._routes_cache
 
     def _format_backend_slices(
         self,

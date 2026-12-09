@@ -583,7 +583,7 @@ def _extract_vue_routes(router_text: str) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 class ClientDiscoverer:
-    """Thin framework-agnostic client entry & API call discoverer."""
+    """Thread-safe thin framework-agnostic client entry & API call discoverer."""
 
     PAGE_EXTS = (".vue", ".tsx", ".jsx", ".ts", ".js", ".svelte", ".astro", ".html")
     SCRIPT_EXTS = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".vue", ".svelte", ".astro")
@@ -608,7 +608,8 @@ class ClientDiscoverer:
         self.repo_index = repo_index if (repo_index and os.path.realpath(repo_index.root) == self.client_root) else RepoIndex(self.client_root)
         req_fw = (framework or self.config.framework or "auto").strip().lower()
         self.framework = self._detect_framework() if req_fw == "auto" else req_fw
-        self._alias_cache: Optional[Tuple[str, List[Tuple[str, List[str]]]]] = None
+        self._cache_lock = threading.Lock()
+        self._alias_cache: Optional[Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]]] = None
         self._global_comp_cache: Optional[Dict[str, str]] = None
 
     def _detect_client_root(self, explicit: Optional[str]) -> str:
@@ -642,69 +643,77 @@ class ClientDiscoverer:
         no_comments = _JSONC_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", raw)
         return _TRAILING_COMMA_RE.sub(r"\1", no_comments)
 
-    def _load_ts_aliases(self) -> Tuple[str, List[Tuple[str, List[str]]]]:
-        if self._alias_cache is not None:
+    def _load_ts_aliases(self) -> Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]]:
+        cached = self._alias_cache
+        if cached is not None:
+            return cached
+        with self._cache_lock:
+            if self._alias_cache is not None:
+                return self._alias_cache
+            base_url = "."
+            aliases: List[Tuple[str, Tuple[str, ...]]] = []
+            for name in ("tsconfig.json", "jsconfig.json"):
+                cand = os.path.join(self.client_root, name)
+                if not os.path.isfile(cand):
+                    continue
+                try:
+                    with open(cand, "r", encoding="utf-8", errors="ignore") as fh:
+                        data = json.loads(self._strip_jsonc(fh.read()))
+                    co = data.get("compilerOptions") if isinstance(data, dict) else None
+                    if isinstance(co, dict):
+                        if isinstance(co.get("baseUrl"), str) and co["baseUrl"].strip():
+                            base_url = co["baseUrl"].strip()
+                        paths = co.get("paths")
+                        if isinstance(paths, dict):
+                            for pat, targets in paths.items():
+                                if isinstance(pat, str) and isinstance(targets, list):
+                                    tgts = tuple(t.strip() for t in targets if isinstance(t, str) and t.strip())
+                                    if tgts:
+                                        aliases.append((pat.strip(), tgts))
+                except Exception:
+                    pass
+                break
+            self._alias_cache = (base_url, tuple(aliases))
             return self._alias_cache
-        base_url = "."
-        aliases: List[Tuple[str, List[str]]] = []
-        for name in ("tsconfig.json", "jsconfig.json"):
-            cand = os.path.join(self.client_root, name)
-            if not os.path.isfile(cand):
-                continue
-            try:
-                with open(cand, "r", encoding="utf-8", errors="ignore") as fh:
-                    data = json.loads(self._strip_jsonc(fh.read()))
-                co = data.get("compilerOptions") if isinstance(data, dict) else None
-                if isinstance(co, dict):
-                    if isinstance(co.get("baseUrl"), str) and co["baseUrl"].strip():
-                        base_url = co["baseUrl"].strip()
-                    paths = co.get("paths")
-                    if isinstance(paths, dict):
-                        for pat, targets in paths.items():
-                            if isinstance(pat, str) and isinstance(targets, list):
-                                tgts = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
-                                if tgts:
-                                    aliases.append((pat.strip(), tgts))
-            except Exception:
-                pass
-            break
-        self._alias_cache = (base_url, aliases)
-        return self._alias_cache
 
     @staticmethod
     def _norm_comp_key(name: str) -> str:
         return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
     def _get_global_component_map(self) -> Dict[str, str]:
-        """Lazily index standard Vue.component / app.component global registrations."""
-        if self._global_comp_cache is not None:
-            return self._global_comp_cache
-        mapping: Dict[str, str] = {}
-        subdir = "src" if os.path.isdir(os.path.join(self.client_root, "src")) else None
-        for item in self.repo_index.all_files(subdir=subdir, exts=(".js", ".ts")):
-            txt = self.repo_index.read_text(item.abs_path) or ""
-            if ".component(" not in txt:
-                continue
-            imp = extract_es_imports(txt)
-            local_map: Dict[str, str] = {}
-            for ident, mod in imp["default_or_ns"]:
-                resolved = self.resolve_import_path(item.rel_path, mod)
-                if resolved:
-                    local_map[ident] = resolved
-            for mod, pairs in imp["named"]:
-                resolved = self.resolve_import_path(item.rel_path, mod)
-                if resolved:
-                    for orig, alias in pairs:
-                        local_map[alias or orig] = resolved
-            for m in _GLOBAL_COMP_REG_RE.finditer(txt):
-                reg_name, ident = m.group(1), m.group(2)
-                if ident in local_map:
-                    mapping[self._norm_comp_key(reg_name)] = local_map[ident]
-            for ident, resolved in local_map.items():
-                if resolved.lower().endswith(_SFC_EXTS):
-                    mapping.setdefault(self._norm_comp_key(ident), resolved)
-        self._global_comp_cache = mapping
-        return mapping
+        """Lazily index standard Vue.component / app.component global registrations (thread-safe)."""
+        cached = self._global_comp_cache
+        if cached is not None:
+            return cached
+        with self._cache_lock:
+            if self._global_comp_cache is not None:
+                return self._global_comp_cache
+            mapping: Dict[str, str] = {}
+            subdir = "src" if os.path.isdir(os.path.join(self.client_root, "src")) else None
+            for item in self.repo_index.all_files(subdir=subdir, exts=(".js", ".ts")):
+                txt = self.repo_index.read_text(item.abs_path) or ""
+                if ".component(" not in txt:
+                    continue
+                imp = extract_es_imports(txt)
+                local_map: Dict[str, str] = {}
+                for ident, mod in imp["default_or_ns"]:
+                    resolved = self.resolve_import_path(item.rel_path, mod)
+                    if resolved:
+                        local_map[ident] = resolved
+                for mod, pairs in imp["named"]:
+                    resolved = self.resolve_import_path(item.rel_path, mod)
+                    if resolved:
+                        for orig, alias in pairs:
+                            local_map[alias or orig] = resolved
+                for m in _GLOBAL_COMP_REG_RE.finditer(txt):
+                    reg_name, ident = m.group(1), m.group(2)
+                    if ident in local_map:
+                        mapping[self._norm_comp_key(reg_name)] = local_map[ident]
+                for ident, resolved in local_map.items():
+                    if resolved.lower().endswith(_SFC_EXTS):
+                        mapping.setdefault(self._norm_comp_key(ident), resolved)
+            self._global_comp_cache = mapping
+            return mapping
 
     def resolve_import_path(self, from_rel: str, mod_spec: str) -> Optional[str]:
         """Resolve relative or tsconfig/jsconfig alias import within client_root sandbox."""
@@ -933,7 +942,6 @@ class ClientDiscoverer:
             else:
                 ev.aggregated_components.append(child)
 
-        # Render numbered source snippet for entry component (+ dynamic shell targets if any)
         lines = entry_text.splitlines()
         rendered, end_ln, trunc = render_numbered_lines(lines, start_line=1, char_budget=self.MAX_SNIPPET_CHARS)
         if rendered:
@@ -947,7 +955,6 @@ class ClientDiscoverer:
                     ev.raw_snippets.append(f"### 动态挂载目标源码 ({stgt})\n```\n{s_rend}\n```")
                     ev.source_spans.append(SourceSpan(rel_path=stgt, title="动态挂载目标源码", start_line=1, end_line=s_end, truncated=s_trunc))
 
-        # Trace inline HTTP calls and imported API modules across entry + first-level non-routed children
         calls: List[NetworkCall] = []
         seen_calls: Set[Tuple[str, str, str, str]] = set()
         seen_files: Set[str] = set()
@@ -1007,7 +1014,6 @@ class ClientDiscoverer:
                         if sym not in bucket:
                             bucket.append(sym)
 
-            # Lightweight permission attribute extraction
             for pm in re.finditer(r"""(?:v-permission|v-hasPermi)\s*=\s*(?:"'([^']+)'"|'([^']+)'|"([^"]+)")""", txt):
                 code = next((g for g in pm.groups() if g), "").strip()
                 if code and code not in ev.permissions:

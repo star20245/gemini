@@ -23,6 +23,10 @@ from .schema import GATE_VERSION, CriticReport, FeatureAsset
 
 logger = logging.getLogger(__name__)
 
+_RUN_LOG_LOCK = threading.Lock()
+_RUN_LOG_DEPTH = 0
+_RUN_LOG_SAVED_LEVEL: Optional[int] = None
+
 
 def draft_path_for_key(output_dir: str | Path, key: str) -> Path:
     digest = hashlib.sha256((key or "unknown").encode("utf-8")).hexdigest()
@@ -44,7 +48,7 @@ class AssetStore:
 
     def __init__(self, output_dir: str | Path) -> None:
         self.output_dir = Path(output_dir).resolve()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def features_dir(self) -> Path:
@@ -86,14 +90,15 @@ class AssetStore:
         return hashes
 
     def load_passed_assets(self) -> Dict[str, FeatureAsset]:
-        """Load previously committed passing assets from all_test_cases.json."""
+        """Load previously committed passing assets from all_test_cases.json (thread-safe)."""
         result: Dict[str, FeatureAsset] = {}
-        if not self.all_json_path.is_file():
-            return result
-        try:
-            raw = json.loads(self.all_json_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return result
+        with self._lock:
+            if not self.all_json_path.is_file():
+                return result
+            try:
+                raw = json.loads(self.all_json_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return result
         items = raw if isinstance(raw, list) else (raw.get("features") or raw.get("items") or [] if isinstance(raw, dict) else [])
         for item in items:
             if not isinstance(item, dict):
@@ -200,20 +205,28 @@ class AssetStore:
 
         draft_p = draft_path_for_key(self.output_dir, key)
         slug = feature_filename(key, draft_obj.feature_name or entry.entry_title)
+        digest6 = hashlib.sha256(key.encode("utf-8")).hexdigest()[:6]
 
         with self._lock:
             atomic_write_json(draft_p, draft_obj.model_dump())
-            stale_paths = [
+            stale_paths: List[Path] = [
                 self.features_dir / f"{slug}.md",
                 self.features_dir / f"{slug}.json",
             ]
+            if self.features_dir.is_dir():
+                for ext in (".md", ".json"):
+                    stale_paths.extend(self.features_dir.glob(f"*_{digest6}{ext}"))
             if cumulative is not None and key in cumulative:
                 old_rel = str((cumulative[key].metadata or {}).get("feature_file") or "")
                 if old_rel:
                     old_md = self.output_dir / old_rel
                     stale_paths.extend([old_md, old_md.with_suffix(".json")])
                 cumulative.pop(key, None)
+            seen_sp: set[Path] = set()
             for sp in stale_paths:
+                if sp in seen_sp:
+                    continue
+                seen_sp.add(sp)
                 if sp.is_file():
                     try:
                         sp.unlink()
@@ -270,10 +283,11 @@ class AssetStore:
 
     @contextlib.contextmanager
     def open_run_log(self, *, resume: bool = False) -> Iterator[Path]:
-        """Attach run.log handler to the `code2req` logger (append with marker on resume)."""
+        """Attach run.log handler to the `code2req` logger (append with marker on resume, thread-safe)."""
+        global _RUN_LOG_DEPTH, _RUN_LOG_SAVED_LEVEL
         pkg_logger = logging.getLogger("code2req")
         handler: Optional[logging.FileHandler] = None
-        orig_level: Optional[int] = None
+        acquired_depth = False
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             handler = logging.FileHandler(self.run_log_path, mode="a" if resume else "w", encoding="utf-8")
@@ -282,10 +296,13 @@ class AssetStore:
                 fmt="%(asctime)s [%(levelname)s] %(message)s",
                 datefmt="%H:%M:%S",
             ))
-            if pkg_logger.getEffectiveLevel() > logging.INFO:
-                orig_level = pkg_logger.level
-                pkg_logger.setLevel(logging.INFO)
-            pkg_logger.addHandler(handler)
+            with _RUN_LOG_LOCK:
+                if _RUN_LOG_DEPTH == 0 and pkg_logger.getEffectiveLevel() > logging.INFO:
+                    _RUN_LOG_SAVED_LEVEL = pkg_logger.level
+                    pkg_logger.setLevel(logging.INFO)
+                _RUN_LOG_DEPTH += 1
+                acquired_depth = True
+                pkg_logger.addHandler(handler)
             if resume:
                 logger.info("[Store] --- RESUME RUN ---")
         except OSError as exc:
@@ -296,10 +313,14 @@ class AssetStore:
             yield self.run_log_path
         finally:
             if handler is not None:
-                pkg_logger.removeHandler(handler)
+                with _RUN_LOG_LOCK:
+                    pkg_logger.removeHandler(handler)
+                    if acquired_depth:
+                        _RUN_LOG_DEPTH = max(0, _RUN_LOG_DEPTH - 1)
+                        if _RUN_LOG_DEPTH == 0 and _RUN_LOG_SAVED_LEVEL is not None:
+                            pkg_logger.setLevel(_RUN_LOG_SAVED_LEVEL)
+                            _RUN_LOG_SAVED_LEVEL = None
                 try:
                     handler.close()
                 except Exception:
                     pass
-            if orig_level is not None:
-                pkg_logger.setLevel(orig_level)

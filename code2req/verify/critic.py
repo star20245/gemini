@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -93,11 +94,11 @@ CriticRule = Callable[[FeatureAsset, EvidenceContext, "ObservedSourceIndex"], Li
 
 
 # ---------------------------------------------------------------------------
-# ObservedSourceIndex — Physical Path Resolution, Spans & Excerpt Extraction
+# ObservedSourceIndex — Thread-Safe Physical Path Resolution, Spans & Excerpts
 # ---------------------------------------------------------------------------
 
 class ObservedSourceIndex:
-    """Context-managed source resolver with span honesty and read-only CodeGraph reuse."""
+    """Thread-safe, context-managed source resolver with span honesty and read-only CodeGraph reuse."""
 
     def __init__(self, ctx: EvidenceContext) -> None:
         self.repo_index = ctx.repo_index
@@ -108,7 +109,8 @@ class ObservedSourceIndex:
         self._codegraph: Optional[CodeGraphStore] = ctx.codegraph or (
             CodeGraphStore(self.project_root, repo_index=self.repo_index) if self.project_root is not None else None
         )
-        self._context_depth = 0
+        self._lock = threading.RLock()
+        self._local = threading.local()
         self.observed: Set[Path] = set()
         self.by_name: Dict[Path, Set[Path]] = defaultdict(set)
         self.observed_ranges: Dict[Path, Optional[List[Tuple[int, int]]]] = {}
@@ -136,14 +138,18 @@ class ObservedSourceIndex:
                 elif self.observed_ranges[tgt] is not None:
                     self.observed_ranges[tgt].extend(ranges)
 
+    @property
+    def _context_depth(self) -> int:
+        return int(getattr(self._local, "depth", 0))
+
     def __enter__(self) -> "ObservedSourceIndex":
-        self._context_depth += 1
+        self._local.depth = self._context_depth + 1
         if self._codegraph is not None:
             self._codegraph.__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        self._context_depth = max(0, self._context_depth - 1)
+        self._local.depth = max(0, self._context_depth - 1)
         if self._codegraph is not None:
             self._codegraph.__exit__(exc_type, exc, tb)
         return False
@@ -173,6 +179,9 @@ class ObservedSourceIndex:
         return found
 
     def _resolve_legacy_names(self) -> None:
+        """Resolve basename-only entries into observed sets (caller must hold self._lock)."""
+        if not self.basename_only:
+            return
         found: Dict[Path, Set[Path]] = defaultdict(set)
         if self.repo_index is not None:
             for item in self.repo_index.all_files():
@@ -197,33 +206,37 @@ class ObservedSourceIndex:
             return None
         path = Path(cleaned)
         name = Path(path.name)
-        if self.on_disk and name in self.basename_only:
-            self._resolve_legacy_names()
-        cands = self.by_name.get(name, set()) if path.parent == Path(".") else (self._files(path) if self.on_disk else {path})
-        if len(cands) == 1 and (cand := next(iter(cands))) in self.observed:
-            return cand
-        if path.parent != Path("."):
-            ref_parts = tuple(p.lower() for p in path.parts)
-            if len(ref_parts) >= 2:
-                suffix_matches = [
-                    obs for obs in self.by_name.get(name, set())
-                    if len(obs.parts) >= len(ref_parts)
-                    and tuple(p.lower() for p in obs.parts[-len(ref_parts):]) == ref_parts
-                ]
-                if len(suffix_matches) == 1:
-                    return suffix_matches[0]
+        with self._lock:
+            if self.on_disk and name in self.basename_only:
+                self._resolve_legacy_names()
+            cands = self.by_name.get(name, set()) if path.parent == Path(".") else (self._files(path) if self.on_disk else {path})
+            if len(cands) == 1 and (cand := next(iter(cands))) in self.observed:
+                return cand
+            if path.parent != Path("."):
+                ref_parts = tuple(p.lower() for p in path.parts)
+                if len(ref_parts) >= 2:
+                    suffix_matches = [
+                        obs for obs in self.by_name.get(name, set())
+                        if len(obs.parts) >= len(ref_parts)
+                        and tuple(p.lower() for p in obs.parts[-len(ref_parts):]) == ref_parts
+                    ]
+                    if len(suffix_matches) == 1:
+                        return suffix_matches[0]
         return None
 
     def read_lines(self, source: Path) -> Optional[List[str]]:
-        if source not in self._lines_cache:
-            if self.repo_index is not None and (lines := self.repo_index.read_lines(str(source))) is not None:
-                self._lines_cache[source] = lines
-            else:
-                try:
-                    self._lines_cache[source] = source.read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    return None
-        return self._lines_cache[source]
+        with self._lock:
+            if source in self._lines_cache:
+                return self._lines_cache[source]
+        if self.repo_index is not None and (lines := self.repo_index.read_lines(str(source))) is not None:
+            loaded = lines
+        else:
+            try:
+                loaded = source.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None
+        with self._lock:
+            return self._lines_cache.setdefault(source, loaded)
 
     @staticmethod
     def merge_spans(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
@@ -668,16 +681,13 @@ def run_rule_lint(
             refs = [rule.anchor]
         anchor_cnt = len(refs)
 
-        # 1. RULE_LINT_GLOBAL_CLAIM
         if "契约推演" not in desc and anchor_cnt <= 1 and _GLOBAL_QUANT_RE.search(desc) and _GLOBAL_DOMAIN_RE.search(desc):
             _add("RULE_LINT_GLOBAL_CLAIM", rid, f"[RULE_LINT_GLOBAL_CLAIM] 规则 {rid} 含全量泛化断言但仅关联 {anchor_cnt} 个锚点，请缩小作用域或补全锚点。")
 
-        # 2. RULE_LINT_COMPOUND_SINGLE_ANCHOR
         clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(desc) if c and c.strip()]
         if len(clauses) >= 3 and anchor_cnt <= 1:
             _add("RULE_LINT_COMPOUND_SINGLE_ANCHOR", rid, f"[RULE_LINT_COMPOUND_SINGLE_ANCHOR] 规则 {rid} 含 {len(clauses)} 个子句但仅关联 {anchor_cnt} 个锚点，建议拆分为原子规则。")
 
-        # 3. RULE_LINT_MISSING_CONST_DEF
         if _NUMBER_RE.search(desc) and refs and sources.on_disk:
             for ref in refs[:2]:
                 f_path = sources.match(ref.file)
