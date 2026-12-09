@@ -1,7 +1,15 @@
-"""Delivery layer: canonical asset schemas, incremental patching, and compact validation diagnostics."""
+"""Delivery layer: canonical asset schemas, incremental patching, renderers, and isolated store."""
 from __future__ import annotations
 
+from .render import (
+    asset_key,
+    export_test_cases_csv,
+    feature_filename,
+    render_feature_markdown,
+    render_readme_markdown,
+)
 from .schema import (
+    GATE_VERSION,
     ApiContract,
     AssetPatch,
     BusinessRule,
@@ -26,14 +34,18 @@ from .schema import (
     render_prompt_skeleton,
     stage1_json_schema,
 )
+from .store import AssetStore, DeliveryRejected, draft_path_for_key
 
 __all__ = [
+    "GATE_VERSION",
     "ApiContract",
     "AssetPatch",
+    "AssetStore",
     "BusinessRule",
     "CodeAnchor",
     "CriticFinding",
     "CriticReport",
+    "DeliveryRejected",
     "FeatureAsset",
     "FormField",
     "LLMBaseModel",
@@ -47,8 +59,14 @@ __all__ = [
     "TestCase",
     "TestCaseBatch",
     "apply_patch",
+    "asset_key",
+    "draft_path_for_key",
+    "export_test_cases_csv",
+    "feature_filename",
     "format_validation_error",
     "parse_model_list_resilient",
+    "render_feature_markdown",
     "render_prompt_skeleton",
+    "render_readme_markdown",
     "stage1_json_schema",
 ]
