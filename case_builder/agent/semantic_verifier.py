@@ -187,14 +187,10 @@ class SemanticEvidenceVerifier:
     ) -> List[RuleEvidenceItem]:
         if not asset.business_rules:
             return []
-        own_sources = sources is None
         if sources is None:
-            sources = ObservedSourceIndex(ctx)
-        try:
-            return cls._extract_items_impl(asset, sources, radius=radius, max_lines=max_lines)
-        finally:
-            if own_sources:
-                sources.close()
+            with ObservedSourceIndex(ctx) as own_sources:
+                return cls._extract_items_impl(asset, own_sources, radius=radius, max_lines=max_lines)
+        return cls._extract_items_impl(asset, sources, radius=radius, max_lines=max_lines)
 
     @classmethod
     def _extract_items_impl(

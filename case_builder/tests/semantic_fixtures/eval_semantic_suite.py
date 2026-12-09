@@ -20,7 +20,9 @@
 1. ``contradiction_recall == 1.0``（真矛盾召回 100%，含规则级与 SRS_BODY 正文级）；
 2. ``false_positives == 0``（预期 SUPPORTED / UNVERIFIABLE 未被误判 CONTRADICTED，
    且预期无正文矛盾时未产出 SEMANTIC_BODY_CONTRADICTION）；
-3. ``strict_block_mismatches == 0``（strict 模式下 ISSUE 阻断结论与冻结预期一致）。
+3. ``hallucinated_supported == 0``（预期 UNVERIFIABLE 未被幻觉放行成 SUPPORTED）；
+4. ``missing_verdicts_count == 0``（所有预期规则均产出裁决，无遗漏）；
+5. ``strict_block_mismatches == 0`` 与 ``unobserved_spans_mismatches == 0``。
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ if __package__ in (None, ""):  # 允许 `python case_builder/tests/semantic_fixt
     if str(_REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(_REPO_ROOT))
 
-from case_builder.agent.critic import EvidenceContext  # noqa: E402
+from case_builder.agent.critic import EvidenceContext, ObservedSourceIndex  # noqa: E402
 from case_builder.agent.semantic_verifier import SemanticEvidenceVerifier  # noqa: E402
 from case_builder.model.entities import FeatureAsset  # noqa: E402
 from case_builder.model.provider import (  # noqa: E402
@@ -267,9 +269,11 @@ def _run_case_once(case: Dict[str, Any], provider: IModelProvider, mode: str) ->
     expected = case["expected"]
     expected_rules: Dict[str, str] = {str(k): str(v) for k, v in expected["rule_verdicts"].items()}
     expect_body = bool(expected.get("expect_srs_body_contradiction", False))
+    expect_unobserved = bool(expected.get("expect_unobserved_spans", False))
     expect_block = bool(expected.get("expect_strict_block", False))
 
     asset = FeatureAsset.model_validate(case["asset"])
+    unobserved_spans_ok = True
     with tempfile.TemporaryDirectory(prefix=f"semantic_fixture_{case_id}_") as tmp:
         _prepare_workspace(case, Path(tmp))
         ctx = EvidenceContext(
@@ -277,6 +281,11 @@ def _run_case_once(case: Dict[str, Any], provider: IModelProvider, mode: str) ->
             require_test_cases=False,
             project_root=tmp,
         )
+        if expect_unobserved:
+            with ObservedSourceIndex(ctx) as sources:
+                items = SemanticEvidenceVerifier.extract_items(asset, ctx, sources=sources)
+                spans = SemanticEvidenceVerifier._compute_task_unobserved_spans(sources, items)
+            unobserved_spans_ok = any("unobserved:" in span and "(none)" not in span for span in spans)
         started = time.perf_counter()
         result = SemanticEvidenceVerifier.verify(
             asset,
@@ -312,6 +321,12 @@ def _run_case_once(case: Dict[str, Any], provider: IModelProvider, mode: str) ->
     if body_detected and not expect_body:
         false_positive_rules.append("SRS_BODY")
 
+    hallucinated_supported = [
+        rule_id
+        for rule_id, expected_verdict in expected_rules.items()
+        if expected_verdict == "UNVERIFIABLE" and actual_rules.get(rule_id) == "SUPPORTED"
+    ]
+
     strict_block_checked = (mode or "").strip().lower() == "strict"
     strict_block_ok = True if not strict_block_checked else (actual_block == expect_block)
 
@@ -321,8 +336,11 @@ def _run_case_once(case: Dict[str, Any], provider: IModelProvider, mode: str) ->
         "expected_rule_verdicts": expected_rules,
         "actual_rule_verdicts": actual_rules,
         "missing_rule_verdicts": [rid for rid in expected_rules if rid not in actual_rules],
+        "hallucinated_supported": hallucinated_supported,
         "expect_body_contradiction": expect_body,
         "detected_body_contradiction": body_detected,
+        "expect_unobserved_spans": expect_unobserved,
+        "unobserved_spans_ok": unobserved_spans_ok,
         "expect_strict_block": expect_block,
         "actual_strict_block": actual_block,
         "strict_block_checked": strict_block_checked,
@@ -340,6 +358,13 @@ def _repeat_metrics(details: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     expected_all = {f"{d['case_id']}:{rid}" for d in details for rid in d["contradictions_expected"]}
     detected_all = {f"{d['case_id']}:{rid}" for d in details for rid in d["contradictions_detected"]}
     false_positive_total = sum(len(d["false_positives"]) for d in details)
+    hallucinated_verdicts = sorted(
+        f"{d['case_id']}:{rid}" for d in details for rid in d["hallucinated_supported"]
+    )
+    missing_verdicts = sorted(
+        f"{d['case_id']}:{rid}" for d in details for rid in d["missing_rule_verdicts"]
+    )
+    unobserved_mismatches = sum(1 for d in details if not d["unobserved_spans_ok"])
     block_mismatches = sum(1 for d in details if not d["strict_block_ok"])
     recall = (len(expected_all & detected_all) / len(expected_all)) if expected_all else 1.0
     return {
@@ -347,11 +372,16 @@ def _repeat_metrics(details: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "expected_contradictions": len(expected_all),
         "detected_contradictions": len(expected_all & detected_all),
         "false_positives": false_positive_total,
+        "hallucinated_supported": len(hallucinated_verdicts),
+        "missing_verdicts_count": len(missing_verdicts),
+        "unobserved_spans_mismatches": unobserved_mismatches,
         "strict_block_mismatches": block_mismatches,
         "missing_contradictions": sorted(expected_all - detected_all),
         "false_positive_verdicts": sorted(
             f"{d['case_id']}:{rid}" for d in details for rid in d["false_positives"]
         ),
+        "hallucinated_supported_verdicts": hallucinated_verdicts,
+        "missing_verdicts": missing_verdicts,
         "details": list(details),
     }
 
@@ -396,24 +426,51 @@ def evaluate_semantic_suite(
             failures.append(f"{tag} 漏检真矛盾: {key}")
         for key in metrics["false_positive_verdicts"]:
             failures.append(f"{tag} 误杀（预期非矛盾却判 CONTRADICTED）: {key}")
+        for key in metrics["hallucinated_supported_verdicts"]:
+            failures.append(f"{tag} 幻觉放行（预期 UNVERIFIABLE 却判 SUPPORTED）: {key}")
+        for key in metrics["missing_verdicts"]:
+            failures.append(f"{tag} 规则裁决遗漏: {key}")
         for detail in details:
             if not detail["strict_block_ok"]:
                 failures.append(
                     f"{tag} strict 阻断结论不一致: {detail['case_id']} "
                     f"预期 {detail['expect_strict_block']} / 实际 {detail['actual_strict_block']}"
                 )
+            if not detail["unobserved_spans_ok"]:
+                failures.append(f"{tag} 未产出预期的 unobserved_spans: {detail['case_id']}")
 
     # 多轮取最坏值，禁止用单轮最优值申报收益。
     contradiction_recall = min(m["contradiction_recall"] for m in repeat_metrics)
     expected_contradictions = max(m["expected_contradictions"] for m in repeat_metrics)
     detected_contradictions = min(m["detected_contradictions"] for m in repeat_metrics)
     false_positives = max(m["false_positives"] for m in repeat_metrics)
+    hallucinated_supported = max(m["hallucinated_supported"] for m in repeat_metrics)
+    missing_verdicts_count = max(m["missing_verdicts_count"] for m in repeat_metrics)
+    unobserved_spans_mismatches = max(m["unobserved_spans_mismatches"] for m in repeat_metrics)
     strict_block_mismatches = max(m["strict_block_mismatches"] for m in repeat_metrics)
 
     passed = (
         contradiction_recall == 1.0
         and false_positives == 0
+        and hallucinated_supported == 0
+        and missing_verdicts_count == 0
+        and unobserved_spans_mismatches == 0
         and strict_block_mismatches == 0
+    )
+
+    # 失败时优先展示首个未通过轮次的逐用例明细，避免顶层 FAIL 与明细全绿自相矛盾。
+    selected_repeat_idx = next(
+        (
+            idx
+            for idx, m in enumerate(repeat_metrics)
+            if m["contradiction_recall"] < 1.0
+            or m["false_positives"] > 0
+            or m["hallucinated_supported"] > 0
+            or m["missing_verdicts_count"] > 0
+            or m["unobserved_spans_mismatches"] > 0
+            or m["strict_block_mismatches"] > 0
+        ),
+        0,
     )
 
     usage: Dict[str, Any] = {}
@@ -435,9 +492,13 @@ def evaluate_semantic_suite(
         "detected_contradictions": detected_contradictions,
         "contradiction_recall": contradiction_recall,
         "false_positives": false_positives,
+        "hallucinated_supported": hallucinated_supported,
+        "missing_verdicts_count": missing_verdicts_count,
+        "unobserved_spans_mismatches": unobserved_spans_mismatches,
         "strict_block_mismatches": strict_block_mismatches,
         "failures": failures,
-        "per_case": repeat_metrics[0]["details"],
+        "per_case_repeat": selected_repeat_idx + 1,
+        "per_case": repeat_metrics[selected_repeat_idx]["details"],
         "per_repeat": [
             {
                 "repeat": idx + 1,
@@ -446,6 +507,9 @@ def evaluate_semantic_suite(
                 "expected_contradictions": metrics["expected_contradictions"],
                 "detected_contradictions": metrics["detected_contradictions"],
                 "false_positives": metrics["false_positives"],
+                "hallucinated_supported": metrics["hallucinated_supported"],
+                "missing_verdicts_count": metrics["missing_verdicts_count"],
+                "unobserved_spans_mismatches": metrics["unobserved_spans_mismatches"],
                 "strict_block_mismatches": metrics["strict_block_mismatches"],
             }
             for idx, metrics in enumerate(repeat_metrics)
@@ -504,11 +568,15 @@ def _print_markdown(report: Dict[str, Any]) -> None:
     print(f"| 真矛盾召回率 | `{report['contradiction_recall']:.2%}` |")
     print(f"| 预期矛盾数 / 命中数 | `{report['expected_contradictions']}` / `{report['detected_contradictions']}` |")
     print(f"| 误杀数 | `{report['false_positives']}` |")
+    print(f"| 幻觉放行数 (`UNVERIFIABLE -> SUPPORTED`) | `{report.get('hallucinated_supported', 0)}` |")
+    print(f"| 规则裁决遗漏数 | `{report.get('missing_verdicts_count', 0)}` |")
     print(f"| strict 阻断不一致数 | `{report['strict_block_mismatches']}` |")
+    print(f"| unobserved_spans 不一致数 | `{report.get('unobserved_spans_mismatches', 0)}` |")
     print(f"| 单轮耗时 (ms) | `{', '.join(str(x) for x in report['per_repeat_elapsed_ms'])}` |")
     print(f"| 中位耗时 (ms) | `{report['median_elapsed_ms']}` |")
 
-    print("\n## 逐用例明细\n")
+    repeat_tag = report.get("per_case_repeat", 1)
+    print(f"\n## 逐用例明细（第 {repeat_tag} 轮）\n")
     print("| `case_id` | 预期裁决 | 实际裁决 | 正文矛盾 (预期/实际) | strict 阻断 (预期/实际) | 耗时 (ms) |")
     print("| :--- | :--- | :--- | :---: | :---: | ---: |")
     for detail in report["per_case"]:

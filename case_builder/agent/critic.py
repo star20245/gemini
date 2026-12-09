@@ -113,7 +113,7 @@ class ObservedSourceIndex:
         self._lines_cache: Dict[Path, List[str]] = {}
         self._db_conn: Optional[sqlite3.Connection] = None
         self._enclosing_cache: Dict[Tuple[Path, int], Optional[Tuple[int, int]]] = {}
-        self._in_context = False
+        self._context_depth = 0
 
         paths = {Path(p.replace("\\", "/")) for p in ctx.observed_files if p}
         qualified = {p for p in paths if p.parent != Path(".")}
@@ -148,23 +148,31 @@ class ObservedSourceIndex:
                 self._db_conn = None
 
     def __enter__(self) -> "ObservedSourceIndex":
-        self._in_context = True
+        self._context_depth += 1
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        # 退出上下文时必定释放 SQLite 句柄，避免 Windows 下临时目录文件锁冲突。
-        self._in_context = False
-        self.close()
+        # 退出最外层上下文时必定释放 SQLite 句柄，避免 Windows 下临时目录文件锁冲突。
+        self._context_depth = max(0, self._context_depth - 1)
+        if self._context_depth == 0:
+            self.close()
         return False
+
+    @staticmethod
+    def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
+        try:
+            return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return sqlite3.connect(str(db_path))
 
     def _connect(self) -> Optional[sqlite3.Connection]:
         if self._db_path is None:
             return None
-        if self._in_context:
+        if self._context_depth > 0:
             if self._db_conn is None:
-                self._db_conn = sqlite3.connect(str(self._db_path))
+                self._db_conn = self._open_readonly_sqlite(self._db_path)
             return self._db_conn
-        return sqlite3.connect(str(self._db_path))
+        return self._open_readonly_sqlite(self._db_path)
 
     def _register(self, path: Path) -> None:
         self.observed.add(path)
@@ -334,7 +342,7 @@ class ObservedSourceIndex:
         except ValueError:
             rel = source.as_posix()
         conn = None
-        persistent = self._in_context
+        persistent = self._context_depth > 0
         try:
             conn = self._connect()
             if conn is None:
@@ -426,9 +434,10 @@ def _evaluate_anchor_grounding(
     ctx: EvidenceContext,
     sources: Optional[ObservedSourceIndex] = None,
 ) -> Tuple[List[CriticFinding], int, int, int]:
-    findings: List[CriticFinding] = []
     if sources is None:
-        sources = ObservedSourceIndex(ctx)
+        with ObservedSourceIndex(ctx) as own_sources:
+            return _evaluate_anchor_grounding(asset, ctx, sources=own_sources)
+    findings: List[CriticFinding] = []
     total_anchors, grounded_anchors, source_rule_count = 0, 0, 0
     reject = lambda code, msg: findings.append(CriticFinding(code=code, severity="ISSUE", stage="STAGE1_SRS", message=msg, blocks_memory=True))
 

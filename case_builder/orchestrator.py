@@ -1,7 +1,6 @@
 import datetime
 import logging
 import os
-import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -369,8 +368,6 @@ class PipelineOrchestrator:
                 ledger.register_range(entry.component_path, origin="initial")
         else:
             ledger.register_range(entry.component_path, origin="initial")
-            for agg_comp in ui_rules.aggregated_components:
-                ledger.register_range(agg_comp, origin="initial")
 
         if baseline_text:
             for bfile in baseline.source_files:
@@ -514,27 +511,26 @@ class PipelineOrchestrator:
                     prep["toolkit"],
                     mode=self.mode,
                 )
-        except Exception:
-            # 构建中途失败时资产不会返回，必须把已产生的 LLM 调用并入运行账单，避免漏计。
-            if llm_timings:
+            return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
+        except Exception as exc:
+            # 构建中途失败（含 _finalize_feature_asset 抛非 DeliveryRejected 异常）时并入账单；
+            # DeliveryRejected 已随 rejected_assets 携带 llm_timings，避免重复统计。
+            if llm_timings and not isinstance(exc, DeliveryRejected):
                 with self._timings_lock:
                     self._run_extra_timings.extend(llm_timings)
             raise
-        return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
 
-    _SUB_ENTRY_WORD_REGEX = re.compile(r"(?:^|[^a-z0-9])(?:detail|edit|add|report)(?:[^a-z0-9]|$)")
-    _SUB_ENTRY_CAMEL_REGEX = re.compile(r"(?:Detail|Edit|Add|Report)(?:[^a-z]|$)")
-    _SUB_ENTRY_CN_KEYS = ("详情", "编辑", "报告")
-
-    @classmethod
-    def _is_sub_entry(cls, e: ClientEntry) -> bool:
-        raw_all = f"{e.route_path or ''} {e.entry_title or ''}"
-        low_all = raw_all.lower()
-        return bool(
-            cls._SUB_ENTRY_WORD_REGEX.search(low_all)
-            or cls._SUB_ENTRY_CAMEL_REGEX.search(raw_all)
-            or any(k in raw_all for k in cls._SUB_ENTRY_CN_KEYS)
+    @staticmethod
+    def _entry_wave_key(e: ClientEntry) -> Tuple[int, str]:
+        rp = (e.route_path or "").strip("/")
+        segs = [s for s in rp.split("/") if s]
+        has_param = any(
+            seg.startswith(":")
+            or (seg.startswith("{") and seg.endswith("}"))
+            or (seg.startswith("[") and seg.endswith("]"))
+            for seg in segs
         )
+        return (1 if has_param else 0, rp.lower())
 
     def _plan_pipeline_run(
         self,
@@ -598,13 +594,7 @@ class PipelineOrchestrator:
             pending_entries.append(e)
 
         if len(pending_entries) > 1:
-            def _entry_wave_key(e: ClientEntry):
-                rp = (e.route_path or "").strip("/")
-                segs = [s for s in rp.split("/") if s]
-                parent_pfx = "/".join(segs[:-1]).lower() if len(segs) > 1 else rp.lower()
-                return (1 if self._is_sub_entry(e) else 0, parent_pfx, rp.lower())
-
-            pending_entries.sort(key=_entry_wave_key)
+            pending_entries.sort(key=self._entry_wave_key)
 
         workers = max(1, workers)
         mem_desc = "ON" if self.config.use_memory else "OFF"
@@ -817,6 +807,7 @@ class PipelineOrchestrator:
 
         pkg_logger = logging.getLogger("case_builder")
         file_handler: Optional[logging.FileHandler] = None
+        orig_pkg_level: Optional[int] = None
         try:
             os.makedirs(self.output_dir, exist_ok=True)
             log_mode = "a" if resume else "w"
@@ -826,6 +817,9 @@ class PipelineOrchestrator:
                 fmt="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
                 datefmt="%H:%M:%S",
             ))
+            if pkg_logger.getEffectiveLevel() > logging.INFO:
+                orig_pkg_level = pkg_logger.level
+                pkg_logger.setLevel(logging.INFO)
             pkg_logger.addHandler(file_handler)
             if resume:
                 logger.info("[Orchestrator] --- RESUME RUN ---")
@@ -889,5 +883,7 @@ class PipelineOrchestrator:
                     file_handler.close()
                 except Exception:
                     pass
+            if orig_pkg_level is not None:
+                pkg_logger.setLevel(orig_pkg_level)
 
         return self._finish_pipeline_run(plan, generated_assets, rejected_assets)

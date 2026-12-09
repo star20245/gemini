@@ -714,7 +714,11 @@ class AgenticInvestigator:
         if loop_res.output is None:
             raise RuntimeError(loop_res.error_message or "AgenticLoop 未产出 FeatureAsset")
         asset = st["asset"] if st["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
-        critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(passed=False)
+        critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(
+            passed=False,
+            issues=["未执行校验"],
+            findings=[CriticFinding(code="CRITIC_NOT_RUN", severity="ISSUE", stage="STAGE1_SRS", message="未执行校验", blocks_memory=True)],
+        )
 
         s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
         if s2_res is not None and st.get("speculative_s2_signature") is not None and _asset_stage2_signature(asset) != st["speculative_s2_signature"]:
@@ -738,26 +742,26 @@ class AgenticInvestigator:
     def _extract_stage2_excerpts(asset: FeatureAsset, evidence_context: Optional[EvidenceContext], *, history_text: str = "", max_chars: int = 3500) -> str:
         if evidence_context is None or not asset.business_rules:
             return ""
-        sources = ObservedSourceIndex(evidence_context)
-        if not sources.on_disk:
-            return ""
-        blocks, used = [], 0
-        for idx, r in enumerate(asset.business_rules, 1):
-            if r.anchor is None or r.anchor.grounding == "inferred":
-                continue
-            if not (ex := sources.extract_excerpt(r.anchor, radius=3, max_lines=16)):
-                continue
-            if history_text:
-                core = [ln.split(": ", 1)[1].strip() for ln in ex.splitlines() if ": " in ln]
-                if (samples := [cl for cl in core if len(cl) >= 8]) and all(cl in history_text for cl in samples[:3]):
+        with ObservedSourceIndex(evidence_context) as sources:
+            if not sources.on_disk:
+                return ""
+            blocks, used = [], 0
+            for idx, r in enumerate(asset.business_rules, 1):
+                if r.anchor is None or r.anchor.grounding == "inferred":
                     continue
-            rid = (r.rule_id or f"BR_{idx:03d}").strip()
-            blk = f"### [{rid}] {r.code_anchor or r.anchor.format_str()}\n```\n{ex}\n```"
-            if used + len(blk) > max_chars and blocks:
-                break
-            blocks.append(blk)
-            used += len(blk)
-        return "\n".join(blocks)
+                if not (ex := sources.extract_excerpt(r.anchor, radius=3, max_lines=16)):
+                    continue
+                if history_text:
+                    core = [ln.split(": ", 1)[1].strip() for ln in ex.splitlines() if ": " in ln]
+                    if (samples := [cl for cl in core if len(cl) >= 8]) and all(cl in history_text for cl in samples[:3]):
+                        continue
+                rid = (r.rule_id or f"BR_{idx:03d}").strip()
+                blk = f"### [{rid}] {r.code_anchor or r.anchor.format_str()}\n```\n{ex}\n```"
+                if used + len(blk) > max_chars and blocks:
+                    break
+                blocks.append(blk)
+                used += len(blk)
+            return "\n".join(blocks)
 
     def _build_stage2_fallback_prompt(self, asset: FeatureAsset, dict_context_text: str = "", evidence_context: Optional[EvidenceContext] = None) -> str:
         sub_txt = "\n".join(f"- [{u.scene_type}] {u.use_case_name} (参与者: {u.actors or '-'}): {u.case_business_rules or u.description}" for u in asset.sub_use_cases)[:4000] or "无细分功能子用例"

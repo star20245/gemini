@@ -1078,18 +1078,49 @@ class TestPerfOptimizations(unittest.TestCase):
                     self.assertIn("8: int line_8 = 8;", ex2)
                     self.assertIsNotNone(idx._db_conn)
                 self.assertEqual(mock_connect.call_count, 1)
+                self.assertTrue(any("mode=ro" in str(c.args[0]) for c in mock_connect.call_args_list))
                 self.assertIsNone(idx._db_conn)
 
-    def test_is_sub_entry_word_boundary_avoids_address_padding_false_positive(self):
+    def test_observed_source_index_nested_context_keeps_connection_until_outer_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Svc.java").write_text("class Svc {\n  void run() {}\n}\n", encoding="utf-8")
+            cg_dir = root / ".codegraph"
+            cg_dir.mkdir()
+            db_path = cg_dir / "codegraph.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE nodes (id TEXT, file TEXT, start_line INT, end_line INT, kind TEXT)")
+            conn.execute("INSERT INTO nodes VALUES ('n1', 'Svc.java', 1, 3, 'method')")
+            conn.commit()
+            conn.close()
+
+            ctx = EvidenceContext(observed_files={"Svc.java"}, project_root=tmp, require_test_cases=False)
+            with patch("case_builder.agent.critic.sqlite3.connect", wraps=sqlite3.connect) as mock_connect:
+                with ObservedSourceIndex(ctx) as outer:
+                    with outer as inner:
+                        self.assertIs(outer, inner)
+                        _ = inner.extract_excerpt(CodeAnchor(file="Svc.java", line_start=2), radius=0, max_lines=10, expand_enclosing=True)
+                        self.assertIsNotNone(outer._db_conn)
+                    self.assertIsNotNone(outer._db_conn)
+                self.assertEqual(mock_connect.call_count, 1)
+                self.assertIsNone(outer._db_conn)
+
+    def test_entry_wave_key_orders_static_routes_before_parameterized(self):
         def entry(route: str, title: str = "") -> ClientEntry:
             return ClientEntry(entry_id=route or "x", entry_title=title or "页面", route_path=route, component_path="x.vue")
 
-        self.assertFalse(PipelineOrchestrator._is_sub_entry(entry("/address/list")))
-        self.assertFalse(PipelineOrchestrator._is_sub_entry(entry("/config/paddingConfig")))
-        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user/add")))
-        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/order/detail")))
-        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user/userAdd")))
-        self.assertTrue(PipelineOrchestrator._is_sub_entry(entry("/user", "用户详情")))
+        entries = [
+            entry("/user/detail/:id"),
+            entry("/order/{orderId}"),
+            entry("/item/[slug]/edit"),
+            entry("/address/list"),
+            entry("/config/paddingConfig"),
+        ]
+        ordered = [e.route_path for e in sorted(entries, key=PipelineOrchestrator._entry_wave_key)]
+        self.assertEqual(
+            ordered,
+            ["/address/list", "/config/paddingConfig", "/item/[slug]/edit", "/order/{orderId}", "/user/detail/:id"],
+        )
 
 
 if __name__ == "__main__":

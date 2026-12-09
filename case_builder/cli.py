@@ -289,12 +289,16 @@ def main(argv: Optional[Sequence[str]] = None):
         )
 
         target_dir = Path(args.output_dir) if getattr(args, "output_dir", None) else (Path(args.project) / "output_cases")
-        report = analyze_run_output(
-            target_dir,
-            log_path=getattr(args, "log", None),
-            baseline_path=getattr(args, "baseline", None),
-            redact_paths=bool(getattr(args, "redact_paths", False)),
-        )
+        try:
+            report = analyze_run_output(
+                target_dir,
+                log_path=getattr(args, "log", None),
+                baseline_path=getattr(args, "baseline", None),
+                redact_paths=bool(getattr(args, "redact_paths", False)),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[Analyze] 参数错误: {exc}", file=sys.stderr)
+            sys.exit(2)
         md_out = Path(args.output) if getattr(args, "output", None) else (target_dir / "analyze_report.md")
         json_out = Path(args.json_out) if getattr(args, "json_out", None) else None
         write_post_run_reports(report, md_path=md_out, json_path=json_out)

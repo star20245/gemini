@@ -270,6 +270,14 @@ def test_cli_analyze_writes_reports_and_enforces_regression_gate(tmp_path: Path)
     assert loaded["comparison"]["passed"] is False
     assert loaded["meta"]["output_dir"] == "<redacted>"
 
+    with pytest.raises(SystemExit) as missing_exc:
+        cli_main([
+            "analyze",
+            "--output-dir", str(out_dir),
+            "--baseline", str(tmp_path / "not_exists.json"),
+        ])
+    assert missing_exc.value.code == 2
+
 
 def test_orchestrator_writes_run_log_and_semantic_summary_fields(tmp_path: Path):
     out_dir = tmp_path / "out"

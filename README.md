@@ -170,9 +170,9 @@ python run_builder.py all --project /path/to/your_project --framework generic --
 python run_builder.py learn --assets /path/to/your_project/output_cases/all_test_cases.json --min-pages 3
 
 # 8. 产后健康审计与日志分析 (0 LLM，审计盲审完整性、账单一致性、run.log 告警并支持 --baseline 版本对比)
-python run_builder.py analyze --output-dir /path/to/your_project/output_cases --baseline docs/benchmarks/enterprise_kb/exp8_full62_workbuddy_analyze_report.json
+python run_builder.py analyze --output-dir /path/to/your_project/output_cases --baseline docs/benchmarks/enterprise_kb/exp9_full62_workbuddy_analyze_report.json
 
-# 8. 指定自定义 OpenAI 兼容大模型网关
+# 9. 指定自定义 OpenAI 兼容大模型网关
 python run_builder.py build \
   --project /path/to/your_project \
   --base-url http://127.0.0.1:8000/v1 \

@@ -110,10 +110,11 @@ class TestSemanticFrozenSuite(unittest.TestCase):
         self.assertEqual(len(report["per_repeat_elapsed_ms"]), 2)
         self.assertEqual(report["repeats"], 2)
 
-        # (b) 全返 SUPPORTED：门禁必须拦住“假阴性漏拦”。
+        # (b) 全返 SUPPORTED：门禁必须拦住“假阴性漏拦”以及“UNVERIFIABLE -> SUPPORTED 幻觉放行”。
         false_negative_report = evaluate_semantic_suite(StaticVerdictProvider("SUPPORTED"), repeats=1)
         self.assertFalse(false_negative_report["passed"])
         self.assertEqual(false_negative_report["contradiction_recall"], 0.0)
+        self.assertGreater(false_negative_report["hallucinated_supported"], 0)
 
         # (c) 全返 CONTRADICTED：门禁必须拦住“误杀”。
         false_positive_report = evaluate_semantic_suite(
@@ -122,6 +123,28 @@ class TestSemanticFrozenSuite(unittest.TestCase):
         )
         self.assertFalse(false_positive_report["passed"])
         self.assertGreater(false_positive_report["false_positives"], 0)
+
+        # (d) 第 1 轮通过、第 2 轮失败时，per_case 优先展示第 2 轮失败明细。
+        exact_supported_case = [c for c in cases if c["case_id"] == "java_boundary_exact_supported"]
+
+        class FlakySecondRoundOracle(OracleSemanticProvider):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._calls = 0
+
+            def chat_turn(self, messages, *args, **kwargs):
+                self._calls += 1
+                if self._calls > 1:
+                    return StaticVerdictProvider("CONTRADICTED").chat_turn(messages, *args, **kwargs)
+                return super().chat_turn(messages, *args, **kwargs)
+
+        flaky_report = evaluate_semantic_suite(
+            FlakySecondRoundOracle(verdict_by_description, body_markers),
+            repeats=2,
+            cases=exact_supported_case,
+        )
+        self.assertFalse(flaky_report["passed"])
+        self.assertEqual(flaky_report["per_case_repeat"], 2)
 
 
 if __name__ == "__main__":
