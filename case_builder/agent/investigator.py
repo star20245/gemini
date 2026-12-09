@@ -19,7 +19,7 @@ from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from ..rules import format_rules_prompt, load_rules, match_rules
 from .anomaly_detector import AnomalySignal
-from .critic import CriticFinding, CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
+from .critic import CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
 from .investigation_session import InvestigationSession, asset_stage2_signature as _asset_stage2_signature
 from .loop import AgentLoop, GateResult, LoopConfig, LoopResult, LoopState
 from .report_merger import (
