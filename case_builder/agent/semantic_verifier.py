@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from ..model.entities import CodeAnchor, FeatureAsset
 from ..model.provider import GatewayRequestError, IModelProvider, llm_call_stage
+from ..model.schema_guard import parse_model_list_resilient
 from ..rules import ProjectRule, format_rules_prompt, load_rules, match_rules
 from ..utils import LLMBaseModel
 from .critic import CriticFinding, EvidenceContext, ObservedSourceIndex
@@ -438,15 +439,16 @@ class SemanticEvidenceVerifier:
             raw_items = list(raw["verdicts"])
         else:
             raise ValueError("Tier-2 盲审响应缺少合法 verdicts 列表")
-        valid_verdicts: List[RuleSemanticVerdict] = []
-        for idx, item in enumerate(raw_items):
-            try:
-                # 先按面向 LLM 的 Schema 严格校验，再叠加系统状态，避免模型通过 JSON 夹带状态字段。
-                llm_v = _LlmRuleSemanticVerdict.model_validate(item)
-                valid_verdicts.append(RuleSemanticVerdict(**llm_v.model_dump(), degraded=False, omitted=False))
-            except Exception as exc:
-                logger.warning("[SemanticVerifier] 忽略格式异常的单项 verdict[%s]: %s", idx, exc)
-        return valid_verdicts
+        # 先按面向 LLM 的 Schema 严格校验，再叠加系统状态，避免模型通过 JSON 夹带状态字段。
+        parsed = parse_model_list_resilient(raw_items, _LlmRuleSemanticVerdict, field_name="verdicts")
+        if parsed.has_errors:
+            logger.warning(
+                "[SemanticVerifier] 忽略格式异常的 verdict (%s/%s 条): %s",
+                parsed.invalid_count,
+                len(raw_items),
+                "; ".join(parsed.errors),
+            )
+        return [RuleSemanticVerdict(**v.model_dump(), degraded=False, omitted=False) for v in parsed.valid_items]
 
     @staticmethod
     def _combine_with_reusable(

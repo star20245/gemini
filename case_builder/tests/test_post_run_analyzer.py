@@ -413,3 +413,69 @@ def test_analyze_marks_resumed_run_slice_metadata_and_markdown(tmp_path: Path):
     assert rep["meta"]["skipped_resume"] == 60
     assert "续跑切片(跳过60页)" in format_console_health_line(rep)
     assert "本次续跑切片" in format_post_run_markdown(rep)
+
+
+def test_analyze_aggregates_applied_rule_stats_and_renders_when_present(tmp_path: Path):
+    no_rules_dir = tmp_path / "no_rules_out"
+    no_rules_dir.mkdir()
+    (no_rules_dir / "all_test_cases.json").write_text(
+        json.dumps([{"feature_name": "无规则页", "menu_path": "/nr", "agent_metadata": {"critic_passed": True}}]),
+        encoding="utf-8",
+    )
+    rep_no_rules = analyze_run_output(no_rules_dir)
+    assert rep_no_rules["quality_signals"]["applied_rule_stats"] == {}
+    assert "规则集效能统计" not in format_post_run_markdown(rep_no_rules)
+
+    with_rules_dir = tmp_path / "with_rules_out"
+    (with_rules_dir / "drafts").mkdir(parents=True)
+    (with_rules_dir / "all_test_cases.json").write_text(
+        json.dumps([
+            {
+                "feature_name": "通过页1",
+                "menu_path": "/p1",
+                "agent_metadata": {
+                    "critic_passed": True,
+                    "critic_first_pass": True,
+                    "applied_rules": ["R_A", "R_B"],
+                    "rejected_samples": [],
+                },
+            },
+            {
+                "feature_name": "通过页2",
+                "menu_path": "/p2",
+                "agent_metadata": {
+                    "critic_passed": True,
+                    "critic_first_pass": False,
+                    "applied_rules": ["R_A"],
+                    "rejected_samples": [{"rule_id": "BR_1", "reason": "bad"}],
+                },
+            },
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (with_rules_dir / "drafts" / "d1.json").write_text(
+        json.dumps({
+            "feature_name": "草稿页1",
+            "menu_path": "/d1",
+            "agent_metadata": {
+                "critic_passed": False,
+                "critic_first_pass": False,
+                "applied_rules": ["R_A"],
+                "rejected_samples": [{"rule_id": "BR_2", "reason": "bad"}, {"rule_id": "BR_3", "reason": "bad"}],
+            },
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rep = analyze_run_output(with_rules_dir)
+    stats = rep["quality_signals"]["applied_rule_stats"]
+    assert stats["R_A"]["pages"] == 3
+    assert stats["R_A"]["passed_pages"] == 2
+    assert stats["R_A"]["first_pass_pages"] == 1
+    assert stats["R_A"]["draft_pages"] == 1
+    assert stats["R_A"]["contradicted_samples"] == 3
+    assert stats["R_A"]["pass_rate"] == round(2 / 3, 4)
+    assert stats["R_A"]["first_pass_rate"] == round(1 / 3, 4)
+    assert stats["R_B"]["pass_rate"] == 1.0
+    md = format_post_run_markdown(rep)
+    assert "规则集效能统计" in md
+    assert "`R_A`" in md

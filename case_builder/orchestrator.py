@@ -20,7 +20,14 @@ from .facts import VerifiedFactStore
 from .knowledge import BaselineDistiller, IDictProvider
 from .model.entities import CRITIC_GATE_VERSION, FeatureAsset
 from .model.prompts import USER_PROMPT_TEMPLATE
-from .model.provider import IModelProvider, record_llm_timings, summarize_llm_timings
+from .model.provider import (
+    IModelProvider,
+    RunTelemetry,
+    bind_run_telemetry,
+    record_llm_timings,
+    summarize_llm_timings,
+    telemetry_entry_scope,
+)
 from .repo_index import RepoIndex
 from .utils import atomic_write_json
 
@@ -130,8 +137,6 @@ class PipelineOrchestrator:
 
         self._baseline_lock = threading.Lock()
         self.project_baseline: Optional[ProjectBaseline] = None
-        self._timings_lock = threading.Lock()
-        self._run_extra_timings: List[Dict[str, Any]] = []
 
         self.investigator = (
             AgenticInvestigator(
@@ -503,22 +508,14 @@ class PipelineOrchestrator:
         if self.investigator is None:
             raise ValueError("构建业务规则与测试用例需要配置模型")
         llm_timings: List[Dict[str, Any]] = []
-        try:
-            with record_llm_timings(llm_timings):
-                prep = self._prepare_feature_bundle(entry)
-                asset, critic_report = self.investigator.investigate_bundle(
-                    prep["bundle"],
-                    prep["toolkit"],
-                    mode=self.mode,
-                )
-            return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
-        except Exception as exc:
-            # 构建中途失败（含 _finalize_feature_asset 抛非 DeliveryRejected 异常）时并入账单；
-            # DeliveryRejected 已随 rejected_assets 携带 llm_timings，避免重复统计。
-            if llm_timings and not isinstance(exc, DeliveryRejected):
-                with self._timings_lock:
-                    self._run_extra_timings.extend(llm_timings)
-            raise
+        with telemetry_entry_scope(entry.entry_id), record_llm_timings(llm_timings):
+            prep = self._prepare_feature_bundle(entry)
+            asset, critic_report = self.investigator.investigate_bundle(
+                prep["bundle"],
+                prep["toolkit"],
+                mode=self.mode,
+            )
+        return self._finalize_feature_asset(entry, asset, critic_report, prep, llm_timings=llm_timings)
 
     @staticmethod
     def _entry_wave_key(e: ClientEntry) -> Tuple[int, str]:
@@ -541,8 +538,6 @@ class PipelineOrchestrator:
     ) -> Optional[Dict[str, Any]]:
         run_t0 = time.monotonic()
         self.last_failed_entries = []
-        with self._timings_lock:
-            self._run_extra_timings = []
         usage_before = self._model_usage()
 
         entries = self.scan_entries()
@@ -614,10 +609,8 @@ class PipelineOrchestrator:
             mode_desc,
         )
 
-        baseline_timings: List[Dict[str, Any]] = []
         if pending_entries:
-            with record_llm_timings(baseline_timings):
-                baseline = self._ensure_project_baseline()
+            baseline = self._ensure_project_baseline()
         else:
             baseline = self.project_baseline or BaselineDistiller.build_or_load(
                 project_root=self.project_root,
@@ -631,9 +624,6 @@ class PipelineOrchestrator:
                 use_cache=self.config.use_memory,
             )
             logger.info("[Orchestrator] 所有目标入口均已完成（已通过断点续跑跳过）。")
-        if baseline_timings:
-            with self._timings_lock:
-                self._run_extra_timings.extend(baseline_timings)
         if not baseline.is_empty() or self.dict_catalog.runtime_configs or self.dict_catalog.workflows:
             MarkdownExporter.export_global_baseline(baseline, self.dict_catalog, self.repository.global_baseline_path)
         return {
@@ -719,14 +709,16 @@ class PipelineOrchestrator:
             "failed_entries": failed_entries,
             "top_slow_entries": top_slow,
         }
-        with self._timings_lock:
-            extra_timings = list(self._run_extra_timings)
-        all_timings = extra_timings + [
-            t
-            for a in evaluated
-            for t in ((a.agent_metadata or {}).get("llm_timings") or [])
-            if isinstance(t, dict)
-        ]
+        telemetry: Optional[RunTelemetry] = plan.get("telemetry")
+        if telemetry is not None:
+            all_timings = telemetry.all_timings()
+        else:
+            all_timings = [
+                t
+                for a in evaluated
+                for t in ((a.agent_metadata or {}).get("llm_timings") or [])
+                if isinstance(t, dict)
+            ]
         stage_breakdown = summarize_llm_timings(all_timings)
         if stage_breakdown:
             summary_payload["llm_stage_breakdown"] = stage_breakdown
@@ -786,14 +778,17 @@ class PipelineOrchestrator:
         workers: int = 1,
     ) -> List[FeatureAsset]:
         """执行端到端处理流水线并导出交付资产 (支持断点续跑与先锋波并发)"""
-        plan = self._plan_pipeline_run(
-            target_entry_id=target_entry_id,
-            max_entries=max_entries,
-            resume=resume,
-            workers=workers,
-        )
+        telemetry = RunTelemetry()
+        with bind_run_telemetry(telemetry):
+            plan = self._plan_pipeline_run(
+                target_entry_id=target_entry_id,
+                max_entries=max_entries,
+                resume=resume,
+                workers=workers,
+            )
         if plan is None:
             return []
+        plan["telemetry"] = telemetry
         pending_entries = plan["pending_entries"]
         cumulative_dict = plan["cumulative_dict"]
         baseline = plan["baseline"]
@@ -841,18 +836,19 @@ class PipelineOrchestrator:
             cur_thread.name = (entry.entry_title or entry.route_path or f"entry-{idx}")[:24]
             entry_t0 = time.monotonic()
             try:
-                logger.info("[%s/%s] 正在分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
-                asset = self.build_feature(entry)
-                asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
-                self.repository.persist_incremental(entry, asset, cumulative_dict)
-                logger.info(
-                    "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
-                    entry.entry_title,
-                    len(asset.business_rules),
-                    len(asset.test_cases),
-                    asset.agent_metadata["duration_ms"],
-                )
-                return asset
+                with bind_run_telemetry(telemetry), telemetry_entry_scope(entry.entry_id):
+                    logger.info("[%s/%s] 正在分析: %s (%s)...", idx, len(pending_entries), entry.entry_title, entry.route_path)
+                    asset = self.build_feature(entry)
+                    asset.agent_metadata["duration_ms"] = int((time.monotonic() - entry_t0) * 1000)
+                    self.repository.persist_incremental(entry, asset, cumulative_dict)
+                    logger.info(
+                        "✓ [%s] 完成: %s 条规则, %s 条测试用例 (%sms)",
+                        entry.entry_title,
+                        len(asset.business_rules),
+                        len(asset.test_cases),
+                        asset.agent_metadata["duration_ms"],
+                    )
+                    return asset
             finally:
                 cur_thread.name = orig_tname
 

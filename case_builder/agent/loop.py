@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Typ
 from pydantic import BaseModel
 
 from ..model.provider import GatewayRequestError, IModelProvider, ToolCall, TurnResponse, llm_call_stage
+from ..model.schema_guard import format_validation_error
 from .tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -278,6 +279,7 @@ class AgentLoop:
             result.gate_history.append({
                 "turn": turn_no, "stage": "LENGTH_TRUNCATED", "passed": False,
                 "grounding_score": 0.0, "issues": ["模型响应达到 max_tokens 长度上限被截断，拒绝采信残缺 JSON"], "warnings": [],
+                "findings": [{"code": "LENGTH_TRUNCATED", "severity": "ISSUE", "stage": "LENGTH_TRUNCATED", "message": "模型响应达到 max_tokens 长度上限被截断，拒绝采信残缺 JSON"}],
             })
             if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
                 result.error_message = "局部补丁因长度限制截断，已回退保留上一轮草稿" if can_fallback_prev else "最终响应因长度限制截断"
@@ -305,7 +307,11 @@ class AgentLoop:
                 messages.append({"role": "user", "content": "探索阶段已结束，请直接按要求的 JSON Schema 输出完整最终结果。"})
                 return None, "continue", "SYNTHESIZE", format_retries
             format_retries += 1
-            result.gate_history.append({"turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0, "issues": ["响应正文未包含合法 JSON 对象"], "warnings": []})
+            result.gate_history.append({
+                "turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0,
+                "issues": ["响应正文未包含合法 JSON 对象"], "warnings": [],
+                "findings": [{"code": "SCHEMA_INVALID_JSON", "severity": "ISSUE", "stage": "SCHEMA_VALIDATE", "message": "响应正文未包含合法 JSON 对象"}],
+            })
             if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
                 result.error_message = "局部补丁未返回合法 JSON，已回退保留上一轮草稿" if can_fallback_prev else "最终输出不是合法 JSON: 响应正文未包含合法 JSON 对象"
                 if cfg.raise_on_final_parse_error and not can_fallback_prev:
@@ -322,8 +328,10 @@ class AgentLoop:
             tool_history=list(result.tool_history), protocol=result.protocol,
             raw_final_dict=turn.parsed_dict, messages_snapshot=list(messages),
         )
+        active_schema: Type[BaseModel] = self.final_schema
         try:
             if patch_active and self.patch_schema is not None and self.patch_merger is not None and result.output is not None and not self._is_full_replacement_dict(turn.parsed_dict):
+                active_schema = self.patch_schema
                 patch_obj = self.patch_schema.model_validate(turn.parsed_dict)
                 final_obj = self.patch_merger(result.output, patch_obj, state)
                 merged_dict = final_obj.model_dump() if isinstance(final_obj, BaseModel) else turn.parsed_dict
@@ -335,14 +343,39 @@ class AgentLoop:
                 folded_msg = self._compact_failed_assistant_msg(turn.raw_assistant_msg, truncated=False)
                 if folded_msg is not None:
                     messages[-1] = folded_msg
+            compact_err = format_validation_error(
+                exc, raw_data=turn.parsed_dict, root_model=active_schema, max_groups=6, max_chars=800
+            )
             format_retries += 1
-            result.gate_history.append({"turn": turn_no, "stage": "SCHEMA_VALIDATE", "passed": False, "grounding_score": 0.0, "issues": [str(exc)[:300]], "warnings": []})
+            result.gate_history.append({
+                "turn": turn_no,
+                "stage": "SCHEMA_VALIDATE",
+                "passed": False,
+                "grounding_score": 0.0,
+                "issues": [compact_err[:300]],
+                "warnings": [],
+                "findings": [
+                    {
+                        "code": "SCHEMA_VALIDATION_ERROR",
+                        "severity": "ISSUE",
+                        "stage": "SCHEMA_VALIDATE",
+                        "message": compact_err[:300],
+                    }
+                ],
+            })
             if format_retries > cfg.max_format_retries or turn_no >= cfg.max_total_turns:
-                result.error_message = f"局部补丁 Schema 校验失败，已回退保留上一轮草稿: {exc}" if can_fallback_prev else f"最终输出 Schema 校验失败: {exc}"
+                result.error_message = (
+                    f"局部补丁 Schema 校验失败，已回退保留上一轮草稿: {compact_err}"
+                    if can_fallback_prev
+                    else f"最终输出 Schema 校验失败: {compact_err}"
+                )
                 if cfg.raise_on_final_parse_error and not can_fallback_prev:
                     raise
                 return None, "break", "SYNTHESIZE", format_retries
-            messages.append({"role": "user", "content": f"### [JSON Schema 校验失败 - 请基于上一轮草稿修正字段类型与结构]\n{str(exc)[:1000]}"})
+            messages.append({
+                "role": "user",
+                "content": f"### [JSON Schema 校验失败 - 请仅修正以下字段结构后重新输出合法 JSON]\n{compact_err}",
+            })
             return None, "continue", "SYNTHESIZE", format_retries
 
         return (final_obj, state, turn.parsed_dict), "gate", "SYNTHESIZE", format_retries

@@ -18,6 +18,8 @@ import requests
 from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
 
+from .schema_guard import format_validation_error
+
 Schema = TypeVar("Schema", bound=BaseModel)
 logger = logging.getLogger(__name__)
 _SCHEMA_CACHE: Dict[type[BaseModel], Dict[str, Any]] = {}
@@ -45,6 +47,56 @@ def llm_call_stage(stage: str) -> Iterator[str]:
         yield norm
     finally:
         _LLM_CALL_STAGE.reset(tok)
+
+
+class RunTelemetry:
+    """Thread-safe single source of truth for all LLM calls within one pipeline run."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: List[Tuple[str, Dict[str, Any]]] = []
+
+    def record(self, item: Dict[str, Any], *, entry_id: Optional[str] = None) -> None:
+        eid = entry_id if entry_id is not None else _ACTIVE_ENTRY_ID.get()
+        with self._lock:
+            self._records.append((eid, dict(item)))
+
+    def all_timings(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(rec) for _, rec in self._records]
+
+    def timings_for_entry(self, entry_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(rec) for eid, rec in self._records if eid == entry_id]
+
+
+_ACTIVE_RUN_TELEMETRY: contextvars.ContextVar[Optional[RunTelemetry]] = contextvars.ContextVar(
+    "_ACTIVE_RUN_TELEMETRY", default=None
+)
+_ACTIVE_ENTRY_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_ACTIVE_ENTRY_ID", default="__global__"
+)
+
+
+@contextmanager
+def bind_run_telemetry(telemetry: Optional[RunTelemetry]) -> Iterator[Optional[RunTelemetry]]:
+    """Bind a run-scoped RunTelemetry collector to the active context."""
+    tok = _ACTIVE_RUN_TELEMETRY.set(telemetry)
+    try:
+        yield telemetry
+    finally:
+        _ACTIVE_RUN_TELEMETRY.reset(tok)
+
+
+@contextmanager
+def telemetry_entry_scope(entry_id: str) -> Iterator[str]:
+    """Tag downstream RunTelemetry records with the active entry_id."""
+    norm = (entry_id or "__global__").strip() or "__global__"
+    tok = _ACTIVE_ENTRY_ID.set(norm)
+    try:
+        yield norm
+    finally:
+        _ACTIVE_ENTRY_ID.reset(tok)
 
 
 def summarize_llm_timings(timings: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
@@ -174,7 +226,10 @@ class IModelProvider(ABC):
                 self._record_retry()
                 if turn.content and not turn.tool_calls:
                     messages.append({"role": "assistant", "content": turn.content})
-                messages.append({"role": "user", "content": f"请根据以下校验反馈重新输出 JSON。{str(exc)[:800]}"})
+                compact_err = format_validation_error(
+                    exc, raw_data=turn.parsed_dict, root_model=schema_model, max_groups=5, max_chars=600
+                )
+                messages.append({"role": "user", "content": f"请根据以下校验反馈修正字段后重新输出 JSON：\n{compact_err}"})
 
     def _record_retry(self) -> None:
         pass
@@ -372,7 +427,8 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             stage, elapsed_ms, p_tok, cached_tok, c_tok, r_tok, has_tools, has_schema,
         )
         sink = _LLM_TIMING_SINK.get()
-        if sink is not None:
+        telemetry = _ACTIVE_RUN_TELEMETRY.get()
+        if sink is not None or telemetry is not None:
             record = {
                 "stage": stage,
                 "elapsed_ms": elapsed_ms,
@@ -385,8 +441,11 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                 "truncated": truncated,
                 "at_token_limit": bool(at_token_limit),
             }
-            with _TIMING_LOCK:
-                sink.append(record)
+            if sink is not None:
+                with _TIMING_LOCK:
+                    sink.append(record)
+            if telemetry is not None:
+                telemetry.record(record)
 
     def _record_retry(self) -> None:
         with self._usage_lock:

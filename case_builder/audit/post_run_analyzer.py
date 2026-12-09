@@ -382,15 +382,20 @@ def analyze_run_output(
     lint_totals: collections.Counter[str] = collections.Counter()
     applied_rules_pages = 0
     applied_rule_counts: collections.Counter[str] = collections.Counter()
+    applied_rule_stats: Dict[str, Dict[str, Any]] = {}
 
     for asset in passed_assets:
         meta = asset.get("agent_metadata") or {}
         if any(not bool(h.get("passed", True)) for h in (meta.get("critic_history") or []) if isinstance(h, dict)):
             first_fail_fixed += 1
 
-    for asset in (*passed_assets, *draft_assets):
+    for is_draft, asset in (
+        *((False, a) for a in passed_assets),
+        *((True, a) for a in draft_assets),
+    ):
         meta = asset.get("agent_metadata") or {}
-        first_round_contradictions += len(meta.get("rejected_samples") or [])
+        contradicted_cnt = len(meta.get("rejected_samples") or [])
+        first_round_contradictions += contradicted_cnt
         if meta.get("stage2_invalidated"):
             stage2_invalidated += 1
         by_code = ((meta.get("rule_lint") or {}).get("by_code") or {})
@@ -402,6 +407,26 @@ def analyze_run_output(
         if arules:
             applied_rules_pages += 1
             applied_rule_counts.update(arules)
+            is_first_pass = bool(meta.get("critic_first_pass"))
+            for rid in dict.fromkeys(arules):
+                st = applied_rule_stats.setdefault(
+                    rid,
+                    {
+                        "pages": 0,
+                        "passed_pages": 0,
+                        "first_pass_pages": 0,
+                        "draft_pages": 0,
+                        "contradicted_samples": 0,
+                    },
+                )
+                st["pages"] += 1
+                if is_draft:
+                    st["draft_pages"] += 1
+                else:
+                    st["passed_pages"] += 1
+                if is_first_pass:
+                    st["first_pass_pages"] += 1
+                st["contradicted_samples"] += contradicted_cnt
 
     # Delivery metrics
     s_entries = summary.get("entries") or {}
@@ -559,6 +584,14 @@ def analyze_run_output(
             "rule_lint_totals": dict(lint_totals),
             "applied_rules_pages": applied_rules_pages,
             "applied_rule_counts": dict(applied_rule_counts),
+            "applied_rule_stats": {
+                rid: {
+                    **st,
+                    "pass_rate": round(st["passed_pages"] / st["pages"], 4) if st["pages"] else 0.0,
+                    "first_pass_rate": round(st["first_pass_pages"] / st["pages"], 4) if st["pages"] else 0.0,
+                }
+                for rid, st in sorted(applied_rule_stats.items(), key=lambda kv: (-kv[1]["pages"], kv[0]))
+            },
         },
         "efficiency_and_billing": {
             "usage": usage,
@@ -731,6 +764,21 @@ def format_post_run_markdown(report: Dict[str, Any]) -> str:
             lines.append("**改善项**:")
             for im in comp["improvements"]:
                 lines.append(f"- {im}")
+        lines.append("")
+
+    rule_stats = qual.get("applied_rule_stats") or {}
+    if rule_stats:
+        lines.extend([
+            "## 规则集效能统计（`applied_rules`）",
+            "",
+            "| 规则 ID | 命中页 | 通过率 | 首过率 | drafts | 首轮矛盾样本 |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for rid, st in rule_stats.items():
+            lines.append(
+                f"| `{rid}` | {st.get('pages', 0)} | {_pct(st.get('pass_rate'))} | "
+                f"{_pct(st.get('first_pass_rate'))} | {st.get('draft_pages', 0)} | {st.get('contradicted_samples', 0)} |"
+            )
         lines.append("")
 
     return "\n".join(lines)

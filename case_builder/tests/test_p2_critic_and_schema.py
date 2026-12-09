@@ -11,6 +11,7 @@ from case_builder.agent.critic import (
     check_actor_grounding,
     check_pseudo_ui_inputs,
 )
+from case_builder.agent.investigation_session import InvestigationSession
 from case_builder.agent.investigator import (
     AGENTIC_SYSTEM_PROMPT,
     AgenticInvestigator,
@@ -277,7 +278,7 @@ class TestP2CriticAndSchema(unittest.TestCase):
         def finalize(s2_res: LoopResult):
             loop_res = LoopResult(output=None, gate_result=GateResult(passed=True, payload=stage1_rep))
             return inv._finalize(
-                loop_res, {"asset": asset, "sem": None}, [], _Toolkit(), set(), "full",
+                loop_res, InvestigationSession(asset=asset), [], _Toolkit(), set(), "full",
                 s2_res, None, "",
             )
 
@@ -398,6 +399,131 @@ class TestP2CriticAndSchema(unittest.TestCase):
         valid_asset = s1.to_feature_asset(raw_dict=valid_raw)
         self.assertEqual(len(valid_asset.test_cases), 1)
         self.assertEqual(valid_asset.test_cases[0].case_id, "TC_001")
+
+    def test_format_validation_error_groups_missing_fields_and_surfaces_unexpected_keys(self):
+        from pydantic import ValidationError
+        from case_builder.model.entities import Stage2TestCasesOutput
+        from case_builder.model.schema_guard import format_validation_error
+
+        bad_payload = {"test_cases": [{"case_name": "默认列表", "scope": "全部"}]}
+        with self.assertRaises(ValidationError) as ctx:
+            Stage2TestCasesOutput.model_validate(bad_payload)
+
+        formatted = format_validation_error(
+            ctx.exception, raw_data=bad_payload, root_model=Stage2TestCasesOutput
+        )
+        self.assertIn("test_cases[0]", formatted)
+        for missing_key in ("case_id", "type", "title", "pre_condition", "input_and_steps", "expected_ui", "expected_db"):
+            self.assertIn(missing_key, formatted)
+        self.assertIn("case_name", formatted)
+        self.assertIn("scope", formatted)
+        self.assertNotIn("https://errors.pydantic.dev", formatted)
+
+    def test_agent_loop_schema_retry_receives_compact_error_and_emits_structured_finding(self):
+        from case_builder.agent.loop import AgentLoop, LoopConfig
+        from case_builder.agent.tool_registry import ToolRegistry
+        from case_builder.model.entities import Stage2TestCasesOutput
+        from case_builder.model.provider import IModelProvider, TurnResponse
+
+        class _SchemaRetryProvider(IModelProvider):
+            def __init__(self):
+                self.seen_prompts = []
+
+            def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                          reasoning_effort=None, *, response_schema=None):
+                self.seen_prompts.append(messages[-1]["content"])
+                if len(self.seen_prompts) == 1:
+                    return TurnResponse(
+                        content='{"test_cases":[{"case_name":"错误键"}]}',
+                        parsed_dict={"test_cases": [{"case_name": "错误键"}]},
+                        raw_assistant_msg={"role": "assistant", "content": '{"test_cases":[{"case_name":"错误键"}]}'},
+                    )
+                good = {
+                    "test_cases": [
+                        {
+                            "case_id": "TC_1",
+                            "type": "POSITIVE",
+                            "title": "正常保存",
+                            "pre_condition": "已登录",
+                            "input_and_steps": "保存",
+                            "expected_ui": "成功",
+                            "expected_db": "写入",
+                        }
+                    ]
+                }
+                return TurnResponse(content="{}", parsed_dict=good, raw_assistant_msg={"role": "assistant", "content": "{}"})
+
+        prov = _SchemaRetryProvider()
+        res = AgentLoop(
+            prov,
+            ToolRegistry(),
+            Stage2TestCasesOutput,
+            lambda out, _st: GateResult(passed=True, payload=CriticReport(passed=True)),
+            LoopConfig(max_tool_turns=0, max_gate_retries=0, max_format_retries=1, max_total_turns=3),
+        ).run("sys", "usr")
+        self.assertIsNotNone(res.output)
+        self.assertEqual(len(prov.seen_prompts), 2)
+        self.assertIn("case_name", prov.seen_prompts[1])
+        self.assertEqual(res.gate_history[0]["stage"], "SCHEMA_VALIDATE")
+        self.assertEqual(res.gate_history[0]["findings"][0]["code"], "SCHEMA_VALIDATION_ERROR")
+
+    def test_stage2_loop_allows_format_retry_then_critic_retry(self):
+        from case_builder.model.provider import IModelProvider, TurnResponse
+
+        class _Stage2ThreeTurnProvider(IModelProvider):
+            def __init__(self):
+                self.turn = 0
+
+            def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                          reasoning_effort=None, *, response_schema=None):
+                self.turn += 1
+                if self.turn == 1:
+                    return TurnResponse(
+                        content="{}",
+                        parsed_dict={"test_cases": [{"case_name": "bad"}]},
+                        raw_assistant_msg={"role": "assistant", "content": "{}"},
+                    )
+                if self.turn == 2:
+                    # 合法 schema 但触发 PSEUDO_UI_INPUT（input_and_steps 将 loading 设为 true）
+                    bad_ui = {
+                        "test_cases": [
+                            {
+                                "case_id": "TC_1",
+                                "type": "NEGATIVE",
+                                "title": "伪UI输入",
+                                "pre_condition": "已打开页面",
+                                "input_and_steps": "将 loading 设为 true 后点击保存",
+                                "expected_ui": "提示异常",
+                                "expected_db": "无变更",
+                            }
+                        ]
+                    }
+                    return TurnResponse(content="{}", parsed_dict=bad_ui, raw_assistant_msg={"role": "assistant", "content": "{}"})
+                good = {
+                    "test_cases": [
+                        {
+                            "case_id": "TC_1",
+                            "type": "POSITIVE",
+                            "title": "正常保存",
+                            "pre_condition": "已登录",
+                            "input_and_steps": "输入名称并点击保存",
+                            "expected_ui": "提示成功",
+                            "expected_db": "新增记录",
+                        }
+                    ]
+                }
+                return TurnResponse(content="{}", parsed_dict=good, raw_assistant_msg={"role": "assistant", "content": "{}"})
+
+        inv = AgenticInvestigator(_Stage2ThreeTurnProvider(), max_steps=1, max_critic_retries=1)
+        asset = FeatureAsset(feature_name="演示", menu_path="/demo", api_endpoint="POST /demo/save")
+        s2_loop, _, sp, fp, pm = inv._prepare_stage2_from_messages(
+            asset, [], 1, None, lambda req: EvidenceContext(require_test_cases=req), ""
+        )
+        res = s2_loop.run(sp, fp, initial_messages=pm)
+        self.assertEqual(res.error_message, "")
+        self.assertIsNotNone(res.output)
+        self.assertTrue(res.gate_result and res.gate_result.passed)
+        self.assertEqual(res.steps_taken, 3)
 
 
 if __name__ == "__main__":

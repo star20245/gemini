@@ -222,7 +222,10 @@ def test_kernel_and_diagnostics_have_no_stack_hardcoding():
     pkg_root = Path(__file__).resolve().parent.parent
     repo_root = pkg_root.parent
     guarded_files = [
+        pkg_root / "agent" / "investigation_session.py",
+        pkg_root / "agent" / "report_merger.py",
         pkg_root / "agent" / "semantic_verifier.py",
+        pkg_root / "model" / "schema_guard.py",
         pkg_root / "agent" / "rule_lint.py",
         pkg_root / "profile" / "learner.py",
         pkg_root / "audit" / "probes.py",
@@ -279,9 +282,12 @@ def test_kernel_and_diagnostics_have_no_stack_hardcoding():
 
     sync_only_files = [
         pkg_root / "orchestrator.py",
+        pkg_root / "agent" / "investigation_session.py",
         pkg_root / "agent" / "investigator.py",
         pkg_root / "agent" / "loop.py",
+        pkg_root / "agent" / "report_merger.py",
         pkg_root / "agent" / "semantic_verifier.py",
+        pkg_root / "model" / "schema_guard.py",
         pkg_root / "model" / "provider.py",
     ]
     for fp in sync_only_files:

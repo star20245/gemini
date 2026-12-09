@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -17,6 +18,7 @@ from case_builder.analyzer import ProjectAnalyzer
 from case_builder.client.base import ClientEntry, NetworkCall, ProjectBaseline, UIRules
 from case_builder.client.vue_adapter import VueAdapter
 from case_builder.config import EntryEvidenceBundle
+from case_builder.exporter.repository import DeliveryRejected
 from case_builder.graph.graph_slicer import BackendSlice
 from case_builder.model.entities import (
     CRITIC_GATE_VERSION,
@@ -1121,6 +1123,187 @@ class TestPerfOptimizations(unittest.TestCase):
             ordered,
             ["/address/list", "/config/paddingConfig", "/item/[slug]/edit", "/order/{orderId}", "/user/detail/:id"],
         )
+
+    def test_run_telemetry_zero_billing_gap_across_workers_rejected_and_finalize_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _ThreadSafeUsageProvider(IModelProvider):
+                def __init__(self):
+                    self._lock = threading.Lock()
+                    self.calls = 0
+                    self.prompt_tokens = 0
+                    self.completion_tokens = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    with self._lock:
+                        self.calls += 1
+                        self.prompt_tokens += 2
+                        self.completion_tokens += 1
+                    UniversalOpenAICompatibleProvider._emit_llm_timing(
+                        1, {"prompt_tokens": 2, "completion_tokens": 1},
+                        has_tools=bool(tools), has_schema=bool(response_schema), truncated=False,
+                    )
+                    return TurnResponse(content="{}", parsed_dict={}, raw_assistant_msg={"role": "assistant", "content": "{}"})
+
+                def get_usage_stats(self) -> Dict[str, int]:
+                    with self._lock:
+                        return {
+                            "calls": self.calls,
+                            "prompt_tokens": self.prompt_tokens,
+                            "completion_tokens": self.completion_tokens,
+                            "total_tokens": self.prompt_tokens + self.completion_tokens,
+                            "retries": 0,
+                            "length_truncations": 0,
+                            "json_repairs": 0,
+                        }
+
+            provider = _ThreadSafeUsageProvider()
+            out_dir = os.path.join(tmp, "out")
+            orch = PipelineOrchestrator(
+                project_root=tmp, model_provider=provider, client_dir=tmp, output_dir=out_dir,
+                auto_index=False, use_memory=False, verify_sql_dicts=False,
+            )
+
+            e_ok = ClientEntry(entry_id="ok", entry_title="成功页", route_path="/ok", component_path="ok.vue")
+            e_rej = ClientEntry(entry_id="rej", entry_title="拒收页", route_path="/rej", component_path="rej.vue")
+            e_fin = ClientEntry(entry_id="fin_err", entry_title="收尾异常页", route_path="/fin", component_path="fin.vue")
+            e_prep = ClientEntry(entry_id="prep_err", entry_title="准备异常页", route_path="/prep", component_path="prep.vue")
+
+            def _baseline():
+                with llm_call_stage("BASELINE"):
+                    provider.chat_turn([])
+                return ProjectBaseline()
+
+            def _prepare(entry):
+                if entry.entry_id == "prep_err":
+                    with llm_call_stage("API_MAP"):
+                        provider.chat_turn([])
+                    raise RuntimeError("prepare failed")
+                return {"bundle": entry, "toolkit": None}
+
+            class _FakeInvestigator:
+                def investigate_bundle(self, bundle, toolkit, *, mode="full"):
+                    with llm_call_stage("STAGE1"):
+                        provider.chat_turn([])
+                    asset = FeatureAsset(
+                        feature_name=bundle.entry_title,
+                        menu_path=bundle.route_path,
+                        api_endpoint="无",
+                        test_cases=[TestCaseEntity(
+                            case_id="TC_1", type="POSITIVE", title="t", pre_condition="p",
+                            input_and_steps="s", expected_ui="u", expected_db="d",
+                        )],
+                        agent_metadata={"critic_passed": True, "critic_gate_version": CRITIC_GATE_VERSION},
+                    )
+                    return asset, None
+
+            rejected_assets_seen: List[FeatureAsset] = []
+
+            def _finalize(entry, asset, critic_report, prep, *, llm_timings=None):
+                asset.agent_metadata["llm_timings"] = list(llm_timings or [])
+                if entry.entry_id == "rej":
+                    rejected_assets_seen.append(asset)
+                    raise DeliveryRejected(asset, "rejected by gate", draft_file="draft.json")
+                if entry.entry_id == "fin_err":
+                    raise RuntimeError("finalize failed")
+                return asset
+
+            orch.investigator = _FakeInvestigator()
+            orch._ensure_project_baseline = _baseline
+            orch._prepare_feature_bundle = _prepare
+            orch._finalize_feature_asset = _finalize
+
+            with patch.object(orch, "scan_entries", return_value=[e_ok, e_rej, e_fin, e_prep]):
+                assets = orch.run_pipeline(workers=4)
+
+            self.assertEqual(len(assets), 1)
+            self.assertEqual(len(rejected_assets_seen), 1)
+            for page_asset in (assets[0], rejected_assets_seen[0]):
+                page_timings = page_asset.agent_metadata["llm_timings"]
+                self.assertEqual(len(page_timings), 1)
+                self.assertEqual(page_timings[0]["stage"], "STAGE1")
+                self.assertNotIn("entry_id", page_timings[0])
+
+            summary = json.loads(Path(out_dir, "run_summary.json").read_text(encoding="utf-8"))
+            breakdown = summary["llm_stage_breakdown"]
+            self.assertEqual(breakdown["BASELINE"]["calls"], 1)
+            self.assertEqual(breakdown["STAGE1"]["calls"], 3)
+            self.assertEqual(breakdown["API_MAP"]["calls"], 1)
+            total_calls = sum(info["calls"] for info in breakdown.values())
+            self.assertEqual(total_calls, 5)
+            self.assertEqual(summary["usage"]["calls"], total_calls)
+            self.assertEqual(summary["entries"]["failed"], 3)
+
+    def test_run_telemetry_captures_resume_else_branch_baseline_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _ResumeUsageProvider(IModelProvider):
+                def __init__(self):
+                    self.calls = 0
+
+                def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384,
+                              reasoning_effort=None, *, response_schema=None):
+                    self.calls += 1
+                    UniversalOpenAICompatibleProvider._emit_llm_timing(
+                        1, {"prompt_tokens": 1, "completion_tokens": 1},
+                        has_tools=False, has_schema=False, truncated=False,
+                    )
+                    return TurnResponse(content="{}", parsed_dict={}, raw_assistant_msg={"role": "assistant", "content": "{}"})
+
+                def get_usage_stats(self) -> Dict[str, int]:
+                    return {
+                        "calls": self.calls,
+                        "prompt_tokens": self.calls,
+                        "completion_tokens": self.calls,
+                        "total_tokens": self.calls * 2,
+                        "retries": 0,
+                        "length_truncations": 0,
+                        "json_repairs": 0,
+                    }
+
+            provider = _ResumeUsageProvider()
+            out_dir = os.path.join(tmp, "out")
+            orch = PipelineOrchestrator(
+                project_root=tmp, model_provider=provider, client_dir=tmp, output_dir=out_dir,
+                auto_index=False, use_memory=False, verify_sql_dicts=False,
+            )
+            entry = ClientEntry(entry_id="done", entry_title="已完成页", route_path="/done", component_path="done.vue")
+            existing_asset = FeatureAsset(
+                feature_name="已完成页",
+                menu_path="/done",
+                api_endpoint="无",
+                test_cases=[TestCaseEntity(
+                    case_id="TC_1", type="POSITIVE", title="t", pre_condition="p",
+                    input_and_steps="s", expected_ui="u", expected_db="d",
+                )],
+                agent_metadata={"critic_passed": True, "critic_gate_version": CRITIC_GATE_VERSION},
+            )
+            orch.repository.persist_incremental(entry, existing_asset, {})
+
+            captured_plans: List[Dict[str, Any]] = []
+            orig_plan = orch._plan_pipeline_run
+
+            def _spy_plan(*args, **kwargs):
+                plan = orig_plan(*args, **kwargs)
+                if plan is not None:
+                    captured_plans.append(plan)
+                return plan
+
+            def _fake_build_or_load(**kwargs):
+                with llm_call_stage("BASELINE"):
+                    provider.chat_turn([])
+                return ProjectBaseline()
+
+            with patch.object(orch, "scan_entries", return_value=[entry]), \
+                    patch.object(orch, "_plan_pipeline_run", side_effect=_spy_plan), \
+                    patch("case_builder.orchestrator.BaselineDistiller.build_or_load", side_effect=_fake_build_or_load):
+                res = orch.run_pipeline(resume=True, workers=1)
+
+            self.assertEqual(len(res), 1)
+            self.assertEqual(len(captured_plans), 1)
+            telemetry = captured_plans[0]["telemetry"]
+            timings = telemetry.all_timings()
+            self.assertEqual(len(timings), 1)
+            self.assertEqual(timings[0]["stage"], "BASELINE")
 
 
 if __name__ == "__main__":

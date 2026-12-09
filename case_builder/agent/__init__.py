@@ -11,7 +11,9 @@ from .semantic_verifier import (
     SemanticEvidenceVerifier,
     SemanticVerificationResult,
 )
+from .investigation_session import InvestigationSession
 from .investigator import AgenticInvestigator
+from .report_merger import ensure_critic_report, merge_findings
 
 __all__ = [
     "AdmittedSpan",
@@ -41,5 +43,8 @@ __all__ = [
     "SemanticAuditOutput",
     "SemanticEvidenceVerifier",
     "SemanticVerificationResult",
+    "InvestigationSession",
     "AgenticInvestigator",
+    "ensure_critic_report",
+    "merge_findings",
 ]

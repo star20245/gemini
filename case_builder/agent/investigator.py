@@ -13,14 +13,21 @@ from pydantic import AliasChoices, BaseModel, Field
 from ..client.base import ClientEntry, NetworkCall
 from ..config import EntryEvidenceBundle
 from ..graph.graph_slicer import BackendSlice
-from ..model.entities import FeatureAsset, FeaturePatchOutput, Stage1SrsOutput, Stage2TestCasesOutput, UnifiedFeatureOutput, apply_feature_patch
+from ..model.entities import FeatureAsset, FeaturePatchOutput, Stage1SrsOutput, Stage2TestCasesOutput, UnifiedFeatureOutput
 from ..model.prompts import STAGE2_FOLLOWUP_PROMPT_TEMPLATE, TESTCASE_SYSTEM_PROMPT, TESTCASE_USER_PROMPT_TEMPLATE
 from ..model.provider import IModelProvider
 from ..model.schema_prompt import render_pydantic_prompt_template
 from ..rules import format_rules_prompt, load_rules, match_rules
 from .anomaly_detector import AnomalySignal
 from .critic import CriticFinding, CriticReport, CriticValidator, EvidenceContext, IVerifier, ObservedSourceIndex
+from .investigation_session import InvestigationSession, asset_stage2_signature as _asset_stage2_signature
 from .loop import AgentLoop, GateResult, LoopConfig, LoopResult, LoopState
+from .report_merger import (
+    _merge_findings,
+    apply_verification_tiers as _apply_verification_tiers,
+    ensure_critic_report,
+    merge_stage2_outcome,
+)
 from .semantic_verifier import SemanticEvidenceVerifier, SemanticVerificationResult
 from .tool_registry import ToolRegistry, ToolSpec
 from .toolkit import IInvestigationToolkit
@@ -168,46 +175,8 @@ AGENTIC_FULL_SYSTEM_PROMPT = _PROMPT_BODY.format(
 )
 
 
-def _apply_verification_tiers(asset: FeatureAsset, sem_res: Optional[SemanticVerificationResult]) -> None:
-    supported = {(v.rule_id or "").strip().upper() for v in (sem_res.verdicts if sem_res else []) if v.verdict == "SUPPORTED"}
-    for idx, rule in enumerate(asset.business_rules, 1):
-        if rule.verification_tier == "EXECUTED":
-            continue
-        atxt = (rule.code_anchor or "").strip()
-        rid_u = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
-        if "契约推演" in atxt or (not atxt and rule.anchor is None):
-            rule.verification_tier = "INFERRED"
-        elif rid_u in supported:
-            rule.verification_tier = "SEMANTIC"
-        else:
-            rule.verification_tier = "ANCHOR"
-
-
-def _asset_stage2_signature(asset: FeatureAsset) -> Tuple[Any, ...]:
-    rules_sig = tuple(
-        (r.rule_id, r.rule_type, r.tier, r.description, r.code_anchor)
-        for r in (asset.business_rules or [])
-    )
-    srs_sig = tuple(
-        (u.use_case_name, u.scene_type, u.case_business_rules)
-        for u in (asset.sub_use_cases or [])
-    )
-    contracts_sig = tuple(c.endpoint for c in (asset.api_contracts or []))
-    return (rules_sig, srs_sig, contracts_sig)
-
-
-def _merge_findings(rep: CriticReport, new_findings: List[CriticFinding]) -> None:
-    if not new_findings:
-        return
-    ni = [f.message for f in new_findings if f.severity == "ISSUE"]
-    nw = [f.message for f in new_findings if f.severity == "WARNING"]
-    rep.findings.extend(new_findings)
-    rep.issues.extend(ni)
-    rep.warnings.extend(nw)
-    rep.passed = len(rep.issues) == 0
-    rep.memory_safe = rep.passed and not any(f.blocks_memory for f in rep.findings)
-    if ni:
-        rep.grounding_score = round(max(0.0, rep.grounding_score - 0.15 * len(ni)), 2)
+# Re-exported from report_merger & investigation_session for backwards compatibility:
+# _apply_verification_tiers, _asset_stage2_signature, _merge_findings
 
 
 class AgenticInvestigator:
@@ -367,58 +336,31 @@ class AgenticInvestigator:
                 source_corpus=corpus,
             )
 
-        state: Dict[str, Any] = {
-            "sem": None,
-            "asset": None,
-            "patch_applied_count": 0,
-            "last_patch_changed_rules": None,
-            "last_patch_body_changed": True,
-            "speculative_s2_res": None,
-            "speculative_s2_shared": None,
-            "speculative_s2_parallel": False,
-            "speculative_s2_signature": None,
-            "stage2_invalidated": False,
-            "stage2_invalidation_reason": "",
-            "last_rule_lint": {},
-            "post_speculative_patched": False,
-            "loaded_rules": loaded_rules,
-            "applied_rules": [r.id for r in matched_writer] + [r.id for r in matched_judge],
-            "rejected_samples": [],
-            "explore_plan": {
+        session = InvestigationSession(
+            loaded_rules=loaded_rules,
+            applied_rules=[r.id for r in matched_writer] + [r.id for r in matched_judge],
+            explore_plan={
                 "adaptive": self.adaptive_explore,
                 "initial_phase": initial_phase or "EXPLORE",
                 "explore_budget": explore_budget,
                 "require_initial_tool_turn": require_init_tool,
             },
-        }
+        )
 
         use_split_s1 = (mode == "full" and self.split_stage2_parallel)
+        out_cls = InvestigatorStage1Output if use_split_s1 else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
 
         def patch_merger(prev_out: Stage1SrsOutput, patch_obj: FeaturePatchOutput, _loop_state: LoopState) -> Stage1SrsOutput:
-            base_asset = state["asset"] if state["asset"] is not None else prev_out.to_feature_asset()
-            merged_asset, changed_rules, body_changed = apply_feature_patch(base_asset, patch_obj)
-            state["patch_applied_count"] += 1
-            state["last_patch_changed_rules"] = changed_rules
-            state["last_patch_body_changed"] = body_changed
-            if state["speculative_s2_res"] is not None:
-                state["post_speculative_patched"] = True
-            out_cls = InvestigatorStage1Output if use_split_s1 else (UnifiedFeatureOutput if mode == "full" else InvestigatorStage1Output)
-            # 若已附带推测式 test_cases 且为 split 模式，需保留 test_cases 供后续透传
-            out_obj = out_cls.from_feature_asset(merged_asset)
-            state["asset"] = merged_asset
-            return out_obj
+            return session.apply_patch(prev_out, patch_obj, out_cls)
 
         def can_use_patch(_prev_out: Stage1SrsOutput, _gate_res: GateResult) -> bool:
-            return bool(state["asset"] is not None and state["asset"].business_rules)
+            return session.can_use_patch()
 
         def build_gate_res(stage1_asset: FeatureAsset, live_ctx: EvidenceContext, rep: CriticReport, sem_res: Optional[SemanticVerificationResult], loop_state: LoopState) -> GateResult:
             _apply_verification_tiers(stage1_asset, sem_res)
             if rep.passed and self.extra_verifiers:
                 for v in self.extra_verifiers:
                     _merge_findings(rep, v.verify(stage1_asset, live_ctx) or [])
-            state["asset"] = stage1_asset
-            if rep.rule_lint_summary:
-                state["last_rule_lint"] = dict(rep.rule_lint_summary)
             record = {"turn": loop_state.turn, "stage": "STAGE1_SRS", "passed": rep.passed, "memory_safe": rep.memory_safe,
                       "grounding_score": rep.grounding_score, "semantic_verified_ratio": sem_res.verified_ratio if sem_res else None,
                       "issues": list(rep.issues), "warnings": list(rep.warnings),
@@ -426,27 +368,10 @@ class AgenticInvestigator:
             fb = ""
             allow_tools_next = False
             retry_kind = "default"
+            has_sem_issue = False
             if not rep.passed:
                 has_code_gap = any(f.severity == "ISSUE" and f.code in _CODE_DISCOVERY_CODES for f in rep.findings)
                 has_sem_issue = any(f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION") for f in rep.findings)
-                if has_sem_issue and sem_res is not None and len(state["rejected_samples"]) < 3:
-                    rule_desc_map = {
-                        (r.rule_id or "").strip().upper(): r.description
-                        for r in (stage1_asset.business_rules or [])
-                    }
-                    for v in sem_res.verdicts:
-                        if v.verdict != "CONTRADICTED":
-                            continue
-                        if len(state["rejected_samples"]) >= 3:
-                            break
-                        rid_u = (v.rule_id or "").strip().upper()
-                        claim = "[SRS_BODY]" if rid_u == "SRS_BODY" else rule_desc_map.get(rid_u, v.rule_id)
-                        state["rejected_samples"].append({
-                            "rule_id": v.rule_id,
-                            "rule_claim": claim,
-                            "source_excerpt": v.evidence_quote,
-                            "reason": v.reason,
-                        })
                 has_unexcerpted_sem = has_sem_issue and not bool(sem_res and sem_res.contradicted_excerpts)
                 retry_kind = "semantic" if has_sem_issue else "evidence"
                 allow_tools_next = bool(has_code_gap or has_unexcerpted_sem)
@@ -476,9 +401,10 @@ class AgenticInvestigator:
                         fb += "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码；补读完毕后请核对并同步修正受影响的规则描述与正文，再仅返回需要修改或删除的局部补丁 JSON（FeaturePatchOutput）。"
                     else:
                         fb += "\n\n【增量修正模式】请只返回需要修改或删除的局部补丁 JSON（如 upsert_business_rules / remove_rule_ids / upsert_sub_use_cases / remove_use_case_names / upsert_test_cases），不要重复输出未改动的条目。"
+            session.record_gate_snapshot(stage1_asset, rep, sem_res, has_sem_issue=has_sem_issue)
             return GateResult(passed=rep.passed, feedback=fb, record=record, payload=rep, allow_tools=allow_tools_next, retry_kind=retry_kind)
 
-        return initial_prompt, registry, loop_cfg, make_live_ctx, state, build_gate_res, tool_queried_files, patch_merger, can_use_patch
+        return initial_prompt, registry, loop_cfg, make_live_ctx, session, build_gate_res, tool_queried_files, patch_merger, can_use_patch
 
     def _prepare_stage2_from_messages(
         self,
@@ -509,7 +435,7 @@ class AgenticInvestigator:
 
         s2_loop = AgentLoop(
             self.model_provider, ToolRegistry(), Stage2TestCasesOutput, s2_gate,
-            LoopConfig(max_tool_turns=0, max_gate_retries=1, max_total_turns=2, max_calls_per_turn=0, max_parse_errors=2, max_format_retries=1, raise_on_final_parse_error=False, stage_prefix="STAGE2", final_turn_hint="", log_prefix="Stage2Loop"),
+            LoopConfig(max_tool_turns=0, max_gate_retries=1, max_total_turns=3, max_calls_per_turn=0, max_parse_errors=2, max_format_retries=1, raise_on_final_parse_error=False, stage_prefix="STAGE2", final_turn_hint="", log_prefix="Stage2Loop"),
         )
         shared = bool(prefix_msgs and p_chars <= self.STAGE2_SHARED_PREFIX_MAX_CHARS)
         if shared:
@@ -545,58 +471,22 @@ class AgenticInvestigator:
             return None, None
 
     def _finalize(
-        self, loop_res: LoopResult, state: Dict[str, Any], anomalies: List[AnomalySignal], toolkit: IInvestigationToolkit,
+        self, loop_res: LoopResult, session: InvestigationSession, anomalies: List[AnomalySignal], toolkit: IInvestigationToolkit,
         tool_queried_files: set, mode: str, s2_res: Optional[LoopResult], stage2_shared_prefix: Optional[bool], stage2_skipped_reason: str,
     ) -> Tuple[FeatureAsset, CriticReport]:
-        asset: FeatureAsset = state["asset"] if state["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
-        critic: CriticReport = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(
-            passed=False,
-            issues=["未执行校验"],
-            findings=[CriticFinding(code="CRITIC_NOT_RUN", severity="ISSUE", stage="STAGE1_SRS", message="未执行校验", blocks_memory=True)],
-        )
-        critic = critic.model_copy(deep=True)
+        asset: FeatureAsset = session.asset if session.asset is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
+        critic = ensure_critic_report(loop_res.gate_result.payload if loop_res.gate_result else None)
         history = list(loop_res.gate_history)
-        stage2_error = ""
-        if s2_res is not None:
-            history.extend(s2_res.gate_history)
-            if s2_res.output is not None and getattr(s2_res.output, "test_cases", None) and not asset.test_cases:
-                asset.test_cases = list(s2_res.output.test_cases)
-            if s2_res.error_message or s2_res.output is None:
-                stage2_error = s2_res.error_message or "Stage 2 未产出合法测试用例 JSON"
-                err_issue = f"Stage 2 测试用例生成异常: {stage2_error}"
-                err_finding = CriticFinding(
-                    code="STAGE2_GENERATION_ERROR", severity="ISSUE", stage="STAGE2_CASES",
-                    blocks_memory=True, message=err_issue,
-                )
-                _merge_findings(critic, [err_finding])
-                history.append({"turn": loop_res.steps_taken, "stage": "STAGE2_CASES", "attempt": s2_res.steps_taken or 1, "passed": False, "grounding_score": critic.grounding_score, "issues": [err_issue], "warnings": [],
-                                "findings": [{"code": "STAGE2_GENERATION_ERROR", "severity": "ISSUE", "stage": "STAGE2_CASES", "message": err_issue}]})
-            elif not state.get("post_speculative_patched") and critic.passed and s2_res.gate_result and isinstance(s2_res.gate_result.payload, CriticReport):
-                s2_rep = s2_res.gate_result.payload
-                if not s2_rep.passed:
-                    existing_keys = {(f.code, f.severity, f.stage, f.message) for f in critic.findings}
-                    new_s2_findings = [f for f in s2_rep.findings if (f.code, f.severity, f.stage, f.message) not in existing_keys]
-                    if not s2_rep.findings and s2_rep.issues:
-                        known_msgs = {f.message for f in critic.findings}
-                        new_s2_findings = [
-                            CriticFinding(code="STAGE2_CASES_ISSUE", severity="ISSUE", stage="STAGE2_CASES", message=iss)
-                            for iss in s2_rep.issues if iss not in known_msgs
-                        ]
-                    _merge_findings(critic, new_s2_findings)
-                elif s2_rep.warnings:
-                    existing_keys = {(f.code, f.severity, f.stage, f.message) for f in critic.findings}
-                    new_warnings = [
-                        f for f in s2_rep.findings
-                        if f.severity == "WARNING" and (f.code, f.severity, f.stage, f.message) not in existing_keys
-                    ]
-                    _merge_findings(critic, new_warnings)
+        critic, stage2_error = merge_stage2_outcome(
+            critic, asset, history, s2_res,
+            stage1_steps=loop_res.steps_taken,
+            post_speculative_patched=session.post_speculative_patched,
+        )
 
-        sem: Optional[SemanticVerificationResult] = state["sem"]
+        sem: Optional[SemanticVerificationResult] = session.sem
         meta: Dict[str, Any] = {
             "mode": mode, "tool_protocol": loop_res.protocol, "steps_taken": loop_res.steps_taken, "explore_steps": loop_res.tool_turns,
-            "critic_retries": loop_res.gate_retries, "patch_retries": state.get("patch_applied_count", 0),
-            "adaptive_explore_plan": state.get("explore_plan"),
-            "speculative_stage2_parallel": bool(state.get("speculative_s2_parallel")),
+            "critic_retries": loop_res.gate_retries,
             "tool_calls": loop_res.tool_history, "tool_calls_count": len(loop_res.tool_history),
             "tool_queried_files": sorted(toolkit.get_tool_queried_files() if hasattr(toolkit, "ledger") else tool_queried_files),
             "observed_files": sorted(toolkit.get_observed_files()), "anomalies_detected": [a.model_dump() for a in anomalies],
@@ -604,14 +494,8 @@ class AgenticInvestigator:
             "critic_first_pass": bool(history and history[0]["passed"]), "critic_history": history, "grounding_score": critic.grounding_score,
             "semantic_critic_mode": self.semantic_critic, "semantic_verified_ratio": sem.verified_ratio if sem else None,
             "semantic_verdicts": [v.model_dump() for v in sem.verdicts] if sem else [], "critic_issues": critic.issues, "critic_warnings": critic.warnings,
-            "applied_rules": list(state.get("applied_rules") or []),
-            "rule_lint": dict(state.get("last_rule_lint") or {}),
-            "stage2_invalidated": bool(state.get("stage2_invalidated")),
+            **session.to_metadata_fields(),
         }
-        if state.get("stage2_invalidation_reason"):
-            meta["stage2_invalidation_reason"] = state["stage2_invalidation_reason"]
-        if state.get("rejected_samples"):
-            meta["rejected_samples"] = list(state["rejected_samples"][:3])
         if loop_res.error_message:
             meta["patch_abort_reason"] = loop_res.error_message
             if loop_res.error_message not in critic.warnings:
@@ -637,7 +521,7 @@ class AgenticInvestigator:
         route_path: str = "",
         component_path: str = "",
     ) -> Tuple[FeatureAsset, CriticReport]:
-        init_prompt, reg, loop_cfg, make_ctx, st, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(
+        init_prompt, reg, loop_cfg, make_ctx, session, build_gate, tq_files, patch_merger, can_use_patch = self._prepare_investigation(
             base_user_prompt, toolkit, anomalies, mode, evidence_context,
             route_path=route_path, component_path=component_path,
         )
@@ -646,7 +530,7 @@ class AgenticInvestigator:
         sys_prompt = AGENTIC_SYSTEM_PROMPT if use_split else (AGENTIC_FULL_SYSTEM_PROMPT if mode == "full" else AGENTIC_SYSTEM_PROMPT)
 
         def gate(s1_obj: Stage1SrsOutput, loop_state: LoopState) -> GateResult:
-            prev_asset: Optional[FeatureAsset] = st["asset"]
+            prev_asset: Optional[FeatureAsset] = session.asset
             asset = s1_obj.to_feature_asset(raw_dict=loop_state.raw_final_dict)
             if not asset.test_cases and prev_asset is not None and prev_asset.test_cases:
                 asset.test_cases = list(prev_asset.test_cases)
@@ -654,7 +538,7 @@ class AgenticInvestigator:
             rep = CriticValidator.verify_with_context(asset, live_ctx)
             sem = None
             need_sem = rep.passed and self.semantic_critic != "off"
-            need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and st["speculative_s2_res"] is None)
+            need_spec_s2 = bool(rep.passed and use_split and not asset.test_cases and session.speculative_s2_res is None)
 
             if need_sem and need_spec_s2:
                 spec_sig = _asset_stage2_signature(asset)
@@ -664,10 +548,10 @@ class AgenticInvestigator:
                         SemanticEvidenceVerifier.verify,
                         asset, live_ctx, self.verifier_provider,
                         mode=self.semantic_critic,
-                        previous_result=st["sem"],
-                        changed_rule_ids=st["last_patch_changed_rules"],
-                        recheck_body=bool(st["last_patch_body_changed"]),
-                        rules=st.get("loaded_rules"),
+                        previous_result=session.sem,
+                        changed_rule_ids=session.last_patch_changed_rules,
+                        recheck_body=bool(session.last_patch_body_changed),
+                        rules=session.loaded_rules,
                         route_path=route_path,
                         component_path=component_path,
                         include_user_rules=self.include_user_rules,
@@ -679,31 +563,21 @@ class AgenticInvestigator:
                     )
                     sem = fut_sem.result()
                     s2_res, s2_shared = fut_s2.result()
-                st["sem"] = sem
-                st["last_patch_changed_rules"] = None
-                st["last_patch_body_changed"] = True
+                session.record_semantic_result(sem)
                 _merge_findings(rep, sem.findings)
-                if s2_res is not None:
-                    st["speculative_s2_res"] = s2_res
-                    st["speculative_s2_shared"] = s2_shared
-                    st["speculative_s2_parallel"] = True
-                    st["speculative_s2_signature"] = spec_sig
-                    if s2_res.output is not None and s2_res.output.test_cases:
-                        asset.test_cases = list(s2_res.output.test_cases)
+                session.record_speculative_stage2(s2_res, s2_shared, spec_sig, asset)
             elif need_sem:
                 sem = SemanticEvidenceVerifier.verify(
                     asset, live_ctx, self.verifier_provider, mode=self.semantic_critic,
-                    previous_result=st["sem"],
-                    changed_rule_ids=st["last_patch_changed_rules"],
-                    recheck_body=bool(st["last_patch_body_changed"]),
-                    rules=st.get("loaded_rules"),
+                    previous_result=session.sem,
+                    changed_rule_ids=session.last_patch_changed_rules,
+                    recheck_body=bool(session.last_patch_body_changed),
+                    rules=session.loaded_rules,
                     route_path=route_path,
                     component_path=component_path,
                     include_user_rules=self.include_user_rules,
                 )
-                st["sem"] = sem
-                st["last_patch_changed_rules"] = None
-                st["last_patch_body_changed"] = True
+                session.record_semantic_result(sem)
                 _merge_findings(rep, sem.findings)
             return build_gate(asset, live_ctx, rep, sem, loop_state)
 
@@ -713,22 +587,12 @@ class AgenticInvestigator:
         ).run(sys_prompt, init_prompt)
         if loop_res.output is None:
             raise RuntimeError(loop_res.error_message or "AgenticLoop 未产出 FeatureAsset")
-        asset = st["asset"] if st["asset"] is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
-        critic = loop_res.gate_result.payload if (loop_res.gate_result and isinstance(loop_res.gate_result.payload, CriticReport)) else CriticReport(
-            passed=False,
-            issues=["未执行校验"],
-            findings=[CriticFinding(code="CRITIC_NOT_RUN", severity="ISSUE", stage="STAGE1_SRS", message="未执行校验", blocks_memory=True)],
-        )
+        asset = session.asset if session.asset is not None else loop_res.output.to_feature_asset(raw_dict=loop_res.raw_final_dict)
+        critic = ensure_critic_report(loop_res.gate_result.payload if loop_res.gate_result else None)
 
-        s2_res, s2_shared, s2_skip = st.get("speculative_s2_res"), st.get("speculative_s2_shared"), ""
-        if s2_res is not None and st.get("speculative_s2_signature") is not None and _asset_stage2_signature(asset) != st["speculative_s2_signature"]:
-            st["speculative_s2_res"] = None
-            st["speculative_s2_shared"] = None
-            st["stage2_invalidated"] = True
-            st["stage2_invalidation_reason"] = "stage1_asset_changed_after_speculative_s2"
-            s2_res, s2_shared = None, None
-            asset.test_cases = []
+        if session.invalidate_speculative_stage2_if_stale(asset):
             logger.info("[Stage 2 失效重跑] Stage 1 资产签名已变更，作废投机 Stage 2 缓存并基于最新资产重跑。")
+        s2_res, s2_shared, s2_skip = session.speculative_s2_res, session.speculative_s2_shared, ""
         if mode == "full" and not asset.test_cases and s2_res is None:
             if not critic.passed:
                 s2_skip = "stage1_critic_failed"
@@ -736,7 +600,7 @@ class AgenticInvestigator:
             else:
                 s2_loop, s2_shared, sp, fp, pm = self._prepare_stage2(asset, loop_res, make_ctx, dict_context_text)
                 s2_res = s2_loop.run(sp, fp, initial_messages=pm)
-        return self._finalize(loop_res, st, anomalies, toolkit, tq_files, mode, s2_res, s2_shared, s2_skip)
+        return self._finalize(loop_res, session, anomalies, toolkit, tq_files, mode, s2_res, s2_shared, s2_skip)
 
     @staticmethod
     def _extract_stage2_excerpts(asset: FeatureAsset, evidence_context: Optional[EvidenceContext], *, history_text: str = "", max_chars: int = 3500) -> str:
