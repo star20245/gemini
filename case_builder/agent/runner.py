@@ -300,10 +300,18 @@ class AgentLoop:
                 messages.append({"role": "user", "content": "【格式纠偏】工具调用已关闭，请直接输出单个以 `{` 开头、`}` 结尾的合法 JSON 对象，严禁输出任何解释文本。"})
                 continue
 
+            is_patch_payload = bool(
+                patch_active
+                and self.patch_schema is not None
+                and self.patch_merger is not None
+                and result.output is not None
+                and not self._is_full_draft_dict(turn.parsed_dict)
+                and (use_patch or any(k.startswith(("upsert_", "remove_")) or k == "summary" for k in turn.parsed_dict))
+            )
             try:
-                if use_patch and self.patch_merger is not None and not self._is_full_draft_dict(turn.parsed_dict):
+                if is_patch_payload:
                     patch_obj = self.patch_schema.model_validate(turn.parsed_dict)  # type: ignore[union-attr]
-                    draft_obj = self.patch_merger(result.output, patch_obj)
+                    draft_obj = self.patch_merger(result.output, patch_obj)  # type: ignore[misc]
                 else:
                     draft_obj = self.output_schema.model_validate(turn.parsed_dict)
             except Exception as exc:
@@ -448,9 +456,11 @@ class FeatureInvestigator:
         def patch_merger(prev_draft: SrsDraftOutput, patch_obj: FeaturePatchOutput) -> SrsDraftOutput:
             base_asset: FeatureAsset = state["asset"] or _hydrate_entry_defaults(prev_draft.to_feature_asset())
             merged, changed_rules, body_changed = apply_feature_patch(base_asset, patch_obj)
+            has_unconsumed = state["changed_rules"] is not None
+            prev_changed = set(state["changed_rules"] or ())
             state["asset"] = merged
-            state["changed_rules"] = changed_rules
-            state["body_changed"] = body_changed
+            state["changed_rules"] = prev_changed | changed_rules
+            state["body_changed"] = bool((state["body_changed"] if has_unconsumed else False) or body_changed)
             state["from_patch"] = True
             state["patch_retries"] += 1
             return SrsDraftOutput.model_validate(merged.model_dump())

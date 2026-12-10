@@ -786,3 +786,73 @@ def test_semantic_frozen_fixtures_deterministic_oracle_gate(tmp_path: Path):
         assert res.omitted_count == 0
         if expected.get("expect_unobserved_spans"):
             assert any(p.get("unobserved_spans") for p in observed_payloads), f"Missing unobserved_spans on {case['case_id']}"
+
+
+def test_consecutive_patches_accumulate_changed_rules_and_body_changed(tmp_path: Path):
+    """Consecutive PATCHes before Tier-2 must union changed_rules and preserve body_changed."""
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    # Turn 1: Draft with BR_001 & BR_002 -> Tier-2 passes BR_001 (SUPPORTED) and fails BR_002 (CONTRADICTED)
+    draft1 = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "v1",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM", "case_business_rules": "初始规则"}],
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "规则1原版"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限201"},
+        ],
+    }
+    # Patch 1 modifies BR_001 + summary AND breaks BR_002 anchor (fails Tier-1, so Tier-2 does NOT run)
+    patch1 = {
+        "summary": "v2-updated",
+        "upsert_business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "规则1被首轮补丁修改"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:999", "description": "越界行号"},
+        ],
+    }
+    # Patch 2 fixes ONLY BR_002 (body_changed=False) -> passes Tier-1 -> Tier-2 MUST recheck BOTH BR_001 and BR_002 AND srs_claims!
+    patch2 = {
+        "upsert_business_rules": [
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"},
+        ],
+    }
+
+    sem_payloads: list = []
+
+    class TrackingProvider(IModelProvider):
+        def __init__(self):
+            self.step = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.step += 1
+            if self.step == 1:
+                return TurnResponse(parsed_dict=draft1, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft1)})
+            if self.step == 2:
+                sem_payloads.append(json.loads(messages[-1]["content"]))
+                return TurnResponse(parsed_dict={"verdicts": [
+                    {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "MAX_LEN"},
+                    {"rule_id": "BR_002", "verdict": "CONTRADICTED", "reason": "上限200", "evidence_quote": "MAX_LEN = 200"},
+                ]})
+            if self.step == 3:
+                return TurnResponse(parsed_dict=patch1, raw_assistant_msg={"role": "assistant", "content": json.dumps(patch1)})
+            if self.step == 4:
+                return TurnResponse(parsed_dict=patch2, raw_assistant_msg={"role": "assistant", "content": json.dumps(patch2)})
+            payload = json.loads(messages[-1]["content"])
+            sem_payloads.append(payload)
+            return TurnResponse(parsed_dict={"verdicts": [
+                {"rule_id": r["rule_id"], "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "MAX_LEN = 200"}
+                for r in payload.get("rules", [])
+            ]})
+
+    inv = FeatureInvestigator(TrackingProvider(), max_steps=5, max_critic_retries=2, semantic_critic="strict")
+    asset, report = inv.investigate(ctx, toolkit, mode="srs")
+    assert report.passed
+    assert len(sem_payloads) == 2
+    rechecked_ids = {r["rule_id"] for r in sem_payloads[1].get("rules", [])}
+    assert rechecked_ids == {"BR_001", "BR_002"}
+    assert "srs_claims" in sem_payloads[1]
