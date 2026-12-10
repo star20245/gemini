@@ -91,3 +91,153 @@ def test_context_builder_end_to_end_on_generic_repo(tmp_path: Path):
     assert ctx.entry.route_path == "/OrdersPage"
     assert len(ctx.network_calls) == 1
     assert "/api/orders/create" in ctx.user_prompt
+
+
+def _make_slice(route_id: str, method: str, path: str, ctrl_file: str, ctrl_line: int, call_tree: list, matched: bool = True):
+    from case_builder.workspace.graph_store import BackendSlice
+    return BackendSlice(
+        route_id=route_id,
+        route_name=f"{method} {path}",
+        route_method=method,
+        route_path=path,
+        controller_file=ctrl_file,
+        controller_line=ctrl_line,
+        call_tree=call_tree,
+        matched=matched,
+    )
+
+
+def _make_node(depth: int, kind: str, name: str, file_path: str, start_line: int, end_line: int, code_snippet: str = ""):
+    from case_builder.workspace.graph_store import CallTreeNode
+    return CallTreeNode(
+        node_id=f"{file_path}:{start_line}:{name}",
+        depth=depth, kind=kind, name=name,
+        file_path=file_path, start_line=start_line, end_line=end_line,
+        code_snippet=code_snippet,
+    )
+
+
+def test_chain_grouping_and_dual_channel_frontend_callsites(tmp_path: Path):
+    """Issue #7 (1): Separate chains per endpoint; Channel A skips import lines; Channel B uses source_line directly."""
+    from case_builder.frontend.models import NetworkCall, SourceBlockSpec, UIRules
+
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    view_f = tmp_path / "src" / "views" / "DeptPage.tsx"
+    view_f.write_text(
+        "import { deleteDept, listDepts } from '@/api/dept';\n"
+        "export function DeptPage() {\n"
+        "  const onLoad = () => listDepts({});\n"
+        "  const onDelete = (id: string) => deleteDept(id);\n"
+        "  return null;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+
+    s_list = _make_slice(
+        "r_list", "GET", "/api/dept/list", "DeptController.java", 10,
+        [_make_node(0, "method", "list", "DeptController.java", 10, 18, "public List list() { return repo.findAll(); }")],
+    )
+    s_del = _make_slice(
+        "r_del", "POST", "/api/dept/delete", "DeptController.java", 60,
+        [_make_node(0, "method", "delete", "DeptController.java", 60, 70, "public void delete(Long id) { svc.remove(id); }")],
+    )
+    calls = [
+        # Channel A: static callee_name lookup in source_blocks (must skip line 1 import and hit line 4)
+        NetworkCall(method="POST", path="/api/dept/delete", callee_name="deleteDept", api_file="src/api/dept.ts", source="static"),
+        # Channel B: codegraph cross-tier direct source_line
+        NetworkCall(method="GET", path="/api/dept/list", callee_name="onLoad", api_file="src/views/DeptPage.tsx", source_line=3, source="codegraph"),
+    ]
+    ui_rules = UIRules(source_blocks=[SourceBlockSpec(rel_path="src/views/DeptPage.tsx", start_line=1, end_line=6)])
+
+    formatted, ranges = builder.format_backend_slices_with_ranges([s_list, s_del], network_calls=calls, ui_rules=ui_rules)
+    # Write endpoint (delete) prioritized as 链路 1 before read endpoint (list) as 链路 2
+    assert "#### 链路 1：`POST /api/dept/delete`" in formatted
+    assert "#### 链路 2：`GET /api/dept/list`" in formatted
+    assert formatted.index("链路 1：`POST /api/dept/delete`") < formatted.index("链路 2：`GET /api/dept/list`")
+    # Channel A skips import line 1 and tags real call line 4
+    assert "`src/views/DeptPage.tsx:4` (`deleteDept`)" in formatted
+    assert "`src/views/DeptPage.tsx:1`" not in formatted
+    # Channel B tags direct cross-tier source_line 3
+    assert "`src/views/DeptPage.tsx:3` (`onLoad`)" in formatted
+    assert ranges["DeptController.java"] == [(60, 70), (10, 18)]
+
+
+def test_shared_snippets_extracted_once_and_recorded_in_ranges(tmp_path: Path):
+    """Issue #7 (2): Snippets referenced by >=2 chains are hoisted to 4.9 and inlined only once."""
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    shared_xml = _make_node(2, "sql_mapper", "SysDeptMapper.xml", "mapper/SysDeptMapper.xml", 1, 40, "<mapper namespace='SysDept'>SHARED_SQL_BODY</mapper>")
+    shared_svc = _make_node(1, "method", "checkDeptExists", "DeptValidator.java", 15, 30, "void checkDeptExists(Long id) { /* SHARED_VALIDATOR */ }")
+    s1 = _make_slice("r1", "POST", "/dept/save", "DeptController.java", 10, [
+        _make_node(0, "method", "save", "DeptController.java", 10, 20, "void save() {}"),
+        shared_svc,
+        shared_xml,
+    ])
+    s2 = _make_slice("r2", "DELETE", "/dept/delete", "DeptController.java", 80, [
+        _make_node(0, "method", "delete", "DeptController.java", 80, 90, "void delete() {}"),
+        shared_svc,
+        shared_xml,
+    ])
+
+    formatted, ranges = builder.format_backend_slices_with_ranges([s1, s2])
+    assert "### 4.9 跨链路共享后端片段" in formatted
+    assert formatted.count("SHARED_SQL_BODY") == 1
+    assert formatted.count("SHARED_VALIDATOR") == 1
+    assert formatted.count("共享片段·见 4.9") == 4
+    assert "复用共享片段:" in formatted
+    assert ranges["mapper/SysDeptMapper.xml"] == [(1, 40)]
+    assert ranges["DeptValidator.java"] == [(15, 30)]
+
+
+def test_round_robin_budget_prevents_write_starvation_by_huge_query(tmp_path: Path):
+    """Issue #7 (3): Huge read query (>18K) cannot starve write endpoint depth=0/depth=1 core code."""
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.max_backend_slice_chars = 6000
+    builder.max_single_snippet_chars = 2500
+
+    # Huge read-only query slice with big depth=0, depth=1, and multiple depth=2/XML snippets (>10K total)
+    huge_query = _make_slice("r_q", "GET", "/orders/queryList", "OrderController.java", 10, [
+        _make_node(0, "method", "queryList", "OrderController.java", 10, 40, "public Page queryList() {\n" + ("// q0\n" * 200) + "}"),
+        _make_node(1, "method", "searchOrders", "OrderQueryService.java", 1, 80, "public Page searchOrders() {\n" + ("// q1\n" * 300) + "}"),
+        _make_node(2, "sql_mapper", "OrderMapper.xml", "mapper/OrderMapper.xml", 1, 200, "<select id='q'>\n" + ("SELECT col FROM t_order;\n" * 150) + "</select>"),
+    ])
+    write_delete = _make_slice("r_d", "DELETE", "/orders/delete", "OrderController.java", 120, [
+        _make_node(0, "method", "deleteOrder", "OrderController.java", 120, 135, "public void deleteOrder(Long id) { orderSvc.remove(id); }"),
+        _make_node(1, "method", "remove", "OrderWriteService.java", 50, 70, "public void remove(Long id) { if (locked) throw new BizException(); }"),
+    ])
+
+    formatted, ranges = builder.format_backend_slices_with_ranges([huge_query, write_delete])
+    # Write endpoint depth=0 and depth=1 MUST both be inlined despite huge_query coming first in input
+    assert "#### `deleteOrder` (OrderController.java:120-135)" in formatted
+    assert "#### `remove` (OrderWriteService.java:50-70)" in formatted
+    assert "OrderWriteService.java" in ranges
+    # Huge XML mapper at depth=2 should be starved/omitted rather than starving write core
+    assert "mapper/OrderMapper.xml" not in ranges
+    assert "仅索引·未内联源码·严禁直接引用" in formatted
+
+
+def test_intra_chain_merge_isolation_and_audit_single_arg_compat(tmp_path: Path):
+    """Issue #7 (4): Adjacent methods (<=30 lines) across different chains do not merge; audit.py survival passes."""
+    from case_builder.audit import _evaluate_controller_survival
+
+    ctrl = tmp_path / "DeptController.java"
+    ctrl.write_text("\n".join(f"// line {i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+
+    # save (L5-15) and delete (L20-30) are only 4 lines apart in the same file, but belong to different chains
+    s_save = _make_slice("r_save", "POST", "/dept/save", "DeptController.java", 5, [
+        _make_node(0, "method", "save", "DeptController.java", 5, 15, "void save() { /* save */ }"),
+    ])
+    s_del = _make_slice("r_del", "POST", "/dept/delete", "DeptController.java", 20, [
+        _make_node(0, "method", "delete", "DeptController.java", 20, 30, "void delete() { /* delete */ }"),
+    ])
+
+    # Single-arg call (as used by AuditRunner)
+    formatted, ranges = builder.format_backend_slices_with_ranges([s_save, s_del])
+    assert "#### `save` (DeptController.java:5-15)" in formatted
+    assert "#### `delete` (DeptController.java:20-30)" in formatted
+    assert "save, delete" not in formatted
+    assert ranges["DeptController.java"] == [(5, 15), (20, 30)]
+
+    has_ctrl, survived = _evaluate_controller_survival([s_save, s_del], formatted)
+    assert has_ctrl is True and survived is True

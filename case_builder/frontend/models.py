@@ -71,6 +71,7 @@ class NetworkCall(BaseModel):
     path: str
     callee_name: str = Field(default="")
     api_file: Optional[str] = Field(default="")
+    source_line: int = Field(default=0)
     params: List[str] = Field(default_factory=list)
     source: str = Field(default="static")
 

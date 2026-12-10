@@ -64,9 +64,10 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
    * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层调用边（原生覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道）。
    * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=4`）或目标函数符号（`max_depth=3`），并自动消解前端 API 封装文件中的未解析导出符号。
-3. **切片预算与邻近合并（`ContextBuilder.format_backend_slices_with_ranges`）**
-   * 同文件间距 `<= 30` 行的相邻代码片段自动合并为连续代码块（消除行号黑洞），单片段上限 `4,000` 字符（`DEFAULT_MAX_SINGLE_SNIPPET_CHARS`），单页后端总切片上限 `18,000` 字符（`DEFAULT_MAX_BACKEND_SLICE_CHARS`）。
-   * 仅实际内联进 Prompt 的精确行区间 `[start_line, end_line]` 会登记进 `SourceLedger`，其余未内联符号在证据地图中明确标注为“仅索引·未内联源码·严禁直接引用”。
+3. **按接口链路分组、共享去重与三轮轮询预算（`ContextBuilder.format_backend_slices_with_ranges`）**
+   * 后端切片按接口拆分为独立链路区块，稳定排序为 **写操作/状态变更接口 > 只读查询接口 > 外部未匹配接口**，并自动回标前端调用点（通道 B 跨层边 `source_file:source_line`，或通道 A 在已加载前端源码块中跳过 `import`/`export` 行的词边界定位）。
+   * 跨链路复用（引用数 `>= 2`）的共享片段（如公共 Service / XML Mapper）抽离至末尾 `4.9` 节仅内联一次，各链路仅保留短指针；独占片段**仅在单条链路内部**执行同文件间距 `<= 30` 行的相邻合并，避免跨接口误并相邻 Controller 方法。
+   * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），总预算 `18,000` 字符按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML）→ Round 3 共享层与深层/XML 补充**，防止巨型查询接口饿死写接口核心逻辑；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
 
 ---
 

@@ -30,6 +30,14 @@ from .catalog import DictCatalog, load_catalog
 logger = logging.getLogger(__name__)
 
 _NETWORK_HINT_RE = re.compile(r"/api/|request\s*\(|axios\b|fetch\s*\(|invoke\s*\(|dispatch\s*\(", re.I)
+_WRITE_ENDPOINT_STEMS = frozenset({
+    "save", "create", "add", "update", "edit", "delete", "remove", "submit",
+    "publish", "approve", "reject", "export", "import", "upload", "login",
+})
+_READ_ENDPOINT_STEMS = frozenset({
+    "list", "page", "query", "search", "get", "detail", "info", "view",
+    "find", "count", "stat", "overview", "tree", "dict", "select", "load", "fetch",
+})
 
 USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
 
@@ -423,7 +431,9 @@ class ContextBuilder:
                         network_calls.append(NetworkCall(
                             method=tgt["method"].upper(), path=tgt["path"],
                             callee_name=tgt.get("source_symbol") or tgt.get("target_name") or "cross_tier",
-                            api_file=self._to_client_rel(sf) if sf else entry.component_path, source="codegraph",
+                            api_file=self._to_client_rel(sf) if sf else entry.component_path,
+                            source_line=int(tgt.get("source_line") or 0),
+                            source="codegraph",
                         ))
 
                 if unresolved_api_imports:
@@ -448,115 +458,338 @@ class ContextBuilder:
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
+    @staticmethod
+    def _is_write_slice(s: BackendSlice) -> bool:
+        method = (s.route_method or "").strip().upper()
+        raw_path = (s.route_path or s.route_name or "").strip()
+        segs = [seg for seg in raw_path.split("/") if seg and not seg.startswith((":", "{", "$"))]
+        tail = segs[-1].split(".")[0].lower() if segs else ""
+        if tail and any(tail == st or tail.startswith(st) for st in _WRITE_ENDPOINT_STEMS):
+            return True
+        if method in ("PUT", "DELETE", "PATCH"):
+            return True
+        if method == "POST" and not (tail and any(tail == st or tail.startswith(st) for st in _READ_ENDPOINT_STEMS)):
+            return True
+        return False
+
+    @staticmethod
+    def _is_xml_snippet(fp: str, kind: str) -> bool:
+        return fp.endswith(".xml") or kind in ("sql_mapper", "xml_mapper")
+
+    def _is_noise_call_item(self, item: Any) -> bool:
+        if item.name in self.noise_backend_symbols:
+            return True
+        fl = (item.file_path or "").lower()
+        return bool(
+            item.kind == "method"
+            and (
+                "/dto/" in fl or "/vo/" in fl or "/model/" in fl
+                or fl.endswith(("dto.java", "dtos.java", "vo.java", "vos.java"))
+                or (len(item.name) > 3 and item.name.startswith(("get", "set")) and item.name[3].isupper())
+            )
+        )
+
+    def _find_frontend_callsites(
+        self,
+        bs: BackendSlice,
+        network_calls: Optional[List[NetworkCall]],
+        ui_rules: Optional[UIRules],
+    ) -> List[str]:
+        if not network_calls:
+            return []
+        bs_method = (bs.route_method or "").strip().upper()
+        bs_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(bs.route_path or "")}
+        matched_calls: List[NetworkCall] = []
+        for nc in network_calls:
+            nc_method = (nc.method or "").strip().upper()
+            if bs_method and nc_method and bs_method != nc_method and bs_method != "ANY":
+                continue
+            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(nc.path or "")}
+            if (bs_cands and nc_cands and (bs_cands & nc_cands)) or (
+                nc.path and bs.route_path and nc.path.lower() in bs.route_path.lower()
+            ):
+                matched_calls.append(nc)
+        if not matched_calls:
+            return []
+
+        pointers: List[str] = []
+        seen_ptr: Set[str] = set()
+
+        def _add_ptr(rel: str, ln: int, sym: str) -> None:
+            if not rel or ln <= 0:
+                return
+            label = f"`{rel}:{ln}`" + (f" (`{sym}`)" if sym else "")
+            if label not in seen_ptr and len(pointers) < 2:
+                seen_ptr.add(label)
+                pointers.append(label)
+
+        # Channel B: direct cross-tier source location
+        for nc in matched_calls:
+            if nc.source_line > 0 and nc.api_file:
+                _add_ptr(nc.api_file.replace("\\", "/"), nc.source_line, nc.callee_name)
+
+        # Channel A: identifier word-boundary scan in loaded ui_rules.source_blocks (skip import/export)
+        if len(pointers) < 2 and ui_rules is not None and ui_rules.source_blocks:
+            callees = list(dict.fromkeys((nc.callee_name or "").strip() for nc in matched_calls if (nc.callee_name or "").strip()))
+            for callee in callees:
+                if len(pointers) >= 2:
+                    break
+                pat = re.compile(rf"(?<![\w$]){re.escape(callee)}(?![\w$])")
+                for sb in ui_rules.source_blocks:
+                    if len(pointers) >= 2:
+                        break
+                    rel = (sb.rel_path or "").replace("\\", "/")
+                    if not rel:
+                        continue
+                    lines = self.client_index.read_lines(rel)
+                    if not lines:
+                        continue
+                    s_ln = max(1, int(sb.start_line or 1))
+                    e_ln = min(len(lines), int(sb.end_line or len(lines)))
+                    for ln in range(s_ln, e_ln + 1):
+                        raw_ln = lines[ln - 1]
+                        st = raw_ln.strip()
+                        if not st or st.startswith(("import ", "export ", "//", "/*", "*")):
+                            continue
+                        if pat.search(raw_ln):
+                            _add_ptr(rel, ln, callee)
+                            if len(pointers) >= 2:
+                                break
+        return pointers
+
+    def _merge_chain_snippets(
+        self,
+        exclusive_snippets: Dict[Tuple[str, int, int], Tuple[int, str, str, str]],
+    ) -> List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]]]:
+        """Merge adjacent same-file snippets (gap <= 30 lines) strictly within a single chain."""
+        merged_cands: Dict[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]] = {}
+        by_file: Dict[str, List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str]]]] = {}
+        for k, v in sorted(exclusive_snippets.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+            by_file.setdefault(k[0], []).append((k, v))
+        for fpath, flist in by_file.items():
+            flines = self.repo_index.read_lines(fpath)
+            for k, (depth, kind, name, code) in flist:
+                sline, eline = k[1], k[2]
+                merged = False
+                if flines and sline > 0 and eline >= sline:
+                    prev_k = next((mk for mk in merged_cands if mk[0] == fpath and mk[1] > 0 and 0 < sline - mk[2] - 1 <= 30), None)
+                    if prev_k is not None and eline <= len(flines):
+                        new_end = max(prev_k[2], eline)
+                        mcode = "\n".join(flines[prev_k[1] - 1:new_end]).strip()
+                        if len(mcode) <= self.max_single_snippet_chars:
+                            pd, pk, pn, _, po = merged_cands.pop(prev_k)
+                            merged_cands[(fpath, prev_k[1], new_end)] = (min(pd, depth), pk, pn if name in pn else f"{pn}, {name}", mcode, po | {k})
+                            merged = True
+                if not merged:
+                    merged_cands[k] = (depth, kind, name, code, {k})
+        return sorted(merged_cands.items(), key=lambda kv: (kv[1][0], 1 if self._is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[0][0], kv[0][1]))
+
     def format_backend_slices_with_ranges(
-        self, slices: List[BackendSlice]
+        self,
+        slices: List[BackendSlice],
+        *,
+        network_calls: Optional[List[NetworkCall]] = None,
+        ui_rules: Optional[UIRules] = None,
     ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
         if not slices:
             return "未关联或未检测到后端调用切片。", {}
-        summary_entries: List[Tuple[str, Any]] = []
-        unique_snippets: Dict[Tuple[str, int, int], Tuple[int, str, str, str]] = {}
+
+        # 1. Stable priority sort: matched write > matched read > unmatched external
+        def _chain_prio(pair: Tuple[int, BackendSlice]) -> Tuple[int, int]:
+            idx, s = pair
+            if not s.matched:
+                return (2, idx)
+            return (0 if self._is_write_slice(s) else 1, idx)
+
+        ordered_slices = [s for _, s in sorted(enumerate(slices), key=_chain_prio)]
         included_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
 
-        for s in slices:
+        # 2. Filter call_tree items per chain and count cross-chain snippet references
+        chain_items: List[List[Any]] = []
+        chain_raw_snips: List[Dict[Tuple[str, int, int], Tuple[int, str, str, str]]] = []
+        key_ref_count: Dict[Tuple[str, int, int], int] = {}
+        shared_pool: Dict[Tuple[str, int, int], Tuple[int, str, str, str]] = {}
+
+        for s in ordered_slices:
             if not s.matched:
-                summary_entries.append(("raw", s.markdown_context.strip()))
+                chain_items.append([])
+                chain_raw_snips.append({})
                 continue
-            summary_entries.append(("raw", f"- 接口端点: `{s.route_name}` (入口: `{s.controller_file}:{s.controller_line}`)"))
-            if s.notes:
-                summary_entries.append(("raw", f"  * {s.notes}"))
             if s.controller_file and not s.call_tree:
                 included_ranges[s.controller_file] = None
+            filtered: List[Any] = []
+            snips: Dict[Tuple[str, int, int], Tuple[int, str, str, str]] = {}
             for item in s.call_tree:
-                if item.name in self.noise_backend_symbols:
+                if self._is_noise_call_item(item):
                     continue
-                fl = item.file_path.lower()
-                if item.kind == "method" and (
-                    "/dto/" in fl or "/vo/" in fl or "/model/" in fl
-                    or fl.endswith(("dto.java", "dtos.java", "vo.java", "vos.java"))
-                    or (len(item.name) > 3 and item.name.startswith(("get", "set")) and item.name[3].isupper())
-                ):
-                    continue
-                summary_entries.append(("item", item))
+                filtered.append(item)
                 key = (item.file_path, item.start_line, item.end_line)
-                if item.code_snippet and key not in unique_snippets:
-                    unique_snippets[key] = (item.depth, item.kind, item.name, item.code_snippet)
+                if item.code_snippet and key not in snips:
+                    snips[key] = (item.depth, item.kind, item.name, item.code_snippet)
+            chain_items.append(filtered)
+            chain_raw_snips.append(snips)
+            for k in snips:
+                key_ref_count[k] = key_ref_count.get(k, 0) + 1
 
-        snippet_blocks: List[str] = []
+        # Partition snippets into shared (ref >= 2) vs exclusive (ref == 1) and merge exclusively within each chain
+        chain_cands: List[List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]]]] = []
+        for snips in chain_raw_snips:
+            exclusive: Dict[Tuple[str, int, int], Tuple[int, str, str, str]] = {}
+            for k, val in snips.items():
+                if key_ref_count.get(k, 0) >= 2:
+                    if k not in shared_pool or val[0] < shared_pool[k][0]:
+                        shared_pool[k] = val
+                else:
+                    exclusive[k] = val
+            chain_cands.append(self._merge_chain_snippets(exclusive) if exclusive else [])
+
+        # 3. Three-round Round-Robin budget allocation
+        used_chars = 0
+        omitted = 0
         inlined_keys: Set[Tuple[str, int, int]] = set()
-        if unique_snippets:
-            merged_cands: Dict[Tuple[str, int, int], Tuple[int, str, str, str, Set[Tuple[str, int, int]]]] = {}
-            by_file: Dict[str, List[Tuple[Tuple[str, int, int], Tuple[int, str, str, str]]]] = {}
-            for k, v in sorted(unique_snippets.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
-                by_file.setdefault(k[0], []).append((k, v))
-            for fpath, flist in by_file.items():
-                flines = self.repo_index.read_lines(fpath)
-                for k, (depth, kind, name, code) in flist:
-                    sline, eline = k[1], k[2]
-                    merged = False
-                    if flines and sline > 0 and eline >= sline:
-                        prev_k = next((mk for mk in merged_cands if mk[0] == fpath and mk[1] > 0 and 0 < sline - mk[2] - 1 <= 30), None)
-                        if prev_k is not None and eline <= len(flines):
-                            new_end = max(prev_k[2], eline)
-                            mcode = "\n".join(flines[prev_k[1] - 1:new_end]).strip()
-                            if len(mcode) <= self.max_single_snippet_chars:
-                                pd, pk, pn, _, po = merged_cands.pop(prev_k)
-                                merged_cands[(fpath, prev_k[1], new_end)] = (min(pd, depth), pk, pn if name in pn else f"{pn}, {name}", mcode, po | {k})
-                                merged = True
-                    if not merged:
-                        merged_cands[k] = (depth, kind, name, code, {k})
+        shared_inlined_keys: Set[Tuple[str, int, int]] = set()
+        chain_blocks: List[List[str]] = [[] for _ in ordered_slices]
+        shared_blocks: List[str] = []
 
-            def _prio(kv):
-                (fp, _, _), (d, kind, _, _, _) = kv
-                is_xml = fp.endswith(".xml") or kind == "sql_mapper"
-                return (d, 0, fp) if (not is_xml and d <= 1) else ((2, 0, fp) if is_xml else (3, d, fp))
-
-            used_chars, omitted = 0, 0
-            for (fp, sl, el), (_, _, name, code, orig_keys) in sorted(merged_cands.items(), key=_prio):
-                lang = fence_language_for_path(fp)
-                trimmed, kept_end = code, el
-                if len(trimmed) > self.max_single_snippet_chars:
-                    cut = trimmed[:self.max_single_snippet_chars]
-                    nl = cut.rfind("\n")
-                    if nl > 0:
-                        cut = cut[:nl]
-                    trimmed = cut + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
-                    if sl > 0:
-                        kept_end = min(el, sl + max(1, len(cut.splitlines())) - 1) if el >= sl else sl + max(1, len(cut.splitlines())) - 1
-                block = f"#### `{name}` ({fp}:{sl}-{el})\n```{lang}\n{trimmed}\n```"
-                if used_chars + len(block) > self.max_backend_slice_chars and used_chars > 0:
-                    omitted += 1
-                    continue
-                snippet_blocks.append(block)
-                inlined_keys.update(orig_keys)
-                if sl > 0 and kept_end >= sl:
-                    if fp not in included_ranges:
-                        included_ranges[fp] = [(sl, kept_end)]
-                    elif included_ranges[fp] is not None:
-                        included_ranges[fp].append((sl, kept_end))
-                else:
-                    included_ranges[fp] = None
-                used_chars += len(block)
-            if omitted:
-                snippet_blocks.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
-
-        summary_lines: List[str] = []
-        for etype, payload in summary_entries:
-            if etype == "raw":
-                summary_lines.append(payload)
+        def _try_inline(
+            fp: str, sl: int, el: int, name: str, code: str, orig_keys: Set[Tuple[str, int, int]],
+            *, is_shared: bool = False,
+        ) -> Optional[str]:
+            nonlocal used_chars, omitted
+            lang = fence_language_for_path(fp)
+            trimmed, kept_end = code, el
+            if len(trimmed) > self.max_single_snippet_chars:
+                cut = trimmed[:self.max_single_snippet_chars]
+                nl = cut.rfind("\n")
+                if nl > 0:
+                    cut = cut[:nl]
+                trimmed = cut + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
+                if sl > 0:
+                    kept_end = min(el, sl + max(1, len(cut.splitlines())) - 1) if el >= sl else sl + max(1, len(cut.splitlines())) - 1
+            block = f"#### `{name}` ({fp}:{sl}-{el})\n```{lang}\n{trimmed}\n```"
+            if used_chars + len(block) > self.max_backend_slice_chars and used_chars > 0:
+                omitted += 1
+                return None
+            used_chars += len(block)
+            inlined_keys.update(orig_keys)
+            if is_shared:
+                shared_inlined_keys.update(orig_keys)
+            if sl > 0 and kept_end >= sl:
+                if fp not in included_ranges:
+                    included_ranges[fp] = [(sl, kept_end)]
+                elif included_ranges[fp] is not None:
+                    included_ranges[fp].append((sl, kept_end))
             else:
-                item = payload
-                indent = "  " * (item.depth + 1)
-                if (item.file_path, item.start_line, item.end_line) in inlined_keys:
-                    summary_lines.append(f"{indent}* [深度 {item.depth} | 已内联源码] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
-                else:
-                    summary_lines.append(f"{indent}* [深度 {item.depth} | 仅索引·未内联源码·严禁直接引用] `{item.kind}` **{item.name}** (`{item.file_path}`，需先调 `read_code_lines` 查证)")
+                included_ranges[fp] = None
+            return block
 
-        parts = ["### 4.1 后端接口与调用树概览", "\n".join(summary_lines[:80])]
-        if len(summary_lines) > 80:
-            parts.append(f"... (调用树概览共 {len(summary_lines)} 项，其余已省略)")
-        if snippet_blocks:
-            parts.append("\n### 4.2 后端源码切片 (已去重并按深度受控裁剪)")
-            parts.extend(snippet_blocks)
+        def _round_robin_chains(predicate) -> None:
+            queues = [
+                [cand for cand in cands if predicate(cand)]
+                for cands in chain_cands
+            ]
+            while any(queues):
+                progressed = False
+                for ci, q in enumerate(queues):
+                    if not q:
+                        continue
+                    (fp, sl, el), (_, _, name, code, orig_keys) = q.pop(0)
+                    progressed = True
+                    if blk := _try_inline(fp, sl, el, name, code, orig_keys):
+                        chain_blocks[ci].append(blk)
+                if not progressed:
+                    break
+
+        # Round 1: depth == 0 non-XML entry methods (floor guarantee per chain)
+        _round_robin_chains(lambda c: c[1][0] == 0 and not self._is_xml_snippet(c[0][0], c[1][1]))
+        # Round 2: depth == 1 non-XML core business methods
+        _round_robin_chains(lambda c: c[1][0] == 1 and not self._is_xml_snippet(c[0][0], c[1][1]))
+        # Round 3a: shared cross-chain snippets (non-XML before XML)
+        for (fp, sl, el), (d, kind, name, code) in sorted(
+            shared_pool.items(),
+            key=lambda kv: (1 if self._is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[1][0], kv[0][0], kv[0][1]),
+        ):
+            if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
+                shared_blocks.append(blk)
+        # Round 3b: remaining exclusive XML mappers & depth >= 2 snippets
+        _round_robin_chains(lambda c: c[1][0] >= 2 or self._is_xml_snippet(c[0][0], c[1][1]))
+
+        # 4. Render grouped Markdown (global 80-line summary cap + compact overflow for unmatched external slices)
+        matched_count = sum(1 for s in ordered_slices if s.matched)
+        per_chain_tree_cap = max(2, min(12, 60 // max(1, matched_count)))
+        remaining_tree_lines = 60
+        unmatched_shown = 0
+        unmatched_overflow: List[str] = []
+        parts: List[str] = ["### 4.1 后端接口与调用链路切片 (按接口分组 · 共享代码去重)"]
+        for ci, s in enumerate(ordered_slices, 1):
+            if not s.matched:
+                if unmatched_shown >= 8:
+                    unmatched_overflow.append(f"`{s.route_name}`")
+                    continue
+                unmatched_shown += 1
+                parts.append(f"\n#### 链路 {ci}：`{s.route_name}` [契约推演]")
+                if callsites := self._find_frontend_callsites(s, network_calls, ui_rules):
+                    parts.append(f"- 前端调用点: {', '.join(callsites)}")
+                if s.markdown_context.strip():
+                    parts.append(s.markdown_context.strip())
+                continue
+
+            parts.append(f"\n#### 链路 {ci}：`{s.route_name}` [源码实证]")
+            if callsites := self._find_frontend_callsites(s, network_calls, ui_rules):
+                parts.append(f"- 前端调用点: {', '.join(callsites)}")
+            tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))
+            entry_meta = f"- 后端入口: `{s.controller_file}:{s.controller_line}`"
+            if tables:
+                entry_meta += " | 关联表: " + ", ".join(f"`{t}`" for t in tables[:8])
+            parts.append(entry_meta)
+            if s.notes:
+                parts.append(f"- 说明: {s.notes}")
+
+            items = chain_items[ci - 1]
+            if items and remaining_tree_lines > 0:
+                budget_here = min(len(items), per_chain_tree_cap, remaining_tree_lines)
+                # Always keep inlined/shared nodes visible before index-only nodes when truncated
+                inlined_or_shared = [
+                    it for it in items
+                    if (it.file_path, it.start_line, it.end_line) in inlined_keys
+                ]
+                index_only_items = [
+                    it for it in items
+                    if (it.file_path, it.start_line, it.end_line) not in inlined_keys
+                ]
+                shown_items = (inlined_or_shared + index_only_items)[:budget_here]
+                remaining_tree_lines -= len(shown_items)
+                parts.append("- 调用树:")
+                shared_refs: List[str] = []
+                for item in shown_items:
+                    indent = "  " * (item.depth + 1)
+                    ikey = (item.file_path, item.start_line, item.end_line)
+                    if ikey in shared_inlined_keys:
+                        parts.append(f"{indent}* [深度 {item.depth} | 共享片段·见 4.9] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
+                        ref_tag = f"`{item.file_path}:{item.start_line}-{item.end_line}`"
+                        if ref_tag not in shared_refs:
+                            shared_refs.append(ref_tag)
+                    elif ikey in inlined_keys:
+                        parts.append(f"{indent}* [深度 {item.depth} | 已内联源码] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
+                    else:
+                        parts.append(f"{indent}* [深度 {item.depth} | 仅索引·未内联源码·严禁直接引用] `{item.kind}` **{item.name}** (`{item.file_path}`，需先调 `read_code_lines` 查证)")
+                if len(items) > len(shown_items):
+                    parts.append(f"  * ... (该链路共 {len(items)} 项，其余 {len(items) - len(shown_items)} 项已省略)")
+                if shared_refs:
+                    parts.append(f"- 复用共享片段: {', '.join(shared_refs)} (见 4.9 节)")
+
+            if chain_blocks[ci - 1]:
+                parts.append("")
+                parts.extend(chain_blocks[ci - 1])
+
+        if unmatched_overflow:
+            parts.append(f"\n- 其余 {len(unmatched_overflow)} 条外部未匹配接口（契约推演）: {', '.join(unmatched_overflow[:15])}" + (" 等" if len(unmatched_overflow) > 15 else ""))
+        if shared_blocks:
+            parts.append("\n### 4.9 跨链路共享后端片段 (被 2 条及以上链路复用，仅内联 1 次)")
+            parts.extend(shared_blocks)
+        if omitted:
+            parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
+
         return "\n".join(parts), included_ranges
 
     def build_evidence_manifest(
@@ -671,7 +904,9 @@ class ContextBuilder:
     def build_entry_context(self, entry: ClientEntry) -> EntryContext:
         ui_rules, calls, slices, anomalies, unresolved_apis = self.extract_and_slice(entry)
         client_snippets = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_text, included_ranges = self.format_backend_slices_with_ranges(slices)
+        backend_text, included_ranges = self.format_backend_slices_with_ranges(
+            slices, network_calls=calls, ui_rules=ui_rules
+        )
         manifest = self.build_evidence_manifest(entry, ui_rules, calls, slices, unresolved_apis, set(included_ranges.keys()))
         net_summary = "; ".join(f"{c.method} {c.path}" for c in calls) or "无显式网络调用"
 
