@@ -2,6 +2,22 @@
 
 from .gate import validate_ledger
 from .indexer import is_thin_wrapper_method, scan_method_node
+from .projector import (
+    build_test_scenarios,
+    compute_test_target_bounds,
+    render_srs_markdown,
+    render_tests_markdown,
+)
+from .retriever import (
+    EvidencePacket,
+    ProgressiveRetriever,
+    RetrievalBudget,
+    RetrievalTrace,
+    build_extraction_prompts,
+    build_patch_prompts,
+    build_retrieval_plan,
+    rank_endpoints_for_retrieval,
+)
 from .schema import (
     BehaviorUnit,
     EndpointIndex,
@@ -20,15 +36,27 @@ __all__ = [
     "BehaviorUnit",
     "EndpointIndex",
     "EvidenceAnchor",
+    "EvidencePacket",
     "FactIndex",
     "GateFinding",
     "GateReport",
     "MethodNodeSummary",
     "PageRuleLedger",
     "ProbeHit",
+    "ProgressiveRetriever",
+    "RetrievalBudget",
+    "RetrievalTrace",
     "RuleAtom",
     "SharedContextAtom",
+    "build_extraction_prompts",
+    "build_patch_prompts",
+    "build_retrieval_plan",
+    "build_test_scenarios",
+    "compute_test_target_bounds",
     "is_thin_wrapper_method",
+    "rank_endpoints_for_retrieval",
+    "render_srs_markdown",
+    "render_tests_markdown",
     "scan_method_node",
     "validate_ledger",
 ]
