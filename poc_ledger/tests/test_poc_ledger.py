@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from poc_ledger import (
     BehaviorUnit,
@@ -16,6 +17,8 @@ from poc_ledger import (
     SharedContextAtom,
     build_retrieval_plan,
     build_test_scenarios,
+    convert_to_fact_index,
+    convert_to_spec_dict,
     render_srs_markdown,
     render_tests_markdown,
     scan_method_node,
@@ -268,7 +271,6 @@ def test_gate_catches_errors_and_accepts_valid_ledger(tmp_path: Path):
     assert good_report.metrics["write_action_rule_coverage"] == 1.0
     assert good_report.metrics["valid_anchor_ratio"] == 1.0
 
-    # Verify single-round gated patch skips LLM when R1 already passes.
     retriever = ProgressiveRetriever(tmp_path)
     called = []
     final_ledger, r1, r2 = retriever.run_gated_single_patch(
@@ -357,3 +359,84 @@ def test_projector_renders_srs_and_concise_tests():
     tests_md = render_tests_markdown(ledger)
     assert "动作覆盖率**: 100.0%" in tests_md
     assert "规则覆盖率**: 100.0%" in tests_md
+
+
+def test_bridge_converts_case_builder_slices_to_probed_fact_index():
+    ui_rules = SimpleNamespace(
+        buttons=["移动到", {"label": "重建切片", "trigger_type": "row_action", "site": "index.vue:155"}],
+    )
+    slices = [
+        SimpleNamespace(
+            matched=True,
+            route_method="POST",
+            route_path="/kn/file/move",
+            route_name="POST /kn/file/move",
+            call_tree=[
+                SimpleNamespace(
+                    depth=0,
+                    kind="method",
+                    name="move",
+                    file_path="src\\FileController.java",
+                    start_line=10,
+                    end_line=13,
+                    code_snippet=(
+                        "@PostMapping(\"/kn/file/move\")\n"
+                        "public Result move(MoveFileDto dto) {\n"
+                        "    return svc.move(dto);\n"
+                        "}"
+                    ),
+                ),
+                SimpleNamespace(
+                    depth=1,
+                    kind="class",
+                    name="MoveFileDto",
+                    file_path="src\\MoveFileDto.java",
+                    start_line=1,
+                    end_line=4,
+                    code_snippet="public class MoveFileDto { String id; }",
+                ),
+                SimpleNamespace(
+                    depth=2,
+                    kind="method",
+                    name="MoveFile.execute",
+                    file_path="src\\MoveFile.java",
+                    start_line=40,
+                    end_line=45,
+                    code_snippet=(
+                        "public void execute(MoveFileDto dto) {\n"
+                        "    if (file.getStatus() == Status.PARSING) throw new BizException();\n"
+                        "    executor.submit(new ReindexTask());\n"
+                        "}"
+                    ),
+                ),
+            ],
+        ),
+        SimpleNamespace(
+            matched=False,
+            route_method="GET",
+            route_path="/external/ping",
+            route_name="GET /external/ping",
+            call_tree=[],
+        ),
+    ]
+
+    spec = convert_to_spec_dict("kn_file", "知识文件库", ui_rules, [], slices)
+    assert len(spec["endpoints"]) == 1  # unmatched skipped by default
+    assert spec["endpoints"][0]["is_write_op"] is True
+    assert len(spec["frontend_actions"]) == 2
+
+    fact_index = convert_to_fact_index(
+        "kn_file",
+        "知识文件库",
+        ui_rules,
+        [],
+        slices,
+        callsite_finder=lambda bs, calls, ui: ["`src/views/index.vue:132` (`moveFile`)"],
+    )
+    assert len(fact_index.endpoints) == 1
+    ep = fact_index.endpoints[0]
+    assert ep.frontend_call_sites == ["`src/views/index.vue:132` (`moveFile`)"]
+    assert ep.call_chain[0].is_thin_wrapper is True
+    assert ep.call_chain[1].is_executable is False
+    probe_kinds = {p.kind for p in ep.call_chain[2].probes}
+    assert {"state_transition", "async_dispatch"}.issubset(probe_kinds)

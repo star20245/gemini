@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import List
 
+from .bridge import export_entries_from_case_builder
 from .gate import validate_ledger
 from .indexer import scan_method_node
 from .projector import render_srs_markdown, render_tests_markdown
@@ -14,6 +15,19 @@ from .retriever import (
     build_retrieval_plan,
 )
 from .schema import EndpointIndex, FactIndex, PageRuleLedger
+
+
+def _cmd_bridge(args: argparse.Namespace) -> None:
+    """Bridge live case_builder ContextBuilder outputs into poc_ledger working dirs."""
+    queries = [q.strip() for q in (args.entry or "").split(",") if q.strip()]
+    export_entries_from_case_builder(
+        project_root=Path(args.repo_root),
+        out_dir=Path(args.out),
+        client_root=Path(args.client_root) if args.client_root else None,
+        entry_queries=queries,
+        include_unmatched=args.include_unmatched,
+        list_only=args.list_entries,
+    )
 
 
 def _cmd_index(args: argparse.Namespace) -> None:
@@ -136,6 +150,22 @@ def _cmd_project(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Rule Ledger + Progressive Retrieval PoC CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_br = sub.add_parser(
+        "bridge",
+        help="Bridge live case_builder ContextBuilder slices into poc_ledger specs & FactIndex",
+    )
+    p_br.add_argument("--repo-root", required=True, help="Target project root")
+    p_br.add_argument("--client-root", default=None, help="Optional frontend root")
+    p_br.add_argument(
+        "--entry",
+        default="",
+        help="Comma-separated page title/route filters (e.g. '知识文件库,标准问答列表,巡检配置')",
+    )
+    p_br.add_argument("--out", default="poc_out", help="Output base directory")
+    p_br.add_argument("--include-unmatched", action="store_true", help="Include unmatched external slices")
+    p_br.add_argument("--list-entries", action="store_true", help="List discovered entries and exit")
+    p_br.set_defaults(func=_cmd_bridge)
 
     p_idx = sub.add_parser("index", help="E1: Build fact index with indirect probes")
     p_idx.add_argument("--spec", required=True, help="Input raw page/endpoint spec JSON")
