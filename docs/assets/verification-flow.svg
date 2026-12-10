@@ -18,71 +18,64 @@
   <text x="40" y="38" font-size="18" font-weight="700" fill="#0f172a">单轨实证与双层门禁流转</text>
   <text x="40" y="58" font-size="11.5" fill="#64748b">静态上下文 → ReAct 调查 → 双层门禁自愈 → 顺序用例生成与交付隔离</text>
 
-  <!-- ==================== Row 1: Main Pipeline Spine (y=102..172) ==================== -->
-  <!-- Step 1 -->
+  <!-- ==================== Row 1: Main Pipeline Spine (y=102..170) ==================== -->
   <rect x="36" y="102" width="152" height="68" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
   <text x="112" y="131" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">上下文装配</text>
   <text x="112" y="150" font-size="10" fill="#3b82f6" text-anchor="middle">双通道切片 · 初始账本</text>
 
   <line x1="188" y1="136" x2="216" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
-  <!-- Step 2 -->
   <rect x="220" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
   <text x="296" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">EXPLORE</text>
   <text x="296" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">按需调只读工具补查</text>
 
   <line x1="372" y1="136" x2="400" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
-  <!-- Step 3 -->
   <rect x="404" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
   <text x="480" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">DRAFT / PATCH</text>
   <text x="480" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">结构化 SRS · 局部补丁</text>
 
   <line x1="556" y1="136" x2="584" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
-  <!-- Step 4 -->
   <rect x="588" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
   <text x="664" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-1 确定性门禁</text>
   <text x="664" y="150" font-size="10" fill="#db2777" text-anchor="middle">锚点 · 行区间 · rule_lint</text>
 
   <line x1="740" y1="136" x2="768" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
-  <!-- Step 5 -->
   <rect x="772" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
   <text x="848" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-2 语义盲审</text>
   <text x="848" y="150" font-size="10" fill="#db2777" text-anchor="middle">零历史核验 · 区间诚实</text>
 
-  <!-- ==================== Row 2: Feedback Loop (y=198..246) ==================== -->
-  <path d="M 664 170 L 664 222 L 296 222 L 296 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
-  <path d="M 848 170 L 848 222 L 480 222 L 480 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
+  <!-- ==================== Row 2: Separated Feedback & Outcome Paths ==================== -->
+  <!-- Rejection retry feedback (dashed rose, x=664 & x=806) -->
+  <path d="M 664 170 L 664 216 L 296 216 L 296 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
+  <path d="M 806 170 L 806 216 L 480 216 L 480 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
 
-  <rect x="356" y="208" width="248" height="26" rx="13" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="480" y="225" font-size="10.5" font-weight="600" fill="#be123c" text-anchor="middle">驳回自愈：缺源码回补查 · 矛盾走局部补丁</text>
+  <rect x="356" y="203" width="248" height="26" rx="13" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
+  <text x="480" y="220" font-size="10.5" font-weight="600" fill="#be123c" text-anchor="middle">驳回自愈：缺源码回补查 · 矛盾走局部补丁</text>
 
-  <!-- ==================== Row 3: Outcomes (y=292..362) ==================== -->
-  <!-- PASS path from Tier-2 down to Stage 2 -->
-  <path d="M 848 222 L 848 264 L 244 264 L 244 288" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
-  <rect x="506" y="252" width="60" height="22" rx="11" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
-  <text x="536" y="267" font-size="10" font-weight="700" fill="#15803d" text-anchor="middle">PASS</text>
+  <!-- PASS path (solid green from x=852) -->
+  <path d="M 852 170 L 852 260 L 244 260 L 244 288" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <rect x="506" y="248" width="60" height="22" rx="11" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
+  <text x="536" y="263" font-size="10" font-weight="700" fill="#15803d" text-anchor="middle">PASS</text>
 
-  <!-- FAIL path from Tier-2 down to drafts -->
-  <path d="M 848 222 L 848 288" fill="none" stroke="#f43f5e" stroke-width="1.4" marker-end="url(#arr-rose)"/>
-  <rect x="858" y="246" width="54" height="22" rx="11" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="885" y="261" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">FAIL</text>
+  <!-- FAIL path (solid rose from x=896) -->
+  <path d="M 896 170 L 896 288" fill="none" stroke="#f43f5e" stroke-width="1.4" marker-end="url(#arr-rose)"/>
+  <rect x="869" y="228" width="54" height="22" rx="11" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
+  <text x="896" y="243" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">FAIL</text>
 
-  <!-- Stage 2 Card -->
+  <!-- ==================== Row 3: Outcomes (y=292..360) ==================== -->
   <rect x="136" y="292" width="216" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
   <text x="244" y="321" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">顺序 Stage 2 用例生成</text>
   <text x="244" y="340" font-size="10" fill="#7c3aed" text-anchor="middle">复用前缀缓存 · 用例门禁复核</text>
 
   <line x1="352" y1="326" x2="404" y2="326" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
 
-  <!-- Formal Delivery Card -->
   <rect x="408" y="292" width="240" height="68" rx="10" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.2"/>
   <text x="528" y="321" font-size="12.5" font-weight="600" fill="#166534" text-anchor="middle">正式交付 (features/)</text>
   <text x="528" y="340" font-size="10" fill="#15803d" text-anchor="middle">Markdown · JSON · CSV · 数据字典</text>
 
-  <!-- Quarantine Card -->
   <rect x="728" y="292" width="196" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
   <text x="826" y="321" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">隔离舱 (drafts/)</text>
   <text x="826" y="340" font-size="10" fill="#db2777" text-anchor="middle">撤回旧版 · 留待 --resume 重试</text>
