@@ -546,10 +546,19 @@ class ContextBuilder:
                         continue
                     s_ln = max(1, int(sb.start_line or 1))
                     e_ln = min(len(lines), int(sb.end_line or len(lines)))
+                    in_import = False
                     for ln in range(s_ln, e_ln + 1):
                         raw_ln = lines[ln - 1]
                         st = raw_ln.strip()
-                        if not st or st.startswith(("import ", "export ", "//", "/*", "*")):
+                        if in_import:
+                            if re.search(r"\bfrom\s*['\"]", st) or ";" in st or "}" in st:
+                                in_import = False
+                            continue
+                        if not st or st.startswith(("//", "/*", "*")):
+                            continue
+                        if st.startswith("import ") or re.match(r"^export\s+(?:type\s+)?\{", st):
+                            if "{" in st and not re.search(r"\bfrom\s*['\"]", st) and ";" not in st:
+                                in_import = True
                             continue
                         if pat.search(raw_ln):
                             _add_ptr(rel, ln, callee)
@@ -702,13 +711,25 @@ class ContextBuilder:
 
         # Round 1: depth == 0 non-XML entry methods (floor guarantee per chain)
         _round_robin_chains(lambda c: c[1][0] == 0 and not self._is_xml_snippet(c[0][0], c[1][1]))
-        # Round 2: depth == 1 non-XML core business methods
+        # Round 2a: shared core business methods (depth <= 1, non-XML) before read-only exclusive depth=1
+        shared_core_keys: Set[Tuple[str, int, int]] = set()
+        for (fp, sl, el), (d, kind, name, code) in sorted(
+            shared_pool.items(),
+            key=lambda kv: (kv[1][0], kv[0][0], kv[0][1]),
+        ):
+            if d <= 1 and not self._is_xml_snippet(fp, kind):
+                shared_core_keys.add((fp, sl, el))
+                if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
+                    shared_blocks.append(blk)
+        # Round 2b: exclusive depth == 1 non-XML core business methods (write chains first via ordered_slices)
         _round_robin_chains(lambda c: c[1][0] == 1 and not self._is_xml_snippet(c[0][0], c[1][1]))
-        # Round 3a: shared cross-chain snippets (non-XML before XML)
+        # Round 3a: remaining shared cross-chain snippets (XML mappers & depth >= 2)
         for (fp, sl, el), (d, kind, name, code) in sorted(
             shared_pool.items(),
             key=lambda kv: (1 if self._is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[1][0], kv[0][0], kv[0][1]),
         ):
+            if (fp, sl, el) in shared_core_keys:
+                continue
             if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
                 shared_blocks.append(blk)
         # Round 3b: remaining exclusive XML mappers & depth >= 2 snippets
@@ -760,23 +781,26 @@ class ContextBuilder:
                 shown_items = (inlined_or_shared + index_only_items)[:budget_here]
                 remaining_tree_lines -= len(shown_items)
                 parts.append("- 调用树:")
-                shared_refs: List[str] = []
                 for item in shown_items:
                     indent = "  " * (item.depth + 1)
                     ikey = (item.file_path, item.start_line, item.end_line)
                     if ikey in shared_inlined_keys:
                         parts.append(f"{indent}* [深度 {item.depth} | 共享片段·见 4.9] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
-                        ref_tag = f"`{item.file_path}:{item.start_line}-{item.end_line}`"
-                        if ref_tag not in shared_refs:
-                            shared_refs.append(ref_tag)
                     elif ikey in inlined_keys:
                         parts.append(f"{indent}* [深度 {item.depth} | 已内联源码] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
                     else:
                         parts.append(f"{indent}* [深度 {item.depth} | 仅索引·未内联源码·严禁直接引用] `{item.kind}` **{item.name}** (`{item.file_path}`，需先调 `read_code_lines` 查证)")
                 if len(items) > len(shown_items):
                     parts.append(f"  * ... (该链路共 {len(items)} 项，其余 {len(items) - len(shown_items)} 项已省略)")
-                if shared_refs:
-                    parts.append(f"- 复用共享片段: {', '.join(shared_refs)} (见 4.9 节)")
+
+            # Decouple shared-snippet pointers from the 60-line call-tree cap so links to 4.9 never break
+            shared_refs = list(dict.fromkeys(
+                f"`{it.file_path}:{it.start_line}-{it.end_line}`"
+                for it in items
+                if (it.file_path, it.start_line, it.end_line) in shared_inlined_keys
+            ))
+            if shared_refs:
+                parts.append(f"- 复用共享片段: {', '.join(shared_refs)} (见 4.9 节)")
 
             if chain_blocks[ci - 1]:
                 parts.append("")

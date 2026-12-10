@@ -241,3 +241,72 @@ def test_intra_chain_merge_isolation_and_audit_single_arg_compat(tmp_path: Path)
 
     has_ctrl, survived = _evaluate_controller_survival([s_save, s_del], formatted)
     assert has_ctrl is True and survived is True
+
+
+def test_shared_write_validator_prioritized_over_read_depth1(tmp_path: Path):
+    """Shared depth<=1 non-XML validator used by write endpoints must not be starved by huge read depth=1."""
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.max_backend_slice_chars = 1800
+    builder.max_single_snippet_chars = 1600
+
+    shared_val = _make_node(
+        1, "method", "validateAndSave", "DeptService.java", 40, 65,
+        "public void validateAndSave(Dept d) { if (d.name == null) throw new BizException(); }",
+    )
+    s_save = _make_slice("r_save", "POST", "/dept/save", "DeptController.java", 10, [
+        _make_node(0, "method", "save", "DeptController.java", 10, 16, "void save(Dept d) { svc.validateAndSave(d); }"),
+        shared_val,
+    ])
+    s_upd = _make_slice("r_upd", "PUT", "/dept/update", "DeptController.java", 30, [
+        _make_node(0, "method", "update", "DeptController.java", 30, 36, "void update(Dept d) { svc.validateAndSave(d); }"),
+        shared_val,
+    ])
+    s_query = _make_slice("r_q", "GET", "/dept/queryList", "DeptController.java", 80, [
+        _make_node(0, "method", "queryList", "DeptController.java", 80, 90, "Page queryList() { return querySvc.search(); }"),
+        _make_node(1, "method", "searchHuge", "DeptQueryService.java", 1, 80, "Page searchHuge() {\n" + ("// huge read\n" * 180) + "}"),
+    ])
+
+    formatted, ranges = builder.format_backend_slices_with_ranges([s_query, s_save, s_upd])
+    # Shared depth=1 validator MUST be inlined in 4.9 while huge read depth=1 is starved
+    assert "#### `validateAndSave` (DeptService.java:40-65)" in formatted
+    assert "DeptService.java" in ranges
+    assert "DeptQueryService.java" not in ranges
+
+
+def test_shared_pointer_survives_call_tree_truncation_and_multiline_import_skipped(tmp_path: Path):
+    """Shared pointers to 4.9 survive per-chain tree truncation; multi-line imports are skipped in callsite scan."""
+    from case_builder.frontend.models import NetworkCall, SourceBlockSpec, UIRules
+
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "MultiImport.tsx").write_text(
+        "import {\n"
+        "  deleteDept,\n"
+        "  saveDept,\n"
+        "} from '@/api/dept';\n"
+        "export function MultiImport() {\n"
+        "  const onDel = (id: string) => deleteDept(id);\n"
+        "  return null;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+
+    shared_xml = _make_node(2, "sql_mapper", "DeptMapper.xml", "mapper/DeptMapper.xml", 1, 30, "<mapper>SHARED_XML</mapper>")
+    # Create 25 matched chains so per_chain_tree_cap drops to 2 and remaining_tree_lines exhausts before later chains
+    slices = []
+    for i in range(25):
+        slices.append(_make_slice(f"r_{i}", "POST", f"/dept/op{i}", f"Ctrl{i}.java", 1, [
+            _make_node(0, "method", f"op{i}", f"Ctrl{i}.java", 1, 5, f"void op{i}() {{}}"),
+            _make_node(1, "method", f"svc{i}", f"Svc{i}.java", 1, 5, f"void svc{i}() {{}}"),
+            shared_xml,
+        ]))
+    # Chain 0 also has a multi-line import callsite test
+    calls = [NetworkCall(method="POST", path="/dept/op0", callee_name="deleteDept", api_file="src/api/dept.ts", source="static")]
+    ui_rules = UIRules(source_blocks=[SourceBlockSpec(rel_path="src/views/MultiImport.tsx", start_line=1, end_line=8)])
+
+    formatted, _ = builder.format_backend_slices_with_ranges(slices, network_calls=calls, ui_rules=ui_rules)
+    # 1. Multi-line import line 2 MUST be skipped; real callsite line 6 MUST be tagged
+    assert "`src/views/MultiImport.tsx:6` (`deleteDept`)" in formatted
+    assert "`src/views/MultiImport.tsx:2`" not in formatted
+    # 2. All 25 chains MUST keep their '- 复用共享片段: `mapper/DeptMapper.xml:1-30` (见 4.9 节)' pointer even when call tree is truncated
+    assert formatted.count("- 复用共享片段: `mapper/DeptMapper.xml:1-30` (见 4.9 节)") == 25
