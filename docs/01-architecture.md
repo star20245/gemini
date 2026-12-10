@@ -1,0 +1,92 @@
+# 系统总体架构与模块真源 (`v3.0`)
+
+本文档定义 `code-to-requirements`（`v3-clean`）的整体架构原则、5 层包依赖关系、双通道跨层对齐机制、前端适配边界及 CLI 交付生命周期，作为当前代码库的唯一架构真源。
+
+---
+
+## 一、核心设计原则
+
+1. **重图谱、薄通用（Graph-First, Thin Adapters）**  
+   跨语言符号定义、上下游调用链与跨层调用边（`HTTP` / `Tauri IPC` / `RPC` / `Event`）统一下沉至 `@colbymchenry/codegraph` 生成的 `.codegraph/codegraph.db`。内核与通用适配器不包含任何业务词表或项目特化正则；项目级差异通过声明式 `.casebuilder.yml` 与 4 字段 `.casebuilder/rules.yml` 注入。
+2. **同步单轨并发内核（Single-Track Sync Runtime）**  
+   全链路统一基于标准库 `ThreadPoolExecutor` + 线程局部 `requests.Session` 连接池 + 网关并发信号量执行，不存在异步双轨镜像或投机并行分支，确保线程安全、账单可精确归因且排查路径唯一。
+3. **单一真源账本与双层实证门禁（Single-Ledger & Two-Tier Gates）**  
+   所有源码切片与工具补读统一记入 `SourceLedger`。模型产出的每条业务规则必须附带真实文件与行号锚点，依次经过 **Tier-1 确定性校验（`CRITIC_GATE_VERSION = "5"`）** 与 **Tier-2 零历史语义盲审**，未通过门禁的草稿隔离落盘至 `drafts/`，严禁污染正式交付物。
+4. **Schema 单一事实源（Pydantic-Driven Contracts）**  
+   大模型输出契约、Prompt JSON 示例模板、运行时校验与纠偏压缩均由 `case_builder/llm/entities.py` 中的 Pydantic 模型自动派生；系统托管字段（如 `anchor`、`verification_tier`）对模型完全隐藏，由系统在后处理阶段确定性水合。
+
+---
+
+## 二、5 层架构与依赖 DAG
+
+`case_builder/` 收敛为 33 个生产模块，严格遵循自底向上的单向依赖（由 `test_architecture_guards.py` 机械守护）：
+
+```text
+Layer 4b (编排/体检/CLI)   cli.py ──▶ pipeline.py / audit.py
+                                          │
+Layer 4a (交付仓储)                        ├──▶ store/ (repository.py, exporters.py)
+                                          │
+Layer 3b (实证智能体)                      ├──▶ agent/ (runner.py, verifier.py, critic.py, tools.py, ledger.py)
+                                          │
+Layer 3a (网关与领域契约)                  ├──▶ llm/   (provider.py, schema.py, entities.py)
+                                          │
+Layer 2b (先验与上下文)                    ├──▶ context/ (builder.py, catalog.py, rules.py)
+                                          │
+Layer 2a (前端静态扫描)                    ├──▶ frontend/ (vue.py, generic.py, js_ast.py, models.py)
+                                          │
+Layer 1  (工作区基础设施)                  └──▶ workspace/ (graph_store.py, normalizer.py, repo_index.py)
+                                                    │
+Layer 0  (公共底座)                                 └──▶ config.py, languages.py, utils.py
+```
+
+### 各层职责边界
+
+| 层级 | 包 / 模块 | 核心职责 | 关键约束 |
+| :--- | :--- | :--- | :--- |
+| **Layer 0** | `config.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、原子写盘与路径沙箱 | 零业务与框架逻辑 |
+| **Layer 1** | `workspace/` | `RepoIndex` 单次遍历文件/行/SHA256[:12] 缓存；`PathNormalizer` 路由与代理前缀归一化；`GraphStore` SQLite 只读连接池、路由递归 CTE、跨层边与 FTS5 检索 | 线程安全，只读查询 |
+| **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI：`GenericClientAdapter` 覆盖通用前端与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层；`js_ast` 封装 Tree-sitter 提取 | 严禁反向泄露至 `context/` 或 `agent/` |
+| **Layer 2b** | `context/` | `rules.py` 加载与 AND 匹配 4 字段便携规则；`catalog.py` 装配静态枚举与外部字典/菜单/角色快照；`builder.py` 执行双通道切片融合、异常探测与 `EntryContext` 组装 | 零 LLM 调用，纯确定性 |
+| **Layer 3a** | `llm/` | `entities.py` 定义 SRS/规则/用例/增量补丁模型；`schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
+| **Layer 3b** | `agent/` | `SourceLedger` 统一观察区间记账；`LocalCodeGraphToolkit` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py` 驱动单轨 ReAct 与顺序 Stage 2 | 严格只读工作区 |
+| **Layer 4a** | `store/` | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
+| **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度与内容寻址 `--resume`；`AuditRunner` 离线守恒体检与 4 套黄金基准门禁；`cli.py` 提供 5 子命令入口 | 统一入口与生命周期管理 |
+
+---
+
+## 三、双通道跨层对齐机制
+
+`ContextBuilder.extract_and_slice()` 通过两条互补通道将前端入口与后端实现精准绑定：
+
+1. **通道 A：静态路由归一化 + SQLite 递归 CTE（`PathNormalizer` + `GraphStore.slice_by_route`）**
+   * `PathNormalizer.from_project()` 自动探测前端代理配置（`vite.config.*`、`vue.config.js`、`next.config.*`、`nuxt.config.*`）与后端 `application.yml` / `.properties` 的 `context-path`，结合 `.casebuilder.yml` 中的 `gateway_prefixes` / `strip_suffixes`，将前端请求路径与后端注册路由对齐。
+   * 命中路由后，`GraphStore.slice_by_route(..., max_depth=4)` 沿 `calls` / `references` / `implements` 边执行递归 CTE 切片（受 `MAX_SLICE_NODES = 35` 预算控制），过滤噪声方法（如 `toString`、`getId`、`success`）与 DTO/VO 样板类，并自动关联 MyBatis XML Mapper 与 `@Table` / `@TableName` 实体提取物理表结构（`TableSchemaEntity`）。
+2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
+   * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层调用边（原生覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道）。
+   * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=4`）或目标函数符号（`max_depth=3`），并自动消解前端 API 封装文件中的未解析导出符号。
+3. **切片预算与邻近合并（`ContextBuilder.format_backend_slices_with_ranges`）**
+   * 同文件间距 `<= 30` 行的相邻代码片段自动合并为连续代码块（消除行号黑洞），单片段上限 `4,000` 字符（`DEFAULT_MAX_SINGLE_SNIPPET_CHARS`），单页后端总切片上限 `18,000` 字符（`DEFAULT_MAX_BACKEND_SLICE_CHARS`）。
+   * 仅实际内联进 Prompt 的精确行区间 `[start_line, end_line]` 会登记进 `SourceLedger`，其余未内联符号在证据地图中明确标注为“仅索引·未内联源码·严禁直接引用”。
+
+---
+
+## 四、前端适配器边界（`frontend/`）
+
+`IClientAdapter` 定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls`）及可选扩展钩子：
+
+* **`GenericClientAdapter`（默认跨栈底座）**：支持 React、Next.js、Vue、Svelte、Astro 及任意 JS/TS 工程；自动解析 `tsconfig.json` / `jsconfig.json`（含 JSONC 注释与尾逗号）中的 `baseUrl` 与 `paths` 别名，按目录层级生成唯一路由（`pages/`、`views/`、`screens/`），并通过 `js_ast` 静态追踪共享 API 模块中的前缀常量与封装调用。
+* **`VueAdapter`（存量加速层）**：针对 Vue 2/3 企业存量项目保留路由树展开、路由边界隔离（嵌套独立子路由不混入父页）、双 `<script>` + `<script setup>` 合并、同级 `custom.js` 配置聚合、`x-page` / `<component :is="...">` 动态薄壳穿透及死导入剪枝。
+
+---
+
+## 五、CLI 5 子命令与产物生命周期
+
+`case_builder/cli.py` 收敛为 5 个职责正交的子命令（公共工程与字典参数兼容写在子命令前或后）：
+
+| 子命令 | 模型调用 | 核心行为与退出码约定 |
+| :--- | :---: | :--- |
+| `scan` | 0 Token | 扫描前端业务入口清单，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since` 过滤。 |
+| `audit` | 0 Token | 执行全仓守恒体检（输出 `audit_report.json`）或 `--golden-dir` 黄金基准回归；指定 `--fail-on-regression` 且存在退化或 `HIGH` 级集群时返回退出码 `1`。 |
+| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
+| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since`）；存在失败或驳回入口时返回退出码 `1`。 |
+| `export` | 0 Token | 基于已有 `features/*.json` 与最新 `DictCatalog` 纯离线重新生成 `README.md`、`all_test_cases.json`、`test_cases_matrix.csv` 与 `DATA_DICTIONARY.md`。 |

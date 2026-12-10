@@ -1,92 +1,119 @@
-# 编码需求映射 (Code to Requirements · v3-clean)
+# 编码需求映射 (Code to Requirements · v3.0)
 
-基于 **CodeGraph 代码拓扑图谱** 与 **极简实证智能体** 的自动化需求规格（SRS）与端到端测试用例构建系统。
+基于 **CodeGraph 代码拓扑图谱** 与 **单轨实证智能体** 的自动化需求规格说明书（SRS）与端到端测试用例构建系统。
 
-从前端入口出发，结合 **PathNormalizer 路由对齐 + CodeGraph 跨层边 (`client→server`)** 双通道后端切片，通过单轨 ReAct 调查循环与 **Tier-1 确定性锚点校验 + Tier-2 零历史语义盲审**，沉淀可追溯的需求规格书与测试用例库。
+系统从前端业务菜单与页面入口出发，结合 **PathNormalizer 路由归一化** 与 **CodeGraph 跨层拓扑边 (`client→server`)** 双通道切片，通过单轨 ReAct 调查循环及 **Tier-1 确定性锚点校验 + Tier-2 零历史语义盲审**，沉淀可追溯的需求规格资产与端到端测试用例库，实现**“代码即文档、代码即测试资产”**。
 
 ---
 
-## 一、v3-clean 极简分层架构
+## 一、设计文档与架构图
+
+![v3.0 系统总体架构图](docs/assets/system-architecture.svg)
+
+![v3.0 智能体实证与双层门禁流转图](docs/assets/verification-flow.svg)
+
+1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
+   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（33 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
+2. **[单轨实证智能体与双层门禁 (`docs/02-agent-and-gates.md`)](docs/02-agent-and-gates.md)**  
+   阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
+3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
+   阐述零改源码接入 React / Next.js / Tauri / Rust / Go / Python 等多技术栈工程、`.casebuilder.yml` 四段声明式配置、`DictCatalog` 轻量字典/菜单/角色目录，以及 `.casebuilder/rules.yml` 4 字段便携规则层。
+4. **[离线体检、黄金基准与发布评测 (`docs/04-audit-and-benchmarks.md`)](docs/04-audit-and-benchmarks.md)**  
+   阐述 0-Token `code2req audit` 守恒探针（`INV-00/01/02/04/05`）与根因聚类、4 套黄金基准防回归门禁、`run_summary.json` 质量/账单/慢页诊断及 `docs/benchmarks/` 基准归档索引。
+
+---
+
+## 二、5 层极简包结构
 
 ```text
 case_builder/
-├── config.py          # PipelineConfig + 声明式项目配置 (.casebuilder.yml)
-├── languages.py       # 多语言扩展名、代码高亮与锚点正则单一真源
-├── utils.py           # LLMBaseModel、原子写盘、路径沙箱与编号行渲染
+├── config.py          # Layer 0: PipelineConfig 运行配置 + ProjectConfig (.casebuilder.yml)
+├── languages.py       # Layer 0: 多语言扩展名、代码围栏语言与行锚点正则单一真源
+├── utils.py           # Layer 0: LLMBaseModel 容错基座、原子写盘、路径沙箱与编号行渲染
 ├── workspace/         # Layer 1: 代码仓基础设施
-│   ├── repo_index.py  #   单次遍历线程安全文件/行/SHA256[:12] 缓存真源
-│   ├── normalizer.py  #   网关前缀、ContextPath、.do 与路径参数归一化
-│   └── graph_store.py #   CodeGraph SQLite 连接池、路由 CTE、跨层边、FTS5 与库表提取
-├── frontend/          # Layer 2: 客户端入口与调用扫描
-│   ├── models.py      #   ClientEntry / UIRules / NetworkCall / IClientAdapter
-│   ├── js_ast.py      #   共享 Tree-sitter JS/TS/TSX/SFC 静态提取底座
+│   ├── repo_index.py  #   单次遍历线程安全文件、行列表与 SHA256[:12] 内容哈希缓存
+│   ├── normalizer.py  #   网关前缀、ContextPath、.do/.action 后缀与路径参数归一化
+│   └── graph_store.py #   CodeGraph SQLite 线程局部连接池、路由 CTE、跨层边、FTS5 与库表提取
+├── frontend/          # Layer 2a: 客户端入口与网络调用静态扫描
+│   ├── models.py      #   ClientEntry / UIRules / NetworkCall / IClientAdapter 3 方法 SPI
+│   ├── js_ast.py      #   Tree-sitter JS/TS/TSX/SFC 常量、导入、对象数组与调用链提取
 │   ├── generic.py     #   通用跨栈适配器 (React/Next/Tauri/TS/JS，支持 tsconfig paths)
-│   └── vue.py         #   Vue 2/3 存量加速适配器 (通过全部 4 套黄金基准)
-├── context/           # Layer 2: 轻量先验与静态上下文装配
+│   └── vue.py         #   Vue 2/3 存量加速适配器 (路由边界隔离、双 script、薄壳穿透)
+├── context/           # Layer 2b: 轻量先验目录与静态上下文装配
 │   ├── rules.py       #   4 字段便携规则层 (.casebuilder/rules.yml: id/role/when/text)
 │   ├── catalog.py     #   轻量字典/菜单/角色目录 (仓库静态枚举 + --dict-file/--context-file)
-│   └── builder.py     #   双通道切片融合、异常探测、Git 增量筛选与 Prompt 装配
-├── llm/               # Layer 3: 模型网关与领域契约
-│   ├── entities.py    #   单一领域模型 (FeatureAsset / SubUseCaseSpec / BusinessRuleEntity / TestCaseEntity)
-│   ├── schema.py      #   Pydantic Prompt 模板生成与紧凑校验错误压缩
+│   └── builder.py     #   双通道切片融合、5 类结构化异常探测、Git 增量筛选与 Prompt 装配
+├── llm/               # Layer 3a: 模型网关与强类型领域契约
+│   ├── entities.py    #   FeatureAsset / SubUseCaseSpec / BusinessRuleEntity / TestCaseEntity / Patch
+│   ├── schema.py      #   Pydantic Prompt 示例模板生成、紧凑校验错误压缩与弹性列表解析
 │   └── provider.py    #   OpenAI 兼容同步连接池网关 (tools XOR json_schema + RunTelemetry)
-├── agent/             # Layer 3: 极简实证智能体内核
-│   ├── ledger.py      #   统一 SourceLedger (观察文件/行区间、磁盘摘录与未观察区间诚实报告)
+├── agent/             # Layer 3b: 单轨实证智能体内核
+│   ├── ledger.py      #   SourceLedger (观察文件/行区间账本、注解上溯与未观察区间诚实报告)
 │   ├── tools.py       #   4 个只读工具 (codegraph_explore / read_code_lines / search_code / outline_file)
-│   ├── critic.py      #   Tier-1 确定性门禁 + 3 条语言无关 rule_lint
+│   ├── critic.py      #   Tier-1 确定性门禁 (v5) + 3 条语言无关 rule_lint
 │   ├── verifier.py    #   Tier-2 零历史预算装箱语义盲审器 (strict / warn / off)
-│   └── runner.py      #   单轨 AgentLoop + FeatureInvestigator (Explore -> Draft -> Gate -> Fix)
-├── store/             # Layer 4: 交付仓储与导出
-│   ├── repository.py  #   O(1) 增量落盘、drafts/ 驳回隔离、离线重导出
-│   └── exporters.py   #   Markdown / JSON / CSV 统一导出器
-├── audit.py           # 离线全仓体检、基线对比与 4 套黄金基准回归门禁
-├── pipeline.py        # 纯净调度器 (ThreadPoolExecutor、内容寻址 --resume、run.log、run_summary.json)
-└── cli.py             # 5 个核心子命令: scan | build | all | export | audit
+│   └── runner.py      #   单轨 AgentLoop + FeatureInvestigator (Explore -> Draft/Patch -> Gate -> Stage2)
+├── store/             # Layer 4a: 交付隔离仓储与多格式导出
+│   ├── repository.py  #   O(1) 增量落盘、drafts/ 驳回隔离与撤回、离线重导出
+│   └── exporters.py   #   Markdown / JSON / CSV 统一导出器 (含数据字典锚点联跳)
+├── audit.py           # Layer 4b: 离线全仓体检、基线回归对比与 4 套黄金基准门禁
+├── pipeline.py        # Layer 4b: 同步并发调度器 (ThreadPoolExecutor、内容寻址 --resume、run.log/summary)
+└── cli.py             # Layer 4b: 5 个核心子命令: scan | build | all | export | audit
 ```
 
 ---
 
-## 二、快速开始
+## 三、快速开始
 
-### 1. 安装依赖
-```bash
-pip install -r requirements.txt
-pip install -e .
-```
+### 1. 环境与安装
+* **Python**: `>= 3.10`
+* **CodeGraph CLI**（用于生成 `.codegraph/codegraph.db` 跨层拓扑图库）：
+  ```bash
+  npm install -g @colbymchenry/codegraph
+  ```
+* **安装项目依赖**：
+  ```bash
+  pip install -r requirements.txt
+  pip install -e .
+  ```
 
-### 2. 核心 5 命令工作流
+### 2. 标准 4 步工作流
 ```bash
-# 1. 目标项目建立 CodeGraph 图谱索引
+# 1. 目标项目建立/同步 CodeGraph 索引
 codegraph init -i
 
 # 2. 0-Token 扫描前端入口与离线体检
 python run_builder.py scan --project /path/to/repo
 python run_builder.py audit --project /path/to/repo --output audit_report.json
 
-# 3. 单模块或全量构建 (支持 --mode srs | full，--resume 断点续跑)
+# 3. 单模块调试或全仓并发构建 (支持 --mode srs | full，--resume 内容哈希断点续跑)
 python run_builder.py build --project /path/to/repo --entry 部门管理
 python run_builder.py all --project /path/to/repo --workers 4 --resume
 
-# 4. 纯离线重新导出 Markdown / JSON / CSV
+# 4. 纯离线重新导出 Markdown / JSON / CSV 交付包
 python run_builder.py export --project /path/to/repo
 ```
+
+> **AI 编程助手驱动**：仓库内置标准 Skill [skills/code2req/SKILL.md](skills/code2req/SKILL.md)，可引导 AI 编码助手自动执行上述索引、体检、生成与续跑闭环。
 
 ### 3. 运行测试与黄金基准门禁
 ```bash
 # 运行全部单元测试与架构净度守卫
 pytest -q
 
-# 运行 4 套脱敏黄金基准集回归门禁
+# 运行 4 套脱敏黄金基准回归门禁
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 
 ---
 
-## 三、交付产出物 (`output_cases/`)
+## 四、交付产出物 (`output_cases/`)
 
-- `README.md`：通过门禁的功能总览表（规则数、用例数、锚点命中率、语义实证率）
-- `features/*.md` & `features/*.json`：逐功能需求规格说明书与强类型结构化资产
-- `all_test_cases.json` / `test_cases_matrix.csv`：全量结构化 JSON 与 Excel/CSV 用例矩阵
-- `DATA_DICTIONARY.md`：已加载全局数据字典附录（有字典时输出）
-- `drafts/<sha256>.json`：未通过 Critic / 语义盲审门禁的隔离草稿（禁止污染正式交付）
-- `run_summary.json` & `run.log`：运行账单、分阶段耗时与详细日志
+仅同时通过 Tier-1 确定性门禁与 Tier-2 语义盲审的功能页才会进入正式交付目录；未通过门禁的草稿隔离写入 `drafts/` 并自动撤回旧版正式文件。
+
+* `README.md`：通过门禁的功能总览表（规则数、用例数、锚点命中率、语义实证率与详情链接）
+* `features/*.md` & `features/*.json`：逐功能需求规格说明书（含子用例、流程图、接口契约、库表映射、业务规则矩阵与验收用例）及强类型 JSON 资产
+* `all_test_cases.json` / `test_cases_matrix.csv`：全量结构化 JSON 与 UTF-8 BOM Excel 兼容用例矩阵
+* `DATA_DICTIONARY.md`：已加载全局数据字典附录（带锚点索引，供单页字段直连跳转）
+* `drafts/<sha256(key)>.json`：未通过门禁的隔离草稿与驳回明细（供 `--resume` 重试修复）
+* `run_summary.json` & `run.log`：运行级 `RunTelemetry` Token/耗时账单、门禁首过率、语义实证率、Top-5 最慢模块与过程日志
