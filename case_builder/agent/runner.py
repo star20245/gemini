@@ -408,7 +408,10 @@ class FeatureInvestigator:
         if not start_with_tools:
             init_prompt += "\n\n【直接输出模式】本轮工具调用已关闭，请直接依据上述真实源码输出以 `{` 开头的完整合法 JSON，严禁输出解释正文或工具调用请求。"
 
-        state: Dict[str, Any] = {"asset": None, "sem": None, "changed_rules": None, "body_changed": True, "patch_retries": 0}
+        state: Dict[str, Any] = {
+            "asset": None, "sem": None, "changed_rules": None,
+            "body_changed": True, "from_patch": False, "patch_retries": 0,
+        }
 
         def _hydrate_entry_defaults(asset: FeatureAsset) -> FeatureAsset:
             if not (asset.feature_name or "").strip():
@@ -431,11 +434,20 @@ class FeatureInvestigator:
             state["asset"] = merged
             state["changed_rules"] = changed_rules
             state["body_changed"] = body_changed
+            state["from_patch"] = True
             state["patch_retries"] += 1
             return SrsDraftOutput.model_validate(merged.model_dump())
 
         def gate(draft_obj: SrsDraftOutput, turn_no: int) -> GateResult:
-            asset = state["asset"] if (state["asset"] is not None and state["changed_rules"] is not None) else _hydrate_entry_defaults(draft_obj.to_feature_asset())
+            from_patch = bool(state["from_patch"])
+            state["from_patch"] = False
+            if from_patch and state["asset"] is not None:
+                asset = state["asset"]
+            else:
+                asset = _hydrate_entry_defaults(draft_obj.to_feature_asset())
+                state["sem"] = None
+                state["changed_rules"] = None
+                state["body_changed"] = True
             rep = verify_asset(asset, ctx, ledger, require_test_cases=False)
             sem: Optional[SemanticVerificationResult] = None
             if rep.passed and self.semantic_critic != "off":

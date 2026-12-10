@@ -334,3 +334,143 @@ def test_agent_loop_truncation_retry_disables_reasoning():
     res = loop.run("sys", "usr")
     assert res.output is not None
     assert efforts == [None, "none"]
+
+
+def test_v3_01_full_draft_after_failed_patch_replaces_stale_asset(tmp_path: Path):
+    """V3-01: PATCH fails Tier-1 -> next turn sends full draft -> gate must evaluate new draft & reset sem."""
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    # Turn 1: Draft triggers semantic CONTRADICTED -> Turn 2: PATCH introduces out-of-range line (Tier-1 fail)
+    # -> Turn 3: Model sends a clean FULL draft (bypasses patch_merger) -> must be validated & pass!
+    draft1 = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "v1",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限201"}],
+    }
+    sem_fail = {"verdicts": [{"rule_id": "BR_001", "verdict": "CONTRADICTED", "reason": "上限是200", "evidence_quote": "MAX_LEN = 200"}]}
+    bad_patch = {
+        "upsert_business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:999", "description": "越界行号"}],
+    }
+    clean_full_draft = {
+        "feature_name": "用户页-新版", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "v2",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
+    }
+    sem_ok = {"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "一致", "evidence_quote": "MAX_LEN = 200"}]}
+
+    provider = FakeProvider([
+        TurnResponse(parsed_dict=draft1, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft1)}),
+        TurnResponse(parsed_dict=sem_fail),
+        TurnResponse(parsed_dict=bad_patch, raw_assistant_msg={"role": "assistant", "content": json.dumps(bad_patch)}),
+        TurnResponse(parsed_dict=clean_full_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(clean_full_draft)}),
+        TurnResponse(parsed_dict=sem_ok),
+    ])
+    inv = FeatureInvestigator(provider, max_steps=4, max_critic_retries=1, semantic_critic="strict")
+    asset, report = inv.investigate(ctx, toolkit, mode="srs")
+    assert report.passed
+    assert asset.feature_name == "用户页-新版"
+    assert asset.business_rules[0].description == "上限200"
+
+
+def test_v3_02_body_contradiction_cannot_be_bypassed_by_rule_only_patch(tmp_path: Path):
+    """V3-02: Previous SEMANTIC_BODY_CONTRADICTION forces body recheck even when recheck_body=False."""
+    repo = _make_sample_repo(tmp_path)
+    ledger = SourceLedger(str(repo), str(repo))
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    asset = FeatureAsset.model_validate({
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM", "case_business_rules": "允许超过200字符"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "用户名不超过200字符"}],
+    })
+
+    prev_prov = FakeProvider([
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "MAX_LEN = 200"},
+            {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "正文写反", "evidence_quote": "name.length > MAX_LEN"},
+        ]})
+    ])
+    prev_res = SemanticEvidenceVerifier.verify(asset, ledger, prev_prov, mode="strict")
+    assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in prev_res.findings)
+
+    # Rule-only patch (changed_rule_ids=empty, recheck_body=False) must still re-run body_only check
+    next_prov = FakeProvider([
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "正文仍矛盾", "evidence_quote": "name.length > MAX_LEN"},
+        ]})
+    ])
+    res2 = SemanticEvidenceVerifier.verify(
+        asset, ledger, next_prov, mode="strict",
+        previous_result=prev_res, changed_rule_ids=set(), recheck_body=False,
+    )
+    assert len(next_prov.calls) == 1
+    assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in res2.findings)
+
+
+def test_v3_03_multi_anchor_unobserved_spans_tracked_per_file(tmp_path: Path):
+    """V3-03: Cross-file multi-anchor excerpts track visible spans per file independently."""
+    (tmp_path / "src").mkdir()
+    fa = tmp_path / "src" / "A.ts"
+    fb = tmp_path / "src" / "B.ts"
+    fa.write_text("\n".join(f"// A line {i}" for i in range(1, 41)) + "\n", encoding="utf-8")
+    fb.write_text("\n".join(f"// B line {i}" for i in range(1, 41)) + "\n", encoding="utf-8")
+
+    ledger = SourceLedger(str(tmp_path), str(tmp_path))
+    ledger.register("src/A.ts", origin="initial")
+    ledger.register("src/B.ts", origin="initial")
+    asset = FeatureAsset.model_validate({
+        "feature_name": "跨文件", "menu_path": "/ab", "api_endpoint": "无",
+        "business_rules": [{
+            "rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI",
+            "code_anchor": "src/A.ts:2-4; src/B.ts:30-32", "description": "跨文件联动校验",
+        }],
+    })
+    items = SemanticEvidenceVerifier.extract_items(asset, ledger, radius=1, max_lines=20)
+    assert len(items) == 1
+    unobs = SemanticEvidenceVerifier._unobserved_spans_for_items(items, ledger)
+    joined = "\n".join(unobs)
+    assert "A.ts" in joined and "B.ts" in joined
+    # B.ts lines 1-28 must NOT be masked by A.ts lines 1-5
+    b_line = next(u for u in unobs if "B.ts" in u)
+    assert "L1-" in b_line
+
+
+def test_v3_04_codegraph_explore_registers_only_rendered_lines(tmp_path: Path):
+    """V3-04: codegraph_explore must register only lines actually rendered within char_budget."""
+    import sqlite3
+    from case_builder.workspace.graph_store import GraphStore
+    from case_builder.workspace.repo_index import RepoIndex
+
+    (tmp_path / "src").mkdir()
+    big = tmp_path / "src" / "BigService.java"
+    # 80 long lines (~80 chars each = 6400 chars > 2200 budget)
+    big.write_text("\n".join(f"public void step{i:02d}() {{ String payload = \"{'x' * 50}_{i:02d}\"; }}" for i in range(1, 81)) + "\n", encoding="utf-8")
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    db_path = db_dir / "codegraph.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
+    conn.execute("INSERT INTO nodes VALUES ('n1', 'class', 'BigService', 'com.demo.BigService', 'src/BigService.java', 'java', 1, 80)")
+    conn.commit()
+    conn.close()
+
+    ridx = RepoIndex(str(tmp_path))
+    gs = GraphStore(str(tmp_path), repo_index=ridx)
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
+    toolkit = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=ridx, graph_store=gs, ledger=ledger)
+    assert not hasattr(toolkit, "_register_from_text")
+
+    out = toolkit.codegraph_explore("BigService")
+    assert "片段已截断" in out
+    matched = ledger.match("src/BigService.java")
+    assert matched is not None
+    # Early rendered line is observed; line 75 beyond char_budget is NOT observed
+    assert ledger.is_range_observed(matched, 1, 5)[0] is True
+    assert ledger.is_range_observed(matched, 75, 78)[0] is False

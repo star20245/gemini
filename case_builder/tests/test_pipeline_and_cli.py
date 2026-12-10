@@ -101,3 +101,48 @@ def test_cli_minimal_5_commands():
     for cmd in (["scan"], ["build", "--entry", "foo"], ["all", "--limit", "5"], ["export"], ["audit", "--golden-dir", "x"]):
         ns = parser.parse_args(cmd)
         assert ns.command == cmd[0]
+
+
+def test_v3_05_markdown_exporter_page_elements_and_dict_catalog(tmp_path: Path):
+    """V3-05: MarkdownExporter renders page_elements and wires DictCatalog inline hints."""
+    from case_builder.context.catalog import DictCatalog, DictDefinition, DictItem
+    from case_builder.llm.entities import FeatureAsset
+    from case_builder.store.exporters import MarkdownExporter
+
+    catalog = DictCatalog(dictionaries={
+        "ORDER_STATUS": DictDefinition(
+            dict_code="ORDER_STATUS",
+            dict_name="订单状态",
+            items=[DictItem(value="0", label="待支付"), DictItem(value="1", label="已支付")],
+        ),
+        "BIG_REGION": DictDefinition(
+            dict_code="BIG_REGION",
+            dict_name="大区",
+            items=[DictItem(value=str(i), label=f"区{i}") for i in range(10)],
+        ),
+    })
+    asset = FeatureAsset.model_validate({
+        "feature_name": "概览看板",
+        "menu_path": "/dashboard",
+        "api_endpoint": "GET /api/dash",
+        "sub_use_cases": [{
+            "use_case_name": "看板展示",
+            "scene_type": "CUSTOM_PAGE",
+            "form_fields": [{"label": "状态", "widget_type": "select", "dict_code": "ORDER_STATUS", "business_rule": "必填"}],
+            "list_columns": [{"label": "区域", "dict_code": "BIG_REGION", "display_rule": "按编码映射"}],
+            "filters": [{"label": "未知项", "widget_type": "select", "dict_code": "MISSING_DICT", "description": "按字典筛选"}],
+            "page_elements": [{"element": "指标卡片", "description": "展示近7日订单总量"}],
+        }],
+    })
+    md_path = tmp_path / "dash.md"
+    dict_path = tmp_path / "DATA_DICTIONARY.md"
+    MarkdownExporter.export_feature(asset, str(md_path), dict_catalog=catalog)
+    MarkdownExporter.export_data_dictionary(catalog, str(dict_path))
+
+    md = md_path.read_text(encoding="utf-8")
+    assert "**页面元素**" in md
+    assert "指标卡片" in md and "展示近7日订单总量" in md
+    assert "0=待支付、1=已支付" in md
+    assert "../DATA_DICTIONARY.md#big_region" in md
+    assert "[待补录字典: MISSING_DICT]" in md
+    assert '<a id="big_region"></a>' in dict_path.read_text(encoding="utf-8")

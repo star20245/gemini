@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
-from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS, CODE_FILE_PATTERN
+from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS
+from ..utils import render_numbered_lines
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
 from .ledger import SourceLedger
@@ -128,16 +129,6 @@ class LocalCodeGraphToolkit:
         self.ledger = ledger
         self.focus_dir = (focus_dir or "").strip().replace("\\", "/").strip("/")
 
-    def _register_from_text(self, text: str) -> None:
-        pat = re.compile(rf"(?P<p>{CODE_FILE_PATTERN})(?::(?P<s>\d+)(?:-(?P<e>\d+))?)?")
-        for m in pat.finditer(text or ""):
-            if abs_p := self.ledger.safe_resolve(m.group("p")):
-                rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
-                if not self.graph_store.is_ignored_path(rel):
-                    s = int(m.group("s")) if m.group("s") else None
-                    e = int(m.group("e")) if m.group("e") else s
-                    self.ledger.register(rel, start_line=s, end_line=e, origin="tool")
-
     def read_code_lines(self, file_path: str, start: int = 1, end: int = 120) -> str:
         abs_p = self.ledger.safe_resolve(file_path)
         if not abs_p:
@@ -188,10 +179,18 @@ class LocalCodeGraphToolkit:
                 fp = node["file_path"]
                 sl, el = node["start_line"], min(node["end_line"], node["start_line"] + 90)
                 lines = self.repo_index.read_lines(fp)
+                reg_span: Optional[Tuple[int, int]] = None
                 if lines:
                     s_c, e_c = max(1, sl), min(len(lines), el)
-                    self.ledger.register(fp, start_line=s_c, end_line=e_c, origin="tool")
-                    code = "\n".join(f"{i}: {lines[i - 1].rstrip()}" for i in range(s_c, e_c + 1))
+                    code, actual_end, _ = render_numbered_lines(
+                        lines,
+                        start_line=s_c,
+                        end_line=e_c,
+                        char_budget=2200,
+                        truncation_hint="// ... (片段已截断，请用 read_code_lines 补读)",
+                    )
+                    if code:
+                        reg_span = (s_c, actual_end)
                 else:
                     code = "// [磁盘未找到源码]"
                 graph = self.graph_store.explore_node_graph(node, max_depth=2, max_outgoing=8, max_incoming=3, conn=conn)
@@ -200,11 +199,13 @@ class LocalCodeGraphToolkit:
                     rel_lines.append(f"  -> [{out_n['kind']}] {out_n['name']} ({out_n['file_path']}:{out_n['start_line']}-{out_n['end_line']})")
                 for impl_n in graph["implementations"][:3]:
                     rel_lines.append(f"  => [impl] {impl_n['name']} ({impl_n['file_path']}:{impl_n['start_line']}-{impl_n['end_line']})")
-                blk = f"### [{node['kind']}] {node['name']} ({fp}:{sl}-{el})\n```\n{code[:2200]}\n```"
+                blk = f"### [{node['kind']}] {node['name']} ({fp}:{sl}-{el})\n```\n{code}\n```"
                 if rel_lines:
                     blk += "\n调用关系:\n" + "\n".join(rel_lines)
                 if used + len(blk) > max_chars and blocks:
                     break
+                if reg_span is not None:
+                    self.ledger.register(fp, start_line=reg_span[0], end_line=reg_span[1], origin="tool")
                 blocks.append(blk)
                 used += len(blk)
         result = "\n\n".join(blocks)

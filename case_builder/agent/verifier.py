@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
@@ -170,14 +171,27 @@ class SemanticEvidenceVerifier:
             batches.append(cur)
         return batches
 
-    @staticmethod
-    def _unobserved_spans_for_items(items: Sequence[RuleEvidenceItem], ledger: SourceLedger) -> List[str]:
+    _MULTI_ANCHOR_HEADER_RE = re.compile(r"^// === ([^:\n]+?)(?::\d+[^\n]*)? ===\n", re.M)
+
+    @classmethod
+    def _unobserved_spans_for_items(cls, items: Sequence[RuleEvidenceItem], ledger: SourceLedger) -> List[str]:
         visible: Dict[str, List[Tuple[int, int]]] = {}
         for it in items:
+            excerpt = it.code_excerpt or ""
+            headers = list(cls._MULTI_ANCHOR_HEADER_RE.finditer(excerpt))
+            if headers:
+                for idx, match in enumerate(headers):
+                    chunk_file = match.group(1).strip()
+                    start_pos = match.end()
+                    end_pos = headers[idx + 1].start() if idx + 1 < len(headers) else len(excerpt)
+                    spans = SourceLedger.parse_excerpt_line_spans(excerpt[start_pos:end_pos])
+                    if chunk_file and spans:
+                        visible.setdefault(chunk_file, []).extend(spans)
+                continue
             refs = [r for r in CodeAnchor.references(it.anchor_str) if r.file and r.grounding != "inferred"]
             if not refs:
                 continue
-            spans = SourceLedger.parse_excerpt_line_spans(it.code_excerpt)
+            spans = SourceLedger.parse_excerpt_line_spans(excerpt)
             if spans:
                 visible.setdefault(refs[0].file, []).extend(spans)
         return ledger.compute_unobserved_spans(visible)
@@ -218,7 +232,11 @@ class SemanticEvidenceVerifier:
                     reused_verdicts[rid_u] = pv
 
         items_to_check = [it for it in items if it.rule_id.upper() not in reused_verdicts]
-        need_body_check = bool(recheck_body)
+        had_body_issue = bool(
+            previous_result is not None
+            and any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in previous_result.findings)
+        )
+        need_body_check = bool(recheck_body or had_body_issue)
 
         loaded_rules = list(rules) if rules is not None else load_rules(ledger.project_root, include_user_rules=include_user_rules)
         judge_rules = match_rules(
@@ -227,7 +245,7 @@ class SemanticEvidenceVerifier:
         )
         judge_rules_block = format_rules_prompt(judge_rules, role="judge")
         srs_claims = cls._extract_srs_claims(asset) if need_body_check else []
-        batches = cls._pack_batches(items_to_check) if items_to_check else ([items[:4]] if srs_claims else [])
+        batches = cls._pack_batches(items_to_check) if items_to_check else ([items[:12]] if srs_claims else [])
         item_by_id = {it.rule_id.upper(): it for it in items}
 
         all_verdicts: List[RuleSemanticVerdict] = [reused_verdicts[it.rule_id.upper()] for it in items if it.rule_id.upper() in reused_verdicts]
@@ -243,7 +261,7 @@ class SemanticEvidenceVerifier:
             }
             if body_only:
                 payload["rules_reference"] = [
-                    {"rule_id": it.rule_id, "code_anchor": it.anchor_str, "code_excerpt": it.code_excerpt}
+                    {"rule_id": it.rule_id, "code_anchor": it.anchor_str, "code_excerpt": it.code_excerpt[:700]}
                     for it in batch
                 ]
             if unobs := cls._unobserved_spans_for_items(batch, ledger):

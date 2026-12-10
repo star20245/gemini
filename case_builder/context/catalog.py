@@ -163,6 +163,19 @@ class DictCatalog(BaseModel):
             return ""
         return f"- 已实证绑定角色: {', '.join(roles)}（actors 请优先引用上述实证角色）"
 
+    def format_inline_hint(self, dict_code: str) -> str:
+        code = (dict_code or "").strip()
+        if not code:
+            return ""
+        defn = self.get(code)
+        if defn and defn.items:
+            if len(defn.items) <= 8:
+                vals = "、".join(f"{it.value}={it.label}" for it in defn.items)
+                return f"[字典 `{defn.dict_code}`: {vals}]"
+            slug = self.anchor_slug(defn.dict_code)
+            return f"[字典 `{defn.dict_code}` 共 {len(defn.items)} 项，详见 [全局数据字典](../DATA_DICTIONARY.md#{slug})]"
+        return f"[待补录字典: {code}]"
+
     def format_for_prompt(self, dict_codes: Sequence[str]) -> str:
         lines: List[str] = []
         for code in dict_codes:

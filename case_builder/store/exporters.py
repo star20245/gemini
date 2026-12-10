@@ -46,6 +46,16 @@ class CsvExporter:
 
 class MarkdownExporter:
     @staticmethod
+    def _with_dict(text: str, dict_code: str, dict_catalog: Optional[DictCatalog]) -> str:
+        base = _esc(text)
+        if dict_catalog is None or not (dict_code or "").strip():
+            return base
+        hint = _esc(dict_catalog.format_inline_hint(dict_code))
+        if not hint or hint in base:
+            return base
+        return f"{base} {hint}".strip()
+
+    @staticmethod
     def export_feature(asset: FeatureAsset, output_path: str, dict_catalog: Optional[DictCatalog] = None) -> None:
         lines: List[str] = [
             f"# {asset.feature_name}",
@@ -76,15 +86,22 @@ class MarkdownExporter:
                 if uc.form_fields:
                     lines.extend(["", "**表单字段**", "", "| 字段 | 控件 | 业务规则 |", "| :--- | :--- | :--- |"])
                     for f in uc.form_fields:
-                        lines.append(f"| {_esc(f.label)} | {_esc(f.widget_type)} | {_esc(f.business_rule)} |")
+                        rule_txt = MarkdownExporter._with_dict(f.business_rule, f.dict_code, dict_catalog)
+                        lines.append(f"| {_esc(f.label)} | {_esc(f.widget_type)} | {rule_txt} |")
                 if uc.list_columns:
                     lines.extend(["", "**列表列定义**", "", "| 列名 | 显示规则 |", "| :--- | :--- |"])
                     for c in uc.list_columns:
-                        lines.append(f"| {_esc(c.label)} | {_esc(c.display_rule)} |")
+                        disp_txt = MarkdownExporter._with_dict(c.display_rule, c.dict_code, dict_catalog)
+                        lines.append(f"| {_esc(c.label)} | {disp_txt} |")
                 if uc.filters:
                     lines.extend(["", "**筛选条件**", "", "| 条件 | 控件 | 说明 |", "| :--- | :--- | :--- |"])
                     for flt in uc.filters:
-                        lines.append(f"| {_esc(flt.label)} | {_esc(flt.widget_type)} | {_esc(flt.description)} |")
+                        flt_txt = MarkdownExporter._with_dict(flt.description, flt.dict_code, dict_catalog)
+                        lines.append(f"| {_esc(flt.label)} | {_esc(flt.widget_type)} | {flt_txt} |")
+                if uc.page_elements:
+                    lines.extend(["", "**页面元素**", "", "| 元素 | 说明 |", "| :--- | :--- |"])
+                    for pe in uc.page_elements:
+                        lines.append(f"| {_esc(pe.element)} | {_esc(pe.description)} |")
                 if uc.buttons:
                     lines.extend(["", "**操作按钮**", "", "| 按钮 | 逻辑 |", "| :--- | :--- |"])
                     for b in uc.buttons:
@@ -137,7 +154,9 @@ class MarkdownExporter:
             lines.append("当前未加载到全局数据字典。")
         else:
             for code, defn in sorted(dict_catalog.dictionaries.items()):
+                slug = dict_catalog.anchor_slug(defn.dict_code)
                 lines.extend([
+                    f'<a id="{slug}"></a>',
                     f"## `{defn.dict_code}`" + (f" ({defn.dict_name})" if defn.dict_name else ""),
                     f"- 来源: `{defn.source_tag()}`", "",
                     "| 枚举值 | 显示标签 |", "| :--- | :--- |",
