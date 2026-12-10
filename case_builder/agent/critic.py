@@ -47,15 +47,24 @@ class CriticReport(BaseModel):
     rule_lint_summary: Dict[str, Any] = Field(default_factory=dict)
 
     def merge(self, extra: List[CriticFinding]) -> None:
+        existing_keys = {(f.code, f.severity, f.stage, f.message) for f in self.findings}
+        added_issues = 0
         for f in extra:
+            key = (f.code, f.severity, f.stage, f.message)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
             self.findings.append(f)
             if f.severity == "ISSUE":
                 if f.message not in self.issues:
                     self.issues.append(f.message)
                 self.passed = False
+                added_issues += 1
             else:
                 if f.message not in self.warnings:
                     self.warnings.append(f.message)
+        if added_issues > 0:
+            self.grounding_score = round(max(0.0, self.grounding_score - 0.15 * added_issues), 4)
 
 
 def run_rule_lint(asset: FeatureAsset, ledger: SourceLedger) -> Tuple[List[CriticFinding], Dict[str, Any]]:
@@ -147,18 +156,38 @@ def verify_asset(
                 all_ok = False
                 findings.append(CriticFinding(code="UNOBSERVED_ANCHOR", message=f"规则 {rid} 引用的文件 `{ref.file}` 不在本轮已观察源码中，严禁伪造锚点。"))
                 continue
+            lines = ledger.read_lines(matched) if ledger.on_disk else None
             if ref.line_start is not None:
-                if ledger.on_disk:
-                    lines = ledger.read_lines(matched)
-                    if lines is not None and (ref.line_start < 1 or (ref.line_end or ref.line_start) > len(lines)):
-                        all_ok = False
-                        findings.append(CriticFinding(code="ANCHOR_LINE_OUT_OF_RANGE", message=f"规则 {rid} 锚点 `{ref.format_str()}` 行号超出文件总行数 ({len(lines)})。"))
-                        continue
-                obs_ok, obs_spans = ledger.is_range_observed(matched, ref.line_start, ref.line_end or ref.line_start)
+                end_ln = ref.line_end if ref.line_end is not None else ref.line_start
+                if ref.line_start < 1 or end_ln < ref.line_start:
+                    all_ok = False
+                    findings.append(CriticFinding(code="ANCHOR_LINE_OUT_OF_RANGE", message=f"规则 {rid} 锚点 `{ref.format_str()}` 行号区间非法（起始行 {ref.line_start}，结束行 {end_ln}）。"))
+                    continue
+                if lines is not None and end_ln > len(lines):
+                    all_ok = False
+                    findings.append(CriticFinding(code="ANCHOR_LINE_OUT_OF_RANGE", message=f"规则 {rid} 锚点 `{ref.format_str()}` 行号超出文件总行数 ({len(lines)})。"))
+                    continue
+                obs_ok, obs_spans = ledger.is_range_observed(matched, ref.line_start, end_ln)
                 if not obs_ok:
                     all_ok = False
                     spans_txt = ", ".join(f"L{s}-{e}" for s, e in (obs_spans or [])) or "无"
                     findings.append(CriticFinding(code="ANCHOR_LINE_UNOBSERVED", message=f"规则 {rid} 锚点 `{ref.format_str()}` 未被本轮读取过（已读区间: {spans_txt}），请先调 `read_code_lines` 核实。"))
+                    continue
+            sym = (ref.symbol or "").strip()
+            if sym and lines is not None:
+                base_sym = sym.split(".")[-1].split("#")[-1].strip()
+                if base_sym:
+                    sym_pat = re.compile(rf"(?<![\w$]){re.escape(base_sym)}(?![\w$])")
+                    if ref.line_start is not None:
+                        end_ln = ref.line_end if ref.line_end is not None else ref.line_start
+                        lo = max(0, ref.line_start - 4)
+                        hi = min(len(lines), end_ln + 3)
+                        haystack = "\n".join(lines[lo:hi])
+                    else:
+                        haystack = "\n".join(lines)
+                    if not sym_pat.search(haystack):
+                        all_ok = False
+                        findings.append(CriticFinding(code="ANCHOR_SYMBOL_NOT_FOUND", message=f"规则 {rid} 锚点符号 `{sym}` 未在 `{matched.name}` 对应源码区间中出现。"))
         if all_ok:
             grounded_count += 1
 
@@ -182,19 +211,49 @@ def verify_asset(
         if rule_ids and unknown_refs:
             findings.append(CriticFinding(code="INVALID_RULE_REF", stage="STAGE2_CASES", message=f"用例 {tc.case_id} 引用了不存在的规则编号: {', '.join(unknown_refs)}。"))
 
-    # 5. Unresolved dictionary hallucination guard (WARNING)
+    # 5. Unresolved dictionary hallucination guard (WARNING, granular per field & rule)
     if ctx.unresolved_dict_codes:
-        full_text = "\n".join(r.description for r in asset.business_rules)
-        for code in ctx.unresolved_dict_codes:
-            if code in full_text and HALLUCINATED_ENUM_RE.search(full_text):
-                findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
-
-    # 6. Actor grounding (WARNING if fabricated specific roles without role snapshot)
-    if not ctx.known_roles:
+        warned_dict_keys: Set[Tuple[str, str]] = set()
         for uc in asset.sub_use_cases:
-            act = (uc.actors or "").strip()
-            if act and not any(h in act for h in GENERIC_ACTOR_HINTS) and re.search(r"(?:经理|主管|专员|主任|财务|审计|审批人|管理员)", act):
-                findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"子用例 `{uc.use_case_name}` 提及具体角色 `{act}` 但无实证角色快照支持。"))
+            for fld in uc.form_fields:
+                fld_txt = f"{fld.dict_code} {fld.business_rule}".strip()
+                for code in ctx.unresolved_dict_codes:
+                    if (fld.dict_code == code or code in fld_txt) and HALLUCINATED_ENUM_RE.search(fld.business_rule or ""):
+                        k = (code, f"field:{uc.use_case_name}:{fld.label}")
+                        if k not in warned_dict_keys:
+                            warned_dict_keys.add(k)
+                            findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"表单字段 `{fld.label}` 引用的字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
+        for idx, r in enumerate(asset.business_rules, 1):
+            rid = (r.rule_id or f"BR_{idx:03d}").strip()
+            desc = r.description or ""
+            for code in ctx.unresolved_dict_codes:
+                if code in desc and HALLUCINATED_ENUM_RE.search(desc):
+                    k = (code, f"rule:{rid}")
+                    if k not in warned_dict_keys:
+                        warned_dict_keys.add(k)
+                        findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"规则 {rid} 引用的字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
+
+    # 6. Actor grounding (WARNING, zero-hardcoding reverse corpus check)
+    corpus_lower = (ctx.source_corpus or "").lower()
+    known_roles_lower = [r.strip().lower() for r in (ctx.known_roles or ()) if r and r.strip()]
+    for uc in asset.sub_use_cases:
+        act = (uc.actors or "").strip()
+        if not act:
+            continue
+        cleaned = re.sub(r"[（(][^（）()]*[）)]", " ", act)
+        tokens = [t.strip() for t in re.split(r"[,，、/|；;\s]+", cleaned) if t.strip()]
+        for tok in tokens:
+            if any(h in tok for h in GENERIC_ACTOR_HINTS):
+                continue
+            tl = tok.lower()
+            if any(kr in tl or tl in kr for kr in known_roles_lower):
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_:.-]+", tok) and (":" in tok or "_" in tok) and tl in corpus_lower:
+                continue
+            if tl and tl in corpus_lower:
+                continue
+            findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"子用例 `{uc.use_case_name}` 提及角色 `{tok}` 未在实证角色快照或本轮源码中出现。"))
+            break
 
     # 7. Critical write endpoints coverage (WARNING)
     if ctx.network_calls and asset.api_contracts:

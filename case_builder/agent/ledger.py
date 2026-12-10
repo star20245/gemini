@@ -184,6 +184,17 @@ class SourceLedger:
         except OSError:
             return None
 
+    @staticmethod
+    def _is_trivial_bridge_line(line: str) -> bool:
+        s = (line or "").strip()
+        if not s:
+            return True
+        if s.startswith(("//", "#", "--", "/*", "*", "*/", "<!--", "-->", "@", "#[")):
+            return True
+        if re.fullmatch(r"</?(?:template|script|style)(?:\s[^>]*)?>", s, re.I):
+            return True
+        return False
+
     def is_range_observed(self, source: Path, start: int, end: int, tolerance: int = 2) -> Tuple[bool, Optional[List[Tuple[int, int]]]]:
         with self._lock:
             if source not in self._observed_ranges or self._observed_ranges[source] is None:
@@ -192,6 +203,20 @@ class SourceLedger:
         if not raw:
             return False, []
         merged = self.merge_spans(raw, gap=max(1, tolerance))
+        if self.on_disk and len(merged) > 1:
+            lines = self.read_lines(source)
+            if lines:
+                bridged: List[Tuple[int, int]] = [merged[0]]
+                for s_ln, e_ln in merged[1:]:
+                    prev_s, prev_e = bridged[-1]
+                    gap_len = s_ln - prev_e - 1
+                    if 1 <= gap_len <= 12 and s_ln - 1 <= len(lines) and all(
+                        self._is_trivial_bridge_line(lines[ln - 1]) for ln in range(prev_e + 1, s_ln)
+                    ):
+                        bridged[-1] = (prev_s, max(prev_e, e_ln))
+                    else:
+                        bridged.append((s_ln, e_ln))
+                merged = bridged
         for rs, re_ln in merged:
             if start >= rs - tolerance and end <= re_ln + tolerance:
                 return True, None
@@ -212,10 +237,24 @@ class SourceLedger:
         if not lines:
             return None
         total = len(lines)
-        ls = max(1, min(total, anchor.line_start or 1))
-        le = max(ls, min(total, anchor.line_end or ls))
+        if anchor.line_start is None:
+            sym = (anchor.symbol or "").strip()
+            if sym:
+                base_sym = sym.split(".")[-1].split("#")[-1].strip()
+                pat = re.compile(rf"(?<![\w$]){re.escape(base_sym)}(?![\w$])") if base_sym else None
+                hit_ln = next((i for i, ln in enumerate(lines, 1) if pat and pat.search(ln)), None)
+                if hit_ln is None:
+                    return None
+                ls = le = hit_ln
+            else:
+                ls = le = 1
+        else:
+            ls = max(1, min(total, anchor.line_start))
+            le = max(ls, min(total, anchor.line_end or ls))
 
         win_s, win_e = max(1, ls - radius), min(total, le + radius)
+        header_end: Optional[int] = None
+        enclosing_start: Optional[int] = None
         if expand_enclosing and self.graph_store is not None and self.project_root:
             try:
                 rel = source.relative_to(Path(self.project_root).resolve()).as_posix()
@@ -223,8 +262,34 @@ class SourceLedger:
                 rel = source.as_posix()
             if enc := self.graph_store.find_enclosing_node(rel, ls):
                 es, ee = max(1, enc[0]), min(total, enc[1])
+                # Look back up to 6 lines for immediately adjacent annotations (@ / #[)
+                scan_ln = es - 1
+                steps = 0
+                while scan_ln >= 1 and steps < 6:
+                    st = lines[scan_ln - 1].strip()
+                    if st.startswith(("@", "#[")):
+                        es = scan_ln
+                        scan_ln -= 1
+                        steps += 1
+                    elif not st and scan_ln > 1 and lines[scan_ln - 2].strip().startswith(("@", "#[")):
+                        scan_ln -= 1
+                        steps += 1
+                    else:
+                        break
                 if (ee - es + 1) <= max_lines:
                     win_s, win_e = min(win_s, es), max(win_e, ee)
+                elif win_s > es:
+                    enclosing_start = es
+                    header_end = min(win_s - 1, es + 5, ee)
+
+        if enclosing_start is not None and header_end is not None and header_end >= enclosing_start:
+            hdr_count = header_end - enclosing_start + 1
+            body_budget = max(1, max_lines - hdr_count)
+            if (win_e - win_s + 1) > body_budget:
+                win_e = min(total, win_s + body_budget - 1)
+            hdr_lines = [f"{ln}: {lines[ln - 1]}" for ln in range(enclosing_start, header_end + 1)]
+            body_lines = [f"{ln}: {lines[ln - 1]}" for ln in range(win_s, win_e + 1)]
+            return "\n".join(hdr_lines + ["... (方法体中间省略)"] + body_lines)
 
         if (win_e - win_s + 1) > max_lines:
             win_e = min(total, win_s + max_lines - 1)

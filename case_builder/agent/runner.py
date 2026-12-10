@@ -121,6 +121,8 @@ class AgentLoop:
         require_initial_tool: bool = False,
         start_with_tools: bool = True,
         max_calls_per_turn: int = 4,
+        max_history_tool_chars: int = 14000,
+        soft_tool_output_chars: int = 1800,
         patch_schema: Optional[Type[BaseModel]] = None,
         patch_merger: Optional[Callable[[Any, Any], Any]] = None,
         can_use_patch: Optional[Callable[[Any], bool]] = None,
@@ -134,9 +136,18 @@ class AgentLoop:
         self.require_initial_tool = require_initial_tool
         self.start_with_tools = start_with_tools
         self.max_calls_per_turn = max_calls_per_turn
+        self.max_history_tool_chars = max(0, int(max_history_tool_chars))
+        self.soft_tool_output_chars = max(200, int(soft_tool_output_chars))
         self.patch_schema = patch_schema
         self.patch_merger = patch_merger
         self.can_use_patch = can_use_patch
+
+    @staticmethod
+    def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
+        txt = (content or "").strip()
+        if len(txt) > limit:
+            txt = txt[:limit] + "\n... [内容过长已折叠]"
+        return {"role": "assistant", "content": txt or "[空响应]"}
 
     @staticmethod
     def _call_sig(tc: ToolCall) -> str:
@@ -161,16 +172,18 @@ class AgentLoop:
 
         result = LoopResult(messages=messages)
         openai_tools = self.tools.to_openai_tools() if len(self.tools) > 0 else None
-        phase: Literal["EXPLORE", "DRAFT"] = "EXPLORE" if (openai_tools and self.max_tool_turns > 0 and self.start_with_tools) else "DRAFT"
-        max_total_turns = max(3, self.max_tool_turns + self.max_gate_retries * 4 + 4)
+        eff_max_tool_turns = self.max_tool_turns
+        phase: Literal["EXPLORE", "DRAFT"] = "EXPLORE" if (openai_tools and eff_max_tool_turns > 0 and self.start_with_tools) else "DRAFT"
+        max_total_turns = max(3, eff_max_tool_turns + self.max_gate_retries * 4 + 4)
         seen_calls: Set[str] = set()
+        cum_tool_chars = 0
         format_retries = 0
         patch_active = False
         disable_reasoning_next = False
 
         for turn_no in range(1, max_total_turns + 1):
             result.steps_taken = turn_no
-            if result.tool_turns >= self.max_tool_turns:
+            if result.tool_turns >= eff_max_tool_turns:
                 phase = "DRAFT"
             can_tools = phase == "EXPLORE" and openai_tools is not None
             use_patch = (not can_tools) and patch_active and self.patch_schema is not None and result.output is not None
@@ -243,9 +256,12 @@ class AgentLoop:
                         tres = exec_map[idx]
                         result.tool_history.append(f"Step{turn_no}:{tc.name}({tres.normalized_args or tc.arguments})")
                         out = tres.output
+                    if self.max_history_tool_chars > 0 and cum_tool_chars >= self.max_history_tool_chars and len(out) > self.soft_tool_output_chars:
+                        out = out[:self.soft_tool_output_chars] + "\n... (工具历史已达软预算，本条输出已截断)"
+                    cum_tool_chars += len(out)
                     messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out})
 
-                if result.tool_turns >= self.max_tool_turns:
+                if result.tool_turns >= eff_max_tool_turns:
                     phase = "DRAFT"
                     messages.append({"role": "user", "content": "【直接输出模式】探索轮次已用尽，工具已关闭，请直接输出以 `{` 开头的完整合法 JSON。"})
                 continue
@@ -299,6 +315,7 @@ class AgentLoop:
                         return result
                     result.error_message = f"Schema 校验失败: {err}"
                     raise ValueError(result.error_message) from exc
+                messages.append(self._compact_assistant_msg(turn.content))
                 messages.append({"role": "user", "content": f"### [JSON Schema 校验失败 - 请仅修正以下字段后重新输出合法 JSON]\n{err}"})
                 phase = "DRAFT"
                 continue
@@ -329,8 +346,8 @@ class AgentLoop:
             messages.append({"role": "user", "content": gate_res.feedback or "门禁未通过，请修正后重新输出。"})
             patch_active = bool(self.patch_schema is not None and self.patch_merger is not None and (self.can_use_patch is None or self.can_use_patch(result.output)))
             if gate_res.allow_tools and openai_tools is not None:
-                if result.tool_turns >= self.max_tool_turns:
-                    self.max_tool_turns += 1
+                if result.tool_turns >= eff_max_tool_turns:
+                    eff_max_tool_turns += 1
                 phase = "EXPLORE"
             else:
                 phase = "DRAFT"
@@ -506,16 +523,44 @@ class FeatureInvestigator:
         asset: FeatureAsset = state["asset"] or loop_res.output.to_feature_asset()  # type: ignore[union-attr]
         critic: CriticReport = loop_res.gate_result.payload if loop_res.gate_result else CriticReport(passed=False, issues=["缺少门禁报告"])
 
-        # Clean sequential Stage 2 (KV-cache prefix reuse) ONLY after Stage 1 passes
+        # Clean sequential Stage 2 (KV-cache prefix reuse when <=140k chars; compact fallback otherwise)
         if mode == "full" and critic.passed and not asset.test_cases:
-            s2_msgs = list(loop_res.messages) + [{"role": "user", "content": STAGE2_FOLLOWUP_PROMPT}]
+            prefix_chars = sum(len(str(m.get("content") or "")) for m in loop_res.messages)
+            if prefix_chars <= 140_000:
+                s2_msgs = list(loop_res.messages) + [{"role": "user", "content": STAGE2_FOLLOWUP_PROMPT}]
+            else:
+                compact_srs = json.dumps({
+                    "feature_name": asset.feature_name,
+                    "menu_path": asset.menu_path,
+                    "api_endpoint": asset.api_endpoint,
+                    "summary": asset.summary,
+                    "sub_use_cases": [
+                        {"use_case_name": u.use_case_name, "scene_type": u.scene_type, "case_business_rules": u.case_business_rules[:500]}
+                        for u in asset.sub_use_cases[:8]
+                    ],
+                    "business_rules": [
+                        {"rule_id": r.rule_id, "rule_type": r.rule_type, "tier": r.tier, "code_anchor": r.code_anchor, "description": r.description}
+                        for r in asset.business_rules
+                    ],
+                }, ensure_ascii=False)
+                s2_msgs = [
+                    {"role": "system", "content": "你是资深 QA 测试架构师，请基于已核实的 SRS 需求规格与业务规则输出结构化测试用例 JSON。"},
+                    {"role": "user", "content": f"### [已核实 SRS 规格]\n{compact_srs}\n\n{STAGE2_FOLLOWUP_PROMPT}"},
+                ]
             s2_last_err = ""
+            s2_effort: Optional[str] = None
             for attempt in range(2):
+                s2_turn = None
                 try:
                     with llm_call_stage("STAGE2"):
-                        s2_turn = self.provider.chat_turn(s2_msgs, temperature=0.2, response_schema=Stage2TestCasesOutput)
-                    if s2_turn.truncated or not isinstance(s2_turn.parsed_dict, dict):
-                        raise ValueError("Stage2 输出截断或非合法 JSON")
+                        s2_turn = self.provider.chat_turn(
+                            s2_msgs, temperature=0.2, reasoning_effort=s2_effort, response_schema=Stage2TestCasesOutput,
+                        )
+                    if s2_turn.truncated:
+                        s2_effort = "none"
+                        raise ValueError("Stage2 输出截断")
+                    if not isinstance(s2_turn.parsed_dict, dict):
+                        raise ValueError("Stage2 输出非合法 JSON")
                     s2_out = Stage2TestCasesOutput.model_validate(s2_turn.parsed_dict)
                     asset.test_cases = list(s2_out.test_cases)
                     s2_rep = verify_asset(asset, ctx, ledger, require_test_cases=True)
@@ -532,15 +577,18 @@ class FeatureInvestigator:
                 except GatewayRequestError:
                     raise
                 except Exception as exc:
-                    err = format_validation_error(exc, raw_data=getattr(locals().get("s2_turn"), "parsed_dict", None), root_model=Stage2TestCasesOutput, max_groups=4, max_chars=500)
+                    err = format_validation_error(exc, raw_data=getattr(s2_turn, "parsed_dict", None), root_model=Stage2TestCasesOutput, max_groups=4, max_chars=500)
                     s2_last_err = err
                     if attempt == 0:
+                        if s2_turn is not None and not s2_turn.truncated:
+                            s2_msgs.append(AgentLoop._compact_assistant_msg(s2_turn.content))
                         s2_msgs.append({"role": "user", "content": f"Stage2 JSON Schema 校验失败，请严格按上述字段名修正后重新输出合法 JSON：\n{err}"})
             if not asset.test_cases:
                 from .critic import CriticFinding
                 critic.merge([CriticFinding(code="STAGE2_EMPTY_CASES", stage="STAGE2_CASES", message=f"Stage2 未能产出合法测试用例: {s2_last_err or '空列表'}")])
 
         sem = state["sem"]
+        applied_all = list(dict.fromkeys([r.id for r in writer_rules] + (sem.applied_judge_rules if sem else [])))
         asset.agent_metadata = {
             "mode": mode,
             "steps_taken": loop_res.steps_taken,
@@ -563,6 +611,6 @@ class FeatureInvestigator:
             "critic_issues": list(critic.issues),
             "critic_warnings": list(critic.warnings),
             "rule_lint": dict(critic.rule_lint_summary),
-            "applied_rules": [r.id for r in writer_rules],
+            "applied_rules": applied_all,
         }
         return asset, critic

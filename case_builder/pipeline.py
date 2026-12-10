@@ -216,8 +216,10 @@ class PipelineOrchestrator:
         generated: List[FeatureAsset] = []
         rejected: List[FeatureAsset] = []
 
-        # Attach run.log file handler
+        # Attach run.log file handler (ensure INFO reaches run.log even under -q quiet console mode)
         pkg_logger = logging.getLogger("case_builder")
+        orig_pkg_level = pkg_logger.level
+        adjusted_pkg_level = False
         file_handler: Optional[logging.FileHandler] = None
         try:
             os.makedirs(self.output_dir, exist_ok=True)
@@ -225,6 +227,9 @@ class PipelineOrchestrator:
             file_handler.setLevel(logging.INFO)
             file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s", "%H:%M:%S"))
             pkg_logger.addHandler(file_handler)
+            if pkg_logger.getEffectiveLevel() > logging.INFO:
+                pkg_logger.setLevel(logging.INFO)
+                adjusted_pkg_level = True
         except OSError:
             file_handler = None
 
@@ -270,6 +275,8 @@ class PipelineOrchestrator:
                             record_fail(futs[fut], exc)
         finally:
             self.repository.export_summary_bundle(cumulative)
+            if adjusted_pkg_level:
+                pkg_logger.setLevel(orig_pkg_level)
             if file_handler is not None:
                 pkg_logger.removeHandler(file_handler)
                 file_handler.close()
@@ -282,6 +289,28 @@ class PipelineOrchestrator:
         }
         evaluated = generated + rejected
         first_pass = sum(1 for a in evaluated if (a.agent_metadata or {}).get("critic_first_pass"))
+        avg_steps = round(sum(int((a.agent_metadata or {}).get("steps_taken") or 0) for a in evaluated) / len(evaluated), 2) if evaluated else 0.0
+        sem_checked = sem_supported = sem_incomplete_pages = 0
+        for a in evaluated:
+            am = a.agent_metadata or {}
+            verdicts = [v for v in (am.get("semantic_verdicts") or []) if isinstance(v, dict) and (v.get("rule_id") or "").strip().upper() != "SRS_BODY"]
+            non_inferred = sum(1 for r in a.business_rules if r.verification_tier != "INFERRED")
+            sem_checked += len(verdicts)
+            sem_supported += sum(1 for v in verdicts if v.get("verdict") == "SUPPORTED")
+            if (am.get("semantic_critic_mode") or "strict") != "off" and non_inferred > 0:
+                if not verdicts or any(v.get("degraded") or v.get("omitted") for v in verdicts):
+                    sem_incomplete_pages += 1
+        sem_ratio = round(sem_supported / sem_checked, 4) if sem_checked > 0 else None
+        top_slow = [
+            {
+                "entry": a.feature_name,
+                "route": a.menu_path,
+                "duration_ms": int((a.agent_metadata or {}).get("duration_ms") or 0),
+                "steps": int((a.agent_metadata or {}).get("steps_taken") or 0),
+                "critic_passed": bool((a.agent_metadata or {}).get("critic_passed")),
+            }
+            for a in sorted(evaluated, key=lambda x: int((x.agent_metadata or {}).get("duration_ms") or 0), reverse=True)[:5]
+        ]
         summary = {
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "project_root": self.project_root,
@@ -290,8 +319,19 @@ class PipelineOrchestrator:
             "elapsed_seconds": elapsed_s,
             "entries": {"total": len(entries), "skipped_resume": skipped, "succeeded": len(generated), "failed": len(self.last_failed_entries)},
             "usage": usage_delta,
-            "quality": {"critic_evaluated": len(evaluated), "critic_first_pass": first_pass, "critic_final_pass": len(generated), "critic_rejected": len(rejected)},
+            "quality": {
+                "critic_evaluated": len(evaluated),
+                "critic_first_pass": first_pass,
+                "critic_final_pass": len(generated),
+                "critic_rejected": len(rejected),
+                "avg_steps": avg_steps,
+                "semantic_checked_rules": sem_checked,
+                "semantic_supported_rules": sem_supported,
+                "semantic_verified_ratio": sem_ratio,
+                "semantic_incomplete_pages": sem_incomplete_pages,
+            },
             "llm_stage_breakdown": summarize_llm_timings(telemetry.all_timings()),
+            "top_slow_entries": top_slow,
             "failed_entries": self.last_failed_entries,
         }
         atomic_write_json(os.path.join(self.output_dir, "run_summary.json"), summary)

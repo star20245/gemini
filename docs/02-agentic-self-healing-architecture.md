@@ -1,5 +1,7 @@
 # 基于 CodeGraph 与智能体运行期自检的端到端实证架构设计方案
 
+> **v3.0 实现真源说明**：在 `v3-clean` 中，原 `investigator.py` / `loop.py` / `evidence_ledger.py` / `semantic_verifier.py` 已收敛为 `case_builder/agent/` 下的 5 个高内聚模块（`ledger.py`、`tools.py`、`critic.py`、`verifier.py`、`runner.py`），门禁版本升级为 `CRITIC_GATE_VERSION = "5"`，并采用批内并发 Tier-2 盲审 + 截断降思考/二分兜底 + 串行 Stage 2（≤140K 字符复用 KV-Cache 前缀）。最新模块映射与接口请以 [18-v3-clean-architecture.md](18-v3-clean-architecture.md) 为准。
+
 ---
 
 ## 一、 演进背景：从“开环流水线”走向“运行期自检 + 离线诊断闭环”

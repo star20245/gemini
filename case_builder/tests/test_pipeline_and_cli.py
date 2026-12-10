@@ -146,3 +146,119 @@ def test_v3_05_markdown_exporter_page_elements_and_dict_catalog(tmp_path: Path):
     assert "../DATA_DICTIONARY.md#big_region" in md
     assert "[待补录字典: MISSING_DICT]" in md
     assert '<a id="big_region"></a>' in dict_path.read_text(encoding="utf-8")
+
+
+def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
+    """P2: UniversalOpenAICompatibleProvider tools XOR response_format, 429 retry, pseudo-stop truncation, <think> strip, RunTelemetry."""
+    import requests
+    from case_builder.llm.entities import SrsDraftOutput
+    from case_builder.llm.provider import (
+        RunTelemetry,
+        UniversalOpenAICompatibleProvider,
+        bind_run_telemetry,
+        llm_call_stage,
+        telemetry_entry_scope,
+    )
+
+    monkeypatch.setattr("case_builder.llm.provider.time.sleep", lambda _s: None)
+    prov = UniversalOpenAICompatibleProvider("http://mock.local/v1", "k", "m", max_retries=3)
+
+    # 1. tools XOR response_format
+    _, p_tools = prov._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "auto", 0.2, 1024, None, SrsDraftOutput)
+    assert "tools" in p_tools and "response_format" not in p_tools
+    _, p_schema = prov._build_payload([{"role": "user", "content": "hi"}], None, None, 0.2, 1024, None, SrsDraftOutput)
+    assert "response_format" in p_schema and "tools" not in p_schema
+
+    # 2. HTTP 429 retry -> success with <think> stripping + RunTelemetry zero billing gap
+    class FakeResp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                err = requests.exceptions.HTTPError(f"HTTP {self.status_code}")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._body
+
+    seq = iter([
+        FakeResp(429, {"error": "rate_limit"}),
+        FakeResp(200, {
+            "choices": [{"finish_reason": "stop", "message": {"content": '<think>internal</think>{"ok": 1}'}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+        }),
+        # Pseudo-stop truncation: finish_reason="stop" but completion_tokens >= max_tokens & broken JSON
+        FakeResp(200, {
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"truncated": '}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 256},
+        }),
+    ])
+
+    class FakeSession:
+        def post(self, *args, **kwargs):
+            return next(seq)
+
+    monkeypatch.setattr(prov, "_get_session", lambda: FakeSession())
+
+    tel = RunTelemetry()
+    with bind_run_telemetry(tel), telemetry_entry_scope("entry_1"):
+        with llm_call_stage("SYNTHESIZE"):
+            t1 = prov.chat_turn([{"role": "user", "content": "x"}], max_tokens=1024)
+        with llm_call_stage("STAGE2"):
+            t2 = prov.chat_turn([{"role": "user", "content": "y"}], max_tokens=256)
+
+    assert t1.parsed_dict == {"ok": 1} and not t1.truncated
+    assert t2.truncated is True and t2.parsed_dict is None
+    stats = prov.get_usage_stats()
+    assert stats["retries"] == 1
+    assert stats["length_truncations"] == 1
+    assert stats["calls"] == len(tel.all_timings()) == 2
+    assert sum(x["prompt_tokens"] for x in tel.all_timings()) == stats["prompt_tokens"]
+
+
+def test_v3_10_quiet_mode_run_log_and_enriched_run_summary(tmp_path: Path):
+    """V3-10: -q mode still writes INFO to run.log and restores logger level; run_summary includes enriched quality & top_slow_entries."""
+    import logging
+    from case_builder.cli import _configure_logging
+
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "Orders.tsx").write_text("export default function Orders() { return <div>Orders</div>; }\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    valid_payload = {
+        "feature_name": "Orders", "menu_path": "/Orders", "api_endpoint": "无", "summary": "订单列表页",
+        "sub_use_cases": [{"use_case_name": "查看订单", "scene_type": "LIST"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/Orders.tsx:1-1", "description": "渲染订单视图"}],
+    }
+    sem_payload = {"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "匹配", "evidence_quote": "Orders"}]}
+    s2_payload = {
+        "test_cases": [{"case_id": "TC_001", "type": "POSITIVE", "title": "打开", "pre_condition": "已登录", "input_and_steps": "访问", "expected_ui": "显示", "expected_db": "无", "related_rules": ["BR_001"]}]
+    }
+
+    _configure_logging(verbose=False, quiet=True)
+    pkg_logger = logging.getLogger("case_builder")
+    assert pkg_logger.level == logging.WARNING
+
+    provider = ScriptedProvider([valid_payload, sem_payload, s2_payload])
+    cfg = PipelineConfig(project_root=str(tmp_path), output_dir=str(out_dir), auto_index=False, semantic_critic="strict")
+    orch = PipelineOrchestrator(cfg, model_provider=provider)
+    assets = orch.run_pipeline(workers=1)
+    assert len(assets) == 1
+    assert pkg_logger.level == logging.WARNING  # restored after run
+
+    run_log = (out_dir / "run.log").read_text(encoding="utf-8")
+    assert "分析中:" in run_log and "完成:" in run_log
+
+    summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    q = summary["quality"]
+    assert q["avg_steps"] >= 1.0
+    assert q["semantic_checked_rules"] == 1
+    assert q["semantic_supported_rules"] == 1
+    assert q["semantic_verified_ratio"] == 1.0
+    assert q["semantic_incomplete_pages"] == 0
+    assert len(summary["top_slow_entries"]) == 1
+    assert summary["top_slow_entries"][0]["entry"] == "Orders"

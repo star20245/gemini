@@ -474,3 +474,315 @@ def test_v3_04_codegraph_explore_registers_only_rendered_lines(tmp_path: Path):
     # Early rendered line is observed; line 75 beyond char_budget is NOT observed
     assert ledger.is_range_observed(matched, 1, 5)[0] is True
     assert ledger.is_range_observed(matched, 75, 78)[0] is False
+
+
+def test_v3_06_critic_five_hardening_guards(tmp_path: Path):
+    """V3-06: inverted range, ANCHOR_SYMBOL_NOT_FOUND, granular dict hint, corpus actor check, merge dedup+penalty."""
+    from case_builder.agent.critic import CriticFinding
+
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ctx.unresolved_dict_codes = ["STATUS_DICT", "OTHER_DICT"]
+    ctx.source_corpus = "function validateName() { /* role: OPS_ADMIN */ }"
+    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+
+    asset = FeatureAsset.model_validate({
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无",
+        "sub_use_cases": [
+            {
+                "use_case_name": "新增", "scene_type": "FORM", "actors": "虚构审批官",
+                "form_fields": [{"label": "状态", "dict_code": "STATUS_DICT", "business_rule": "可选值：启用/停用"}],
+            },
+            {"use_case_name": "查看", "scene_type": "LIST", "actors": "OPS_ADMIN（已实证）"},
+        ],
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:4-2", "description": "倒置区间"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4 (ghostMethod)", "description": "不存在符号"},
+            # Cross-rule check: BR_003 mentions OTHER_DICT without enum hint; BR_004 has enum hint without OTHER_DICT -> NO false warning for OTHER_DICT
+            {"rule_id": "BR_003", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "引用 OTHER_DICT 编码"},
+            {"rule_id": "BR_004", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "例如：普通提示说明"},
+        ],
+    })
+    rep = verify_asset(asset, ctx, ledger, require_test_cases=False)
+    codes = {f.code for f in rep.findings}
+    assert "ANCHOR_LINE_OUT_OF_RANGE" in codes
+    assert "ANCHOR_SYMBOL_NOT_FOUND" in codes
+    dict_warns = [f.message for f in rep.findings if f.code == "UNRESOLVED_DICT_ENUM_HINT"]
+    assert any("STATUS_DICT" in m for m in dict_warns)
+    assert not any("OTHER_DICT" in m for m in dict_warns)
+    actor_warns = [f.message for f in rep.findings if f.code == "UNVERIFIED_ACTOR"]
+    assert any("虚构审批官" in m for m in actor_warns)
+    assert not any("OPS_ADMIN" in m for m in actor_warns)
+
+    # CriticReport.merge dedup + 0.15 penalty per newly added ISSUE
+    before_score = rep.grounding_score
+    extra = CriticFinding(code="SEMANTIC_CONTRADICTION", severity="ISSUE", message="语义冲突")
+    rep.merge([extra, extra])
+    assert rep.grounding_score == round(max(0.0, before_score - 0.15), 4)
+    assert sum(1 for f in rep.findings if f.code == "SEMANTIC_CONTRADICTION") == 1
+
+
+def test_v3_07_source_ledger_symbol_annotations_header_and_bridge(tmp_path: Path):
+    """V3-07: symbol lookup, @ annotation lookback + long method header retention, trivial line bridge."""
+    import sqlite3
+    from case_builder.llm.entities import CodeAnchor
+    from case_builder.workspace.graph_store import GraphStore
+    from case_builder.workspace.repo_index import RepoIndex
+
+    (tmp_path / "src").mkdir()
+    svc = tmp_path / "src" / "OrderService.java"
+    body_lines = [
+        "package demo;",
+        "",
+        "@Transactional",
+        "@PreAuthorize(\"hasRole('ADMIN')\")",
+        "public void processOrder(Long id) {",
+        "    if (id == null) throw new IllegalArgumentException();",
+    ] + [f"    int v{i} = {i};" for i in range(1, 55)] + [
+        "    if (v54 > 10) return;",
+        "}",
+    ]
+    svc.write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+    # Also test SFC trivial bridging
+    vue = tmp_path / "src" / "Demo.vue"
+    vue.write_text("<template>\n  <div>ok</div>\n</template>\n\n// comment\n\n<script>\nexport default {}\n</script>\n", encoding="utf-8")
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
+    conn.execute("INSERT INTO nodes VALUES ('m1', 'method', 'processOrder', 'demo.OrderService.processOrder', 'src/OrderService.java', 'java', 5, 62)")
+    conn.commit()
+    conn.close()
+
+    ridx = RepoIndex(str(tmp_path))
+    gs = GraphStore(str(tmp_path), repo_index=ridx)
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
+    ledger.register("src/OrderService.java", origin="initial")
+    ledger.register("src/Demo.vue", start_line=1, end_line=2, origin="initial")
+    ledger.register("src/Demo.vue", start_line=8, end_line=9, origin="initial")
+
+    # 1. Symbol lookup when line_start is None; missing symbol returns None
+    ex_sym = ledger.extract_excerpt(CodeAnchor(file="src/OrderService.java", symbol="processOrder"), radius=1, max_lines=10)
+    assert ex_sym is not None and "processOrder" in ex_sym
+    assert ledger.extract_excerpt(CodeAnchor(file="src/OrderService.java", symbol="noSuchMethod")) is None
+
+    # 2. Long enclosing method retains @ annotations + header + ellipsis + anchor window
+    ex_long = ledger.extract_excerpt(CodeAnchor(file="src/OrderService.java", line_start=60, line_end=61), radius=2, max_lines=15, expand_enclosing=True)
+    assert ex_long is not None
+    assert "@Transactional" in ex_long
+    assert "... (方法体中间省略)" in ex_long
+    assert "61:" in ex_long
+
+    # 3. Trivial lines (</template>, blank, // comment, <script>) bridge observed ranges
+    v_path = ledger.match("src/Demo.vue")
+    assert v_path is not None
+    assert ledger.is_range_observed(v_path, 2, 8, tolerance=0)[0] is True
+
+
+def test_v3_08_semantic_verifier_retry_split_bisect_and_judge_rules(tmp_path: Path):
+    """V3-08: truncation -> reasoning_effort='none' retry -> mixed split -> recursive bisection + applied_judge_rules."""
+    from case_builder.context.rules import ProjectRule, RuleCondition
+
+    repo = _make_sample_repo(tmp_path)
+    ledger = SourceLedger(str(repo), str(repo))
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    asset = FeatureAsset.model_validate({
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM", "case_business_rules": "校验用户名"}],
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "规则1"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "规则2"},
+        ],
+    })
+
+    seen: list = []
+
+    class BisectProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            payload = json.loads(messages[-1]["content"])
+            r_ids = [r["rule_id"] for r in payload.get("rules", [])]
+            has_body = "srs_claims" in payload
+            seen.append((tuple(r_ids), has_body, reasoning_effort))
+            # Fail mixed batch (rules+body) AND 2-rule batch on both default & none, succeed on single-rule and body_only!
+            if (r_ids and has_body) or len(r_ids) > 1:
+                return TurnResponse(content="{", truncated=True)
+            if not r_ids and has_body:
+                return TurnResponse(parsed_dict={"verdicts": []})
+            return TurnResponse(parsed_dict={"verdicts": [{"rule_id": r_ids[0], "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "MAX_LEN"}]})
+
+    judge_rule = ProjectRule(id="judge-ts-check", role="judge", when=RuleCondition(ext=[".tsx"]), text="核对 TS 校验")
+    res = SemanticEvidenceVerifier.verify(asset, ledger, BisectProvider(), mode="strict", rules=[judge_rule])
+    assert res.supported_count == 2
+    assert res.omitted_count == 0
+    assert res.applied_judge_rules == ["judge-ts-check"]
+    # Verify default -> none retry happened, then split/bisect succeeded
+    assert any(eff == "none" for _, _, eff in seen)
+    assert any(len(r_ids) == 1 for r_ids, _, _ in seen)
+
+
+def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
+    """V3-09: immutable max_tool_turns, folded assistant before schema retry, soft tool budget, Stage2 >140k + truncation retry."""
+    from case_builder.agent.runner import AgentLoop, GateResult
+    from case_builder.agent.tools import ToolRegistry, ToolSpec
+    from case_builder.llm.entities import SrsDraftOutput
+    from pydantic import BaseModel
+
+    class DummyArgs(BaseModel):
+        k: str = ""
+
+    specs = [ToolSpec("big_tool", "returns big text", DummyArgs, lambda a: "A" * 5000, max_output_chars=6000)]
+    reg = ToolRegistry(specs)
+
+    seen_msgs: list = []
+
+    class GuardProvider(IModelProvider):
+        def __init__(self):
+            self.n = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.n += 1
+            seen_msgs.append([dict(m) for m in messages])
+            if self.n == 1:
+                return TurnResponse(tool_calls=[ToolCall(id="c1", name="big_tool", arguments={"k": "1"})])
+            if self.n == 2:
+                return TurnResponse(tool_calls=[ToolCall(id="c2", name="big_tool", arguments={"k": "2"})])
+            if self.n == 3:
+                # Invalid business_rules type -> triggers schema validation retry
+                return TurnResponse(content="{" + "x" * 3000 + "}", parsed_dict={"business_rules": "not-a-list"})
+            return TurnResponse(parsed_dict={
+                "feature_name": "Demo", "menu_path": "/demo", "api_endpoint": "/api",
+                "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}],
+            })
+
+    gate_calls = [0]
+
+    def gate_once_allow_tools(obj, t):
+        gate_calls[0] += 1
+        if gate_calls[0] == 1:
+            return GateResult(passed=False, feedback="need tool", allow_tools=True, retry_kind="evidence")
+        return GateResult(passed=True)
+
+    loop = AgentLoop(
+        GuardProvider(), reg, SrsDraftOutput, lambda obj, t: GateResult(passed=True),
+        max_tool_turns=2, max_history_tool_chars=4000, soft_tool_output_chars=500,
+    )
+    res = loop.run("sys", "usr")
+    assert res.output is not None
+    assert loop.max_tool_turns == 2  # never mutated
+    # Tool #2 output should be soft-truncated because cum_tool_chars (5000) >= 4000
+    tool_msgs = [m["content"] for m in res.messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 2 and "软预算" in tool_msgs[1]
+    # Before schema-retry user message, an assistant message (folded <= 2450 chars) must exist (no consecutive user messages)
+    roles_at_retry = [m["role"] for m in seen_msgs[3]]
+    assert roles_at_retry[-2:] == ["assistant", "user"]
+    assert "已折叠" in seen_msgs[3][-2]["content"]
+
+    # Stage 2 compact fallback (>140k prefix) + truncation -> reasoning_effort="none" retry
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ctx.user_prompt = "P" * 145_000  # exceed 140k prefix threshold
+    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    draft_ok = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "校验",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
+    }
+    s2_ok = {
+        "test_cases": [{"case_id": "TC_001", "type": "POSITIVE", "title": "正常", "pre_condition": "已登录", "input_and_steps": "提交", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001"]}]
+    }
+    s2_calls: list = []
+
+    class S2GuardProvider(IModelProvider):
+        def __init__(self):
+            self.i = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.i += 1
+            if self.i == 1:
+                return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok)})
+            s2_calls.append((len(messages), sum(len(str(m.get("content") or "")) for m in messages), reasoning_effort))
+            if self.i == 2:
+                return TurnResponse(content="{", truncated=True)
+            return TurnResponse(parsed_dict=s2_ok)
+
+    inv = FeatureInvestigator(S2GuardProvider(), max_steps=1, max_critic_retries=0, semantic_critic="off")
+    asset, report = inv.investigate(ctx, toolkit, mode="full")
+    assert report.passed and len(asset.test_cases) == 1
+    assert s2_calls[0][1] < 20_000  # compact standalone session, NOT 145k prefix
+    assert s2_calls[0][2] is None and s2_calls[1][2] == "none"
+
+
+def test_v3_10_search_code_per_file_cap(tmp_path: Path):
+    """V3-10: search_code caps matches at 3 per file so one big file cannot starve others."""
+    from case_builder.workspace.graph_store import GraphStore
+    from case_builder.workspace.repo_index import RepoIndex
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a_big.ts").write_text("\n".join(f"const TOKEN_{i} = 'NEEDLE';" for i in range(15)) + "\n", encoding="utf-8")
+    (tmp_path / "src" / "b_other.ts").write_text("const OTHER = 'NEEDLE';\n", encoding="utf-8")
+
+    ridx = RepoIndex(str(tmp_path))
+    gs = GraphStore(str(tmp_path), repo_index=ridx)
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
+    toolkit = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=ridx, graph_store=gs, ledger=ledger)
+
+    out = toolkit.search_code("NEEDLE", scope="all")
+    assert out.count("src/a_big.ts:") == 3
+    assert "src/b_other.ts:1" in out
+
+
+def test_semantic_frozen_fixtures_deterministic_oracle_gate(tmp_path: Path):
+    """P2: Deterministic Oracle gate against semantic_fixtures/cases.json (strict block + unobserved_spans)."""
+    cases_path = Path(__file__).resolve().parent / "semantic_fixtures" / "cases.json"
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 5
+
+    for case in cases:
+        case_dir = tmp_path / case["case_id"]
+        for rel, content in case["source_files"].items():
+            fp = case_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        ledger = SourceLedger(str(case_dir), str(case_dir))
+        for obs in case["observed_files"]:
+            ledger.register(obs, origin="initial")
+
+        asset = FeatureAsset.model_validate(case["asset"])
+        expected = case["expected"]
+        observed_payloads: list = []
+
+        class OracleProvider(IModelProvider):
+            def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+                payload = json.loads(messages[-1]["content"])
+                observed_payloads.append(payload)
+                verdicts = [
+                    {
+                        "rule_id": r["rule_id"],
+                        "verdict": expected["rule_verdicts"][r["rule_id"]],
+                        "reason": expected.get("notes", "oracle"),
+                        "evidence_quote": "oracle_quote" if expected["rule_verdicts"][r["rule_id"]] == "CONTRADICTED" else "",
+                    }
+                    for r in payload.get("rules", [])
+                ]
+                if expected.get("expect_srs_body_contradiction") and payload.get("srs_claims"):
+                    verdicts.append({"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "body mismatch", "evidence_quote": "code"})
+                return TurnResponse(parsed_dict={"verdicts": verdicts})
+
+        res = SemanticEvidenceVerifier.verify(asset, ledger, OracleProvider(), mode="strict")
+        blocked = any(f.severity == "ISSUE" for f in res.findings)
+        assert blocked is bool(expected["expect_strict_block"]), f"Mismatch on {case['case_id']}"
+        assert res.omitted_count == 0
+        if expected.get("expect_unobserved_spans"):
+            assert any(p.get("unobserved_spans") for p in observed_payloads), f"Missing unobserved_spans on {case['case_id']}"

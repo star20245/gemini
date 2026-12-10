@@ -59,6 +59,7 @@ class SemanticVerificationResult(BaseModel):
     findings: List[CriticFinding] = Field(default_factory=list)
     contradicted_excerpts: Dict[str, str] = Field(default_factory=dict)
     unverifiable_clauses: Dict[str, List[str]] = Field(default_factory=dict)
+    applied_judge_rules: List[str] = Field(default_factory=list)
 
 
 SEMANTIC_VERIFIER_SYSTEM_PROMPT = """你是一个独立、冷酷的代码实证审计裁判。
@@ -244,15 +245,22 @@ class SemanticEvidenceVerifier:
             source_corpus=ledger.get_source_corpus(), route_path=route_path, component_path=component_path,
         )
         judge_rules_block = format_rules_prompt(judge_rules, role="judge")
+        res.applied_judge_rules = [r.id for r in judge_rules]
         srs_claims = cls._extract_srs_claims(asset) if need_body_check else []
         batches = cls._pack_batches(items_to_check) if items_to_check else ([items[:12]] if srs_claims else [])
         item_by_id = {it.rule_id.upper(): it for it in items}
 
         all_verdicts: List[RuleSemanticVerdict] = [reused_verdicts[it.rule_id.upper()] for it in items if it.rule_id.upper() in reused_verdicts]
         seen_rule_ids: Set[str] = set(reused_verdicts.keys())
+        sys_prompt = SEMANTIC_VERIFIER_SYSTEM_PROMPT + (f"\n\n{judge_rules_block}" if judge_rules_block else "")
 
-        def _run_one_batch(b_idx: int, batch: List[RuleEvidenceItem]) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
-            body_only = not items_to_check
+        def _invoke_once(
+            batch: List[RuleEvidenceItem],
+            *,
+            body_only: bool,
+            include_body: bool,
+            effort: Optional[str] = None,
+        ) -> List[RuleSemanticVerdict]:
             payload: Dict[str, Any] = {
                 "rules": [] if body_only else [
                     {"rule_id": it.rule_id, "tier": it.tier, "description": it.description, "code_anchor": it.anchor_str, "code_excerpt": it.code_excerpt}
@@ -266,43 +274,70 @@ class SemanticEvidenceVerifier:
                 ]
             if unobs := cls._unobserved_spans_for_items(batch, ledger):
                 payload["unobserved_spans"] = unobs
-            if b_idx == 0 and srs_claims:
+            if include_body and srs_claims:
                 payload["srs_claims"] = srs_claims
                 if supplemental_context:
                     payload["supplemental_context"] = supplemental_context[:2500]
-            sys_prompt = SEMANTIC_VERIFIER_SYSTEM_PROMPT + (f"\n\n{judge_rules_block}" if judge_rules_block else "")
             user_prompt = json.dumps(payload, ensure_ascii=False)
+            with llm_call_stage("SEMANTIC"):
+                turn = provider.chat_turn(
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+                    temperature=0.0,
+                    max_tokens=16384,
+                    reasoning_effort=effort,
+                    response_schema=SemanticAuditOutput,
+                )
+            if turn.truncated or not isinstance(turn.parsed_dict, dict):
+                raise ValueError("语义盲审输出截断或非合法 JSON")
+            raw_v = turn.parsed_dict.get("verdicts")
+            if not isinstance(raw_v, list):
+                raise ValueError("语义盲审缺少 verdicts 列表")
+            parsed_list = parse_model_list_resilient(raw_v, _LlmRuleVerdict, field_name="verdicts")
+            return [RuleSemanticVerdict(**lv.model_dump(), degraded=False, omitted=False) for lv in parsed_list.valid_items]
 
-            b_verdicts: List[RuleSemanticVerdict] = []
-            b_findings: List[CriticFinding] = []
-            try:
-                with llm_call_stage("SEMANTIC"):
-                    turn = provider.chat_turn(
-                        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-                        temperature=0.0,
-                        max_tokens=16384,
-                        response_schema=SemanticAuditOutput,
-                    )
-                if turn.truncated or not isinstance(turn.parsed_dict, dict):
-                    raise ValueError("语义盲审输出截断或非合法 JSON")
-                raw_v = turn.parsed_dict.get("verdicts")
-                if not isinstance(raw_v, list):
-                    raise ValueError("语义盲审缺少 verdicts 列表")
-                parsed_list = parse_model_list_resilient(raw_v, _LlmRuleVerdict, field_name="verdicts")
-                for lv in parsed_list.valid_items:
-                    b_verdicts.append(RuleSemanticVerdict(**lv.model_dump(), degraded=False, omitted=False))
-            except GatewayRequestError:
-                raise
-            except Exception as exc:
-                logger.warning("[SemanticVerifier] 批次 %s/%s 降级: %s", b_idx + 1, len(batches), exc)
-                b_findings.append(CriticFinding(code="SEMANTIC_BATCH_SKIPPED", severity="WARNING", message=f"语义盲审批次 {b_idx + 1} 局部降级: {exc}"))
-                if not body_only:
-                    for it in batch:
-                        b_verdicts.append(RuleSemanticVerdict(
-                            rule_id=it.rule_id, verdict="UNVERIFIABLE",
-                            reason=f"局部降级: {str(exc)[:120]}", degraded=True, omitted=False,
-                        ))
-            return b_verdicts, b_findings
+        def _execute_resilient(
+            label: str,
+            batch: List[RuleEvidenceItem],
+            *,
+            body_only: bool,
+            include_body: bool,
+        ) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
+            last_exc: Optional[Exception] = None
+            for effort in (None, "none"):
+                try:
+                    return _invoke_once(batch, body_only=body_only, include_body=include_body, effort=effort), []
+                except GatewayRequestError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if effort is None:
+                        logger.warning("[SemanticVerifier] 批次 %s 首轮异常，自动降思考重试: %s", label, exc)
+
+            # Still failed after reasoning_effort="none" retry: split mixed rules+body, then bisect rules
+            if include_body and not body_only and srs_claims:
+                rv, rf = _execute_resilient(f"{label}:rules", batch, body_only=False, include_body=False)
+                bv, bf = _execute_resilient(f"{label}:body", items[:12], body_only=True, include_body=True)
+                return rv + bv, rf + bf
+            if not body_only and len(batch) > 1:
+                mid = len(batch) // 2
+                lv, lf = _execute_resilient(f"{label}a", batch[:mid], body_only=False, include_body=False)
+                rv, rf = _execute_resilient(f"{label}b", batch[mid:], body_only=False, include_body=False)
+                return lv + rv, lf + rf
+
+            logger.warning("[SemanticVerifier] 批次 %s 降级: %s", label, last_exc)
+            findings = [CriticFinding(code="SEMANTIC_BATCH_SKIPPED", severity="WARNING", message=f"语义盲审批次 {label} 局部降级: {last_exc}")]
+            degraded_verdicts: List[RuleSemanticVerdict] = []
+            if not body_only:
+                for it in batch:
+                    degraded_verdicts.append(RuleSemanticVerdict(
+                        rule_id=it.rule_id, verdict="UNVERIFIABLE",
+                        reason=f"局部降级: {str(last_exc)[:120]}", degraded=True, omitted=False,
+                    ))
+            return degraded_verdicts, findings
+
+        def _run_one_batch(b_idx: int, batch: List[RuleEvidenceItem]) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
+            body_only = not items_to_check
+            return _execute_resilient(f"{b_idx + 1}/{len(batches)}", batch, body_only=body_only, include_body=(b_idx == 0 and bool(srs_claims)))
 
         if len(batches) <= 1:
             batch_results = [_run_one_batch(0, batches[0])] if batches else []

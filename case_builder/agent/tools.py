@@ -239,13 +239,15 @@ class LocalCodeGraphToolkit:
             lines = self.repo_index.read_lines(item.abs_path)
             if not lines:
                 continue
+            file_hits = 0
             for idx, ln in enumerate(lines, 1):
                 if pat.search(ln):
                     s_ln, e_ln = max(1, idx - ctx_n), min(len(lines), idx + ctx_n)
                     self.ledger.register(item.rel_path, start_line=s_ln, end_line=e_ln, origin="tool")
                     excerpt = "\n".join(f"  {i}: {lines[i - 1].rstrip()[:200]}" for i in range(s_ln, e_ln + 1))
                     hits.append(f"- `{item.rel_path}:{idx}`\n{excerpt}")
-                    if len(hits) >= 20:
+                    file_hits += 1
+                    if file_hits >= 3 or len(hits) >= 20:
                         break
             if len(hits) >= 20:
                 break

@@ -1,5 +1,7 @@
 # 基于代码拓扑图谱的通用端到端功能用例自动构建系统架构设计书
 
+> **v3.0 架构说明**：当前 `v3-clean` 分支已将系统收敛为 **5 层精简架构（33 个生产模块 / ~9.2k LOC）与 5 个 CLI 子命令（`scan | build | all | export | audit`）**，并正式下线 `sql_mapping / discover-dicts`、`analyze`、`learn`、`facts/`、`profile` 猜方言器、`BaselineDistiller`、投机并发 Stage 2 与异步双轨。最新 v3 源码模块真源请优先参阅 [18-v3-clean-architecture.md](18-v3-clean-architecture.md)；下文保留原设计蓝图作为历史背景参考。
+
 ---
 
 ## 方案设计宗旨 (Design Principles)

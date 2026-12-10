@@ -81,3 +81,77 @@ def test_resolve_client_root_picks_frontend_subdir(tmp_path: Path):
     (fe / "App.tsx").write_text("export default () => null;", encoding="utf-8")
     assert Path(resolve_client_root(str(tmp_path), None)).resolve() == (tmp_path / "frontend").resolve()
     assert {"generic", "vue", "vue2", "vue3"} <= set(ClientAdapterRegistry.list_supported())
+
+
+def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(tmp_path: Path):
+    """P2: VueAdapter covers route boundary isolation, dual <script>, custom.js, x-page shell, and dead-import pruning."""
+    from case_builder.frontend import VueAdapter
+
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"vue": "^3.4.0"}}), encoding="utf-8")
+    (tmp_path / "src" / "router").mkdir(parents=True)
+    (tmp_path / "src" / "api").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "demo").mkdir(parents=True)
+    (tmp_path / "src" / "components").mkdir(parents=True)
+
+    (tmp_path / "src" / "api" / "demoApi.js").write_text(
+        "import request from 'axios';\n"
+        "export function fetchItems(p) { return request.post('/api/demo/list', p); }\n"
+        "export function unusedHelper() { return request.get('/api/demo/dead'); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "demo" / "custom.js").write_text(
+        "import { fetchItems } from '@/api/demoApi';\n"
+        "export default {\n"
+        "  methods: { loadData() { return fetchItems({}); } },\n"
+        "  rules: { title: [{ required: true, message: '标题必填' }] }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "components" / "RealBody.vue").write_text(
+        "<template><el-input v-model='form.title' /></template>\n"
+        "<script>export default { name: 'RealBody' }</script>\n"
+        "<script setup>\n"
+        "import { fetchItems, unusedHelper } from '@/api/demoApi'\n"
+        "const init = () => fetchItems({ page: 1 })\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    # Thin shell page delegating to RealBody + companion custom.js
+    (tmp_path / "src" / "views" / "demo" / "index.vue").write_text(
+        "<template><x-page><RealBody /></x-page></template>\n"
+        "<script>\n"
+        "import RealBody from '@/components/RealBody.vue'\n"
+        "import custom from './custom.js'\n"
+        "export default { components: { RealBody }, mixins: [custom] }\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    # Sibling route page that must stay isolated from /demo
+    (tmp_path / "src" / "views" / "demo" / "detail.vue").write_text(
+        "<template><div>detail only</div></template>\n<script>export default { name: 'DemoDetail' }</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "router" / "index.js").write_text(
+        "export default [\n"
+        "  { path: '/demo', name: 'DemoList', meta: { title: '演示列表' }, component: () => import('@/views/demo/index.vue') },\n"
+        "  { path: '/demo/detail', name: 'DemoDetail', meta: { title: '演示详情' }, component: () => import('@/views/demo/detail.vue') },\n"
+        "]\n",
+        encoding="utf-8",
+    )
+
+    adapter = VueAdapter()
+    entries = adapter.discover_entries(str(tmp_path))
+    by_route = {e.route_path: e for e in entries}
+    assert "/demo" in by_route and "/demo/detail" in by_route
+
+    # Extract calls & UI rules for /demo: penetrates RealBody + custom.js, prunes dead unusedHelper, isolates detail.vue
+    calls, _ = adapter.extract_network_calls_with_unresolved(str(tmp_path), by_route["/demo"].component_path)
+    paths = {c.path for c in calls}
+    assert "/api/demo/list" in paths
+    assert "/api/demo/dead" not in paths
+
+    ui = adapter.extract_ui_rules(str(tmp_path), by_route["/demo"].component_path)
+    joined_snippets = "\n".join(ui.raw_snippets)
+    assert "RealBody" in joined_snippets or any("RealBody.vue" in c for c in ui.aggregated_components)
+    assert "custom.js" in joined_snippets or any("custom.js" in c for c in ui.aggregated_components)
+    assert not any("detail.vue" in c for c in ui.aggregated_components)
