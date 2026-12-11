@@ -157,8 +157,8 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     assert provider.calls[0]["schema"] == "BehaviorPlan"
 
 
-def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
-    """S1 coerces drifted top-level keys/enums AND nested anchor.tier aliases without dropping items."""
+def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path):
+    """S1 includes schema template in prompt and salvages valid items without guessing tiers or stripping anchors."""
     fact_index = FactIndex(
         entry_id="kn_file",
         page_title="知识文件库",
@@ -171,28 +171,29 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
         [
             TurnResponse(
                 parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
                     "shared_contexts": [
                         {
+                            "context_id": "CTX_01",
                             "name": "切分策略",
-                            "type": "dict",
-                            "description": "TYPICAL / SOFTWARE_HIS",
-                            "anchors": [{"file": "src/views/KnFile.vue", "line": 10, "tier": "ui"}],
+                            "kind": "dict_enum",
+                            "summary": "TYPICAL / SOFTWARE_HIS",
                         }
                     ],
                     "behaviors": [
                         {
-                            "id": "B03_regenerate_slice",
+                            "action_id": "ACT_01",
+                            "module_group": "切片管理",
                             "name": "重建切片",
-                            "trigger_type": "click",
+                            "trigger_type": "button",
+                            "ui_label": "重建切片",
+                            "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/regenerateSlice"],
-                            "anchors": [{"path": "src/RegenerateSlice.java", "start_line": 89, "tier": "action"}],
                         },
                         {
-                            "id": "B08_query_list",
-                            "name": "查询列表",
-                            "trigger_type": "query",
-                            "api_endpoints": ["POST /kb/file/queryList"],
-                            "anchors": [{"file_path": "mapper/file_mysql.xml", "start_line": 1, "tier": "mybatis"}],
+                            "id": "INVALID_SCHEMA_ITEM",
+                            "name": "坏条目",
                         },
                     ],
                 }
@@ -205,20 +206,11 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
 
     assert len(plan.shared_contexts) == 1
     assert plan.shared_contexts[0].context_id == "CTX_01"
-    assert plan.shared_contexts[0].kind == "dict_enum"
-    assert plan.shared_contexts[0].anchors[0].tier == "frontend"
-    assert diag.auto_filled_count == 0
-    assert diag.covered_endpoints_by_llm == 2
-
-    b_write = next(b for b in plan.behaviors if b.action_id == "B03_regenerate_slice")
-    assert b_write.trigger_type == "button"
-    assert b_write.is_write_op is True
-    assert b_write.anchors[0].tier == "backend_domain"
-
-    b_read = next(b for b in plan.behaviors if b.action_id == "B08_query_list")
-    assert b_read.trigger_type == "filter_query"
-    assert b_read.is_write_op is False
-    assert b_read.anchors[0].tier == "sql"
+    assert diag.llm_behaviors_count == 1
+    assert diag.covered_endpoints_by_llm == 1
+    assert diag.auto_filled_count == 1
+    assert any(b.action_id == "ACT_01" for b in plan.behaviors)
+    assert any(b.api_endpoints == ["POST /kb/file/queryList"] for b in plan.behaviors)
 
 
 def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path: Path):
