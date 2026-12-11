@@ -130,6 +130,88 @@ def test_s0_bridge_drops_call_tree_and_dirty_tables():
     assert "kb_app_employ" not in serialized
 
 
+def test_s0_bridge_scans_full_frontend_files_past_truncated_source_blocks():
+    """S0 full-file callsite scan locates deep script calls past truncated source_blocks.end_line,
+    skips imports, prefers invocation sites, and includes aggregated_components."""
+    vue_lines = [
+        "<template><button @click='onSubmit'>提交</button></template>",
+        "<script>",
+        "import {",
+        "  submitOrderApi,",
+        "} from '@/api/orderApi';",
+    ]
+    vue_lines += [f"// filler line {i}" for i in range(6, 520)]
+    vue_lines += [
+        "const configRef = { submitOrderApi };",
+        "async function onSubmit() {",
+        "  await submitOrderApi(this.form);",
+        "}",
+        "async function onReview() {",
+        "  await this.$http.post('/api/orders/review.do', this.reviewForm);",
+        "}",
+        "</script>",
+    ]
+    files_map = {"src/views/OrderPage.vue": vue_lines}
+
+    # source_blocks was truncated at line 400 — calls at L522 & L525 are beyond end_line!
+    ui_rules = SimpleNamespace(
+        source_blocks=[SimpleNamespace(rel_path="src/views/OrderPage.vue", start_line=1, end_line=400)],
+        aggregated_components=["src/components/PreviewModal.vue"],
+        buttons=[],
+    )
+    network_calls = [
+        SimpleNamespace(
+            method="POST",
+            path="/api/orders/submit.do",
+            callee_name="submitOrderApi",
+            api_file="src/api/orderApi.js",
+            source_line=2,
+        ),
+        SimpleNamespace(
+            method="POST",
+            path="/api/orders/review",
+            callee_name="request",
+            api_file="",
+            source_line=0,
+        ),
+    ]
+    slices = [
+        SimpleNamespace(
+            matched=True,
+            route_method="POST",
+            route_path="/api/orders/submit",
+            controller_file="src/OrderController.java",
+            controller_line=10,
+            call_tree=[],
+        ),
+        SimpleNamespace(
+            matched=True,
+            route_method="POST",
+            route_path="/api/orders/review",
+            controller_file="src/OrderController.java",
+            controller_line=30,
+            call_tree=[],
+        ),
+    ]
+
+    fact_index = convert_to_fact_index(
+        "order_page",
+        "订单页",
+        ui_rules,
+        network_calls,
+        slices,
+        component_path="src/views/OrderPage.vue",
+        client_line_reader=lambda fp: files_map.get(fp),
+    )
+    ep_map = {f"{e.method} {e.path}": e for e in fact_index.endpoints}
+    # Invocation line 522 prioritized ahead of bare ref line 520; import line 4 skipped
+    assert ep_map["POST /api/orders/submit"].frontend_call_sites[0] == "`src/views/OrderPage.vue:522` (`submitOrderApi`)"
+    assert all(":4`" not in cs for cs in ep_map["POST /api/orders/submit"].frontend_call_sites)
+    # Quoted 2-segment route suffix fallback finds line 525 even when callee_name is generic 'request'
+    assert ep_map["POST /api/orders/review"].frontend_call_sites == ["`src/views/OrderPage.vue:525` (`orders/review`)"]
+    assert any(f.file_path == "src/components/PreviewModal.vue" for f in fact_index.frontend_files)
+
+
 def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     (tmp_path / "src" / "views").mkdir(parents=True)
     (tmp_path / "src" / "views" / "KnFile.vue").write_text(
@@ -476,6 +558,131 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert ledger.rules[0].rule_id == "BR_001"
 
 
+def test_s2_search_code_dual_root_glob_excludes_tests_hints_regex_and_guards_dup_read(tmp_path: Path):
+    """S2 search_code aligns client-relative path_glob, excludes test dirs by default, hints regex=true
+    on literal pipe miss without silent guessing, and read_code_lines guards exact verbatim re-reads."""
+    repo_root = tmp_path / "repo"
+    client_root = repo_root / "frontend_ui"
+    (repo_root / "src" / "main").mkdir(parents=True)
+    (repo_root / "src" / "test").mkdir(parents=True)
+    (client_root / "src" / "views").mkdir(parents=True)
+    (client_root / "tests").mkdir(parents=True)
+
+    (repo_root / "src" / "main" / "OrderCtrl.java").write_text(
+        "public class OrderCtrl {\n    void submit() { svc.save(); }\n}\n", encoding="utf-8"
+    )
+    (repo_root / "src" / "test" / "OrderCtrlTest.java").write_text(
+        "class OrderCtrlTest { void t() { submitOrderBtn(); } }\n", encoding="utf-8"
+    )
+    (client_root / "src" / "views" / "OrderPage.vue").write_text(
+        "<template><button @click='submitOrderBtn'>提交</button></template>\n"
+        "<script>\n"
+        "export default { methods: { submitOrderBtn() { return true; } } };\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    (client_root / "tests" / "order.spec.js").write_text(
+        "test('submit', () => { submitOrderBtn(); });\n", encoding="utf-8"
+    )
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/api/order/submit",
+        is_write_op=True,
+        entry_symbol="submit",
+        entry_file="src/main/OrderCtrl.java",
+        entry_start_line=1,
+        entry_end_line=3,
+    )
+    behavior = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="订单",
+        name="提交订单",
+        trigger_type="button",
+        is_write_op=True,
+        api_endpoints=["POST /api/order/submit"],
+    )
+
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                tool_calls=[
+                    # 1. Client-relative path_glob with scope="all" must match frontend_ui/src/views/OrderPage.vue
+                    ToolCall(
+                        id="c1",
+                        name="search_code",
+                        arguments={
+                            "keyword": "submitOrderBtn",
+                            "scope": "all",
+                            "path_glob": "src/views/OrderPage.vue",
+                            "regex": False,
+                        },
+                    ),
+                    # 2. Broad search must exclude src/test and frontend_ui/tests by default
+                    ToolCall(
+                        id="c2",
+                        name="search_code",
+                        arguments={"keyword": "submitOrderBtn", "scope": "all", "path_glob": ""},
+                    ),
+                    # 3. Literal regex=False with '|' returns actionable hint without silent flip
+                    ToolCall(
+                        id="c3",
+                        name="search_code",
+                        arguments={"keyword": "submitOrderBtn|otherFn", "scope": "all", "regex": False},
+                    ),
+                    # 4. Exact duplicate read of Step-0 seeded OrderCtrl.java:1-3 is short-circuited
+                    ToolCall(
+                        id="c4",
+                        name="read_code_lines",
+                        arguments={"file_path": "src/main/OrderCtrl.java", "start": 1, "end": 3},
+                    ),
+                ]
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "ui_interaction",
+                            "condition": "点击提交按钮",
+                            "constraint_or_logic": "执行提交动作",
+                            "outcome": "返回 true",
+                            "is_negative_branch": False,
+                            "anchors": [
+                                {
+                                    "file_path": "frontend_ui/src/views/OrderPage.vue",
+                                    "start_line": 1,
+                                    "end_line": 3,
+                                    "tier": "frontend",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+
+    retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
+    result = retriever.pull_action(
+        behavior,
+        {"POST /api/order/submit": ep},
+        [],
+        provider,
+        frontend_files=[FrontendSourceRef(file_path="src/views/OrderPage.vue")],
+    )
+
+    t2_msgs = {m["tool_call_id"]: m["content"] for m in provider.calls[1]["messages"] if m.get("role") == "tool"}
+    assert "frontend_ui/src/views/OrderPage.vue:1" in t2_msgs["c1"]
+    assert "OrderPage.vue" in t2_msgs["c2"]
+    assert "OrderCtrlTest.java" not in t2_msgs["c2"]
+    assert "order.spec.js" not in t2_msgs["c2"]
+    assert "regex=true" in t2_msgs["c3"]
+    assert "已完整读取" in t2_msgs["c4"]
+    assert len(result.rules) == 1
+
+
 def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_path: Path):
     """S2 Step 0 seeds BOTH frontend handler windows (jumping from API wrapper / template binding
     to deep script methods while ignoring giant enclosing nodes) AND backend entry, recording exact
@@ -536,8 +743,6 @@ def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_pa
         "\n".join(vue_lines) + "\n", encoding="utf-8"
     )
 
-    # Seed a giant enclosing CodeGraph node spanning the entire Vue <script> block (L4-L130)
-    # to confirm _resolve_window_around_line never pulls the seeded window away from line 121.
     db_dir = repo_root / ".codegraph"
     db_dir.mkdir()
     conn = sqlite3.connect(str(db_dir / "codegraph.db"))
@@ -561,7 +766,6 @@ def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_pa
         entry_file="src/ItemController.java",
         entry_start_line=2,
         entry_end_line=2,
-        # Points to external API wrapper file (outside frontend_files)
         frontend_call_sites=["`src/api/itemApi.js:2` (`submitItemApi`)"],
     )
     behavior = BehaviorUnit(
@@ -572,7 +776,6 @@ def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_pa
         ui_label="提交",
         is_write_op=True,
         api_endpoints=["POST /api/items/submit"],
-        # S1 only saw the <template> binding at line 2
         anchors=[
             EvidenceAnchor(
                 file_path="src/views/ItemPage.vue",
@@ -588,7 +791,6 @@ def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_pa
         FrontendSourceRef(file_path="src/views/formRules.js", start_line=1, end_line=3, role="source_block"),
     ]
 
-    # Single-turn response citing the deep frontend handler at L122-126 with zero extra tool calls!
     provider = FakeProvider(
         [
             TurnResponse(

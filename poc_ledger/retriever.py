@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +13,11 @@ from pydantic import BaseModel
 
 from case_builder.agent.ledger import SourceLedger
 from case_builder.agent.tools import LocalCodeGraphToolkit
+from case_builder.languages import (
+    ALL_CODEGRAPH_TEXT_EXTS,
+    BACKEND_CODE_EXTS,
+    CLIENT_CODE_EXTS,
+)
 from case_builder.llm.provider import IModelProvider, llm_call_stage
 from case_builder.llm.schema import (
     format_validation_error,
@@ -20,7 +27,7 @@ from case_builder.llm.schema import (
 from case_builder.workspace.graph_store import GraphStore
 from case_builder.workspace.repo_index import RepoIndex
 
-from .gate import merge_ranges
+from .gate import is_range_covered, merge_ranges
 from .schema import (
     ActionEvidenceResult,
     ActionExtractionOutput,
@@ -64,6 +71,27 @@ _CALLSITE_RE = re.compile(
     r"`?(?P<path>[^`:\s][^`:]*?):(?P<line>\d+)`?(?:\s*\(`?(?P<sym>[^`)]+)`?\))?"
 )
 _IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]{2,}$")
+_TEST_DIR_SEGMENTS = frozenset({"test", "tests", "__tests__", "spec", "specs"})
+_SKIP_WALK_DIRS = frozenset(
+    {
+        ".git",
+        ".svn",
+        ".hg",
+        ".idea",
+        ".vscode",
+        ".codegraph",
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "out",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+    }
+)
+_RENDERED_LINE_RE = re.compile(r"^\s*(\d+)\s*[:|]")
 
 
 def render_action_output_template() -> str:
@@ -143,6 +171,58 @@ def _find_symbol_reference_lines(
     return hits
 
 
+def _parse_rendered_line_span(rendered: str, fallback_start: int) -> Optional[Tuple[int, int]]:
+    first_ln: Optional[int] = None
+    last_ln: Optional[int] = None
+    for row in (rendered or "").splitlines():
+        m = _RENDERED_LINE_RE.match(row)
+        if not m:
+            continue
+        ln = int(m.group(1))
+        if first_ln is None:
+            first_ln = ln
+        last_ln = ln
+    if first_ln is not None and last_ln is not None and last_ln >= first_ln:
+        return first_ln, last_ln
+    return None if not rendered or rendered.startswith("[ERROR]") else (fallback_start, fallback_start)
+
+
+def _match_dual_root_glob(
+    path_glob: str,
+    rel_proj: str,
+    rel_client: Optional[str] = None,
+) -> bool:
+    """Match a glob pattern against project-relative path, client-relative path, or basename."""
+    g = _norm_rel_path(path_glob).strip()
+    if not g:
+        return True
+    # Normalize `/**` to `/*` because Python fnmatch's `*` already matches `/`
+    g_norm = g.replace("/**/", "/*/").replace("/**", "/*")
+    candidates = [rel_proj, Path(rel_proj).name]
+    if rel_client:
+        candidates.append(rel_client)
+
+    has_glob = any(ch in g_norm for ch in ("*", "?", "["))
+    for cand in candidates:
+        if fnmatch.fnmatch(cand, g_norm):
+            return True
+        if not g_norm.startswith("*") and fnmatch.fnmatch(cand, f"*/{g_norm}"):
+            return True
+        if not has_glob and g_norm.endswith("/") and cand.startswith(g_norm):
+            return True
+    return False
+
+
+def _is_in_test_dir(rel_path: str) -> bool:
+    parts = [p.lower() for p in Path(_norm_rel_path(rel_path)).parts[:-1]]
+    return any(p in _TEST_DIR_SEGMENTS for p in parts)
+
+
+def _glob_targets_tests(path_glob: str) -> bool:
+    low = _norm_rel_path(path_glob).lower()
+    return any(seg in low for seg in ("test", "spec"))
+
+
 def _parse_action_output_resilient(
     raw_dict: Dict[str, Any],
 ) -> Tuple[Optional[ActionExtractionOutput], List[str]]:
@@ -204,8 +284,8 @@ class ActionPullBudget(BaseModel):
     max_read_lines_output_chars: int = 24_000
     entry_preview_lines: int = 60
     frontend_seed_max_blocks: int = 3
-    frontend_seed_window_lines: int = 60
-    frontend_seed_max_chars: int = 6_000
+    frontend_seed_window_lines: int = 80
+    frontend_seed_max_chars: int = 7_500
     max_format_retries: int = 2
     max_reflow_rounds: int = 1
 
@@ -224,16 +304,17 @@ def export_observed_ranges(
         snapshot = dict(ledger._observed_ranges)
 
     for path_key, spans in snapshot.items():
-        rel = path_key.as_posix()
+        p_obj = Path(path_key)
+        rel = p_obj.as_posix()
         for base in (proj, cli):
             try:
-                rel = path_key.resolve().relative_to(base).as_posix()
+                rel = p_obj.resolve().relative_to(base).as_posix()
                 break
             except ValueError:
                 continue
 
         if spans is None:
-            lines = ledger.read_lines(path_key)
+            lines = ledger.read_lines(p_obj)
             end_ln = len(lines) if lines else 100_000
             merged = [(1, max(1, end_ln))]
         else:
@@ -264,7 +345,8 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "1. `codegraph_explore`（首选）：按类名/符号名/路径查 CodeGraph 节点，一次返回带行号源码片段及 2 跳调用与实现关系。\n"
         "2. `outline_file`：查看大文件的类字段/方法大纲与行号，避免盲读上百行无关代码。\n"
         "3. `read_code_lines`：按精确行号区间精读源码（单次最多 200 行）。\n"
-        "4. `search_code`：按关键字或正则检索字段声明/调用点/前端事件处理函数（支持 `path_glob` 与 `context_lines`）。\n\n"
+        "4. `search_code`：按关键字或正则检索字段声明/调用点/前端事件处理函数（支持 `path_glob` 与 `context_lines`；"
+        "**注意：若 keyword 含 `|` 等正则多词匹配语法，必须显式传 `regex=true`**；默认排除 test/tests 目录，`path_glob` 同时兼容仓库根与前端根相对路径）。\n\n"
         f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
         "- 后端遇到通用接口或委托方法（如 `handler.execute(...)` / `service.process(...)`）时，优先用 `search_code(keyword='字段名', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
         "- 前端入口片段若仅展示了模板绑定或接口别名，请结合【页面关联前端文件清单】使用 `search_code` / `read_code_lines` 快速定位到对应的事件处理函数及配套表单校验脚本，前端规则锚点使用 `tier=\"frontend\"`。\n"
@@ -306,6 +388,142 @@ class DemandDrivenActionRetriever:
             str(self.project_root), repo_index=self.repo_index
         )
         self.budget = budget or ActionPullBudget()
+        self._client_subprefix: Optional[str] = None
+        if self.client_root != self.project_root:
+            try:
+                self._client_subprefix = self.client_root.relative_to(
+                    self.project_root
+                ).as_posix()
+            except ValueError:
+                self._client_subprefix = None
+        self._cached_search_files: Optional[List[Tuple[str, Optional[str], Path]]] = None
+
+    def _list_workspace_files(self) -> List[Tuple[str, Optional[str], Path]]:
+        """Collect deduplicated (rel_proj, rel_client, abs_path) entries across project_root & client_root."""
+        if self._cached_search_files is not None:
+            return self._cached_search_files
+
+        items: List[Tuple[str, Optional[str], Path]] = []
+        seen_real: Set[Path] = set()
+
+        def _add_path(abs_p: Path) -> None:
+            try:
+                rp = abs_p.resolve()
+            except OSError:
+                return
+            if rp in seen_real:
+                return
+            if rp.suffix.lower() not in ALL_CODEGRAPH_TEXT_EXTS:
+                return
+            rel_proj: Optional[str] = None
+            rel_client: Optional[str] = None
+            try:
+                rel_proj = rp.relative_to(self.project_root).as_posix()
+            except ValueError:
+                pass
+            if self.client_root != self.project_root:
+                try:
+                    rel_client = rp.relative_to(self.client_root).as_posix()
+                except ValueError:
+                    pass
+            display_rel = rel_proj or rel_client
+            if not display_rel:
+                return
+            if self.graph_store.is_ignored_path(display_rel):
+                return
+            seen_real.add(rp)
+            items.append((display_rel, rel_client, rp))
+
+        roots = [self.project_root]
+        if self.client_root != self.project_root and self._client_subprefix is None:
+            roots.append(self.client_root)
+
+        for root in roots:
+            if not root.exists():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_WALK_DIRS)
+                for fn in sorted(filenames):
+                    _add_path(Path(dirpath) / fn)
+
+        self._cached_search_files = items
+        return items
+
+    def _s2_search_code(
+        self,
+        ledger: SourceLedger,
+        *,
+        keyword: str,
+        scope: str = "all",
+        path_glob: str = "",
+        regex: bool = False,
+        context_lines: int = 3,
+    ) -> str:
+        """Dual-root-aware search_code excluding standard test directories unless targeted,
+        with explicit regex=False pipe-alternation hint (no silent regex guessing)."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return "[ERROR] keyword 不能为空"
+
+        if regex:
+            try:
+                pat = re.compile(kw)
+            except re.error as exc:
+                return f"[ERROR] 正则表达式非法: {exc}"
+        else:
+            pat = re.compile(re.escape(kw))
+
+        scope_norm = (scope or "all").strip().lower()
+        ctx_n = max(0, min(10, int(context_lines or 0)))
+        include_tests = _glob_targets_tests(path_glob)
+
+        hits: List[str] = []
+        for rel_proj, rel_client, abs_p in self._list_workspace_files():
+            if not include_tests and _is_in_test_dir(rel_proj):
+                continue
+
+            ext = abs_p.suffix.lower()
+            is_under_client = rel_client is not None
+            if scope_norm == "client":
+                if not (ext in CLIENT_CODE_EXTS or is_under_client):
+                    continue
+            elif scope_norm == "backend":
+                if is_under_client or (ext not in BACKEND_CODE_EXTS and ext not in (".xml", ".sql")):
+                    continue
+
+            if path_glob and not _match_dual_root_glob(path_glob, rel_proj, rel_client):
+                continue
+
+            lines = self.repo_index.read_lines(str(abs_p))
+            if not lines:
+                continue
+
+            file_hits = 0
+            for idx, ln in enumerate(lines, start=1):
+                if pat.search(ln):
+                    s_ln = max(1, idx - ctx_n)
+                    e_ln = min(len(lines), idx + ctx_n)
+                    ledger.register(rel_proj, start_line=s_ln, end_line=e_ln, origin="tool")
+                    excerpt = "\n".join(
+                        f"  {i}: {lines[i - 1].rstrip()[:200]}"
+                        for i in range(s_ln, e_ln + 1)
+                    )
+                    hits.append(f"- `{rel_proj}:{idx}`\n{excerpt}")
+                    file_hits += 1
+                    if file_hits >= 3 or len(hits) >= 20:
+                        break
+            if len(hits) >= 20:
+                break
+
+        if not hits:
+            if not regex and "|" in kw:
+                return (
+                    f"[未找到] 关键词 `{kw}` 未命中（当前 regex=false 按字面量匹配；"
+                    "若需使用 `|` 进行多词或匹配，请显式传入 regex=true 重试）。"
+                )
+            return f"[未找到] 关键词 `{kw}` 在当前范围 (scope={scope_norm}, path_glob={path_glob or '*'}) 未命中。"
+
+        return f"检索 `{kw}` 命中 {len(hits)} 处：\n" + "\n".join(hits)
 
     def _resolve_window_around_line(
         self,
@@ -321,7 +539,7 @@ class DemandDrivenActionRetriever:
             abs_p = ledger.safe_resolve(rel_path)
             if abs_p is not None:
                 try:
-                    graph_fp = abs_p.resolve().relative_to(self.project_root).as_posix()
+                    graph_fp = Path(abs_p).resolve().relative_to(self.project_root).as_posix()
                 except ValueError:
                     pass
             try:
@@ -331,11 +549,10 @@ class DemandDrivenActionRetriever:
             if enc:
                 es = max(1, int(enc[0]))
                 ee = min(total_lines, max(es, int(enc[1])))
-                # Guard against huge enclosing blocks (e.g., whole script/class) pulling window off target_line
                 if es <= target_line <= ee and (ee - es + 1) <= window_lines:
                     return es, ee
 
-        before = min(15, max(5, window_lines // 4))
+        before = min(20, max(6, window_lines // 4))
         s = max(1, target_line - before)
         e = min(total_lines, s + window_lines - 1)
         return s, e
@@ -347,10 +564,10 @@ class DemandDrivenActionRetriever:
         frontend_files: List[FrontendSourceRef],
         toolkit: LocalCodeGraphToolkit,
         ledger: SourceLedger,
+        delivered_read_ranges: Dict[str, List[Tuple[int, int]]],
     ) -> Tuple[List[str], int, List[str]]:
         """Step 0 (Frontend): Seed bounded frontend handler/callsite windows via toolkit so
         SourceLedger records exact observed ranges and S2 sees real UI logic on Turn 0."""
-        # 1. Build deduplicated page frontend file inventory (with line counts)
         fe_file_paths: List[str] = []
         fe_file_roles: Dict[str, str] = {}
         fe_lines_cache: Dict[str, List[str]] = {}
@@ -363,7 +580,7 @@ class DemandDrivenActionRetriever:
             abs_p = ledger.safe_resolve(fp)
             if abs_p is None:
                 continue
-            lines = ledger.read_lines(abs_p)
+            lines = ledger.read_lines(Path(abs_p))
             if not lines:
                 continue
             fe_file_paths.append(fp)
@@ -380,17 +597,11 @@ class DemandDrivenActionRetriever:
             abs_p = ledger.safe_resolve(norm)
             if abs_p is None:
                 return None
-            lines = ledger.read_lines(abs_p)
+            lines = ledger.read_lines(Path(abs_p))
             if lines:
                 fe_lines_cache[norm] = lines
             return lines or None
 
-        # 2. Gather prioritized candidate coordinates: (priority, fp, line, label)
-        # P0: direct ep.frontend_call_sites inside page frontend_files
-        # P1: exact identifier references inside page frontend_files for callsite symbols
-        # P2: exact identifier references inside page frontend_files for S1 frontend anchor symbols
-        # P3: direct S1 behavior.anchors (tier == "frontend")
-        # P4: direct ep.frontend_call_sites outside page frontend_files (e.g., API wrapper fallback)
         candidates: List[Tuple[int, str, int, str]] = []
         callsite_syms: List[str] = []
         anchor_syms: List[str] = []
@@ -436,11 +647,8 @@ class DemandDrivenActionRetriever:
                 for ln in _find_symbol_reference_lines(lines, sym):
                     candidates.append((2, fe_fp, ln, f"handler_ref `{sym}`"))
 
-        # Stable priority sort: lower prio first; within same prio & file, prefer deeper script lines
-        # over top template lines when multiple references of the same handler exist.
-        candidates.sort(key=lambda item: (item[0], -item[2] if item[0] in (1, 2) else item[2]))
+        candidates.sort(key=lambda item: (item[0], -item[2] if item[0] in (0, 1, 2) else item[2]))
 
-        # 3. Expand candidates into bounded, non-overlapping spans up to budget caps
         window_lines = max(10, int(self.budget.frontend_seed_window_lines))
         max_blocks = max(0, int(self.budget.frontend_seed_max_blocks))
         max_chars = max(0, int(self.budget.frontend_seed_max_chars))
@@ -458,7 +666,6 @@ class DemandDrivenActionRetriever:
             if any(es <= target_ln <= ee for es, ee in existing_spans):
                 continue
             s, e = self._resolve_window_around_line(fp, target_ln, len(lines), window_lines, ledger)
-            # Clip overlap with already selected windows in the same file
             for es, ee in existing_spans:
                 if s <= ee and e >= es:
                     if target_ln > ee:
@@ -470,7 +677,6 @@ class DemandDrivenActionRetriever:
             selected.append((fp, s, e, label))
             selected_ranges_by_file[fp] = merge_ranges([*existing_spans, (s, e)])
 
-        # 4. Read via toolkit.read_code_lines so SourceLedger records exact observed ranges
         snippets: List[str] = []
         chars = 0
         for fp, s, e, label in selected:
@@ -479,6 +685,12 @@ class DemandDrivenActionRetriever:
             code = toolkit.read_code_lines(fp, start=s, end=e)
             if not code or code.startswith("[ERROR]"):
                 continue
+            if abs_p := ledger.safe_resolve(fp):
+                phys_key = str(Path(abs_p).resolve())
+                if span := _parse_rendered_line_span(code, s):
+                    delivered_read_ranges[phys_key] = merge_ranges(
+                        [*delivered_read_ranges.get(phys_key, []), span]
+                    )
             chars += len(code)
             snippets.append(
                 f"### 前端入口 `{fp}:{s}-{e}` ({label})\n"
@@ -492,6 +704,8 @@ class DemandDrivenActionRetriever:
         behavior: BehaviorUnit,
         endpoints_by_key: Dict[str, EndpointEntry],
         toolkit: LocalCodeGraphToolkit,
+        ledger: SourceLedger,
+        delivered_read_ranges: Dict[str, List[Tuple[int, int]]],
     ) -> Tuple[List[str], int]:
         """Step 0 (Backend): Read ONLY depth=0 entry method(s) via toolkit so SourceLedger records exact spans."""
         snippets: List[str] = []
@@ -511,6 +725,12 @@ class DemandDrivenActionRetriever:
                         s, e = es, ee
             e = min(e, s + self.budget.entry_preview_lines - 1)
             code = toolkit.read_code_lines(ep.entry_file, start=s, end=e)
+            if abs_p := ledger.safe_resolve(ep.entry_file):
+                phys_key = str(Path(abs_p).resolve())
+                if span := _parse_rendered_line_span(code, s):
+                    delivered_read_ranges[phys_key] = merge_ranges(
+                        [*delivered_read_ranges.get(phys_key, []), span]
+                    )
             chars += len(code)
             snippets.append(
                 f"### 入口 `{ep_key}` ({ep.entry_symbol or 'entry'} @ {ep.entry_file}:{s}-{e})\n"
@@ -545,10 +765,54 @@ class DemandDrivenActionRetriever:
             ledger=ledger,
         )
         registry = toolkit.build_registry(max_output_chars=self.budget.max_tool_output_chars)
+        delivered_read_ranges: Dict[str, List[Tuple[int, int]]] = {}
+
+        # Wrap read_code_lines: never post-truncate & guard exact duplicate re-reads of verbatim spans
         if read_spec := registry.get("read_code_lines"):
             read_spec.max_output_chars = max(
                 read_spec.max_output_chars, self.budget.max_read_lines_output_chars
             )
+
+            def _guarded_read_code_lines(args_obj: Any) -> str:
+                fp = args_obj.file_path
+                s = max(1, int(args_obj.start))
+                e = max(s, int(args_obj.end))
+                abs_p = ledger.safe_resolve(fp)
+                phys_key = str(Path(abs_p).resolve()) if abs_p else None
+                if phys_key and phys_key in delivered_read_ranges:
+                    if is_range_covered(delivered_read_ranges[phys_key], s, e, tolerance=0):
+                        return (
+                            f"[已完整读取] `{fp}:{s}-{e}` 已在前文源码中完整返回，"
+                            "请直接复用上文内容，无需重复读取。"
+                        )
+                out = toolkit.read_code_lines(fp, start=s, end=e)
+                if phys_key and out and not out.startswith("[ERROR]"):
+                    if span := _parse_rendered_line_span(out, s):
+                        delivered_read_ranges[phys_key] = merge_ranges(
+                            [*delivered_read_ranges.get(phys_key, []), span]
+                        )
+                return out
+
+            read_spec.handler = _guarded_read_code_lines
+
+        # Wrap search_code: dual-root path_glob, exclude test dirs by default, explicit regex=False | hint
+        if search_spec := registry.get("search_code"):
+            search_spec.description = (
+                "按关键字或正则检索源码调用点与符号定义（默认排除 test/tests 目录；"
+                "path_glob 同时兼容仓库根与前端根相对路径；若 keyword 含 `|` 等正则多词语法，必须显式设 regex=true）。"
+            )
+
+            def _dual_root_search(args_obj: Any) -> str:
+                return self._s2_search_code(
+                    ledger,
+                    keyword=args_obj.keyword,
+                    scope=getattr(args_obj, "scope", "all"),
+                    path_glob=getattr(args_obj, "path_glob", ""),
+                    regex=bool(getattr(args_obj, "regex", False)),
+                    context_lines=int(getattr(args_obj, "context_lines", 3)),
+                )
+
+            search_spec.handler = _dual_root_search
 
         chars_state = {"read": 0}
         if cg_spec := registry.get("codegraph_explore"):
@@ -577,10 +841,15 @@ class DemandDrivenActionRetriever:
             max_tool_turns = min(max_tool_turns, 4)
 
         fe_snippets, fe_chars, fe_inventory = self._seed_frontend_snippets(
-            behavior, endpoints_by_key, list(frontend_files or []), toolkit, ledger
+            behavior,
+            endpoints_by_key,
+            list(frontend_files or []),
+            toolkit,
+            ledger,
+            delivered_read_ranges,
         )
         entry_snippets, be_chars = self._seed_entry_snippets(
-            behavior, endpoints_by_key, toolkit
+            behavior, endpoints_by_key, toolkit, ledger, delivered_read_ranges
         )
         chars_read = fe_chars + be_chars
         chars_state["read"] = chars_read
@@ -767,6 +1036,7 @@ class DemandDrivenActionRetriever:
                 if format_retries > self.budget.max_format_retries:
                     stop_reason = "truncated"
                     break
+                messages.append(_compact_assistant_msg(turn.content, limit=1200))
                 messages.append(
                     {
                         "role": "user",

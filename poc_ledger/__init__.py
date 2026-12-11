@@ -4,6 +4,7 @@ from .bridge import (
     convert_to_fact_index,
     default_is_write_endpoint,
     export_fact_index_from_case_builder,
+    find_full_frontend_callsites,
 )
 from .decomposer import (
     DecomposeDiagnostics,
@@ -122,6 +123,7 @@ __all__ = [
     "ensure_behavior_coverage",
     "export_fact_index_from_case_builder",
     "export_observed_ranges",
+    "find_full_frontend_callsites",
     "is_range_covered",
     "merge_ranges",
     "merge_reflow_result",
