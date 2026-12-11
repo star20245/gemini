@@ -13,7 +13,7 @@ from .bridge import export_fact_index_from_case_builder
 from .decomposer import (
     build_decompose_prompts,
     build_fallback_behavior_plan,
-    decompose_behaviors,
+    decompose_behaviors_with_diagnostics,
 )
 from .gate import validate_ledger
 from .projector import render_srs_markdown, render_tests_markdown
@@ -99,24 +99,49 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         return
 
     provider = None
+    diag_payload: Optional[Dict[str, object]] = None
     if args.fallback_by_endpoint:
         plan = build_fallback_behavior_plan(fact_index)
     else:
         provider = _build_provider(args)
-        plan = decompose_behaviors(
+        plan, diag = decompose_behaviors_with_diagnostics(
             fact_index,
             Path(args.repo_root),
             provider,
             client_root=client_dir,
             frontend_char_budget=args.frontend_budget,
         )
+        diag_payload = diag.model_dump()
 
     out_file = work_dir / "02_behavior_plan.json"
     out_file.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+    diag_file = work_dir / "02_s1_diagnostics.json"
+    diag_file.write_text(
+        json.dumps(
+            diag_payload
+            or {
+                "mode": "fallback_by_endpoint",
+                "behaviors_count": len(plan.behaviors),
+                "total_endpoints": len(fact_index.endpoints),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     print(
         f"[S1] Wrote {out_file} | behaviors={len(plan.behaviors)} "
         f"shared_contexts={len(plan.shared_contexts)}"
     )
+    if diag_payload is not None:
+        print(
+            f"[S1 diag] llm_behaviors={diag_payload['llm_behaviors_count']} "
+            f"llm_covered_apis={diag_payload['covered_endpoints_by_llm']}/{diag_payload['total_endpoints']} "
+            f"auto_filled={diag_payload['auto_filled_count']} "
+            f"fallback={diag_payload['used_schema_fallback']} -> {diag_file}"
+        )
+        for w in diag_payload.get("warnings") or []:
+            print(f"  [S1 warn] {w}")
     for b in plan.behaviors:
         ui = f" [UI:{b.ui_label}]" if b.ui_label else ""
         print(

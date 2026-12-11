@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from pydantic import BaseModel, Field
+
 from case_builder.agent.ledger import SourceLedger
 from case_builder.llm.provider import IModelProvider, llm_call_stage
 from case_builder.llm.schema import parse_model_list_resilient, render_pydantic_prompt_template
@@ -14,6 +16,20 @@ from case_builder.workspace.repo_index import RepoIndex
 from .bridge import default_is_write_endpoint
 from .schema import BehaviorPlan, BehaviorUnit, FactIndex, SharedContextAtom
 
+
+class DecomposeDiagnostics(BaseModel):
+    """Explicit S1 telemetry so fallback/coercion/drift never hides silently."""
+
+    llm_behaviors_count: int = 0
+    coerced_behaviors_count: int = 0
+    auto_filled_count: int = 0
+    llm_shared_contexts_count: int = 0
+    total_endpoints: int = 0
+    covered_endpoints_by_llm: int = 0
+    used_schema_fallback: bool = False
+    warnings: List[str] = Field(default_factory=list)
+
+
 _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "entry_id": "entry_id",
     "page_title": "页面标题",
@@ -22,7 +38,7 @@ _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
     "shared_contexts[].summary": "共享状态或联动说明",
     "behaviors[].action_id": "ACT_01",
-    "behaviors[].module_group": "模块分组名",
+    "behaviors[].module_group": "模块分组名（如：文件与切片管理 / 目录树维护 / 列表与字典查询）",
     "behaviors[].name": "业务动作名称",
     "behaviors[].trigger_type": "button | row_action | form_submit | filter_query | tree_event | auto_load",
     "behaviors[].ui_label": "按钮或操作文案",
@@ -90,7 +106,14 @@ def _coerce_str_list(val: Any) -> List[str]:
             if s:
                 out.append(s)
         elif isinstance(item, dict):
-            s = str(item.get("path") or item.get("endpoint") or item.get("name") or item.get("label") or "").strip()
+            s = str(
+                item.get("path")
+                or item.get("endpoint")
+                or item.get("url")
+                or item.get("name")
+                or item.get("label")
+                or ""
+            ).strip()
             if s:
                 out.append(s)
     return out
@@ -113,12 +136,40 @@ def _infer_write_op(raw_b: Dict[str, Any], apis: List[str], ep_write_map: Dict[s
     return any(k in op_type for k in ("write", "mutat", "写", "删", "改", "移", "传", "切"))
 
 
+def _extract_raw_behaviors(raw_dict: Dict[str, Any]) -> List[Any]:
+    for key in ("behaviors", "actions", "behavior_units", "items", "units"):
+        val = raw_dict.get(key)
+        if isinstance(val, list):
+            return val
+    # Also handle grouped dict e.g. {"groups": [{"module_group": ..., "behaviors": [...]}]}
+    groups = raw_dict.get("groups") or raw_dict.get("module_groups")
+    if isinstance(groups, list):
+        flattened: List[Any] = []
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            g_name = str(g.get("module_group") or g.get("group") or g.get("name") or "").strip()
+            sub_list = g.get("behaviors") or g.get("actions") or g.get("items") or []
+            if isinstance(sub_list, list):
+                for item in sub_list:
+                    if isinstance(item, dict) and g_name and not item.get("module_group"):
+                        flattened.append({**item, "module_group": g_name})
+                    else:
+                        flattened.append(item)
+        if flattened:
+            return flattened
+    return []
+
+
 def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[str, Any]:
     """Adapt common LLM key/enum variations (e.g. id -> action_id, click -> button) before Pydantic validation."""
     ep_write_map = {f"{ep.method} {ep.path}": ep.is_write_op for ep in fact_index.endpoints}
 
     coerced_ctxs: List[Dict[str, Any]] = []
-    for idx, c in enumerate(raw_dict.get("shared_contexts") or [], start=1):
+    raw_ctxs = raw_dict.get("shared_contexts")
+    if not isinstance(raw_ctxs, list):
+        raw_ctxs = raw_dict.get("contexts") or raw_dict.get("shared_states") or []
+    for idx, c in enumerate(raw_ctxs, start=1):
         if not isinstance(c, dict):
             continue
         name = str(c.get("name") or c.get("title") or c.get("label") or f"共享上下文_{idx}").strip()
@@ -135,10 +186,7 @@ def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[st
             }
         )
 
-    raw_behaviors = raw_dict.get("behaviors")
-    if not isinstance(raw_behaviors, list):
-        raw_behaviors = raw_dict.get("actions") or raw_dict.get("behavior_units") or []
-
+    raw_behaviors = _extract_raw_behaviors(raw_dict)
     coerced_behaviors: List[Dict[str, Any]] = []
     for idx, b in enumerate(raw_behaviors, start=1):
         if not isinstance(b, dict):
@@ -190,15 +238,42 @@ def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[st
     }
 
 
-def parse_behavior_plan_resilient(raw_dict: Dict[str, Any], fact_index: FactIndex) -> BehaviorPlan:
-    """Validate BehaviorPlan directly, falling back to schema-field coercion + resilient item parsing."""
+def _normalize_api_ref(raw_ep: str, canonical_by_lower: Dict[str, str]) -> Optional[str]:
+    cleaned = re.sub(r"\s+", " ", (raw_ep or "").strip())
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low in canonical_by_lower:
+        return canonical_by_lower[low]
+    # Try matching tail path when LLM omitted HTTP method or gateway prefix
+    parts = cleaned.split(" ", 1)
+    path_part = parts[1].strip().lower() if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY") else low
+    for cand_low, canon in canonical_by_lower.items():
+        cand_path = cand_low.split(" ", 1)[-1]
+        if path_part == cand_path or (len(path_part) >= 6 and cand_path.endswith(path_part)):
+            return canon
+    return None
+
+
+def parse_behavior_plan_resilient(
+    raw_dict: Dict[str, Any], fact_index: FactIndex
+) -> Tuple[BehaviorPlan, List[str]]:
+    """Validate BehaviorPlan with schema coercion + resilient item parsing + explicit warnings."""
+    warnings: List[str] = []
+    canonical_by_lower = {
+        f"{ep.method} {ep.path}".lower(): f"{ep.method} {ep.path}"
+        for ep in fact_index.endpoints
+    }
+
     try:
-        return BehaviorPlan.model_validate(raw_dict)
-    except Exception:
+        plan = BehaviorPlan.model_validate(raw_dict)
+    except Exception as first_exc:
+        warnings.append(f"direct_validate_failed: {str(first_exc).splitlines()[0][:160]}")
         adapted = _coerce_raw_plan(raw_dict, fact_index)
         try:
-            return BehaviorPlan.model_validate(adapted)
-        except Exception:
+            plan = BehaviorPlan.model_validate(adapted)
+        except Exception as second_exc:
+            warnings.append(f"coerced_validate_failed: {str(second_exc).splitlines()[0][:160]}")
             parsed_ctxs = parse_model_list_resilient(
                 adapted.get("shared_contexts") or [],
                 SharedContextAtom,
@@ -209,12 +284,46 @@ def parse_behavior_plan_resilient(raw_dict: Dict[str, Any], fact_index: FactInde
                 BehaviorUnit,
                 field_name="behaviors",
             )
-            return BehaviorPlan(
+            if parsed_ctxs.errors:
+                warnings.extend(parsed_ctxs.errors[:3])
+            if parsed_beh.errors:
+                warnings.extend(parsed_beh.errors[:5])
+            plan = BehaviorPlan(
                 entry_id=fact_index.entry_id,
                 page_title=fact_index.page_title,
                 shared_contexts=parsed_ctxs.valid_items,
                 behaviors=parsed_beh.valid_items,
             )
+
+    # Normalize & deduplicate api_endpoints against known FactIndex routes so S1 clustering aligns cleanly
+    normalized_behaviors: List[BehaviorUnit] = []
+    for b in plan.behaviors:
+        mapped_apis: List[str] = []
+        for raw_api in b.api_endpoints:
+            canon = _normalize_api_ref(raw_api, canonical_by_lower)
+            if canon and canon not in mapped_apis:
+                mapped_apis.append(canon)
+            elif not canon:
+                warnings.append(f"unmatched_llm_api_ref ({b.action_id}): {raw_api}")
+        normalized_behaviors.append(b.model_copy(update={"api_endpoints": mapped_apis}))
+
+    # Deduplicate shared_contexts by context_id
+    dedup_ctxs: List[SharedContextAtom] = []
+    seen_ctx = set()
+    for c in plan.shared_contexts:
+        if c.context_id not in seen_ctx:
+            seen_ctx.add(c.context_id)
+            dedup_ctxs.append(c)
+
+    return (
+        BehaviorPlan(
+            entry_id=fact_index.entry_id,
+            page_title=fact_index.page_title,
+            shared_contexts=dedup_ctxs,
+            behaviors=normalized_behaviors,
+        ),
+        warnings,
+    )
 
 
 def build_decompose_prompts(
@@ -276,11 +385,12 @@ def build_decompose_prompts(
         "你是软件架构与需求分析专家，负责【阶段 S1：业务动作拆解】。\n"
         "请阅读前端页面源码与轻量后端接口表，完成两件事：\n"
         "1. 提炼页面级共享状态与上下文（shared_contexts，如全局策略变量、树联动参数、公共权限/字典）。\n"
-        "2. 将页面所有交互控件（按钮、行操作、表单提交、列表筛选、树事件）与后端接口聚合成清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n"
-        "硬性约束：\n"
-        "- 每个后端接口（METHOD /path）必须准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
-        "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
-        "- 本阶段**不需要**编造后端业务规则（RuleAtom 留给 S2 按需取证阶段）。\n"
+        "2. 将页面交互控件与后端接口聚合为清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n"
+        "聚类与拆解原则：\n"
+        "- **适度聚合，避免 1 接口 1 动作碎片化**：同一业务子流下的同类操作（例如多个目录树增删改移接口、多组列表/树/字典查询接口、成对启停或批量清理接口）如在页面中属于同一业务动作/功能组，可归入同一 BehaviorUnit（`api_endpoints` 列出该动作关联的接口）；具备独立业务规则或独立按钮的操作保持独立 BehaviorUnit。\n"
+        "- 每个后端接口（METHOD /path）必须准确归属到至少一个 BehaviorUnit 的 `api_endpoints` 中，禁止遗漏。\n"
+        "- 每个独立操作按钮/行操作应有清晰的 `BehaviorUnit`（填准 `ui_label` 与 `trigger_type`）。\n"
+        "- 本阶段**不需要**编造后端业务规则（`RuleAtom` 留给 S2 按需取证阶段）。\n"
         "- 仅输出合法的 BehaviorPlan JSON，必须严格使用以下字段名与枚举取值：\n"
         f"```json\n{plan_template}\n```"
     )
@@ -299,15 +409,32 @@ def build_decompose_prompts(
     return system_prompt, user_prompt
 
 
-def ensure_behavior_coverage(
+def ensure_behavior_coverage_with_diagnostics(
     plan: BehaviorPlan,
     fact_index: FactIndex,
-) -> BehaviorPlan:
-    """Deterministic S1 guard: attach any endpoint missed by the LLM so S2 never drops APIs."""
-    covered_apis = {ep.strip() for b in plan.behaviors for ep in b.api_endpoints}
+    *,
+    warnings: Optional[List[str]] = None,
+    used_schema_fallback: bool = False,
+) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
+    """Deterministic S1 guard + explicit diagnostics so auto-filled fallback is always visible."""
+    diag_warnings = list(warnings or [])
+    llm_behaviors_count = len(plan.behaviors)
+    llm_ctx_count = len(plan.shared_contexts)
+
+    canonical_keys = [f"{ep.method} {ep.path}" for ep in fact_index.endpoints]
+    canonical_set = set(canonical_keys)
+    covered_apis = {
+        ep.strip()
+        for b in plan.behaviors
+        for ep in b.api_endpoints
+        if ep.strip() in canonical_set
+    }
+    covered_by_llm_count = len(covered_apis)
+
     existing_ids = {b.action_id for b in plan.behaviors}
     behaviors = list(plan.behaviors)
     auto_idx = 1
+    auto_filled_count = 0
 
     for ep in fact_index.endpoints:
         key = f"{ep.method} {ep.path}"
@@ -331,13 +458,42 @@ def ensure_behavior_coverage(
             )
         )
         covered_apis.add(key)
+        auto_filled_count += 1
 
-    return BehaviorPlan(
-        entry_id=fact_index.entry_id,
-        page_title=fact_index.page_title,
-        shared_contexts=list(plan.shared_contexts),
-        behaviors=behaviors,
+    if auto_filled_count > 0:
+        diag_warnings.append(
+            f"auto_filled {auto_filled_count}/{len(canonical_keys)} uncovered endpoints via ACT_AUTO_*"
+        )
+
+    coerced_count = sum(1 for w in diag_warnings if "failed" in w or "unmatched" in w)
+    diagnostics = DecomposeDiagnostics(
+        llm_behaviors_count=llm_behaviors_count,
+        coerced_behaviors_count=coerced_count,
+        auto_filled_count=auto_filled_count,
+        llm_shared_contexts_count=llm_ctx_count,
+        total_endpoints=len(canonical_keys),
+        covered_endpoints_by_llm=covered_by_llm_count,
+        used_schema_fallback=used_schema_fallback,
+        warnings=diag_warnings,
     )
+    return (
+        BehaviorPlan(
+            entry_id=fact_index.entry_id,
+            page_title=fact_index.page_title,
+            shared_contexts=list(plan.shared_contexts),
+            behaviors=behaviors,
+        ),
+        diagnostics,
+    )
+
+
+def ensure_behavior_coverage(
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+) -> BehaviorPlan:
+    """Deterministic S1 guard: attach any endpoint missed by the LLM so S2 never drops APIs."""
+    guarded, _ = ensure_behavior_coverage_with_diagnostics(plan, fact_index)
+    return guarded
 
 
 def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
@@ -365,7 +521,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
-def _decompose_with_provider(
+def decompose_behaviors_with_diagnostics(
     fact_index: FactIndex,
     project_root: Path,
     provider: IModelProvider,
@@ -373,8 +529,8 @@ def _decompose_with_provider(
     client_root: Optional[Path] = None,
     repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
-) -> BehaviorPlan:
-    """Run S1 structured extraction and coerce/salvage minor LLM schema naming drift."""
+) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
+    """Execute S1 decomposition and return (BehaviorPlan, DecomposeDiagnostics)."""
     sys_p, usr_p = build_decompose_prompts(
         fact_index,
         project_root,
@@ -382,6 +538,9 @@ def _decompose_with_provider(
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
     )
+    warnings: List[str] = []
+    used_schema_fallback = False
+
     with llm_call_stage("POC_S1_DECOMPOSE"):
         try:
             turn = provider.chat_turn(
@@ -394,15 +553,19 @@ def _decompose_with_provider(
                 response_schema=BehaviorPlan,
             )
             if isinstance(turn.parsed_dict, dict):
-                return parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
-            return provider.generate_structured_json(
-                sys_p,
-                usr_p,
-                BehaviorPlan,
-                temperature=0.0,
-                max_tokens=8192,
-            )
-        except Exception:
+                plan, parse_warns = parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
+                warnings.extend(parse_warns)
+            else:
+                plan = provider.generate_structured_json(
+                    sys_p,
+                    usr_p,
+                    BehaviorPlan,
+                    temperature=0.0,
+                    max_tokens=8192,
+                )
+        except Exception as schema_exc:
+            used_schema_fallback = True
+            warnings.append(f"schema_mode_exception: {str(schema_exc).splitlines()[0][:160]}")
             turn = provider.chat_turn(
                 [
                     {"role": "system", "content": sys_p},
@@ -413,8 +576,17 @@ def _decompose_with_provider(
                 response_schema=None,
             )
             if isinstance(turn.parsed_dict, dict):
-                return parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
-            raise
+                plan, parse_warns = parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
+                warnings.extend(parse_warns)
+            else:
+                raise
+
+    return ensure_behavior_coverage_with_diagnostics(
+        plan,
+        fact_index,
+        warnings=warnings,
+        used_schema_fallback=used_schema_fallback,
+    )
 
 
 def decompose_behaviors(
@@ -427,7 +599,7 @@ def decompose_behaviors(
     frontend_char_budget: int = 28_000,
 ) -> BehaviorPlan:
     """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
-    plan = _decompose_with_provider(
+    plan, _ = decompose_behaviors_with_diagnostics(
         fact_index,
         project_root,
         provider,
@@ -435,4 +607,4 @@ def decompose_behaviors(
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
     )
-    return ensure_behavior_coverage(plan, fact_index)
+    return plan

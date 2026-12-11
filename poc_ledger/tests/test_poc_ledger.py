@@ -28,6 +28,7 @@ from poc_ledger import (
     render_tests_markdown,
     validate_ledger,
 )
+from poc_ledger.decomposer import decompose_behaviors_with_diagnostics
 
 
 class FakeProvider(IModelProvider):
@@ -148,9 +149,12 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
             )
         ]
     )
-    plan = decompose_behaviors(fact_index, tmp_path, provider)
+    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
     assert len(plan.behaviors) == 2
     assert plan.behaviors[1].api_endpoints == ["POST /kb/file/regenerateSlice"]
+    assert diag.llm_behaviors_count == 1
+    assert diag.covered_endpoints_by_llm == 1
+    assert diag.auto_filled_count == 1
     assert provider.calls[0]["schema"] == "BehaviorPlan"
 
 
@@ -189,14 +193,15 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
             )
         ]
     )
-    sys_msg = provider  # placeholder before call
-    plan = decompose_behaviors(fact_index, tmp_path, provider)
+    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
     sys_msg = provider.calls[0]["messages"][0]["content"]
     assert "action_id" in sys_msg and "module_group" in sys_msg and "row_action" in sys_msg
 
     assert len(plan.shared_contexts) == 1
     assert plan.shared_contexts[0].context_id == "CTX_01"
     assert plan.shared_contexts[0].kind == "dict_enum"
+    assert diag.auto_filled_count == 0
+    assert diag.covered_endpoints_by_llm == 2
 
     b_write = next(b for b in plan.behaviors if b.action_id == "B03_regenerate_slice")
     assert b_write.trigger_type == "button"
@@ -245,7 +250,6 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
         encoding="utf-8",
     )
 
-    # Seed real .codegraph/codegraph.db SQLite index
     db_dir = tmp_path / ".codegraph"
     db_dir.mkdir()
     conn = sqlite3.connect(str(db_dir / "codegraph.db"))
