@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Type, TypeVar
 
 from pydantic import BaseModel, Field
@@ -10,7 +11,7 @@ from pydantic import BaseModel, Field
 from case_builder.llm.provider import IModelProvider, llm_call_stage
 from case_builder.llm.schema import format_validation_error, render_pydantic_prompt_template
 
-from .schema import BehaviorUnit, EvidenceAnchor, PageRuleLedger, RuleAtom
+from .schema import BehaviorUnit, EvidenceAnchor, PageRuleLedger, RuleAtom, SharedContextAtom
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -240,7 +241,7 @@ def render_tests_markdown(ledger: PageRuleLedger) -> str:
     return "\n".join(lines)
 
 
-# --- S4 Lightweight Tool-less LLM Projection + Deterministic Provenance Gate ---
+# --- S4 Lightweight Tool-less Map-Reduce LLM Projection + Deterministic Provenance Gate ---
 
 
 class ProjectedSharedContext(BaseModel):
@@ -295,6 +296,33 @@ class ProjectedTestSuite(BaseModel):
     cases: List[ProjectedTestCase] = Field(default_factory=list)
 
 
+# Internal bounded Map-Reduce chunk schemas (keep every single LLM call well below output token caps)
+class ProjectedPageHeader(BaseModel):
+    page_summary: str
+    shared_contexts: List[ProjectedSharedContext] = Field(default_factory=list)
+    common_error_handling: str = ""
+
+
+class ProjectedModuleSrsChunk(BaseModel):
+    module_summary: str = ""
+    folded_boilerplate_rule_ids: List[str] = Field(default_factory=list)
+    rules: List[ProjectedBusinessRule] = Field(default_factory=list)
+
+
+class ProjectedModuleTestsChunk(BaseModel):
+    design_notes: str = ""
+    excluded_non_testable_rule_ids: List[str] = Field(default_factory=list)
+    cases: List[ProjectedTestCase] = Field(default_factory=list)
+
+
+@dataclass
+class S4ModuleChunk:
+    chunk_id: str
+    module_group: str
+    behaviors: List[BehaviorUnit]
+    rules: List[RuleAtom]
+
+
 class S4ProjectionReport(BaseModel):
     passed: bool
     fabricated_srs_rule_ids: List[str] = Field(default_factory=list)
@@ -316,29 +344,30 @@ class S4ProjectionBundle(BaseModel):
     tests_markdown: str
 
 
-_SRS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
-    "page_summary": "页面核心定位与业务闭环简述",
+_HEADER_TEMPLATE_EXAMPLES: Dict[str, Any] = {
+    "page_summary": "页面核心业务定位与主要流程简述",
     "shared_contexts[].context_id": "CTX_01",
     "shared_contexts[].name": "共享上下文名称",
     "shared_contexts[].summary": "面向业务与测试的共享口径说明",
     "shared_contexts[].dict_code": None,
     "shared_contexts[].source_ctx_ids": ["CTX_01"],
-    "common_error_handling": "页面级通用异常与事务回滚说明（折叠重复入口兜底）",
-    "folded_boilerplate_rule_ids": ["BR_004"],
-    "modules[].module_group": "模块分组名称",
-    "modules[].summary": "该模块核心职责简述",
-    "modules[].action_ids": ["ACT_01"],
-    "modules[].rules[].spec_id": "SPEC_001",
-    "modules[].rules[].title": "简短业务规则标题",
-    "modules[].rules[].action_ids": ["ACT_01"],
-    "modules[].rules[].description": "面向产品/测试的清晰业务规则表述（不堆砌内部类名/SQL ID）",
-    "modules[].rules[].source_rule_ids": ["BR_001"],
+    "common_error_handling": "页面级通用异常兜底、提示口径与写操作事务回滚说明",
 }
 
-_TESTS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
-    "design_notes": "正向路径拆分与异常等价类收敛说明",
+_MODULE_SRS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
+    "module_summary": "该模块核心职责简述",
+    "folded_boilerplate_rule_ids": ["BR_004"],
+    "rules[].spec_id": "SPEC_01",
+    "rules[].title": "简短业务规则标题",
+    "rules[].action_ids": ["ACT_01"],
+    "rules[].description": "面向产品/测试的清晰业务规则表述（不堆砌内部类名/SQL ID）",
+    "rules[].source_rule_ids": ["BR_001"],
+}
+
+_MODULE_TESTS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
+    "design_notes": "本模块正向路径拆分与异常等价类收敛说明",
     "excluded_non_testable_rule_ids": ["BR_004"],
-    "cases[].case_id": "TC_001",
+    "cases[].case_id": "TC_01",
     "cases[].module_group": "模块分组名称",
     "cases[].title": "场景标题（如：新增目录-正常创建 / 重新切片-特定策略勾选清理图谱）",
     "cases[].action_ids": ["ACT_01"],
@@ -350,7 +379,7 @@ _TESTS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
 
 
 def build_s4_ledger_digest(ledger: PageRuleLedger) -> Dict[str, Any]:
-    """Build a compact, anchor-stripped JSON digest of PageRuleLedger for tool-less S4 LLM projection."""
+    """Build a compact, anchor-stripped JSON digest of PageRuleLedger."""
     return {
         "entry_id": ledger.entry_id,
         "page_title": ledger.page_title,
@@ -395,57 +424,245 @@ def build_s4_ledger_digest(ledger: PageRuleLedger) -> Dict[str, Any]:
     }
 
 
-def build_s4_srs_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
-    """Build prompts for tool-less S4 SRS business-view projection."""
+def plan_s4_module_chunks(
+    ledger: PageRuleLedger,
+    *,
+    max_rules_per_chunk: int = 35,
+) -> List[S4ModuleChunk]:
+    """Deterministically partition behaviors and rules by module_group into bounded chunks
+    so S4 never overflows model output token caps regardless of page size."""
+    cap = max(5, int(max_rules_per_chunk))
+    behavior_by_id = {b.action_id: b for b in ledger.behaviors}
+
+    # Assign each rule strictly once to its primary action_id so chunks form an exact partition of ledger.rules
+    rules_by_primary_action: Dict[str, List[RuleAtom]] = defaultdict(list)
+    orphan_rules: List[RuleAtom] = []
+    for r in ledger.rules:
+        primary_aid = next((aid for aid in r.action_ids if aid in behavior_by_id), None)
+        if primary_aid is not None:
+            rules_by_primary_action[primary_aid].append(r)
+        else:
+            orphan_rules.append(r)
+
+    groups: Dict[str, List[BehaviorUnit]] = defaultdict(list)
+    for b in ledger.behaviors:
+        groups[b.module_group or "默认功能块"].append(b)
+
+    chunks: List[S4ModuleChunk] = []
+    for mod_name, behaviors in groups.items():
+        cur_behaviors: List[BehaviorUnit] = []
+        cur_rules: List[RuleAtom] = []
+        part_idx = 1
+
+        for b in behaviors:
+            b_rules = rules_by_primary_action.get(b.action_id, [])
+            if cur_behaviors and len(cur_rules) + len(b_rules) > cap:
+                chunks.append(
+                    S4ModuleChunk(
+                        chunk_id=f"{mod_name}#{part_idx}",
+                        module_group=mod_name,
+                        behaviors=cur_behaviors,
+                        rules=cur_rules,
+                    )
+                )
+                part_idx += 1
+                cur_behaviors = []
+                cur_rules = []
+            cur_behaviors.append(b)
+            cur_rules.extend(b_rules)
+
+        if cur_behaviors:
+            chunks.append(
+                S4ModuleChunk(
+                    chunk_id=f"{mod_name}#{part_idx}",
+                    module_group=mod_name,
+                    behaviors=cur_behaviors,
+                    rules=cur_rules,
+                )
+            )
+
+    if orphan_rules:
+        if chunks:
+            chunks[-1].rules.extend(orphan_rules)
+        else:
+            chunks.append(
+                S4ModuleChunk(
+                    chunk_id="默认功能块#1",
+                    module_group="默认功能块",
+                    behaviors=[],
+                    rules=orphan_rules,
+                )
+            )
+    return chunks
+
+
+def build_s4_header_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
+    """Step 4a: Build lightweight prompt to summarize page & deduplicate shared contexts."""
     template = render_pydantic_prompt_template(
-        ProjectedSrsDocument,
-        field_examples=_SRS_TEMPLATE_EXAMPLES,
+        ProjectedPageHeader,
+        field_examples=_HEADER_TEMPLATE_EXAMPLES,
         indent=2,
     )
-    digest = build_s4_ledger_digest(ledger)
+    payload = {
+        "entry_id": ledger.entry_id,
+        "page_title": ledger.page_title,
+        "shared_contexts": [
+            {
+                "context_id": c.context_id,
+                "name": c.name,
+                "kind": c.kind,
+                "summary": c.summary,
+                **({"dict_code": c.dict_code} if c.dict_code else {}),
+            }
+            for c in ledger.shared_contexts
+        ],
+        "behaviors": [
+            {
+                "action_id": b.action_id,
+                "module_group": b.module_group,
+                "name": b.name,
+                "ui_label": b.ui_label,
+                "is_write_op": b.is_write_op,
+            }
+            for b in ledger.behaviors
+        ],
+    }
     sys_p = (
-        "你是资深产品架构师，负责【阶段 S4-SRS：规则账本到业务功能规格说明的无工具投射】。\n"
-        "输入是一份已通过代码证据门禁校验的 `PageRuleLedger` 摘要。你没有源码工具，**严禁编造输入中不存在的业务事实、规则编号（BR_xxx）、动作编号（ACT_xx）或上下文编号（CTX_xx）**。\n\n"
+        "你是资深产品架构师，负责【阶段 S4-Header：页面概述与共享上下文提纯】。\n"
+        "你没有源码工具，严禁编造输入中不存在的上下文编号（CTX_xx）或业务事实。\n"
+        "任务：\n"
+        "1. 用 2~3 句话概括页面核心职责（`page_summary`）。\n"
+        "2. 对 `shared_contexts` 去重瘦身：语义重复的 `CTX_xx` 合并为 1 条，并在 `source_ctx_ids` 列出全部来源 ID；仅保留真正跨多个动作共享的页面级上下文（剔除单一动作的局部 SQL/分页实现细节），使用面向业务的清晰表述。\n"
+        "3. 提炼 `common_error_handling`：概括页面级统一异常提示与写操作事务回滚约定。\n"
+        "4. 仅输出合法的 ProjectedPageHeader JSON，严格遵守以下字段名与枚举取值：\n"
+        f"```json\n{template}\n```"
+    )
+    usr_p = f"```json\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n```"
+    return sys_p, usr_p
+
+
+def _build_chunk_payload(
+    ledger: PageRuleLedger,
+    chunk: S4ModuleChunk,
+    shared_contexts: List[ProjectedSharedContext],
+) -> Dict[str, Any]:
+    return {
+        "page_title": ledger.page_title,
+        "module_group": chunk.module_group,
+        "page_shared_contexts": [
+            {"context_id": c.context_id, "name": c.name, "summary": c.summary}
+            for c in shared_contexts
+        ],
+        "behaviors": [
+            {
+                "action_id": b.action_id,
+                "name": b.name,
+                "trigger_type": b.trigger_type,
+                "ui_label": b.ui_label,
+                "is_write_op": b.is_write_op,
+                "inputs": b.inputs,
+                "outputs": b.outputs,
+                "api_endpoints": b.api_endpoints,
+                "shared_context_refs": b.shared_context_refs,
+            }
+            for b in chunk.behaviors
+        ],
+        "rules": [
+            {
+                "rule_id": r.rule_id,
+                "action_ids": r.action_ids,
+                "category": r.category,
+                "is_negative_branch": r.is_negative_branch,
+                "condition": r.condition,
+                "constraint_or_logic": r.constraint_or_logic,
+                "outcome": r.outcome,
+            }
+            for r in chunk.rules
+        ],
+    }
+
+
+def build_s4_module_srs_prompts(
+    ledger: PageRuleLedger,
+    chunk: S4ModuleChunk,
+    shared_contexts: List[ProjectedSharedContext],
+) -> Tuple[str, str]:
+    """Step 4b: Build bounded prompt for one module chunk's business SRS projection."""
+    template = render_pydantic_prompt_template(
+        ProjectedModuleSrsChunk,
+        field_examples=_MODULE_SRS_TEMPLATE_EXAMPLES,
+        indent=2,
+    )
+    payload = _build_chunk_payload(ledger, chunk, shared_contexts)
+    sys_p = (
+        "你是资深产品架构师，负责【阶段 S4-SRS：单模块规则账本到业务功能规格说明的无工具投射】。\n"
+        "输入是已通过代码证据门禁校验的本模块动作与规则子集。**严禁编造输入中不存在的业务事实、规则编号（BR_xxx）或动作编号（ACT_xx）**。\n\n"
         "重组与提纯要求：\n"
-        "1. **共享上下文去重瘦身**：将语义重复的 `CTX_xx` 合并为 1 条（在 `source_ctx_ids` 中列出所有来源 ID）；仅保留真正跨多个动作共享的页面级上下文，单一动作的局部实现细节下沉到对应模块的规则描述中。\n"
-        "2. **折叠框架样板异常**：多个动作重复出现的通用入口 `try/catch` 兜底提示、纯日志/审计注解等框架样板，统一归纳到 `common_error_handling`，并将这些规则 ID 登记在 `folded_boilerplate_rule_ids` 中，不要在每个模块重复罗列。\n"
-        "3. **白盒转业务语言**：将内部类名、方法名、低代码 SQL 标识、事务传播参数翻译为产品与测试可读的业务口径（保留精确的错误提示文案、枚举语义、状态流转、权限边界与数据口径）；同一业务能力在不同动作间重复表达的规则可按跨动作共享规则合并（`action_ids` 与 `source_rule_ids` 均如实列出）。\n"
-        "4. **全量溯源**：原始账本中的每一条 `BR_xxx` 要么归属到某条 `ProjectedBusinessRule.source_rule_ids`，要么登记在 `folded_boilerplate_rule_ids`，确保零遗漏、零编造。\n"
-        "5. 仅输出合法的 ProjectedSrsDocument JSON，严格遵守以下字段名与枚举取值：\n"
+        "1. **折叠框架样板**：通用入口 `try/catch` 兜底提示、纯审计日志注解等框架样板无需单列业务规则，将其 `BR_xxx` 登记到 `folded_boilerplate_rule_ids`。\n"
+        "2. **白盒转业务语言**：将内部类名、方法名、低代码 SQL 标识、事务传播参数翻译为产品与测试可读的业务口径（保留精确的错误提示文案、状态流转、权限边界与数据口径）；逻辑互补或跨动作重复的规则可适度合并并在 `source_rule_ids` 全部列出。\n"
+        "3. **全量溯源**：本块输入中的每一条 `BR_xxx` 必须要么出现在某条 `rules[].source_rule_ids` 中，要么登记在 `folded_boilerplate_rule_ids` 中，确保零遗漏、零编造。\n"
+        "4. 仅输出合法的 ProjectedModuleSrsChunk JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
     )
     usr_p = (
-        f"## 页面规则账本摘要（共 {len(ledger.behaviors)} 个动作，{len(ledger.rules)} 条已核验规则，"
-        f"{len(ledger.shared_contexts)} 条上下文）\n"
-        f"```json\n{json.dumps(digest, ensure_ascii=False, indent=2)}\n```"
+        f"## 模块 `{chunk.module_group}` 规则子集（{len(chunk.behaviors)} 个动作，{len(chunk.rules)} 条规则）\n"
+        f"```json\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n```"
     )
     return sys_p, usr_p
+
+
+def build_s4_module_tests_prompts(
+    ledger: PageRuleLedger,
+    chunk: S4ModuleChunk,
+    shared_contexts: List[ProjectedSharedContext],
+) -> Tuple[str, str]:
+    """Step 4c: Build bounded prompt for one module chunk's black-box QA test projection."""
+    template = render_pydantic_prompt_template(
+        ProjectedModuleTestsChunk,
+        field_examples=_MODULE_TESTS_TEMPLATE_EXAMPLES,
+        indent=2,
+    )
+    payload = _build_chunk_payload(ledger, chunk, shared_contexts)
+    sys_p = (
+        "你是资深测试架构师，负责【阶段 S4-Test：单模块规则账本到可执行黑盒测试用例的无工具投射】。\n"
+        "输入是已通过代码证据门禁校验的本模块动作与规则子集。**严禁编造输入中不存在的业务规则、规则编号（BR_xxx）或动作编号（ACT_xx）**。\n\n"
+        "用例编排与收敛要求：\n"
+        "1. **正向用例按互斥业务路径拆分**：同一动作下若包含互斥业务分支（如新增 vs 编辑、启用 vs 停用、不同策略分支、不同下载类型、续期 vs 删除、重做 vs 续跑），必须拆分为独立的 `positive` 用例；同一主流程内的串行步骤保留在同一条端到端正向用例中。\n"
+        "2. **异常/边界/并发用例按黑盒等价类收敛**：同一校验维度的细分拦截合理归类为清晰的 `negative` / `boundary` / `state_or_concurrency` 用例；纯框架异常捕获、审计日志注解或无法从黑盒构造的内部保护登记到 `excluded_non_testable_rule_ids`。\n"
+        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部方法名、SQL ID 与事务术语）。\n"
+        "4. **全量动作与规则溯源**：本块输入中的每一个 `BehaviorUnit`（`ACT_xx`）必须至少被 1 条用例覆盖；本块每一条 `BR_xxx` 必须要么出现在用例的 `source_rule_ids` 中，要么登记在 `excluded_non_testable_rule_ids` 中。\n"
+        "5. 仅输出合法的 ProjectedModuleTestsChunk JSON，严格遵守以下字段名与枚举取值：\n"
+        f"```json\n{template}\n```"
+    )
+    usr_p = (
+        f"## 模块 `{chunk.module_group}` 规则子集（{len(chunk.behaviors)} 个动作，{len(chunk.rules)} 条规则）\n"
+        f"```json\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n```"
+    )
+    return sys_p, usr_p
+
+
+def build_s4_srs_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
+    """Compatibility helper returning the header prompt for page-level inspection."""
+    return build_s4_header_prompts(ledger)
 
 
 def build_s4_tests_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
-    """Build prompts for tool-less S4 QA black-box test-suite projection."""
-    template = render_pydantic_prompt_template(
-        ProjectedTestSuite,
-        field_examples=_TESTS_TEMPLATE_EXAMPLES,
-        indent=2,
-    )
-    digest = build_s4_ledger_digest(ledger)
-    sys_p = (
-        "你是资深测试架构师，负责【阶段 S4-Test：规则账本到可执行黑盒测试用例的无工具投射】。\n"
-        "输入是一份已通过代码证据门禁校验的 `PageRuleLedger` 摘要。你没有源码工具，**严禁编造输入中不存在的业务规则、规则编号（BR_xxx）或动作编号（ACT_xx）**。\n\n"
-        "用例编排与收敛要求：\n"
-        "1. **正向用例按互斥业务路径拆分**：同一动作下若包含互斥的业务分支（如新增 vs 编辑、启用 vs 停用、不同策略分支、不同下载类型、续期 vs 删除、重做 vs 续跑），必须拆分为独立的 `positive` 用例；同一主流程内的串行步骤保留在一条端到端正向用例中，不要把互斥场景混在一条用例里。\n"
-        "2. **异常/边界/并发用例按黑盒等价类收敛**：把同一校验维度的细分必填/空值/格式拦截合理归类为清晰的 `negative` / `boundary` / `state_or_concurrency` 用例；对纯框架级异常捕获、审计日志注解或无法从黑盒构造的内部组件绑定保护，统一登记到 `excluded_non_testable_rule_ids`，不要凑数。\n"
-        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成 1、2、3 顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部方法名、SQL ID 与事务传播术语）。\n"
-        "4. **全量动作覆盖与规则溯源**：页面中每一个 `BehaviorUnit`（`ACT_xx`）必须至少被 1 条测试用例覆盖；每条用例必须填写来源 `source_rule_ids`（真实存在的 `BR_xxx`），全部 `BR_xxx` 要么被用例覆盖，要么显式登记在 `excluded_non_testable_rule_ids`。\n"
-        "5. 仅输出合法的 ProjectedTestSuite JSON，严格遵守以下字段名与枚举取值：\n"
-        f"```json\n{template}\n```"
-    )
-    usr_p = (
-        f"## 页面规则账本摘要（共 {len(ledger.behaviors)} 个动作，{len(ledger.rules)} 条已核验规则）\n"
-        f"```json\n{json.dumps(digest, ensure_ascii=False, indent=2)}\n```"
-    )
-    return sys_p, usr_p
+    """Compatibility helper returning the first module chunk test prompt for inspection."""
+    chunks = plan_s4_module_chunks(ledger)
+    ctxs = [
+        ProjectedSharedContext(
+            context_id=c.context_id,
+            name=c.name,
+            kind=c.kind,
+            summary=c.summary,
+            dict_code=c.dict_code,
+            source_ctx_ids=[c.context_id],
+        )
+        for c in ledger.shared_contexts
+    ]
+    if not chunks:
+        chunks = [S4ModuleChunk("默认#1", "默认功能块", [], [])]
+    return build_s4_module_tests_prompts(ledger, chunks[0], ctxs)
 
 
 def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
@@ -455,73 +672,67 @@ def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
     return {"role": "assistant", "content": txt or "[空响应]"}
 
 
-def _check_srs_provenance(ledger: PageRuleLedger, srs: ProjectedSrsDocument) -> List[str]:
-    valid_rules = {r.rule_id for r in ledger.rules}
-    valid_actions = {b.action_id for b in ledger.behaviors}
+def _check_header_provenance(ledger: PageRuleLedger, header: ProjectedPageHeader) -> List[str]:
     valid_ctxs = {c.context_id for c in ledger.shared_contexts}
-
-    fab_rules = sorted(
-        {
-            rid
-            for m in srs.modules
-            for r in m.rules
-            for rid in r.source_rule_ids
-            if rid not in valid_rules
-        }
-        | {rid for rid in srs.folded_boilerplate_rule_ids if rid not in valid_rules}
-    )
-    fab_actions = sorted(
-        {
-            aid
-            for m in srs.modules
-            for aid in [*m.action_ids, *(a for r in m.rules for a in r.action_ids)]
-            if aid not in valid_actions
-        }
-    )
     fab_ctxs = sorted(
         {
             cid
-            for c in srs.shared_contexts
+            for c in header.shared_contexts
             for cid in c.source_ctx_ids
             if cid not in valid_ctxs
         }
     )
+    if fab_ctxs:
+        return [f"引用了账本中不存在的 CTX 编号: {fab_ctxs[:10]}"]
+    return []
+
+
+def _check_srs_chunk_provenance(
+    valid_page_actions: Set[str],
+    chunk: S4ModuleChunk,
+    res: ProjectedModuleSrsChunk,
+) -> List[str]:
+    chunk_rules = {r.rule_id for r in chunk.rules}
+    fab_rules = sorted(
+        {rid for r in res.rules for rid in r.source_rule_ids if rid not in chunk_rules}
+        | {rid for rid in res.folded_boilerplate_rule_ids if rid not in chunk_rules}
+    )
+    fab_actions = sorted(
+        {aid for r in res.rules for aid in r.action_ids if aid not in valid_page_actions}
+    )
     errors: List[str] = []
     if fab_rules:
-        errors.append(f"引用了账本中不存在的 BR 编号: {fab_rules[:10]}")
+        errors.append(f"引用了本块不存在的 BR 编号: {fab_rules[:10]}")
     if fab_actions:
-        errors.append(f"引用了账本中不存在的 ACT 编号: {fab_actions[:10]}")
-    if fab_ctxs:
-        errors.append(f"引用了账本中不存在的 CTX 编号: {fab_ctxs[:10]}")
+        errors.append(f"引用了不存在的 ACT 编号: {fab_actions[:10]}")
     return errors
 
 
-def _check_tests_provenance(ledger: PageRuleLedger, tests: ProjectedTestSuite) -> List[str]:
-    valid_rules = {r.rule_id for r in ledger.rules}
-    valid_actions = {b.action_id for b in ledger.behaviors}
+def _check_tests_chunk_provenance(
+    valid_page_actions: Set[str],
+    chunk: S4ModuleChunk,
+    res: ProjectedModuleTestsChunk,
+) -> List[str]:
+    chunk_rules = {r.rule_id for r in chunk.rules}
+    chunk_actions = {b.action_id for b in chunk.behaviors}
 
     fab_rules = sorted(
-        {
-            rid
-            for c in tests.cases
-            for rid in c.source_rule_ids
-            if rid not in valid_rules
-        }
-        | {rid for rid in tests.excluded_non_testable_rule_ids if rid not in valid_rules}
+        {rid for c in res.cases for rid in c.source_rule_ids if rid not in chunk_rules}
+        | {rid for rid in res.excluded_non_testable_rule_ids if rid not in chunk_rules}
     )
     fab_actions = sorted(
-        {aid for c in tests.cases for aid in c.action_ids if aid not in valid_actions}
+        {aid for c in res.cases for aid in c.action_ids if aid not in valid_page_actions}
     )
-    covered_actions = {aid for c in tests.cases for aid in c.action_ids if aid in valid_actions}
-    missing_actions = sorted(valid_actions - covered_actions)
+    covered_actions = {aid for c in res.cases for aid in c.action_ids if aid in chunk_actions}
+    missing_actions = sorted(chunk_actions - covered_actions)
 
     errors: List[str] = []
     if fab_rules:
-        errors.append(f"引用了账本中不存在的 BR 编号: {fab_rules[:10]}")
+        errors.append(f"引用了本块不存在的 BR 编号: {fab_rules[:10]}")
     if fab_actions:
-        errors.append(f"引用了账本中不存在的 ACT 编号: {fab_actions[:10]}")
+        errors.append(f"引用了不存在的 ACT 编号: {fab_actions[:10]}")
     if missing_actions:
-        errors.append(f"以下业务动作缺少测试用例覆盖: {missing_actions}")
+        errors.append(f"本块以下业务动作缺少测试用例覆盖: {missing_actions}")
     return errors
 
 
@@ -535,8 +746,9 @@ def _run_toolless_structured_projection(
     provider: IModelProvider,
     provenance_checker: Callable[[TModel], List[str]],
     max_retries: int = 2,
+    max_tokens: int = 8192,
 ) -> Tuple[TModel, List[str]]:
-    """Run one tool-less structured JSON LLM call with schema + provenance self-correction."""
+    """Run one bounded tool-less structured JSON LLM call with schema + provenance self-correction."""
     template = render_pydantic_prompt_template(
         model_cls, field_examples=field_examples, indent=2
     )
@@ -549,6 +761,7 @@ def _run_toolless_structured_projection(
     disable_reasoning_next = False
     retries = 0
     last_valid_model: Optional[TModel] = None
+    last_preview = ""
     max_attempts = max_retries + 2
 
     with llm_call_stage(stage_name):
@@ -561,7 +774,7 @@ def _run_toolless_structured_projection(
                     tools=None,
                     tool_choice=None,
                     temperature=0.0,
-                    max_tokens=16384,
+                    max_tokens=max_tokens,
                     reasoning_effort=effort,
                     response_schema=model_cls if use_schema else None,
                 )
@@ -574,17 +787,22 @@ def _run_toolless_structured_projection(
                     continue
                 raise
 
+            last_preview = (turn.content or "").strip()[:240]
+
             if turn.truncated:
                 retries += 1
                 disable_reasoning_next = True
-                warnings.append(f"{stage_name} attempt {attempt}: truncated")
+                warnings.append(
+                    f"{stage_name} attempt {attempt}: truncated (content_chars={len(turn.content or '')})"
+                )
                 if retries > max_retries:
                     break
+                messages.append(_compact_assistant_msg(turn.content, limit=1200))
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            f"上一轮输出因触及长度上限被截断，请精简措辞并直接输出完整合法的 {model_cls.__name__} JSON。"
+                            f"上一轮输出因触及长度上限被截断，请大幅精简措辞并直接输出完整合法的 {model_cls.__name__} JSON。"
                         ),
                     }
                 )
@@ -641,7 +859,9 @@ def _run_toolless_structured_projection(
                 continue
 
             retries += 1
-            warnings.append(f"{stage_name} attempt {attempt}: invalid_json")
+            warnings.append(
+                f"{stage_name} attempt {attempt}: invalid_json (content_chars={len(turn.content or '')})"
+            )
             if retries > max_retries:
                 break
             messages.append(_compact_assistant_msg(turn.content))
@@ -657,7 +877,11 @@ def _run_toolless_structured_projection(
 
     if last_valid_model is not None:
         return last_valid_model, warnings
-    raise ValueError(f"{stage_name} failed to produce a valid {model_cls.__name__} JSON.")
+    diag = "; ".join(warnings) if warnings else "no diagnostic warnings recorded"
+    raise ValueError(
+        f"{stage_name} failed to produce a valid {model_cls.__name__} JSON. "
+        f"diagnostics=[{diag}] last_preview={last_preview!r}"
+    )
 
 
 def validate_s4_projection(
@@ -802,7 +1026,8 @@ def render_projected_srs_markdown(
             [
                 f"## {sec_num}. 页面级通用异常处理与事务兜底",
                 "",
-                srs.common_error_handling.strip() or "各入口统一捕获异常并按操作类型返回标准失败提示，写操作异常时自动回滚事务。",
+                srs.common_error_handling.strip()
+                or "各入口统一捕获异常并按操作类型返回标准失败提示，写操作异常时自动回滚事务。",
                 "",
             ]
         )
@@ -857,7 +1082,6 @@ def render_projected_srs_markdown(
                 b_tag = branch_labels.get(r.branch_type, r.branch_type)
                 act_str = ", ".join(f"`{a}`" for a in r.action_ids) or "-"
                 src_str = ", ".join(f"`{rid}`" for rid in r.source_rule_ids) or "-"
-                # Deterministically attach verified anchors from ledger by source_rule_ids
                 anchors: List[EvidenceAnchor] = []
                 for rid in r.source_rule_ids:
                     if raw_r := rule_by_id.get(rid):
@@ -926,10 +1150,13 @@ def render_projected_tests_markdown(
             b = behavior_by_id.get(aid)
             act_parts.append(f"{b.ui_label or b.name} (`{aid}`)" if b else f"`{aid}`")
         act_str = ", ".join(act_parts) or "-"
-        steps_str = "<br>".join(
-            _md_cell(s if s.lstrip()[:2].endswith(".") else f"{i}. {s}")
-            for i, s in enumerate(c.steps, start=1)
-        ) or "-"
+        steps_str = (
+            "<br>".join(
+                _md_cell(s if s.lstrip()[:2].endswith(".") else f"{i}. {s}")
+                for i, s in enumerate(c.steps, start=1)
+            )
+            or "-"
+        )
         exp_str = "<br>".join(_md_cell(f"- {e}") for e in c.expected_results) or "-"
         rids = ", ".join(f"`{r}`" for r in c.source_rule_ids) or "-"
         lines.append(
@@ -942,24 +1169,157 @@ def render_projected_tests_markdown(
     return "\n".join(lines)
 
 
+def _assemble_projected_srs(
+    header: ProjectedPageHeader,
+    chunks: List[S4ModuleChunk],
+    chunk_results: List[ProjectedModuleSrsChunk],
+) -> ProjectedSrsDocument:
+    """Deterministically reduce per-chunk SRS projections into a single sequentially numbered SRS document."""
+    mod_order: List[str] = []
+    mod_summaries: Dict[str, List[str]] = defaultdict(list)
+    mod_actions: Dict[str, List[str]] = defaultdict(list)
+    mod_rules: Dict[str, List[ProjectedBusinessRule]] = defaultdict(list)
+    folded_ids: List[str] = []
+
+    for chunk, res in zip(chunks, chunk_results):
+        mname = chunk.module_group
+        if mname not in mod_order:
+            mod_order.append(mname)
+        if res.module_summary.strip():
+            mod_summaries[mname].append(res.module_summary.strip())
+        for b in chunk.behaviors:
+            if b.action_id not in mod_actions[mname]:
+                mod_actions[mname].append(b.action_id)
+        mod_rules[mname].extend(res.rules)
+        for rid in res.folded_boilerplate_rule_ids:
+            if rid not in folded_ids:
+                folded_ids.append(rid)
+
+    modules: List[ProjectedModuleSection] = []
+    spec_idx = 1
+    for mname in mod_order:
+        numbered_rules: List[ProjectedBusinessRule] = []
+        for r in mod_rules[mname]:
+            numbered_rules.append(r.model_copy(update={"spec_id": f"SPEC_{spec_idx:03d}"}))
+            spec_idx += 1
+        modules.append(
+            ProjectedModuleSection(
+                module_group=mname,
+                summary="；".join(dict.fromkeys(mod_summaries[mname])),
+                action_ids=mod_actions[mname],
+                rules=numbered_rules,
+            )
+        )
+
+    return ProjectedSrsDocument(
+        page_summary=header.page_summary,
+        shared_contexts=list(header.shared_contexts),
+        common_error_handling=header.common_error_handling,
+        folded_boilerplate_rule_ids=folded_ids,
+        modules=modules,
+    )
+
+
+def _assemble_projected_tests(
+    chunks: List[S4ModuleChunk],
+    chunk_results: List[ProjectedModuleTestsChunk],
+) -> ProjectedTestSuite:
+    """Deterministically reduce per-chunk Test projections into a single sequentially numbered Test suite."""
+    notes: List[str] = []
+    excluded: List[str] = []
+    cases: List[ProjectedTestCase] = []
+    tc_idx = 1
+
+    for chunk, res in zip(chunks, chunk_results):
+        if res.design_notes.strip():
+            notes.append(f"[{chunk.module_group}] {res.design_notes.strip()}")
+        for rid in res.excluded_non_testable_rule_ids:
+            if rid not in excluded:
+                excluded.append(rid)
+        for c in res.cases:
+            cases.append(
+                c.model_copy(
+                    update={
+                        "case_id": f"TC_{tc_idx:03d}",
+                        "module_group": c.module_group or chunk.module_group,
+                    }
+                )
+            )
+            tc_idx += 1
+
+    return ProjectedTestSuite(
+        design_notes="；".join(dict.fromkeys(notes)),
+        excluded_non_testable_rule_ids=excluded,
+        cases=cases,
+    )
+
+
+def project_page_header_with_llm(
+    ledger: PageRuleLedger,
+    provider: IModelProvider,
+    *,
+    max_retries: int = 2,
+) -> Tuple[ProjectedPageHeader, List[str]]:
+    sys_p, usr_p = build_s4_header_prompts(ledger)
+    return _run_toolless_structured_projection(
+        stage_name="POC_S4_HEADER",
+        sys_prompt=sys_p,
+        user_prompt=usr_p,
+        model_cls=ProjectedPageHeader,
+        field_examples=_HEADER_TEMPLATE_EXAMPLES,
+        provider=provider,
+        provenance_checker=lambda hdr: _check_header_provenance(ledger, hdr),
+        max_retries=max_retries,
+        max_tokens=4096,
+    )
+
+
 def project_srs_with_llm(
     ledger: PageRuleLedger,
     provider: IModelProvider,
     *,
     max_retries: int = 2,
+    max_rules_per_chunk: int = 35,
+    workers: int = 4,
+    header: Optional[ProjectedPageHeader] = None,
 ) -> Tuple[ProjectedSrsDocument, List[str]]:
-    """Run tool-less S4 SRS business-view projection with schema + provenance self-correction."""
-    sys_p, usr_p = build_s4_srs_prompts(ledger)
-    return _run_toolless_structured_projection(
-        stage_name="POC_S4_SRS",
-        sys_prompt=sys_p,
-        user_prompt=usr_p,
-        model_cls=ProjectedSrsDocument,
-        field_examples=_SRS_TEMPLATE_EXAMPLES,
-        provider=provider,
-        provenance_checker=lambda doc: _check_srs_provenance(ledger, doc),
-        max_retries=max_retries,
-    )
+    """Run bounded Map-Reduce tool-less S4 SRS projection across module chunks."""
+    all_warnings: List[str] = []
+    if header is None:
+        header, hdr_warns = project_page_header_with_llm(
+            ledger, provider, max_retries=max_retries
+        )
+        all_warnings.extend(hdr_warns)
+
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=max_rules_per_chunk)
+    valid_actions = {b.action_id for b in ledger.behaviors}
+
+    def _run_chunk(chunk: S4ModuleChunk) -> Tuple[ProjectedModuleSrsChunk, List[str]]:
+        sys_p, usr_p = build_s4_module_srs_prompts(ledger, chunk, header.shared_contexts)
+        return _run_toolless_structured_projection(
+            stage_name=f"POC_S4_SRS[{chunk.chunk_id}]",
+            sys_prompt=sys_p,
+            user_prompt=usr_p,
+            model_cls=ProjectedModuleSrsChunk,
+            field_examples=_MODULE_SRS_TEMPLATE_EXAMPLES,
+            provider=provider,
+            provenance_checker=lambda res: _check_srs_chunk_provenance(valid_actions, chunk, res),
+            max_retries=max_retries,
+            max_tokens=8192,
+        )
+
+    eff_workers = max(1, min(int(workers), len(chunks))) if chunks else 1
+    if eff_workers == 1:
+        pairs = [_run_chunk(c) for c in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            pairs = list(pool.map(_run_chunk, chunks))
+
+    chunk_results = [p[0] for p in pairs]
+    for _, warns in pairs:
+        all_warnings.extend(warns)
+
+    return _assemble_projected_srs(header, chunks, chunk_results), all_warnings
 
 
 def project_tests_with_llm(
@@ -967,19 +1327,57 @@ def project_tests_with_llm(
     provider: IModelProvider,
     *,
     max_retries: int = 2,
+    max_rules_per_chunk: int = 35,
+    workers: int = 4,
+    shared_contexts: Optional[List[ProjectedSharedContext]] = None,
 ) -> Tuple[ProjectedTestSuite, List[str]]:
-    """Run tool-less S4 QA black-box test-suite projection with schema + provenance self-correction."""
-    sys_p, usr_p = build_s4_tests_prompts(ledger)
-    return _run_toolless_structured_projection(
-        stage_name="POC_S4_TESTS",
-        sys_prompt=sys_p,
-        user_prompt=usr_p,
-        model_cls=ProjectedTestSuite,
-        field_examples=_TESTS_TEMPLATE_EXAMPLES,
-        provider=provider,
-        provenance_checker=lambda suite: _check_tests_provenance(ledger, suite),
-        max_retries=max_retries,
+    """Run bounded Map-Reduce tool-less S4 QA test-suite projection across module chunks."""
+    all_warnings: List[str] = []
+    ctxs = (
+        list(shared_contexts)
+        if shared_contexts is not None
+        else [
+            ProjectedSharedContext(
+                context_id=c.context_id,
+                name=c.name,
+                kind=c.kind,
+                summary=c.summary,
+                dict_code=c.dict_code,
+                source_ctx_ids=[c.context_id],
+            )
+            for c in ledger.shared_contexts
+        ]
     )
+
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=max_rules_per_chunk)
+    valid_actions = {b.action_id for b in ledger.behaviors}
+
+    def _run_chunk(chunk: S4ModuleChunk) -> Tuple[ProjectedModuleTestsChunk, List[str]]:
+        sys_p, usr_p = build_s4_module_tests_prompts(ledger, chunk, ctxs)
+        return _run_toolless_structured_projection(
+            stage_name=f"POC_S4_TESTS[{chunk.chunk_id}]",
+            sys_prompt=sys_p,
+            user_prompt=usr_p,
+            model_cls=ProjectedModuleTestsChunk,
+            field_examples=_MODULE_TESTS_TEMPLATE_EXAMPLES,
+            provider=provider,
+            provenance_checker=lambda res: _check_tests_chunk_provenance(valid_actions, chunk, res),
+            max_retries=max_retries,
+            max_tokens=8192,
+        )
+
+    eff_workers = max(1, min(int(workers), len(chunks))) if chunks else 1
+    if eff_workers == 1:
+        pairs = [_run_chunk(c) for c in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            pairs = list(pool.map(_run_chunk, chunks))
+
+    chunk_results = [p[0] for p in pairs]
+    for _, warns in pairs:
+        all_warnings.extend(warns)
+
+    return _assemble_projected_tests(chunks, chunk_results), all_warnings
 
 
 def project_ledger_with_llm(
@@ -987,22 +1385,66 @@ def project_ledger_with_llm(
     provider: IModelProvider,
     *,
     max_retries: int = 2,
+    max_rules_per_chunk: int = 35,
+    workers: int = 4,
     concurrent: bool = True,
 ) -> S4ProjectionBundle:
-    """Execute lightweight tool-less S4 dual-view projection + deterministic provenance gate."""
-    if concurrent:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_srs = pool.submit(project_srs_with_llm, ledger, provider, max_retries=max_retries)
-            f_tests = pool.submit(project_tests_with_llm, ledger, provider, max_retries=max_retries)
-            srs, srs_warns = f_srs.result()
-            tests, test_warns = f_tests.result()
-    else:
-        srs, srs_warns = project_srs_with_llm(ledger, provider, max_retries=max_retries)
-        tests, test_warns = project_tests_with_llm(ledger, provider, max_retries=max_retries)
-
-    report = validate_s4_projection(
-        ledger, srs, tests, warnings=[*srs_warns, *test_warns]
+    """Execute bounded Map-Reduce tool-less S4 dual-view projection + deterministic provenance gate."""
+    header, hdr_warns = project_page_header_with_llm(
+        ledger, provider, max_retries=max_retries
     )
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=max_rules_per_chunk)
+    valid_actions = {b.action_id for b in ledger.behaviors}
+
+    def _run_srs(chunk: S4ModuleChunk) -> Tuple[ProjectedModuleSrsChunk, List[str]]:
+        sys_p, usr_p = build_s4_module_srs_prompts(ledger, chunk, header.shared_contexts)
+        return _run_toolless_structured_projection(
+            stage_name=f"POC_S4_SRS[{chunk.chunk_id}]",
+            sys_prompt=sys_p,
+            user_prompt=usr_p,
+            model_cls=ProjectedModuleSrsChunk,
+            field_examples=_MODULE_SRS_TEMPLATE_EXAMPLES,
+            provider=provider,
+            provenance_checker=lambda res: _check_srs_chunk_provenance(valid_actions, chunk, res),
+            max_retries=max_retries,
+            max_tokens=8192,
+        )
+
+    def _run_tests(chunk: S4ModuleChunk) -> Tuple[ProjectedModuleTestsChunk, List[str]]:
+        sys_p, usr_p = build_s4_module_tests_prompts(ledger, chunk, header.shared_contexts)
+        return _run_toolless_structured_projection(
+            stage_name=f"POC_S4_TESTS[{chunk.chunk_id}]",
+            sys_prompt=sys_p,
+            user_prompt=usr_p,
+            model_cls=ProjectedModuleTestsChunk,
+            field_examples=_MODULE_TESTS_TEMPLATE_EXAMPLES,
+            provider=provider,
+            provenance_checker=lambda res: _check_tests_chunk_provenance(valid_actions, chunk, res),
+            max_retries=max_retries,
+            max_tokens=8192,
+        )
+
+    eff_workers = max(1, int(workers)) if concurrent else 1
+    if eff_workers == 1:
+        srs_pairs = [_run_srs(c) for c in chunks]
+        test_pairs = [_run_tests(c) for c in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, max(1, len(chunks) * 2))) as pool:
+            srs_futs = [pool.submit(_run_srs, c) for c in chunks]
+            test_futs = [pool.submit(_run_tests, c) for c in chunks]
+            srs_pairs = [f.result() for f in srs_futs]
+            test_pairs = [f.result() for f in test_futs]
+
+    all_warnings: List[str] = list(hdr_warns)
+    for _, warns in srs_pairs:
+        all_warnings.extend(warns)
+    for _, warns in test_pairs:
+        all_warnings.extend(warns)
+
+    srs = _assemble_projected_srs(header, chunks, [p[0] for p in srs_pairs])
+    tests = _assemble_projected_tests(chunks, [p[0] for p in test_pairs])
+
+    report = validate_s4_projection(ledger, srs, tests, warnings=all_warnings)
     return S4ProjectionBundle(
         srs=srs,
         tests=tests,

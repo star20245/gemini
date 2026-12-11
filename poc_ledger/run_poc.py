@@ -17,6 +17,7 @@ from .decomposer import (
 )
 from .gate import validate_ledger
 from .projector import (
+    plan_s4_module_chunks,
     project_ledger_with_llm,
     render_srs_markdown,
     render_tests_markdown,
@@ -372,7 +373,7 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
 
 
 def _cmd_s4_project(args: argparse.Namespace) -> None:
-    """S4: Project 06_ledger_final.json into SRS and Test Markdown (0-LLM audit or lightweight tool-less LLM)."""
+    """S4: Project 06_ledger_final.json into SRS and Test Markdown (0-LLM audit or bounded Map-Reduce LLM)."""
     work_dir = Path(args.dir)
     ledger = PageRuleLedger.model_validate_json(
         (work_dir / args.ledger_file).read_text(encoding="utf-8")
@@ -387,17 +388,28 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
         print(f"[S4 0-LLM] Wrote 07_srs_view.md and 08_tests_view.md in {work_dir}")
         return
 
-    # Always keep the deterministic 0-LLM white-box audit baseline alongside LLM deliverables
     (work_dir / "07_ledger_audit_srs.md").write_text(audit_srs, encoding="utf-8")
     (work_dir / "08_ledger_audit_tests.md").write_text(audit_tests, encoding="utf-8")
 
-    provider = _build_provider(args)
-    bundle = project_ledger_with_llm(
-        ledger,
-        provider,
-        max_retries=args.max_retries,
-        concurrent=not args.sequential,
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=args.max_rules_per_chunk)
+    print(
+        f"[S4 LLM] Partitioned {len(ledger.rules)} rules into {len(chunks)} module chunks "
+        f"(cap={args.max_rules_per_chunk}, workers={1 if args.sequential else args.workers})"
     )
+
+    provider = _build_provider(args)
+    try:
+        bundle = project_ledger_with_llm(
+            ledger,
+            provider,
+            max_retries=args.max_retries,
+            max_rules_per_chunk=args.max_rules_per_chunk,
+            workers=args.workers,
+            concurrent=not args.sequential,
+        )
+    finally:
+        print(f"[S4 usage] {provider.get_usage_stats()}")
+
     (work_dir / "07_srs_projected.json").write_text(
         bundle.srs.model_dump_json(indent=2), encoding="utf-8"
     )
@@ -416,7 +428,6 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
     )
     for w in bundle.report.warnings:
         print(f"  [S4 warn] {w}")
-    print(f"[S4 usage] {provider.get_usage_stats()}")
 
 
 def _add_client_args(p: argparse.ArgumentParser) -> None:
@@ -486,10 +497,12 @@ def main() -> None:
     p_s4.add_argument(
         "--llm",
         action="store_true",
-        help="Use lightweight tool-less LLM projection (saves 0-LLM audit views as 07/08_ledger_audit_*.md)",
+        help="Use bounded Map-Reduce tool-less LLM projection (saves 0-LLM audit views as 07/08_ledger_audit_*.md)",
     )
+    p_s4.add_argument("--max-rules-per-chunk", type=int, default=35, help="Max rules per module projection chunk")
+    p_s4.add_argument("--workers", type=int, default=4, help="Concurrent worker threads for S4 chunks")
     p_s4.add_argument("--max-retries", type=int, default=2, help="Max schema/provenance self-correction retries")
-    p_s4.add_argument("--sequential", action="store_true", help="Run SRS and Test projections sequentially")
+    p_s4.add_argument("--sequential", action="store_true", help="Run S4 chunks sequentially")
     _add_llm_args(p_s4)
     p_s4.set_defaults(func=_cmd_s4_project)
 
