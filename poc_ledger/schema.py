@@ -4,6 +4,14 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+RuleCategory = Literal[
+    "validation",
+    "permission_guard",
+    "state_transition",
+    "calculation",
+    "ui_interaction",
+]
+
 
 # --- S0: 轻量事实索引 (0-LLM 入口坐标，不预展开 call_tree) ---
 
@@ -90,13 +98,7 @@ class BehaviorPlan(BaseModel):
 class RuleAtom(BaseModel):
     rule_id: str
     action_ids: List[str] = Field(default_factory=list)
-    category: Literal[
-        "validation",
-        "permission_guard",
-        "state_transition",
-        "calculation",
-        "ui_interaction",
-    ]
+    category: RuleCategory
     condition: str
     constraint_or_logic: str
     outcome: str

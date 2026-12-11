@@ -67,6 +67,7 @@ from .schema import (
     GateReport,
     PageRuleLedger,
     RuleAtom,
+    RuleCategory,
     SharedContextAtom,
     ToolCallRecord,
 )
@@ -97,6 +98,7 @@ __all__ = [
     "ProjectedTestCase",
     "ProjectedTestSuite",
     "RuleAtom",
+    "RuleCategory",
     "S4ModuleChunk",
     "S4ProjectionBundle",
     "S4ProjectionReport",

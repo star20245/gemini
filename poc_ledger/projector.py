@@ -11,7 +11,14 @@ from pydantic import BaseModel, Field
 from case_builder.llm.provider import IModelProvider, llm_call_stage
 from case_builder.llm.schema import format_validation_error, render_pydantic_prompt_template
 
-from .schema import BehaviorUnit, EvidenceAnchor, PageRuleLedger, RuleAtom, SharedContextAtom
+from .schema import (
+    BehaviorUnit,
+    EvidenceAnchor,
+    PageRuleLedger,
+    RuleAtom,
+    RuleCategory,
+    SharedContextAtom,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -256,7 +263,8 @@ class ProjectedSharedContext(BaseModel):
 class ProjectedBusinessRule(BaseModel):
     spec_id: str
     title: str
-    branch_type: Literal["main_flow", "exception_guard", "calculation", "ui_interaction"]
+    category: RuleCategory
+    is_negative_branch: bool
     action_ids: List[str] = Field(default_factory=list)
     description: str
     source_rule_ids: List[str] = Field(default_factory=list)
@@ -355,17 +363,18 @@ _HEADER_TEMPLATE_EXAMPLES: Dict[str, Any] = {
 }
 
 _MODULE_SRS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
-    "module_summary": "该模块核心职责简述",
+    "module_summary": "1~2 句简述本块核心业务职责",
     "folded_boilerplate_rule_ids": ["BR_004"],
     "rules[].spec_id": "SPEC_01",
     "rules[].title": "简短业务规则标题",
+    "rules[].is_negative_branch": False,
     "rules[].action_ids": ["ACT_01"],
     "rules[].description": "面向产品/测试的清晰业务规则表述（不堆砌底层代码符号或内部实现标识）",
     "rules[].source_rule_ids": ["BR_001"],
 }
 
 _MODULE_TESTS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
-    "design_notes": "本模块正向路径拆分与异常等价类收敛说明",
+    "design_notes": "1 句简述本块正向拆分与异常收敛策略（勿逐条列举 BR 编号）",
     "excluded_non_testable_rule_ids": ["BR_004"],
     "cases[].case_id": "TC_01",
     "cases[].module_group": "模块分组名称",
@@ -600,8 +609,9 @@ def build_s4_module_srs_prompts(
         "重组与提纯要求：\n"
         "1. **折叠框架样板**：通用入口 `try/catch` 兜底提示、纯审计日志注解等框架样板无需单列业务规则，将其 `BR_xxx` 登记到 `folded_boilerplate_rule_ids`。\n"
         "2. **白盒转业务语言**：将内部类名、方法名、数据访问标识与框架/事务实现细节翻译为产品与测试可读的业务口径（保留精确的错误提示文案、状态流转、权限边界与数据口径）；逻辑互补或跨动作重复的规则可适度合并并在 `source_rule_ids` 全部列出。\n"
-        "3. **全量溯源**：本块输入中的每一条 `BR_xxx` 必须要么出现在某条 `rules[].source_rule_ids` 中，要么登记在 `folded_boilerplate_rule_ids` 中，确保零遗漏、零编造。\n"
-        "4. 仅输出合法的 ProjectedModuleSrsChunk JSON，严格遵守以下字段名与枚举取值：\n"
+        "3. **分类沿用账本契约**：`category` 与 `is_negative_branch` 严格沿用输入规则的标准分类枚举与布尔定义。\n"
+        "4. **全量溯源**：本块输入中的每一条 `BR_xxx` 必须要么出现在某条 `rules[].source_rule_ids` 中，要么登记在 `folded_boilerplate_rule_ids` 中，确保零遗漏、零编造。\n"
+        "5. 仅输出合法的 ProjectedModuleSrsChunk JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
     )
     usr_p = (
@@ -629,7 +639,7 @@ def build_s4_module_tests_prompts(
         "用例编排与收敛要求：\n"
         "1. **正向用例按互斥业务路径拆分**：同一动作下若包含互斥的执行路径、模式分支或策略分支（例如不同的操作模式、条件分支或生命周期流转），必须拆分为独立的 `positive` 用例；同一主流程内的串行步骤保留在同一条端到端正向用例中。\n"
         "2. **异常/边界/并发用例按黑盒等价类收敛**：同一校验维度的细分拦截合理归类为清晰的 `negative` / `boundary` / `state_or_concurrency` 用例；纯框架异常捕获、审计日志注解或无法从黑盒构造的内部保护登记到 `excluded_non_testable_rule_ids`。\n"
-        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部代码符号与底层框架术语）。\n"
+        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部代码符号与底层框架术语）。`design_notes` 保持 1 句精炼说明，不要逐条复述全部规则编号。\n"
         "4. **全量动作与规则溯源**：本块输入中的每一个 `BehaviorUnit`（`ACT_xx`）必须至少被 1 条用例覆盖；本块每一条 `BR_xxx` 必须要么出现在用例的 `source_rule_ids` 中，要么登记在 `excluded_non_testable_rule_ids` 中。\n"
         "5. 仅输出合法的 ProjectedModuleTestsChunk JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
@@ -1037,9 +1047,10 @@ def render_projected_srs_markdown(
             lines.append("")
         sec_num += 1
 
-    branch_labels = {
-        "main_flow": "主流程",
-        "exception_guard": "异常/拦截",
+    category_labels = {
+        "validation": "校验",
+        "permission_guard": "权限/守卫",
+        "state_transition": "状态流转",
         "calculation": "口径/计算",
         "ui_interaction": "界面交互",
     }
@@ -1079,7 +1090,8 @@ def render_projected_srs_markdown(
             lines.append("- *（该模块暂无独立规则）*")
         else:
             for r in mod.rules:
-                b_tag = branch_labels.get(r.branch_type, r.branch_type)
+                branch_tag = "异常/拦截" if r.is_negative_branch else "主流程"
+                cat_tag = category_labels.get(r.category, r.category)
                 act_str = ", ".join(f"`{a}`" for a in r.action_ids) or "-"
                 src_str = ", ".join(f"`{rid}`" for rid in r.source_rule_ids) or "-"
                 anchors: List[EvidenceAnchor] = []
@@ -1088,7 +1100,8 @@ def render_projected_srs_markdown(
                         anchors.extend(raw_r.anchors)
                 anc_part = f" · 证据: {_format_anchors(anchors[:3])}" if anchors else ""
                 lines.append(
-                    f"- **`{r.spec_id}` {r.title}** [{b_tag}]（动作: {act_str} · 溯源: {src_str}{anc_part}）："
+                    f"- **`{r.spec_id}` {r.title}** [{branch_tag} · {cat_tag}]"
+                    f"（动作: {act_str} · 溯源: {src_str}{anc_part}）："
                     f"{r.description.strip()}"
                 )
         lines.append("")
@@ -1124,7 +1137,17 @@ def render_projected_tests_markdown(
     ]
 
     if tests.design_notes.strip():
-        lines.extend([f"**用例编排说明**：{tests.design_notes.strip()}", ""])
+        lines.extend(
+            [
+                "<details>",
+                "<summary>用例编排说明（展开查看各模块拆分与收敛策略）</summary>",
+                "",
+                tests.design_notes.strip(),
+                "",
+                "</details>",
+                "",
+            ]
+        )
 
     if tests.excluded_non_testable_rule_ids:
         excl = ", ".join(f"`{r}`" for r in tests.excluded_non_testable_rule_ids)
@@ -1205,7 +1228,7 @@ def _assemble_projected_srs(
         modules.append(
             ProjectedModuleSection(
                 module_group=mname,
-                summary="；".join(dict.fromkeys(mod_summaries[mname])),
+                summary="\n\n".join(dict.fromkeys(mod_summaries[mname])),
                 action_ids=mod_actions[mname],
                 rules=numbered_rules,
             )
@@ -1232,7 +1255,7 @@ def _assemble_projected_tests(
 
     for chunk, res in zip(chunks, chunk_results):
         if res.design_notes.strip():
-            notes.append(f"[{chunk.module_group}] {res.design_notes.strip()}")
+            notes.append(f"- **{chunk.module_group}**：{res.design_notes.strip()}")
         for rid in res.excluded_non_testable_rule_ids:
             if rid not in excluded:
                 excluded.append(rid)
@@ -1248,7 +1271,7 @@ def _assemble_projected_tests(
             tc_idx += 1
 
     return ProjectedTestSuite(
-        design_notes="；".join(dict.fromkeys(notes)),
+        design_notes="\n".join(dict.fromkeys(notes)),
         excluded_non_testable_rule_ids=excluded,
         cases=cases,
     )

@@ -1362,8 +1362,8 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
 
 
 def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers():
-    """S4 Map-Reduce projector runs Header + bounded per-module SRS/Test chunks with zero tools,
-    catches fabricated BR_xxx via provenance retry, splits large modules cleanly, and renumbers SPEC/TC."""
+    """S4 Map-Reduce projector shares RuleCategory with ledger, runs Header + bounded per-module SRS/Test chunks
+    with zero tools, catches fabricated BR_xxx via provenance retry, and formats summaries/design_notes cleanly."""
     ledger = PageRuleLedger(
         entry_id="kn_file",
         page_title="知识文件库",
@@ -1460,7 +1460,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
         ],
     )
 
-    # max_rules_per_chunk=5 splits the 6-rule single module into 2 chunks (ACT_01: 3 rules, ACT_02: 3 rules)
     chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=5)
     assert len(chunks) == 2
     assert [b.action_id for b in chunks[0].behaviors] == ["ACT_01"]
@@ -1487,13 +1486,14 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             # 2. SRS chunk 1 attempt 1: fabricates BR_999 -> triggers provenance self-correction
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "文件启停控制",
+                    "module_summary": "文件启停控制。",
                     "folded_boilerplate_rule_ids": ["BR_003"],
                     "rules": [
                         {
                             "spec_id": "SPEC_01",
                             "title": "启停切换",
-                            "branch_type": "main_flow",
+                            "category": "state_transition",
+                            "is_negative_branch": False,
                             "action_ids": ["ACT_01"],
                             "description": "支持启用与停用切换",
                             "source_rule_ids": ["BR_001", "BR_999"],
@@ -1504,13 +1504,14 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             # 3. SRS chunk 1 attempt 2: fixes fabricated BR_999 -> BR_002
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "文件启停控制",
+                    "module_summary": "文件启停控制。",
                     "folded_boilerplate_rule_ids": ["BR_003"],
                     "rules": [
                         {
                             "spec_id": "SPEC_01",
                             "title": "启用文件与切片",
-                            "branch_type": "main_flow",
+                            "category": "state_transition",
+                            "is_negative_branch": False,
                             "action_ids": ["ACT_01"],
                             "description": "启用后文件及关联切片同步生效",
                             "source_rule_ids": ["BR_001"],
@@ -1518,7 +1519,8 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                         {
                             "spec_id": "SPEC_02",
                             "title": "停用文件与切片",
-                            "branch_type": "main_flow",
+                            "category": "state_transition",
+                            "is_negative_branch": False,
                             "action_ids": ["ACT_01"],
                             "description": "停用后文件及关联切片不再参与检索",
                             "source_rule_ids": ["BR_002"],
@@ -1529,13 +1531,14 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             # 4. SRS chunk 2 (ACT_02)
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "切片重建控制",
+                    "module_summary": "切片重建控制。",
                     "folded_boilerplate_rule_ids": [],
                     "rules": [
                         {
                             "spec_id": "SPEC_01",
                             "title": "重新切片主流程与拦截",
-                            "branch_type": "main_flow",
+                            "category": "state_transition",
+                            "is_negative_branch": False,
                             "action_ids": ["ACT_02"],
                             "description": "校验文档存在且非处理中后重建切片",
                             "source_rule_ids": ["BR_004", "BR_005", "BR_006"],
@@ -1546,7 +1549,7 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             # 5. Tests chunk 1 (ACT_01)
             TurnResponse(
                 parsed_dict={
-                    "design_notes": "将启用与停用拆为独立正向用例",
+                    "design_notes": "将启用与停用拆为独立正向用例。",
                     "excluded_non_testable_rule_ids": ["BR_003"],
                     "cases": [
                         {
@@ -1579,7 +1582,7 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             # 6. Tests chunk 2 (ACT_02)
             TurnResponse(
                 parsed_dict={
-                    "design_notes": "覆盖重切主流程与异常拦截",
+                    "design_notes": "覆盖重切主流程与异常拦截。",
                     "excluded_non_testable_rule_ids": [],
                     "cases": [
                         {
@@ -1623,8 +1626,17 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
     assert len(bundle.srs.modules) == 1
     assert [r.spec_id for r in bundle.srs.modules[0].rules] == ["SPEC_001", "SPEC_002", "SPEC_003"]
     assert [c.case_id for c in bundle.tests.cases] == ["TC_001", "TC_002", "TC_003", "TC_004"]
+    # Verify unified RuleCategory prompt, paragraph-separated summary, and collapsible bullet design notes
+    srs_sys_prompt = provider.calls[1]["messages"][0]["content"]
+    assert "validation | permission_guard | state_transition | calculation | ui_interaction" in srs_sys_prompt
+    assert "branch_type" not in srs_sys_prompt
     assert "BR_999" in provider.calls[2]["messages"][-1]["content"]
+    assert "。；" not in bundle.srs.modules[0].summary
+    assert "文件启停控制。\n\n切片重建控制。" == bundle.srs.modules[0].summary
+    assert "[主流程 · 状态流转]" in bundle.srs_markdown
     assert "`src/Start.java:10-20`" in bundle.srs_markdown
+    assert "<details>" in bundle.tests_markdown
+    assert "- **切片管理**：将启用与停用拆为独立正向用例。" in bundle.tests_markdown
 
 
 def test_s4_error_surfaces_diagnostics_on_exhausted_truncation():
@@ -1651,7 +1663,6 @@ def test_s4_error_surfaces_diagnostics_on_exhausted_truncation():
     )
     with pytest.raises(ValueError, match="truncated"):
         project_ledger_with_llm(ledger, provider, max_retries=1, concurrent=False)
-    # Truncation retry must disable reasoning on next turn and maintain assistant/user alternation
     assert provider.calls[1]["reasoning_effort"] == "none"
     assert provider.calls[1]["messages"][-2]["role"] == "assistant"
     assert provider.calls[1]["messages"][-1]["role"] == "user"
