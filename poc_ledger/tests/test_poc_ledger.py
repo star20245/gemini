@@ -295,7 +295,6 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert len(result.trace.tool_calls) == 2
     assert "src/action/RegenerateSlice.java" in result.trace.observed_ranges
     assert "src/action/AddApp.java" not in result.trace.observed_ranges
-    # System prompt must include explicit ActionExtractionOutput template with enum options
     sys_content = provider.calls[0]["messages"][0]["content"]
     assert "permission_guard" in sys_content and "backend_domain" in sys_content
     assert provider.calls[0]["has_tools"] is True
@@ -539,6 +538,134 @@ def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_pat
     assert "ANCHOR_LINE_UNOBSERVED" in codes
     assert "WRITE_ACTION_NO_RULE" in codes
     assert report.reflow_action_ids == ["ACT_01", "ACT_02"]
+
+
+def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tmp_path: Path):
+    """G1 resolves enclosing method symbol via CodeGraph/upward scan; G4 does not truncate shared condition prefixes."""
+    (tmp_path / "src").mkdir(parents=True)
+    action_f = tmp_path / "src" / "RegenerateSlice.java"
+    # Method execute() declared on L3, body spans L3..L45; two disjoint branches at L25-29 and L30-35
+    lines = [
+        "package com.demo;",
+        "public class RegenerateSlice {",
+        "    public void execute(List<String> fileIds, Boolean deleteGraph) {",
+    ]
+    lines += [f"        int filler_{i} = {i};" for i in range(4, 25)]
+    lines += [
+        "        if (kb.getSplitStrategy() == SplitStrategyEnum.TYPICAL) {",  # L25
+        "            docDeleteService.deleteDocumentGraphForRegenerate(fileId);",
+        "            typicalGraphDictSeeder.ensureProfessionAndDomain(file);",
+        "        }",
+        "        // separator",
+        "        if (kb.getSplitStrategy() == SplitStrategyEnum.SOFTWARE_HIS) {",  # L30
+        "            projectGraphDeleteService.deleteDocumentGraphForRegenerate(fileId);",
+        "            projectFileGraphService.ensureForFiles(fileIds);",
+        "        }",
+        "    }",
+        "}",
+    ]
+    action_f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Seed CodeGraph DB with enclosing method node execute (L3..L34)
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
+        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
+    )
+    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
+    conn.execute(
+        "INSERT INTO nodes VALUES ('m_exec', 'method', 'execute', 'com.demo.RegenerateSlice.execute', "
+        "'src/RegenerateSlice.java', 'java', 3, 34)"
+    )
+    conn.commit()
+    conn.close()
+
+    ep = EndpointEntry(method="POST", path="/kb/file/regenerateSlice", is_write_op=True)
+    fact_index = FactIndex(entry_id="kn_file", page_title="知识文件库", endpoints=[ep])
+    behavior = BehaviorUnit(
+        action_id="ACT_03",
+        module_group="切片处理",
+        name="重新切片",
+        trigger_type="button",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/regenerateSlice"],
+    )
+
+    # Two rules sharing a >40-char condition prefix (TYPICAL vs SOFTWARE_HIS) anchored deep inside execute()
+    r_typical = RuleAtom(
+        rule_id="BR_005",
+        action_ids=["ACT_03"],
+        category="state_transition",
+        condition="知识库切分策略 kb.getSplitStrategy() == SplitStrategyEnum.TYPICAL 且 deleteGraph 为 true",
+        constraint_or_logic="先删图谱再调用 typicalGraphDictSeeder 重建",
+        outcome="TYPICAL 图谱完成重建",
+        is_negative_branch=False,
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/RegenerateSlice.java",
+                start_line=25,
+                end_line=28,
+                symbol="execute",
+                tier="backend_domain",
+            )
+        ],
+    )
+    r_his = RuleAtom(
+        rule_id="BR_006",
+        action_ids=["ACT_03"],
+        category="state_transition",
+        condition="知识库切分策略 kb.getSplitStrategy() == SplitStrategyEnum.SOFTWARE_HIS",
+        constraint_or_logic="退役旧图谱并调用 projectFileGraphService 重建",
+        outcome="SOFTWARE_HIS 图谱完成重建",
+        is_negative_branch=False,
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/RegenerateSlice.java",
+                start_line=30,
+                end_line=33,
+                symbol="execute",
+                tier="backend_domain",
+            )
+        ],
+    )
+    # Genuine bogus symbol must STILL trigger ANCHOR_SYMBOL_MISMATCH
+    r_bad_sym = RuleAtom(
+        rule_id="BR_007",
+        action_ids=["ACT_03"],
+        category="validation",
+        condition="测试无效符号告警",
+        constraint_or_logic="核验未知符号仍会被检出",
+        outcome="产生告警",
+        is_negative_branch=True,
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/RegenerateSlice.java",
+                start_line=25,
+                end_line=28,
+                symbol="nonExistentMethod",
+                tier="backend_domain",
+            )
+        ],
+    )
+    # Genuine exact-condition duplicate must STILL trigger POTENTIAL_DUPLICATE_RULE
+    r_real_dup = r_his.model_copy(update={"rule_id": "BR_008"})
+
+    ledger = PageRuleLedger(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        behaviors=[behavior],
+        rules=[r_typical, r_his, r_bad_sym, r_real_dup],
+        observed_ranges={"src/RegenerateSlice.java": [(1, 35)]},
+    )
+
+    report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
+    assert report.passed is True
+    sym_warns = [f.target_id for f in report.findings if f.code == "ANCHOR_SYMBOL_MISMATCH"]
+    dup_warns = [f.target_id for f in report.findings if f.code == "POTENTIAL_DUPLICATE_RULE"]
+    assert sym_warns == ["BR_007"]
+    assert dup_warns == ["BR_008"]
 
 
 def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():

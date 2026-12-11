@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .schema import FactIndex, GateFinding, GateReport, PageRuleLedger, RuleAtom
+from .schema import EvidenceAnchor, FactIndex, GateFinding, GateReport, PageRuleLedger, RuleAtom
 
 _PLACEHOLDER_WORDS = {"无", "略", "同上", "详见代码", "n/a", "none", "todo", "-"}
 _MAX_RULE_CHARS = 300
@@ -41,6 +41,20 @@ def _is_blank_or_placeholder(text: str) -> bool:
     return (not norm) or (norm in _PLACEHOLDER_WORDS)
 
 
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _anchors_overlap(a_list: List[EvidenceAnchor], b_list: List[EvidenceAnchor]) -> bool:
+    for a in a_list:
+        afp = a.file_path.replace("\\", "/").lstrip("./")
+        for b in b_list:
+            bfp = b.file_path.replace("\\", "/").lstrip("./")
+            if afp == bfp and a.start_line <= b.end_line and b.start_line <= a.end_line:
+                return True
+    return False
+
+
 def _read_file_lines_from_roots(
     roots: List[Path], rel_path: str
 ) -> Optional[List[str]]:
@@ -56,6 +70,80 @@ def _read_file_lines_from_roots(
     return None
 
 
+def _try_open_graph_store(repo_root: Path) -> Optional[Any]:
+    db_path = repo_root / ".codegraph" / "codegraph.db"
+    if not db_path.is_file():
+        return None
+    try:
+        from case_builder.workspace.graph_store import GraphStore
+
+        return GraphStore(str(repo_root.resolve()))
+    except Exception:
+        return None
+
+
+def _anchor_matches_symbol(
+    anc: EvidenceAnchor,
+    lines: List[str],
+    *,
+    graph_store: Optional[Any],
+    file_symbols_cache: Dict[str, List[Dict[str, Any]]],
+) -> bool:
+    sym = (anc.symbol or "").strip().split(".")[-1].split("#")[-1].strip()
+    if not sym:
+        return True
+    sym_re = re.compile(rf"(?<![\w$]){re.escape(sym)}(?![\w$])")
+
+    # 1. Local window match (covers method headers and inline symbol references)
+    lo = max(0, anc.start_line - 4)
+    hi = min(len(lines), anc.end_line + 3)
+    if sym_re.search("\n".join(lines[lo:hi])):
+        return True
+
+    norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
+
+    # 2. Enclosing AST node check via CodeGraph when indexed
+    if graph_store is not None and graph_store.is_indexed():
+        if norm_fp not in file_symbols_cache:
+            try:
+                file_symbols_cache[norm_fp] = list(
+                    graph_store.get_file_symbols(norm_fp, limit=500) or []
+                )
+            except Exception:
+                file_symbols_cache[norm_fp] = []
+        for node in file_symbols_cache[norm_fp]:
+            ns = int(node.get("start_line") or 0)
+            ne = int(node.get("end_line") or 0)
+            nname = str(node.get("name") or "").split(".")[-1].split("#")[-1].strip()
+            if ns <= anc.start_line <= ne and nname == sym:
+                return True
+        try:
+            enc = graph_store.find_enclosing_node(norm_fp, anc.start_line)
+        except Exception:
+            enc = None
+        if enc:
+            es = max(1, int(enc[0]))
+            hdr = "\n".join(lines[max(0, es - 1) : min(len(lines), es + 3)])
+            if sym_re.search(hdr):
+                return True
+
+    # 3. Fallback upward declaration scan when CodeGraph is unavailable
+    decl_re = re.compile(
+        rf"(?:\b(?:class|interface|enum|record|struct|trait|def|func|fn|function)\s+{re.escape(sym)}\b"
+        rf"|^(?:public|private|protected|static|final|abstract|synchronized|async|override|export|default)\b"
+        rf"[^;=]*?(?<![\w$.]){re.escape(sym)}\s*\()"
+    )
+    scan_lo = max(0, anc.start_line - 150)
+    for idx in range(anc.start_line - 1, scan_lo - 1, -1):
+        raw = lines[idx].strip()
+        if not raw or raw.startswith(("//", "/*", "*", "#", "--")):
+            continue
+        if decl_re.search(raw):
+            return True
+
+    return False
+
+
 def validate_ledger(
     ledger: PageRuleLedger,
     fact_index: FactIndex,
@@ -63,6 +151,7 @@ def validate_ledger(
     *,
     client_root: Optional[Path] = None,
     line_reader: Optional[Callable[[str], Optional[List[str]]]] = None,
+    graph_store: Optional[Any] = None,
     enforce_observed: bool = True,
 ) -> GateReport:
     """S3 Gate: deterministic G1-G5 checks + exact reflow_action_ids for S3 -> S2 feedback."""
@@ -70,7 +159,9 @@ def validate_ledger(
     patch_targets: List[Dict[str, str]] = []
     reflow_action_ids: Set[str] = set()
     file_cache: Dict[str, Optional[List[str]]] = {}
+    file_symbols_cache: Dict[str, List[Dict[str, Any]]] = {}
     roots = [repo_root] + ([client_root] if client_root else [])
+    active_graph = graph_store if graph_store is not None else _try_open_graph_store(repo_root)
 
     def get_lines(fp: str) -> Optional[List[str]]:
         if fp not in file_cache:
@@ -237,11 +328,13 @@ def validate_ledger(
                     _mark_rule_reflow(rule)
                     continue
             if anc.symbol and anc.symbol.strip():
-                sym = anc.symbol.strip().split(".")[-1]
-                lo = max(0, anc.start_line - 4)
-                hi = min(len(lines), anc.end_line + 3)
-                snippet = "\n".join(lines[lo:hi])
-                if not re.search(rf"\b{re.escape(sym)}\b", snippet):
+                if not _anchor_matches_symbol(
+                    anc,
+                    lines,
+                    graph_store=active_graph,
+                    file_symbols_cache=file_symbols_cache,
+                ):
+                    sym = anc.symbol.strip().split(".")[-1]
                     findings.append(
                         GateFinding(
                             gate="G1",
@@ -249,7 +342,7 @@ def validate_ledger(
                             code="ANCHOR_SYMBOL_MISMATCH",
                             target_id=rule.rule_id,
                             message=(
-                                f"锚点区间内未匹配到符号 {sym}: "
+                                f"锚点区间及所属外层方法均未匹配到符号 {sym}: "
                                 f"{anc.file_path}:{anc.start_line}-{anc.end_line}"
                             ),
                         )
@@ -335,25 +428,42 @@ def validate_ledger(
         else:
             write_covered += 1
 
-    sig_seen: Dict[Tuple[Tuple[str, ...], str, str], str] = {}
+    # G4 duplicate rule detection: compare FULL normalized condition (no prefix truncation)
+    # or overlapping anchors with identical normalized outcome within the same action/category/branch.
+    bucket_rules: Dict[Tuple[Tuple[str, ...], str, bool], List[RuleAtom]] = {}
     for rule in ledger.rules:
-        sig = (
+        bucket_key = (
             tuple(sorted(rule.action_ids)),
             rule.category,
-            rule.condition.strip()[:40],
+            rule.is_negative_branch,
         )
-        if sig in sig_seen:
+        prior_list = bucket_rules.setdefault(bucket_key, [])
+        norm_cond = _normalize_text(rule.condition)
+        norm_out = _normalize_text(rule.outcome)
+        dup_of: Optional[str] = None
+        for prev in prior_list:
+            if norm_cond and norm_cond == _normalize_text(prev.condition):
+                dup_of = prev.rule_id
+                break
+            if (
+                norm_out
+                and norm_out == _normalize_text(prev.outcome)
+                and _anchors_overlap(rule.anchors, prev.anchors)
+            ):
+                dup_of = prev.rule_id
+                break
+        if dup_of is not None:
             findings.append(
                 GateFinding(
                     gate="G4",
                     severity="WARNING",
                     code="POTENTIAL_DUPLICATE_RULE",
                     target_id=rule.rule_id,
-                    message=f"与 {sig_seen[sig]} 在动作/类别/条件前缀高度重合，建议合并",
+                    message=f"与 {dup_of} 在动作/类别及条件或锚点结果高度重合，建议合并",
                 )
             )
         else:
-            sig_seen[sig] = rule.rule_id
+            prior_list.append(rule)
 
     neg_count = sum(1 for r in ledger.rules if r.is_negative_branch)
     if write_actions and neg_count == 0:
