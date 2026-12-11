@@ -2,280 +2,35 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from .gate import validate_ledger
-from .schema import EndpointIndex, FactIndex, GateReport, MethodNodeSummary, PageRuleLedger
+from .navigator import CodeNavigator, merge_ranges
+from .schema import (
+    ActionEvidenceResult,
+    ActionPullTrace,
+    BehaviorPlan,
+    BehaviorUnit,
+    EndpointEntry,
+    FactIndex,
+    GateFinding,
+    PageRuleLedger,
+    RuleAtom,
+    SharedContextAtom,
+    ToolCallRecord,
+)
 
-LLMCallable = Callable[[str, str], str]
-LineReader = Callable[[str], Optional[List[str]]]
-
-
-class RetrievalBudget(BaseModel):
-    max_hops_per_action: int = 3
-    max_total_chars: int = 24_000
-    max_snippet_chars: int = 3_200
-    max_strategy_deep_reads: int = 3
-    max_patch_rounds: int = 1
-
-
-class EvidencePacket(BaseModel):
-    endpoint: str
-    is_write_op: bool
-    symbol: str
-    file_path: str
-    start_line: int
-    end_line: int
-    depth: int
-    reason: str
-    probe_kinds: List[str] = Field(default_factory=list)
-    code: str
+ChatCallable = Callable[[List[Dict[str, str]]], str]
 
 
-class RetrievalTrace(BaseModel):
-    total_chars_loaded: int = 0
-    packets_loaded: int = 0
-    skipped_dto_nodes: int = 0
-    folded_thin_wrappers: int = 0
-    strategy_capped_nodes: int = 0
-    budget_exhausted: bool = False
-    patch_rounds_used: int = 0
-
-
-def _read_lines_default(repo_root: Path, rel_path: str) -> Optional[List[str]]:
-    full = (repo_root / rel_path).resolve()
-    try:
-        full.relative_to(repo_root.resolve())
-    except ValueError:
-        return None
-    if not full.is_file():
-        return None
-    return full.read_text(encoding="utf-8", errors="replace").splitlines()
-
-
-def _render_numbered_snippet(
-    lines: List[str],
-    start_line: int,
-    end_line: int,
-    char_budget: int,
-) -> Tuple[str, int]:
-    s = max(1, start_line)
-    e = min(len(lines), max(s, end_line))
-    rendered: List[str] = []
-    used = 0
-    kept_end = s
-    for ln in range(s, e + 1):
-        row = f"{ln:4d} | {lines[ln - 1]}"
-        if rendered and used + len(row) + 1 > char_budget:
-            rendered.append("// ... (片段达单条预算上限，已按行边界截断)")
-            break
-        rendered.append(row)
-        used += len(row) + 1
-        kept_end = ln
-    return "\n".join(rendered), kept_end
-
-
-def rank_endpoints_for_retrieval(fact_index: FactIndex) -> List[EndpointIndex]:
-    """Stable priority ordering: write ops first, then probe density and branch density."""
-    indexed = list(enumerate(fact_index.endpoints))
-
-    def sort_key(item: Tuple[int, EndpointIndex]) -> Tuple[int, int, int, int]:
-        idx, ep = item
-        probe_hits = sum(len(n.probes) for n in ep.call_chain if n.is_executable)
-        branch_hits = sum(n.branch_count for n in ep.call_chain if n.is_executable)
-        return (
-            0 if ep.is_write_op else 1,
-            -probe_hits,
-            -branch_hits,
-            idx,
-        )
-
-    return [ep for _, ep in sorted(indexed, key=sort_key)]
-
-
-def _is_strategy_impl_candidate(node: MethodNodeSummary) -> bool:
-    name = node.symbol.lower()
-    return (
-        any(p.kind == "strategy_dispatch" for p in node.probes)
-        or name.endswith(("strategy", "handler", "processor", "resolver"))
-    )
-
-
-def build_retrieval_plan(
-    fact_index: FactIndex,
-    repo_root: Path,
-    budget: Optional[RetrievalBudget] = None,
-    line_reader: Optional[LineReader] = None,
-) -> Tuple[List[EvidencePacket], RetrievalTrace]:
-    """Select high-signal evidence snippets under hard char/hop/strategy stop-loss caps."""
-    cfg = budget or RetrievalBudget()
-    trace = RetrievalTrace()
-    packets: List[EvidencePacket] = []
-    seen_keys = set()
-    file_cache: Dict[str, Optional[List[str]]] = {}
-
-    def get_lines(fp: str) -> Optional[List[str]]:
-        if fp not in file_cache:
-            file_cache[fp] = (
-                line_reader(fp) if line_reader else _read_lines_default(repo_root, fp)
-            )
-        return file_cache[fp]
-
-    ordered_endpoints = rank_endpoints_for_retrieval(fact_index)
-
-    for ep in ordered_endpoints:
-        ep_key = f"{ep.method} {ep.path}"
-        max_depth = cfg.max_hops_per_action if ep.is_write_op else min(1, cfg.max_hops_per_action)
-        strategy_reads = 0
-
-        # Prioritize executable nodes with probes & branches, deeper domain logic ahead of boilerplate.
-        candidates = sorted(
-            ep.call_chain,
-            key=lambda n: (
-                0 if n.is_executable else 1,
-                0 if n.probes else 1,
-                -n.branch_count,
-                n.depth,
-            ),
-        )
-
-        for node in candidates:
-            if not node.is_executable:
-                trace.skipped_dto_nodes += 1
-                continue
-            if node.is_thin_wrapper:
-                trace.folded_thin_wrappers += 1
-                continue
-            if node.depth > max_depth:
-                continue
-
-            if _is_strategy_impl_candidate(node):
-                if strategy_reads >= cfg.max_strategy_deep_reads:
-                    trace.strategy_capped_nodes += 1
-                    continue
-                strategy_reads += 1
-
-            dedup_key = (node.file_path, node.start_line, node.end_line)
-            if dedup_key in seen_keys:
-                continue
-
-            if trace.total_chars_loaded >= cfg.max_total_chars:
-                trace.budget_exhausted = True
-                break
-
-            lines = get_lines(node.file_path)
-            if not lines:
-                continue
-
-            remaining = cfg.max_total_chars - trace.total_chars_loaded
-            snippet_cap = min(cfg.max_snippet_chars, remaining)
-            if snippet_cap < 120:
-                trace.budget_exhausted = True
-                break
-
-            code, kept_end = _render_numbered_snippet(
-                lines, node.start_line, node.end_line, snippet_cap
-            )
-            seen_keys.add(dedup_key)
-            probe_kinds = sorted({p.kind for p in node.probes})
-            reason = (
-                f"write_op+probes({','.join(probe_kinds)})"
-                if (ep.is_write_op and probe_kinds)
-                else ("write_op_domain" if ep.is_write_op else "read_op_shallow")
-            )
-            packets.append(
-                EvidencePacket(
-                    endpoint=ep_key,
-                    is_write_op=ep.is_write_op,
-                    symbol=node.symbol,
-                    file_path=node.file_path,
-                    start_line=node.start_line,
-                    end_line=kept_end,
-                    depth=node.depth,
-                    reason=reason,
-                    probe_kinds=probe_kinds,
-                    code=code,
-                )
-            )
-            trace.total_chars_loaded += len(code)
-            trace.packets_loaded += 1
-
-        if trace.budget_exhausted:
-            break
-
-    return packets, trace
-
-
-def build_extraction_prompts(
-    fact_index: FactIndex,
-    packets: List[EvidencePacket],
-) -> Tuple[str, str]:
-    """Build system/user prompts to populate PageRuleLedger JSON from indexed evidence."""
-    system_prompt = (
-        "你是代码逆向需求分析专家。请严格基于提供的事实索引与带行号源码片段，输出合法的 "
-        "PageRuleLedger JSON。\n"
-        "硬性要求：\n"
-        "1. 每个前端交互动作和已匹配后端接口必须归属到 BehaviorUnit，不得遗漏。\n"
-        "2. 每个写操作（is_write_op=true）必须至少产出 1 条 RuleAtom，优先提取校验拦截、状态流转、异步任务与策略差异。\n"
-        "3. 每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，并附至少 1 个真实存在的 file_path + start_line..end_line 锚点。\n"
-        "4. 禁止编造未在源码片段中出现的行号、字段名或错误提示语；跨动作共享逻辑请提炼到 shared_contexts 或多 action_ids 的共享 RuleAtom。\n"
-        "仅输出 JSON，不要包含额外解释。"
-    )
-
-    evidence_blocks = []
-    for i, pkt in enumerate(packets, start=1):
-        evidence_blocks.append(
-            f"### 证据 {i}: {pkt.symbol} ({pkt.file_path}:{pkt.start_line}-{pkt.end_line}) "
-            f"[endpoint={pkt.endpoint} | depth={pkt.depth} | reason={pkt.reason}]\n"
-            f"```\n{pkt.code}\n```"
-        )
-
-    user_prompt = (
-        f"## 页面信息\n"
-        f"- entry_id: {fact_index.entry_id}\n"
-        f"- page_title: {fact_index.page_title}\n\n"
-        f"## 前端交互动作索引\n"
-        f"{json.dumps(fact_index.frontend_actions, ensure_ascii=False, indent=2)}\n\n"
-        f"## 后端接口与调用链摘要\n"
-        f"{json.dumps([ep.model_dump() for ep in fact_index.endpoints], ensure_ascii=False, indent=2)}\n\n"
-        f"## 按需拉取的高信噪比源码证据\n"
-        + ("\n\n".join(evidence_blocks) if evidence_blocks else "（无可用后端正文片段，请仅基于索引保守输出）")
-    )
-    return system_prompt, user_prompt
-
-
-def build_patch_prompts(
-    ledger: PageRuleLedger,
-    gate_report: GateReport,
-    extra_snippets: Optional[List[EvidencePacket]] = None,
-) -> Tuple[str, str]:
-    """Build a minimal single-round patch prompt targeting only ERROR findings."""
-    system_prompt = (
-        "你是规则账本修复专家。请仅针对门禁报告中列出的 ERROR 缺口修复 PageRuleLedger，"
-        "保持已通过校验的 BehaviorUnit 与 RuleAtom 不被破坏，返回修复后的完整 PageRuleLedger JSON。"
-    )
-    errors = [f.model_dump() for f in gate_report.findings if f.severity == "ERROR"]
-    snippet_text = ""
-    if extra_snippets:
-        blocks = [
-            f"### 补读证据: {p.symbol} ({p.file_path}:{p.start_line}-{p.end_line})\n```\n{p.code}\n```"
-            for p in extra_snippets
-        ]
-        snippet_text = "\n\n## 定向补读源码\n" + "\n\n".join(blocks)
-
-    user_prompt = (
-        f"## 待修复门禁错误（仅 1 轮补读）\n"
-        f"{json.dumps(errors, ensure_ascii=False, indent=2)}\n\n"
-        f"## 补读目标清单\n"
-        f"{json.dumps(gate_report.patch_targets, ensure_ascii=False, indent=2)}"
-        f"{snippet_text}\n\n"
-        f"## 当前 PageRuleLedger\n"
-        f"{ledger.model_dump_json(indent=2)}"
-    )
-    return system_prompt, user_prompt
+class ActionPullBudget(BaseModel):
+    write_max_steps: int = 6
+    read_max_steps: int = 3
+    max_chars_per_action: int = 12_000
+    max_lines_per_read: int = 120
+    entry_preview_lines: int = 60
+    max_reflow_rounds: int = 1
 
 
 def _extract_json_payload(raw: str) -> str:
@@ -290,55 +45,347 @@ def _extract_json_payload(raw: str) -> str:
     return text
 
 
-class ProgressiveRetriever:
-    """Demand-driven retrieval + 1-round gated patch controller."""
+def _build_action_system_prompt(max_steps: int, is_write_op: bool) -> str:
+    depth_guidance = (
+        "当前动作是【写操作/状态变更】：请务必顺着真实字段类型与调用链向下追到真正的业务校验、状态拦截、落库或异步任务实现，不要停留在薄层 Controller 转发壳；优先挖出异常/拦截分支（is_negative_branch=true）。"
+        if is_write_op
+        else "当前动作是【只读查询】：重点确认筛选条件、排序分页、权限过滤与返回口径即可，取证充分后尽早止损，无需深挖底层框架。"
+    )
+    return (
+        "你是代码取证与规则提炼专家，正在执行【阶段 S2：围绕单个 BehaviorUnit 的按需渐进取证】。\n"
+        f"{depth_guidance}\n"
+        f"你最多可执行 {max_steps} 轮工具调用。每轮必须且只能输出一个合法 JSON 对象，格式为以下二者之一：\n"
+        "1) 调用只读工具继续取证：\n"
+        '   {"tool": "read_code_lines", "args": {"file_path": "...", "start_line": 1, "end_line": 80}, "why": "..."}\n'
+        '   {"tool": "find_symbol", "args": {"symbol": "RegenerateSlice", "file_hint": "action"}, "why": "..."}\n'
+        '   {"tool": "search_code", "args": {"query": "regenerateSliceService", "path_prefix": "..."}, "why": "..."}\n'
+        "2) 取证充分后立即止损提交结果：\n"
+        "   {\n"
+        '     "done": true,\n'
+        '     "updated_inputs": ["字段1(必填)"],\n'
+        '     "updated_outputs": ["返回/反馈"],\n'
+        '     "affected_tables": ["table_name"],\n'
+        '     "new_shared_contexts": [],\n'
+        '     "rules": [\n'
+        "       {\n"
+        '         "rule_id": "R1",\n'
+        '         "action_ids": ["ACT_01"],\n'
+        '         "category": "validation|permission_guard|state_transition|calculation|ui_interaction",\n'
+        '         "condition": "触发或判定条件",\n'
+        '         "constraint_or_logic": "业务约束或处理逻辑",\n'
+        '         "outcome": "执行结果或错误提示",\n'
+        '         "is_negative_branch": true,\n'
+        '         "shared_context_refs": [],\n'
+        '         "anchors": [{"file_path": "...", "start_line": 10, "end_line": 20, "symbol": "...", "tier": "backend_domain"}]\n'
+        "       }\n"
+        "     ]\n"
+        "   }\n"
+        "硬性防幻觉纪律：\n"
+        "- 当你看到类似 `fooService.execute(...)` 这种通用方法名时，先用 read_code_lines 查看当前类字段/导入声明以确定真实类名，再用 find_symbol 精确定位目标类，切勿猜测。\n"
+        "- 每条 RuleAtom 的 anchors 必须严格落在你已通过 read_code_lines 实际读到过的真实文件与行号范围内。\n"
+        "- 跳过纯 getter/setter/DTO 结构体与无关 XML 样板，只取证支撑业务规则的核心代码。"
+    )
+
+
+def _execute_tool(nav: CodeNavigator, tool: str, args: Dict[str, Any]) -> Tuple[str, str]:
+    if tool == "read_code_lines":
+        fp = str(args.get("file_path") or "")
+        s = int(args.get("start_line") or 1)
+        e = int(args["end_line"]) if args.get("end_line") is not None else None
+        out = nav.read_code_lines(fp, s, e)
+        return out, f"read {fp}:{s}-{e or '?'}"
+    if tool == "find_symbol":
+        sym = str(args.get("symbol") or "")
+        hint = args.get("file_hint")
+        out = nav.find_symbol(sym, file_hint=str(hint) if hint else None)
+        return out, f"find_symbol {sym}"
+    if tool == "search_code":
+        q = str(args.get("query") or "")
+        prefix = args.get("path_prefix")
+        out = nav.search_code(q, path_prefix=str(prefix) if prefix else None)
+        return out, f"search_code {q}"
+    return f"[ERROR] 不支持的工具名: {tool}，请使用 read_code_lines / find_symbol / search_code", f"invalid:{tool}"
+
+
+class DemandDrivenActionRetriever:
+    """S2: Per-BehaviorUnit bounded progressive retrieval loop (zero static 24k pre-packing)."""
 
     def __init__(
         self,
-        repo_root: Path,
-        budget: Optional[RetrievalBudget] = None,
-        line_reader: Optional[LineReader] = None,
+        navigator: CodeNavigator,
+        budget: Optional[ActionPullBudget] = None,
     ) -> None:
-        self.repo_root = repo_root
-        self.budget = budget or RetrievalBudget()
-        self.line_reader = line_reader
+        self.navigator = navigator
+        self.budget = budget or ActionPullBudget()
 
-    def retrieve_and_extract(
+    def pull_action(
         self,
-        fact_index: FactIndex,
-        llm_fn: LLMCallable,
-    ) -> Tuple[PageRuleLedger, List[EvidencePacket], RetrievalTrace]:
-        packets, trace = build_retrieval_plan(
-            fact_index,
-            self.repo_root,
-            budget=self.budget,
-            line_reader=self.line_reader,
+        behavior: BehaviorUnit,
+        endpoints_by_key: Dict[str, EndpointEntry],
+        shared_contexts: List[SharedContextAtom],
+        chat_fn: ChatCallable,
+        *,
+        reflow_findings: Optional[List[GateFinding]] = None,
+        previous_rules: Optional[List[RuleAtom]] = None,
+    ) -> ActionEvidenceResult:
+        """Pull evidence strictly for ONE BehaviorUnit until sufficient or stop-loss hits."""
+        action_nav = self.navigator.fork_for_action(
+            max_read_chars=self.budget.max_chars_per_action,
+            max_lines_per_call=self.budget.max_lines_per_read,
         )
-        sys_p, usr_p = build_extraction_prompts(fact_index, packets)
-        raw = llm_fn(sys_p, usr_p)
-        ledger = PageRuleLedger.model_validate_json(_extract_json_payload(raw))
-        return ledger, packets, trace
+        max_steps = (
+            self.budget.write_max_steps
+            if behavior.is_write_op
+            else self.budget.read_max_steps
+        )
+        if reflow_findings:
+            max_steps = min(max_steps, 4)
 
-    def run_gated_single_patch(
-        self,
-        ledger: PageRuleLedger,
-        fact_index: FactIndex,
-        llm_fn: LLMCallable,
-        extra_snippets: Optional[List[EvidencePacket]] = None,
-    ) -> Tuple[PageRuleLedger, GateReport, Optional[GateReport]]:
-        """Run G1-G5 gate; if failed and budget allows, execute at most 1 patch round."""
-        r1 = validate_ledger(
-            ledger, fact_index, self.repo_root, line_reader=self.line_reader
-        )
-        if r1.passed or self.budget.max_patch_rounds < 1:
-            return ledger, r1, None
+        # Load ONLY the entry method coordinate(s) for this single action (Step 0).
+        entry_snippets: List[str] = []
+        for ep_key in behavior.api_endpoints:
+            ep = endpoints_by_key.get(ep_key)
+            if ep is None or not ep.entry_file:
+                continue
+            end_ln = (
+                ep.entry_end_line
+                if ep.entry_end_line >= ep.entry_start_line
+                else ep.entry_start_line + self.budget.entry_preview_lines - 1
+            )
+            end_ln = min(end_ln, ep.entry_start_line + self.budget.entry_preview_lines - 1)
+            code = action_nav.read_code_lines(ep.entry_file, ep.entry_start_line, end_ln)
+            entry_snippets.append(
+                f"### 入口 `{ep_key}` ({ep.entry_symbol or 'entry'} @ {ep.entry_file}:{ep.entry_start_line})\n"
+                f"```\n{code}\n```"
+            )
 
-        sys_p, usr_p = build_patch_prompts(ledger, r1, extra_snippets=extra_snippets)
-        patched_raw = llm_fn(sys_p, usr_p)
-        patched_ledger = PageRuleLedger.model_validate_json(
-            _extract_json_payload(patched_raw)
+        ctx_summary = [
+            {"context_id": c.context_id, "name": c.name, "summary": c.summary}
+            for c in shared_contexts
+        ]
+        user_sections = [
+            f"## 目标业务动作（单动作聚焦）\n{behavior.model_dump_json(indent=2)}",
+            f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}",
+            "## 起始后端入口源码（未预展开调用树，请按需逐跳取证）\n"
+            + ("\n\n".join(entry_snippets) if entry_snippets else "（该动作暂无定位到的后端入口，可用 search_code / find_symbol 查证）"),
+        ]
+        if reflow_findings:
+            user_sections.append(
+                "## S3 门禁回流修复要求（仅修复以下缺口，保留已有有效规则）\n"
+                + json.dumps([f.model_dump() for f in reflow_findings], ensure_ascii=False, indent=2)
+            )
+        if previous_rules:
+            user_sections.append(
+                "## 上轮已提取的该动作规则\n"
+                + json.dumps([r.model_dump() for r in previous_rules], ensure_ascii=False, indent=2)
+            )
+
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": _build_action_system_prompt(max_steps, behavior.is_write_op)},
+            {"role": "user", "content": "\n\n".join(user_sections)},
+        ]
+
+        tool_calls: List[ToolCallRecord] = []
+        stop_reason = "max_steps_reached"
+        parsed_done: Optional[Dict[str, Any]] = None
+
+        for step in range(1, max_steps + 2):
+            raw = chat_fn(messages)
+            messages.append({"role": "assistant", "content": raw})
+            try:
+                obj = json.loads(_extract_json_payload(raw))
+            except Exception as exc:
+                if step > max_steps:
+                    stop_reason = f"parse_error:{exc}"
+                    break
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"[FORMAT_ERROR] 返回不是合法 JSON（{exc}）。请严格输出工具调用 JSON 或 done=true 结案 JSON。",
+                    }
+                )
+                continue
+
+            if obj.get("done") is True or "rules" in obj:
+                parsed_done = obj
+                stop_reason = "done"
+                break
+
+            tool_name = str(obj.get("tool") or "").strip()
+            tool_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+
+            if step > max_steps or action_nav.remaining_chars < 80:
+                stop_reason = (
+                    "budget_exhausted" if action_nav.remaining_chars < 80 else "max_steps_reached"
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[STOP_LOSS:{stop_reason}] 已达当前动作取证上限，禁止继续调用工具。"
+                            "请立刻基于已观察到的源码输出 `{\"done\": true, \"rules\": [...], ...}` 结案 JSON。"
+                        ),
+                    }
+                )
+                final_raw = chat_fn(messages)
+                try:
+                    parsed_done = json.loads(_extract_json_payload(final_raw))
+                except Exception:
+                    parsed_done = None
+                break
+
+            tool_out, summary = _execute_tool(action_nav, tool_name, tool_args)
+            tool_calls.append(
+                ToolCallRecord(
+                    step=step,
+                    tool=tool_name,
+                    args=tool_args,
+                    result_chars=len(tool_out),
+                    summary=summary,
+                )
+            )
+            remaining_steps = max_steps - step
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[TOOL_RESULT step={step} | remaining_steps={remaining_steps} | "
+                        f"remaining_chars={action_nav.remaining_chars}]\n{tool_out}"
+                    ),
+                }
+            )
+
+        rules: List[RuleAtom] = []
+        new_ctxs: List[SharedContextAtom] = []
+        updated_inputs: List[str] = []
+        updated_outputs: List[str] = []
+        affected_tables: List[str] = []
+
+        if isinstance(parsed_done, dict):
+            updated_inputs = [str(x) for x in parsed_done.get("updated_inputs") or [] if str(x).strip()]
+            updated_outputs = [str(x) for x in parsed_done.get("updated_outputs") or [] if str(x).strip()]
+            affected_tables = [str(x) for x in parsed_done.get("affected_tables") or [] if str(x).strip()]
+            for raw_ctx in parsed_done.get("new_shared_contexts") or []:
+                try:
+                    new_ctxs.append(SharedContextAtom.model_validate(raw_ctx))
+                except Exception:
+                    continue
+            for idx, raw_r in enumerate(parsed_done.get("rules") or [], start=1):
+                if not isinstance(raw_r, dict):
+                    continue
+                fixed = dict(raw_r)
+                fixed.setdefault("rule_id", f"{behavior.action_id}_R{idx}")
+                if not fixed.get("action_ids"):
+                    fixed["action_ids"] = [behavior.action_id]
+                elif behavior.action_id not in fixed["action_ids"]:
+                    fixed["action_ids"] = [behavior.action_id, *fixed["action_ids"]]
+                try:
+                    rules.append(RuleAtom.model_validate(fixed))
+                except Exception:
+                    continue
+
+        trace = ActionPullTrace(
+            action_id=behavior.action_id,
+            steps_taken=len(tool_calls),
+            chars_read=action_nav.chars_read,
+            observed_ranges=action_nav.observed_ranges,
+            tool_calls=tool_calls,
+            stop_reason=stop_reason,
         )
-        r2 = validate_ledger(
-            patched_ledger, fact_index, self.repo_root, line_reader=self.line_reader
+        return ActionEvidenceResult(
+            action_id=behavior.action_id,
+            rules=rules,
+            updated_inputs=updated_inputs,
+            updated_outputs=updated_outputs,
+            affected_tables=affected_tables,
+            new_shared_contexts=new_ctxs,
+            trace=trace,
         )
-        return patched_ledger, r1, r2
+
+
+def assemble_ledger(
+    plan: BehaviorPlan,
+    action_results: List[ActionEvidenceResult],
+) -> PageRuleLedger:
+    """S3 Assembly: merge per-action evidence, deduplicate shared rules, and re-number BR_xxx."""
+    results_by_id = {res.action_id: res for res in action_results}
+
+    # 1. Enrich behaviors & collect shared contexts + observed_ranges
+    merged_behaviors: List[BehaviorUnit] = []
+    ctx_by_id: Dict[str, SharedContextAtom] = {
+        c.context_id: c for c in plan.shared_contexts
+    }
+    observed_ranges: Dict[str, List[Tuple[int, int]]] = {}
+
+    for b in plan.behaviors:
+        res = results_by_id.get(b.action_id)
+        if res is None:
+            merged_behaviors.append(b)
+            continue
+        merged_behaviors.append(
+            b.model_copy(
+                update={
+                    "inputs": list(dict.fromkeys([*b.inputs, *res.updated_inputs])),
+                    "outputs": list(dict.fromkeys([*b.outputs, *res.updated_outputs])),
+                    "affected_tables": list(
+                        dict.fromkeys([*b.affected_tables, *res.affected_tables])
+                    ),
+                }
+            )
+        )
+        for c in res.new_shared_contexts:
+            ctx_by_id.setdefault(c.context_id, c)
+        for fp, rlist in res.trace.observed_ranges.items():
+            observed_ranges.setdefault(fp, []).extend(rlist)
+
+    for fp in list(observed_ranges.keys()):
+        observed_ranges[fp] = merge_ranges(observed_ranges[fp])
+
+    # 2. Deduplicate cross-action shared rules by canonical anchor signature + category + branch
+    dedup_rules: List[RuleAtom] = []
+    sig_to_idx: Dict[Tuple[Any, ...], int] = {}
+
+    for b in merged_behaviors:
+        res = results_by_id.get(b.action_id)
+        if res is None:
+            continue
+        for rule in res.rules:
+            anchor_sig = tuple(
+                sorted((a.file_path, a.start_line, a.end_line) for a in rule.anchors)
+            )
+            dedup_key = (
+                anchor_sig,
+                rule.category,
+                rule.is_negative_branch,
+                rule.condition.strip()[:30],
+            )
+            if anchor_sig and dedup_key in sig_to_idx:
+                existing = dedup_rules[sig_to_idx[dedup_key]]
+                merged_aids = list(dict.fromkeys([*existing.action_ids, *rule.action_ids]))
+                merged_ctxs = list(
+                    dict.fromkeys([*existing.shared_context_refs, *rule.shared_context_refs])
+                )
+                dedup_rules[sig_to_idx[dedup_key]] = existing.model_copy(
+                    update={
+                        "action_ids": merged_aids,
+                        "shared_context_refs": merged_ctxs,
+                    }
+                )
+            else:
+                sig_to_idx[dedup_key] = len(dedup_rules)
+                dedup_rules.append(rule)
+
+    # 3. Assign clean sequential BR_001..BR_N IDs
+    numbered_rules = [
+        r.model_copy(update={"rule_id": f"BR_{idx:03d}"})
+        for idx, r in enumerate(dedup_rules, start=1)
+    ]
+
+    return PageRuleLedger(
+        entry_id=plan.entry_id,
+        page_title=plan.page_title,
+        shared_contexts=list(ctx_by_id.values()),
+        behaviors=merged_behaviors,
+        rules=numbered_rules,
+        observed_ranges=observed_ranges,
+    )

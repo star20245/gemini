@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .indexer import scan_method_node
-from .schema import EndpointIndex, FactIndex, MethodNodeSummary
+from .schema import EndpointEntry, FactIndex, FrontendSourceRef
 
 _WRITE_STEMS = frozenset(
     {
@@ -80,7 +78,6 @@ def default_is_write_endpoint(method: str, path: str) -> bool:
 
 
 def _extract_entry_meta(entry: Any) -> Tuple[str, str]:
-    """Extract stable (entry_id, page_title) from a case_builder ClientEntry."""
     title = (
         getattr(entry, "title", None)
         or getattr(entry, "menu_name", None)
@@ -95,8 +92,32 @@ def _extract_entry_meta(entry: Any) -> Tuple[str, str]:
     return safe_id or "entry", str(title)
 
 
+def _extract_frontend_files(ui_rules: Any, component_path: str = "") -> List[FrontendSourceRef]:
+    refs: List[FrontendSourceRef] = []
+    seen = set()
+
+    if component_path:
+        norm = component_path.replace("\\", "/")
+        seen.add((norm, 1, 0))
+        refs.append(FrontendSourceRef(file_path=norm, start_line=1, end_line=0, role="entry"))
+
+    if ui_rules is not None:
+        for sb in getattr(ui_rules, "source_blocks", None) or []:
+            rel = (getattr(sb, "rel_path", "") or "").replace("\\", "/")
+            if not rel:
+                continue
+            s = max(1, int(getattr(sb, "start_line", 1) or 1))
+            e = int(getattr(sb, "end_line", 0) or 0)
+            key = (rel, s, e)
+            if key not in seen:
+                seen.add(key)
+                refs.append(
+                    FrontendSourceRef(file_path=rel, start_line=s, end_line=e, role="source_block")
+                )
+    return refs
+
+
 def _extract_frontend_actions(ui_rules: Any) -> List[Dict[str, str]]:
-    """Defensively extract UI interaction actions from case_builder UIRules."""
     if ui_rules is None:
         return []
     actions: List[Dict[str, str]] = []
@@ -143,7 +164,6 @@ def _extract_frontend_actions(ui_rules: Any) -> List[Dict[str, str]]:
                     str(getattr(item, "trigger_type", None) or ttype),
                     str(getattr(item, "site", None) or getattr(item, "file_path", None) or ""),
                 )
-
     return actions
 
 
@@ -161,69 +181,20 @@ def _parse_route_method_path(bs: Any) -> Tuple[str, str]:
     return method or "ANY", path
 
 
-def convert_to_spec_dict(
-    entry_id: str,
-    page_title: str,
-    ui_rules: Any,
-    network_calls: Sequence[Any],
-    backend_slices: Sequence[Any],
-    *,
-    write_classifier: Optional[Callable[[Any], bool]] = None,
-    callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
-    noise_filter: Optional[Callable[[Any], bool]] = None,
-    include_unmatched: bool = False,
-) -> Dict[str, Any]:
-    """Convert case_builder extract_and_slice outputs into poc_ledger raw spec JSON dict."""
-    endpoints_spec: List[Dict[str, Any]] = []
+def _extract_entry_coordinate(bs: Any) -> Tuple[str, str, int, int]:
+    """Extract ONLY the depth=0 entry coordinate, discarding pre-expanded call_tree."""
+    for item in getattr(bs, "call_tree", None) or []:
+        if int(getattr(item, "depth", 0) or 0) == 0:
+            fp = (getattr(item, "file_path", "") or "").replace("\\", "/")
+            sym = getattr(item, "name", "") or ""
+            s = max(1, int(getattr(item, "start_line", 1) or 1))
+            e = max(s, int(getattr(item, "end_line", s) or s))
+            if fp:
+                return sym, fp, s, e
 
-    for bs in backend_slices:
-        matched = bool(getattr(bs, "matched", True))
-        if not matched and not include_unmatched:
-            continue
-        method, path = _parse_route_method_path(bs)
-        is_write = (
-            bool(write_classifier(bs))
-            if write_classifier is not None
-            else default_is_write_endpoint(method, path)
-        )
-        callsites: List[str] = []
-        if callsite_finder is not None:
-            callsites = list(callsite_finder(bs, network_calls, ui_rules) or [])
-
-        chain_spec: List[Dict[str, Any]] = []
-        for item in getattr(bs, "call_tree", None) or []:
-            if noise_filter is not None and noise_filter(item):
-                continue
-            snippet = getattr(item, "code_snippet", None) or ""
-            chain_spec.append(
-                {
-                    "symbol": getattr(item, "name", "") or "unknown",
-                    "file_path": (getattr(item, "file_path", "") or "").replace("\\", "/"),
-                    "start_line": int(getattr(item, "start_line", 1) or 1),
-                    "end_line": int(getattr(item, "end_line", 1) or 1),
-                    "depth": int(getattr(item, "depth", 0) or 0),
-                    "node_kind": getattr(item, "kind", "method") or "method",
-                    "code_lines": snippet.splitlines() if snippet else [],
-                }
-            )
-
-        endpoints_spec.append(
-            {
-                "method": method,
-                "path": path,
-                "is_write_op": is_write,
-                "matched": matched,
-                "frontend_call_sites": callsites,
-                "call_chain": chain_spec,
-            }
-        )
-
-    return {
-        "entry_id": entry_id,
-        "page_title": page_title,
-        "frontend_actions": _extract_frontend_actions(ui_rules),
-        "endpoints": endpoints_spec,
-    }
+    ctrl_file = (getattr(bs, "controller_file", "") or "").replace("\\", "/")
+    ctrl_line = max(1, int(getattr(bs, "controller_line", 1) or 1))
+    return "", ctrl_file, ctrl_line, ctrl_line + 40
 
 
 def convert_to_fact_index(
@@ -233,58 +204,72 @@ def convert_to_fact_index(
     network_calls: Sequence[Any],
     backend_slices: Sequence[Any],
     *,
+    component_path: str = "",
     write_classifier: Optional[Callable[[Any], bool]] = None,
     callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
-    noise_filter: Optional[Callable[[Any], bool]] = None,
     include_unmatched: bool = False,
 ) -> FactIndex:
-    """Convert case_builder outputs directly into a probed FactIndex."""
-    spec = convert_to_spec_dict(
-        entry_id,
-        page_title,
-        ui_rules,
-        network_calls,
-        backend_slices,
-        write_classifier=write_classifier,
-        callsite_finder=callsite_finder,
-        noise_filter=noise_filter,
-        include_unmatched=include_unmatched,
-    )
-    endpoints: List[EndpointIndex] = []
-    for ep in spec["endpoints"]:
-        nodes: List[MethodNodeSummary] = []
-        for n in ep["call_chain"]:
-            nodes.append(
-                scan_method_node(
-                    symbol=n["symbol"],
-                    file_path=n["file_path"],
-                    start_line=n["start_line"],
-                    code_lines=n["code_lines"],
-                    depth=n["depth"],
-                    node_kind=n["node_kind"],
-                )
+    """S0: Build an ultra-lightweight FactIndex with entry coordinates ONLY (no call_tree)."""
+    endpoints: List[EndpointEntry] = []
+    seen_ep = set()
+
+    for bs in backend_slices:
+        matched = bool(getattr(bs, "matched", True))
+        if not matched and not include_unmatched:
+            continue
+        method, path = _parse_route_method_path(bs)
+        ep_key = (method, path)
+        if ep_key in seen_ep:
+            continue
+        seen_ep.add(ep_key)
+
+        is_write = (
+            bool(write_classifier(bs))
+            if write_classifier is not None
+            else default_is_write_endpoint(method, path)
+        )
+        callsites: List[str] = []
+        if callsite_finder is not None:
+            callsites = list(callsite_finder(bs, network_calls, ui_rules) or [])
+
+        entry_symbol, entry_file, entry_start, entry_end = _extract_entry_coordinate(bs)
+        tables = list(
+            dict.fromkeys(
+                (getattr(ts, "table_name", "") or "").strip()
+                for ts in (getattr(bs, "table_schemas", None) or [])
+                if (getattr(ts, "table_name", "") or "").strip()
             )
+        )
+
         endpoints.append(
-            EndpointIndex(
-                method=ep["method"],
-                path=ep["path"],
-                is_write_op=ep["is_write_op"],
-                frontend_call_sites=ep["frontend_call_sites"],
-                call_chain=nodes,
+            EndpointEntry(
+                method=method,
+                path=path,
+                is_write_op=is_write,
+                entry_symbol=entry_symbol,
+                entry_file=entry_file,
+                entry_start_line=entry_start,
+                entry_end_line=entry_end,
+                frontend_call_sites=callsites,
+                tables=tables,
             )
         )
 
     return FactIndex(
-        entry_id=spec["entry_id"],
-        page_title=spec["page_title"],
-        frontend_actions=spec["frontend_actions"],
+        entry_id=entry_id,
+        page_title=page_title,
+        frontend_files=_extract_frontend_files(ui_rules, component_path=component_path),
+        frontend_actions=_extract_frontend_actions(ui_rules),
         endpoints=endpoints,
     )
 
 
 def _discover_entries_from_builder(builder: Any) -> List[Any]:
-    """Discover ClientEntry list from ContextBuilder across v3-clean adapter layouts."""
-    for owner in (builder, getattr(builder, "client_adapter", None), getattr(builder, "frontend_adapter", None)):
+    for owner in (
+        builder,
+        getattr(builder, "client_adapter", None),
+        getattr(builder, "frontend_adapter", None),
+    ):
         if owner is None:
             continue
         fn = getattr(owner, "discover_entries", None)
@@ -292,9 +277,7 @@ def _discover_entries_from_builder(builder: Any) -> List[Any]:
             entries = fn()
             if entries is not None:
                 return list(entries)
-    raise RuntimeError(
-        "无法在 ContextBuilder 上定位 discover_entries()，请检查 case_builder 版本或传入具体入口。"
-    )
+    raise RuntimeError("无法在 ContextBuilder 上定位 discover_entries()。")
 
 
 def _match_entries(entries: Iterable[Any], queries: Sequence[str]) -> List[Any]:
@@ -312,7 +295,7 @@ def _match_entries(entries: Iterable[Any], queries: Sequence[str]) -> List[Any]:
     return matched
 
 
-def export_entries_from_case_builder(
+def export_fact_index_from_case_builder(
     project_root: Path,
     out_dir: Path,
     *,
@@ -321,7 +304,7 @@ def export_entries_from_case_builder(
     include_unmatched: bool = False,
     list_only: bool = False,
 ) -> List[Path]:
-    """Bridge live case_builder ContextBuilder outputs into poc_ledger working dirs."""
+    """S0 CLI bridge: export lightweight 01_fact_index.json per selected page."""
     from case_builder.config import PipelineConfig
     from case_builder.context.builder import ContextBuilder
 
@@ -351,45 +334,28 @@ def export_entries_from_case_builder(
         eid, title = _extract_entry_meta(entry)
         ui_rules, network_calls, backend_slices, _, _ = builder.extract_and_slice(entry)
 
-        write_fn = getattr(builder, "_is_write_slice", None)
-        callsite_fn = getattr(builder, "_find_frontend_callsites", None)
-        noise_fn = getattr(builder, "_is_noise_call_item", None)
-
-        spec = convert_to_spec_dict(
-            eid,
-            title,
-            ui_rules,
-            network_calls,
-            backend_slices,
-            write_classifier=write_fn,
-            callsite_finder=callsite_fn,
-            noise_filter=noise_fn,
-            include_unmatched=include_unmatched,
-        )
         fact_index = convert_to_fact_index(
             eid,
             title,
             ui_rules,
             network_calls,
             backend_slices,
-            write_classifier=write_fn,
-            callsite_finder=callsite_fn,
-            noise_filter=noise_fn,
+            component_path=str(getattr(entry, "component_path", "") or ""),
+            write_classifier=getattr(builder, "_is_write_slice", None),
+            callsite_finder=getattr(builder, "_find_frontend_callsites", None),
             include_unmatched=include_unmatched,
         )
 
         entry_dir = out_dir / eid
         entry_dir.mkdir(parents=True, exist_ok=True)
-        (entry_dir / "00_raw_spec.json").write_text(
-            json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        (entry_dir / "01_fact_index_and_behaviors.json").write_text(
-            fact_index.model_dump_json(indent=2), encoding="utf-8"
-        )
+        out_file = entry_dir / "01_fact_index.json"
+        payload = fact_index.model_dump_json(indent=2)
+        out_file.write_text(payload, encoding="utf-8")
         written_dirs.append(entry_dir)
         print(
-            f"[Bridge] Exported '{title}' -> {entry_dir} "
-            f"(endpoints={len(fact_index.endpoints)}, ui_actions={len(fact_index.frontend_actions)})"
+            f"[S0] Exported '{title}' -> {out_file} "
+            f"(endpoints={len(fact_index.endpoints)}, frontend_files={len(fact_index.frontend_files)}, "
+            f"json_chars={len(payload)})"
         )
 
     return written_dirs

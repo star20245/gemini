@@ -1,33 +1,55 @@
-# 规则账本 + 按需渐进取证（PoC）实验方案
+# 规则账本 + 按需渐进取证（五阶段 PoC 实验方案）
 
-> **基线分支**：`v3-clean@42261d75`（对照 `ekb_full62_v3_2e1_out` 62 页基线）  
-> **隔离分支**：`poc/rule-ledger-retrieval`
+> **隔离分支**：`poc/rule-ledger-retrieval`（基于 `v3-clean@42261d75`）  
+> **核心纪律**：零定制探针正则、零 DTO 后缀词表、零预展开 `call_tree`、零 24k 全局静态打包；严格按五阶段闭环实证。
 
-## 一、实验目标与核心链路
+---
 
-验证 **「轻量事实索引 → 业务动作（`BehaviorUnit`） → 按需渐进取证 → 规则账本（`PageRuleLedger`） → G1~G4 确定性门禁 + 单轮定向补读 → SRS / 测试用例双视图投射」** 能否在隔离环境下同时解决：
-1. 输入侧薄层 Controller 与 DTO 噪音淹没深层业务规则；
-2. 重页（8~25 API）单次输出贴近 `16,384` token 上限及 `>140k` 降级丢失前端要素；
-3. 前端按钮/写操作遗漏与 Stage 2 用例死限额（6~10 条）或无约束注水（90+ 条）。
+## 五阶段架构与落盘产物
 
-## 二、样本集（6 页：3 重页 + 3 常规页对照）
+| 阶段 | 模块 | 核心机制 | 落盘产物 |
+| :--- | :--- | :--- | :--- |
+| **S0. 轻量事实索引** | `bridge.py` | 0-LLM 只提取前端文件/动作线索 + 后端接口 `depth=0` 入口坐标（彻底丢弃预展开 `call_tree`） | `01_fact_index.json` |
+| **S1. 业务动作拆解** | `decomposer.py` | 阅读前端源码 + 轻量路由表，拆出独立 `BehaviorUnit` 与页面级 `SharedContextAtom`，确定性防漏挂守卫 | `02_behavior_plan.json` |
+| **S2. 按需渐进取证** | `navigator.py` + `retriever.py` | **围绕单个 `BehaviorUnit`**，仅从该动作入口出发，通过 `read_code_lines` / `find_symbol` / `search_code` 逐跳拉取真实业务类（如顺字段类型直达 `RegenerateSlice.java`），写操作上限 6 步 / 读操作 3 步 / 单动作 12k 字符止损，全程登记 `observed_ranges` | `03_action_traces/<action_id>.json` + `04_ledger_raw.json` |
+| **S3. 规则账本与门禁回流** | `retriever.py` + `gate.py` | 跨动作共享规则按锚点去重归并 + 重排 `BR_001..BR_N`；跑 G1~G5 确定性校验（含 `ANCHOR_LINE_UNOBSERVED` 诚实性校验），有 ERROR 仅对命中的 `reflow_action_ids` 触发最多 **1 轮 S3→S2 单动作回流** | `05_gate_report_r1/r2.json` + `06_ledger_final.json` |
+| **S4. 双视图投射** | `projector.py` | 基于 `06_ledger_final.json` 确定性投射 SRS 规格与精炼高覆盖测试用例 | `07_srs_view.md` + `08_tests_view.md` |
 
-1. **知识文件库**（25 API + 多按钮/行操作 + 4 层深层执行类）
-2. **标准问答列表**（9 API + 7 子用例，基线单次输出 `15,064` tokens）
-3. **巡检配置**（40 条高密度规则页）
-4. **3 个常规页**（`<= 6` API，验证 80% 常规页无性能与质量回退）
+---
 
-## 三、分阶段验证流程（E0 ~ E4）
+## 推荐最小实验命令流（先测单动作，再测整页）
 
-- **E0 基线建档**：锁定 6 页基线输出与重页必检清单（按钮、核心写链路、异常拦截场景）。
-- **E1 轻量事实索引与动作拆解**（`poc_ledger/indexer.py`）：0-LLM 扫描 4 类探针（`async_dispatch` / `state_transition` / `strategy_dispatch` / `side_effect_guard`），折叠 DTO 与薄壳入口，输出 `01_fact_index_and_behaviors.json`。
-- **E2 按需渐进取证**（待补 `poc_ledger/retriever.py`）：写操作优先深挖、策略分发先比对特征差异再挑高差异实现深读、读操作浅取，产出 `02_ledger_raw.json`。
-- **E3 确定性门禁 + 单轮补读**（`poc_ledger/gate.py`）：执行 G1~G5 校验，仅对 ERROR 缺口触发最多 **1 轮**定向补读，产出 `03_gate_report_r1/r2.json` 与 `04_ledger_final.json`。
-- **E4 双视图投射 + 人工盲读**（待补 `poc_ledger/projector.py`）：生成 `05_srs_view.md` 与 `06_tests_view.md`，逐行盲读核对零盲编要素、规则归属准确度与用例精炼度。
+```bash
+# 0. 运行离线单测验证五阶段闭环
+pytest -q poc_ledger/tests/test_poc_ledger.py
 
-## 四、硬性止损线
+# S0: 导出轻量 01_fact_index.json（检查 json_chars 是否在几 KB 级别，彻底告别 41 万字符）
+python -m poc_ledger.run_poc s0-index \
+  --repo-root <后端/项目根路径> \
+  --client-root <前端路径> \
+  --entry "知识文件库" \
+  --out poc_out
 
-1. 定向补读最多 **1 轮**，不死循环；
-2. 单动作定向拉取与整页累计取证字符设硬上限；
-3. 策略分发单动作最多深读 `2~3` 个高差异实现类，其余仅补差异点；
-4. 必须通过**定量指标 + 人工逐行盲读**双重验收后，方可决策 Go / Iterate / No-Go。
+# S1: 拆解页面为 BehaviorUnit + SharedContextAtom（也可先用 --dry-run 看 Prompt 大小，或用 --fallback-by-endpoint 零成本直达 S2 测单接口）
+python -m poc_ledger.run_poc s1-decompose \
+  --dir poc_out/<entry_id> \
+  --repo-root <后端/项目根路径> \
+  --client-root <前端路径>
+
+# S2: 先只测单个动作（如 regenerateSlice / moveFile），验证是否零定制直达真实 Action 实现类
+python -m poc_ledger.run_poc s2-pull \
+  --dir poc_out/<entry_id> \
+  --repo-root <后端/项目根路径> \
+  --client-root <前端路径> \
+  --filter regenerateSlice
+
+# S3: 跑 G1~G5 门禁，仅对报错的单个动作触发最多 1 轮回流
+python -m poc_ledger.run_poc s3-gate \
+  --dir poc_out/<entry_id> \
+  --repo-root <后端/项目根路径> \
+  --client-root <前端路径> \
+  --reflow
+
+# S4: 投射 SRS 与测试用例双视图，人工逐行盲读验收
+python -m poc_ledger.run_poc s4-project --dir poc_out/<entry_id>
+```

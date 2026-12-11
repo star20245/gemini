@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
+from .navigator import is_range_covered
 from .schema import FactIndex, GateFinding, GateReport, PageRuleLedger, RuleAtom
 
 _PLACEHOLDER_WORDS = {"无", "略", "同上", "详见代码", "n/a", "none", "todo", "-"}
@@ -15,34 +16,43 @@ def _is_blank_or_placeholder(text: str) -> bool:
     return (not norm) or (norm in _PLACEHOLDER_WORDS)
 
 
-def _read_file_lines_from_disk(repo_root: Path, rel_path: str) -> Optional[List[str]]:
-    full = (repo_root / rel_path).resolve()
-    try:
-        full.relative_to(repo_root.resolve())
-    except ValueError:
-        return None
-    if not full.is_file():
-        return None
-    return full.read_text(encoding="utf-8", errors="replace").splitlines()
+def _read_file_lines_from_roots(
+    roots: List[Path], rel_path: str
+) -> Optional[List[str]]:
+    clean = rel_path.replace("\\", "/").lstrip("./")
+    for root in roots:
+        full = (root / clean).resolve()
+        try:
+            full.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if full.is_file():
+            return full.read_text(encoding="utf-8", errors="replace").splitlines()
+    return None
 
 
 def validate_ledger(
     ledger: PageRuleLedger,
     fact_index: FactIndex,
     repo_root: Path,
+    *,
+    client_root: Optional[Path] = None,
     line_reader: Optional[Callable[[str], Optional[List[str]]]] = None,
+    enforce_observed: bool = True,
 ) -> GateReport:
-    """Run deterministic G1-G5 checks on a PageRuleLedger and emit minimal patch targets."""
+    """S3 Gate: deterministic G1-G5 checks + exact reflow_action_ids for S3 -> S2 feedback."""
     findings: List[GateFinding] = []
     patch_targets: List[Dict[str, str]] = []
+    reflow_action_ids: Set[str] = set()
     file_cache: Dict[str, Optional[List[str]]] = {}
+    roots = [repo_root] + ([client_root] if client_root else [])
 
     def get_lines(fp: str) -> Optional[List[str]]:
         if fp not in file_cache:
             file_cache[fp] = (
                 line_reader(fp)
                 if line_reader
-                else _read_file_lines_from_disk(repo_root, fp)
+                else _read_file_lines_from_roots(roots, fp)
             )
         return file_cache[fp]
 
@@ -52,6 +62,12 @@ def validate_ledger(
     seen_rule_ids: Set[str] = set()
     total_anchors = 0
     valid_anchors = 0
+    has_observed_trace = bool(ledger.observed_ranges)
+
+    def _mark_rule_reflow(rule: RuleAtom) -> None:
+        for aid in rule.action_ids:
+            if aid in behavior_map:
+                reflow_action_ids.add(aid)
 
     for rule in ledger.rules:
         if rule.rule_id in seen_rule_ids:
@@ -64,6 +80,7 @@ def validate_ledger(
                     message=f"重复的 rule_id: {rule.rule_id}",
                 )
             )
+            _mark_rule_reflow(rule)
         seen_rule_ids.add(rule.rule_id)
 
         for field_name in ("condition", "constraint_or_logic", "outcome"):
@@ -80,6 +97,7 @@ def validate_ledger(
                 patch_targets.append(
                     {"target_id": rule.rule_id, "reason": f"补全 {field_name}"}
                 )
+                _mark_rule_reflow(rule)
 
         total_len = (
             len(rule.condition) + len(rule.constraint_or_logic) + len(rule.outcome)
@@ -130,6 +148,7 @@ def validate_ledger(
                         message=f"引用了不存在的 shared_context: {cid}",
                     )
                 )
+                _mark_rule_reflow(rule)
 
         rule_valid_anchors = 0
         for anc in rule.anchors:
@@ -144,6 +163,7 @@ def validate_ledger(
                         message=f"非法行区间: {anc.file_path}:{anc.start_line}-{anc.end_line}",
                     )
                 )
+                _mark_rule_reflow(rule)
                 continue
             lines = get_lines(anc.file_path)
             if lines is None:
@@ -156,6 +176,7 @@ def validate_ledger(
                         message=f"锚点文件不存在: {anc.file_path}",
                     )
                 )
+                _mark_rule_reflow(rule)
                 continue
             if anc.end_line > len(lines):
                 findings.append(
@@ -170,7 +191,26 @@ def validate_ledger(
                         ),
                     )
                 )
+                _mark_rule_reflow(rule)
                 continue
+            if enforce_observed and has_observed_trace:
+                norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
+                obs = ledger.observed_ranges.get(norm_fp, [])
+                if not is_range_covered(obs, anc.start_line, anc.end_line):
+                    findings.append(
+                        GateFinding(
+                            gate="G1",
+                            severity="ERROR",
+                            code="ANCHOR_LINE_UNOBSERVED",
+                            target_id=rule.rule_id,
+                            message=(
+                                f"锚点区间未经 read_code_lines 实际读取: "
+                                f"{norm_fp}:{anc.start_line}-{anc.end_line}"
+                            ),
+                        )
+                    )
+                    _mark_rule_reflow(rule)
+                    continue
             if anc.symbol and anc.symbol.strip():
                 sym = anc.symbol.strip().split(".")[-1]
                 snippet = "\n".join(lines[anc.start_line - 1 : anc.end_line])
@@ -203,6 +243,7 @@ def validate_ledger(
             patch_targets.append(
                 {"target_id": rule.rule_id, "reason": "补齐有效文件与行号锚点"}
             )
+            _mark_rule_reflow(rule)
 
     covered_labels = {(b.ui_label or "").strip() for b in ledger.behaviors if b.ui_label}
     for fa in fact_index.frontend_actions:
@@ -263,6 +304,7 @@ def validate_ledger(
                     "reason": f"深挖写操作 {b.name} 的校验/状态/结果规则",
                 }
             )
+            reflow_action_ids.add(b.action_id)
         else:
             write_covered += 1
 
@@ -313,5 +355,6 @@ def validate_ledger(
         passed=not has_error,
         findings=findings,
         metrics=metrics,
+        reflow_action_ids=sorted(reflow_action_ids),
         patch_targets=patch_targets,
     )

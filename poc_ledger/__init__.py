@@ -1,13 +1,18 @@
-"""Isolated PoC package for Rule Ledger + Demand-Driven Progressive Retrieval."""
+"""Isolated 5-stage PoC package: S0 FactIndex -> S1 Decompose -> S2 Demand-Driven Pull -> S3 RuleLedger & Gate -> S4 Dual-View Projection."""
 
 from .bridge import (
     convert_to_fact_index,
-    convert_to_spec_dict,
     default_is_write_endpoint,
-    export_entries_from_case_builder,
+    export_fact_index_from_case_builder,
+)
+from .decomposer import (
+    build_decompose_prompts,
+    build_fallback_behavior_plan,
+    decompose_behaviors,
+    ensure_behavior_coverage,
 )
 from .gate import validate_ledger
-from .indexer import is_thin_wrapper_method, scan_method_node
+from .navigator import CodeNavigator, is_range_covered, merge_ranges
 from .projector import (
     build_test_scenarios,
     compute_test_target_bounds,
@@ -15,58 +20,58 @@ from .projector import (
     render_tests_markdown,
 )
 from .retriever import (
-    EvidencePacket,
-    ProgressiveRetriever,
-    RetrievalBudget,
-    RetrievalTrace,
-    build_extraction_prompts,
-    build_patch_prompts,
-    build_retrieval_plan,
-    rank_endpoints_for_retrieval,
+    ActionPullBudget,
+    DemandDrivenActionRetriever,
+    assemble_ledger,
 )
 from .schema import (
+    ActionEvidenceResult,
+    ActionPullTrace,
+    BehaviorPlan,
     BehaviorUnit,
-    EndpointIndex,
+    EndpointEntry,
     EvidenceAnchor,
     FactIndex,
+    FrontendSourceRef,
     GateFinding,
     GateReport,
-    MethodNodeSummary,
     PageRuleLedger,
-    ProbeHit,
     RuleAtom,
     SharedContextAtom,
+    ToolCallRecord,
 )
 
 __all__ = [
+    "ActionEvidenceResult",
+    "ActionPullBudget",
+    "ActionPullTrace",
+    "BehaviorPlan",
     "BehaviorUnit",
-    "EndpointIndex",
+    "CodeNavigator",
+    "DemandDrivenActionRetriever",
+    "EndpointEntry",
     "EvidenceAnchor",
-    "EvidencePacket",
     "FactIndex",
+    "FrontendSourceRef",
     "GateFinding",
     "GateReport",
-    "MethodNodeSummary",
     "PageRuleLedger",
-    "ProbeHit",
-    "ProgressiveRetriever",
-    "RetrievalBudget",
-    "RetrievalTrace",
     "RuleAtom",
     "SharedContextAtom",
-    "build_extraction_prompts",
-    "build_patch_prompts",
-    "build_retrieval_plan",
+    "ToolCallRecord",
+    "assemble_ledger",
+    "build_decompose_prompts",
+    "build_fallback_behavior_plan",
     "build_test_scenarios",
     "compute_test_target_bounds",
     "convert_to_fact_index",
-    "convert_to_spec_dict",
+    "decompose_behaviors",
     "default_is_write_endpoint",
-    "export_entries_from_case_builder",
-    "is_thin_wrapper_method",
-    "rank_endpoints_for_retrieval",
+    "ensure_behavior_coverage",
+    "export_fact_index_from_case_builder",
+    "is_range_covered",
+    "merge_ranges",
     "render_srs_markdown",
     "render_tests_markdown",
-    "scan_method_node",
     "validate_ledger",
 ]

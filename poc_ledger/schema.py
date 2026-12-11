@@ -1,49 +1,41 @@
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
 
-class ProbeHit(BaseModel):
-    kind: Literal[
-        "async_dispatch",
-        "state_transition",
-        "strategy_dispatch",
-        "side_effect_guard",
-    ]
+# --- S0: 轻量事实索引 (0-LLM 入口坐标，不预展开 call_tree) ---
+
+
+class FrontendSourceRef(BaseModel):
     file_path: str
-    line: int
-    symbol: str
-    clue: str
-    candidates: List[str] = Field(default_factory=list)
+    start_line: int = 1
+    end_line: int = 0
+    role: str = "view"
 
 
-class MethodNodeSummary(BaseModel):
-    symbol: str
-    file_path: str
-    start_line: int
-    end_line: int
-    depth: int
-    is_executable: bool = True
-    is_thin_wrapper: bool = False
-    branch_count: int = 0
-    probes: List[ProbeHit] = Field(default_factory=list)
-
-
-class EndpointIndex(BaseModel):
+class EndpointEntry(BaseModel):
     method: str
     path: str
     is_write_op: bool
+    entry_symbol: str = ""
+    entry_file: str = ""
+    entry_start_line: int = 1
+    entry_end_line: int = 0
     frontend_call_sites: List[str] = Field(default_factory=list)
-    call_chain: List[MethodNodeSummary] = Field(default_factory=list)
+    tables: List[str] = Field(default_factory=list)
 
 
 class FactIndex(BaseModel):
     entry_id: str
     page_title: str
+    frontend_files: List[FrontendSourceRef] = Field(default_factory=list)
     frontend_actions: List[Dict[str, str]] = Field(default_factory=list)
-    endpoints: List[EndpointIndex] = Field(default_factory=list)
+    endpoints: List[EndpointEntry] = Field(default_factory=list)
+
+
+# --- S1: 业务动作拆解 (Behavior Units + 共享上下文) ---
 
 
 class EvidenceAnchor(BaseModel):
@@ -51,7 +43,7 @@ class EvidenceAnchor(BaseModel):
     start_line: int
     end_line: int
     symbol: Optional[str] = None
-    tier: Literal["frontend", "backend_entry", "backend_domain", "sql"]
+    tier: Literal["frontend", "backend_entry", "backend_domain", "sql"] = "backend_domain"
 
 
 class SharedContextAtom(BaseModel):
@@ -85,6 +77,16 @@ class BehaviorUnit(BaseModel):
     anchors: List[EvidenceAnchor] = Field(default_factory=list)
 
 
+class BehaviorPlan(BaseModel):
+    entry_id: str
+    page_title: str
+    shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
+    behaviors: List[BehaviorUnit] = Field(default_factory=list)
+
+
+# --- S2: 单动作按需渐进取证 ---
+
+
 class RuleAtom(BaseModel):
     rule_id: str
     action_ids: List[str]
@@ -103,12 +105,43 @@ class RuleAtom(BaseModel):
     anchors: List[EvidenceAnchor] = Field(default_factory=list)
 
 
+class ToolCallRecord(BaseModel):
+    step: int
+    tool: str
+    args: Dict[str, Any] = Field(default_factory=dict)
+    result_chars: int = 0
+    summary: str = ""
+
+
+class ActionPullTrace(BaseModel):
+    action_id: str
+    steps_taken: int = 0
+    chars_read: int = 0
+    observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
+    tool_calls: List[ToolCallRecord] = Field(default_factory=list)
+    stop_reason: str = "done"
+
+
+class ActionEvidenceResult(BaseModel):
+    action_id: str
+    rules: List[RuleAtom] = Field(default_factory=list)
+    updated_inputs: List[str] = Field(default_factory=list)
+    updated_outputs: List[str] = Field(default_factory=list)
+    affected_tables: List[str] = Field(default_factory=list)
+    new_shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
+    trace: ActionPullTrace
+
+
+# --- S3: 规则账本与门禁回流 ---
+
+
 class PageRuleLedger(BaseModel):
     entry_id: str
     page_title: str
     shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
     behaviors: List[BehaviorUnit] = Field(default_factory=list)
     rules: List[RuleAtom] = Field(default_factory=list)
+    observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
 
 
 class GateFinding(BaseModel):
@@ -123,4 +156,5 @@ class GateReport(BaseModel):
     passed: bool
     findings: List[GateFinding] = Field(default_factory=list)
     metrics: Dict[str, float] = Field(default_factory=dict)
+    reflow_action_ids: List[str] = Field(default_factory=list)
     patch_targets: List[Dict[str, str]] = Field(default_factory=list)
