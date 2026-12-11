@@ -37,6 +37,11 @@ _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "shared_contexts[].name": "共享上下文名称",
     "shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
     "shared_contexts[].summary": "共享状态或联动说明",
+    "shared_contexts[].anchors[].file_path": "相对路径/Foo.vue",
+    "shared_contexts[].anchors[].start_line": 1,
+    "shared_contexts[].anchors[].end_line": 10,
+    "shared_contexts[].anchors[].symbol": "sym",
+    "shared_contexts[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
     "behaviors[].action_id": "ACT_01",
     "behaviors[].module_group": "模块分组名（如：文件与切片管理 / 目录树维护 / 列表与字典查询）",
     "behaviors[].name": "业务动作名称",
@@ -48,6 +53,11 @@ _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "behaviors[].api_endpoints": ["POST /path"],
     "behaviors[].affected_tables": [],
     "behaviors[].shared_context_refs": ["CTX_01"],
+    "behaviors[].anchors[].file_path": "相对路径/Foo.java",
+    "behaviors[].anchors[].start_line": 1,
+    "behaviors[].anchors[].end_line": 10,
+    "behaviors[].anchors[].symbol": "sym",
+    "behaviors[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
 }
 
 
@@ -96,6 +106,55 @@ def _normalize_ctx_kind(raw: Any) -> str:
     return "state_var"
 
 
+def _normalize_anchor_tier(raw_tier: Any, file_path: str) -> str:
+    val = str(raw_tier or "").strip().lower()
+    if val in ("frontend", "backend_entry", "backend_domain", "sql"):
+        return val
+    fp = (file_path or "").replace("\\", "/").lower()
+    if any(k in val for k in ("sql", "mapper", "mybatis", "db", "xml")) or fp.endswith((".sql", ".xml")):
+        return "sql"
+    if any(k in val for k in ("front", "client", "ui", "view", "web", "page", "vue", "tsx", "jsx", "前端")) or fp.endswith(
+        (".vue", ".ts", ".tsx", ".js", ".jsx", ".html", ".css")
+    ):
+        return "frontend"
+    if any(k in val for k in ("entry", "controller", "route", "api", "gateway", "endpoint", "接口", "路由")):
+        return "backend_entry"
+    return "backend_domain"
+
+
+def _coerce_anchors(raw_anchors: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_anchors, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for a in raw_anchors:
+        if not isinstance(a, dict):
+            continue
+        fp = str(a.get("file_path") or a.get("file") or a.get("path") or a.get("rel_path") or "").strip()
+        if not fp:
+            continue
+        try:
+            s = max(1, int(a.get("start_line") if a.get("start_line") is not None else (a.get("line_start") or a.get("line") or 1)))
+        except (TypeError, ValueError):
+            s = 1
+        try:
+            raw_e = a.get("end_line") if a.get("end_line") is not None else a.get("line_end")
+            e = max(s, int(raw_e)) if raw_e is not None else s
+        except (TypeError, ValueError):
+            e = s
+        sym_val = a.get("symbol")
+        sym = str(sym_val).strip() if sym_val is not None and str(sym_val).strip() else None
+        out.append(
+            {
+                "file_path": fp,
+                "start_line": s,
+                "end_line": e,
+                "symbol": sym,
+                "tier": _normalize_anchor_tier(a.get("tier") or a.get("layer") or a.get("type"), fp),
+            }
+        )
+    return out
+
+
 def _coerce_str_list(val: Any) -> List[str]:
     if not isinstance(val, list):
         return []
@@ -141,7 +200,6 @@ def _extract_raw_behaviors(raw_dict: Dict[str, Any]) -> List[Any]:
         val = raw_dict.get(key)
         if isinstance(val, list):
             return val
-    # Also handle grouped dict e.g. {"groups": [{"module_group": ..., "behaviors": [...]}]}
     groups = raw_dict.get("groups") or raw_dict.get("module_groups")
     if isinstance(groups, list):
         flattened: List[Any] = []
@@ -162,7 +220,7 @@ def _extract_raw_behaviors(raw_dict: Dict[str, Any]) -> List[Any]:
 
 
 def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[str, Any]:
-    """Adapt common LLM key/enum variations (e.g. id -> action_id, click -> button) before Pydantic validation."""
+    """Adapt common LLM key/enum variations (e.g. id -> action_id, click -> button, tier aliases)."""
     ep_write_map = {f"{ep.method} {ep.path}": ep.is_write_op for ep in fact_index.endpoints}
 
     coerced_ctxs: List[Dict[str, Any]] = []
@@ -182,7 +240,7 @@ def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[st
                 "kind": _normalize_ctx_kind(c.get("kind") or c.get("type") or c.get("category")),
                 "summary": summary or name,
                 "dict_code": c.get("dict_code"),
-                "anchors": c.get("anchors") if isinstance(c.get("anchors"), list) else [],
+                "anchors": _coerce_anchors(c.get("anchors")),
             }
         )
 
@@ -226,7 +284,7 @@ def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[st
                 "shared_context_refs": _coerce_str_list(
                     b.get("shared_context_refs") or b.get("context_refs")
                 ),
-                "anchors": b.get("anchors") if isinstance(b.get("anchors"), list) else [],
+                "anchors": _coerce_anchors(b.get("anchors")),
             }
         )
 
@@ -245,14 +303,34 @@ def _normalize_api_ref(raw_ep: str, canonical_by_lower: Dict[str, str]) -> Optio
     low = cleaned.lower()
     if low in canonical_by_lower:
         return canonical_by_lower[low]
-    # Try matching tail path when LLM omitted HTTP method or gateway prefix
     parts = cleaned.split(" ", 1)
-    path_part = parts[1].strip().lower() if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY") else low
+    path_part = (
+        parts[1].strip().lower()
+        if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY")
+        else low
+    )
     for cand_low, canon in canonical_by_lower.items():
         cand_path = cand_low.split(" ", 1)[-1]
         if path_part == cand_path or (len(path_part) >= 6 and cand_path.endswith(path_part)):
             return canon
     return None
+
+
+def _salvage_behavior_skeletons(
+    raw_items: List[Any], warnings: List[str]
+) -> List[BehaviorUnit]:
+    """Last-resort salvage: keep behavior skeletons even if nested anchors are malformed."""
+    salvaged: List[BehaviorUnit] = []
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            continue
+        stripped = {k: v for k, v in item.items() if k != "anchors"}
+        stripped["anchors"] = []
+        res = parse_model_list_resilient([stripped], BehaviorUnit, field_name="behaviors")
+        if res.valid_items:
+            salvaged.append(res.valid_items[0])
+            warnings.append(f"salvaged_behavior_without_anchors[{idx}]: {stripped.get('action_id')}")
+    return salvaged
 
 
 def parse_behavior_plan_resilient(
@@ -284,6 +362,9 @@ def parse_behavior_plan_resilient(
                 BehaviorUnit,
                 field_name="behaviors",
             )
+            beh_items = list(parsed_beh.valid_items)
+            if not beh_items and (adapted.get("behaviors") or []):
+                beh_items = _salvage_behavior_skeletons(adapted.get("behaviors") or [], warnings)
             if parsed_ctxs.errors:
                 warnings.extend(parsed_ctxs.errors[:3])
             if parsed_beh.errors:
@@ -292,10 +373,9 @@ def parse_behavior_plan_resilient(
                 entry_id=fact_index.entry_id,
                 page_title=fact_index.page_title,
                 shared_contexts=parsed_ctxs.valid_items,
-                behaviors=parsed_beh.valid_items,
+                behaviors=beh_items,
             )
 
-    # Normalize & deduplicate api_endpoints against known FactIndex routes so S1 clustering aligns cleanly
     normalized_behaviors: List[BehaviorUnit] = []
     for b in plan.behaviors:
         mapped_apis: List[str] = []
@@ -307,7 +387,6 @@ def parse_behavior_plan_resilient(
                 warnings.append(f"unmatched_llm_api_ref ({b.action_id}): {raw_api}")
         normalized_behaviors.append(b.model_copy(update={"api_endpoints": mapped_apis}))
 
-    # Deduplicate shared_contexts by context_id
     dedup_ctxs: List[SharedContextAtom] = []
     seen_ctx = set()
     for c in plan.shared_contexts:
@@ -521,6 +600,27 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
+def _decompose_with_provider(
+    fact_index: FactIndex,
+    project_root: Path,
+    provider: IModelProvider,
+    *,
+    client_root: Optional[Path] = None,
+    repo_index: Optional[RepoIndex] = None,
+    frontend_char_budget: int = 28_000,
+) -> BehaviorPlan:
+    """Execute S1 structured extraction and return BehaviorPlan."""
+    plan, _ = decompose_behaviors_with_diagnostics(
+        fact_index,
+        project_root,
+        provider,
+        client_root=client_root,
+        repo_index=repo_index,
+        frontend_char_budget=frontend_char_budget,
+    )
+    return plan
+
+
 def decompose_behaviors_with_diagnostics(
     fact_index: FactIndex,
     project_root: Path,
@@ -599,7 +699,7 @@ def decompose_behaviors(
     frontend_char_budget: int = 28_000,
 ) -> BehaviorPlan:
     """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
-    plan, _ = decompose_behaviors_with_diagnostics(
+    return _decompose_with_provider(
         fact_index,
         project_root,
         provider,
@@ -607,4 +707,3 @@ def decompose_behaviors(
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
     )
-    return plan

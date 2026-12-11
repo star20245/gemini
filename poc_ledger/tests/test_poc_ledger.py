@@ -72,7 +72,6 @@ def test_s0_bridge_drops_call_tree_and_dirty_tables():
             route_name="POST /kb/libFile/regenerateSlice",
             controller_file="src/FileController.java",
             controller_line=42,
-            # Polluted tables from execute() fanout MUST NOT leak into S0 FactIndex
             table_schemas=[SimpleNamespace(table_name="kb_app_employ"), SimpleNamespace(table_name="kb_issue")],
             call_tree=[
                 SimpleNamespace(
@@ -159,7 +158,7 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
 
 
 def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
-    """S1 prompt includes template and adapts common LLM drift (id -> action_id, click -> button)."""
+    """S1 coerces drifted top-level keys/enums AND nested anchor.tier aliases without dropping items."""
     fact_index = FactIndex(
         entry_id="kn_file",
         page_title="知识文件库",
@@ -173,7 +172,12 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
             TurnResponse(
                 parsed_dict={
                     "shared_contexts": [
-                        {"name": "切分策略", "type": "dict", "description": "TYPICAL / SOFTWARE_HIS"}
+                        {
+                            "name": "切分策略",
+                            "type": "dict",
+                            "description": "TYPICAL / SOFTWARE_HIS",
+                            "anchors": [{"file": "src/views/KnFile.vue", "line": 10, "tier": "ui"}],
+                        }
                     ],
                     "behaviors": [
                         {
@@ -181,12 +185,14 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
                             "name": "重建切片",
                             "trigger_type": "click",
                             "api_endpoints": ["POST /kb/file/regenerateSlice"],
+                            "anchors": [{"path": "src/RegenerateSlice.java", "start_line": 89, "tier": "action"}],
                         },
                         {
                             "id": "B08_query_list",
                             "name": "查询列表",
                             "trigger_type": "query",
                             "api_endpoints": ["POST /kb/file/queryList"],
+                            "anchors": [{"file_path": "mapper/file_mysql.xml", "start_line": 1, "tier": "mybatis"}],
                         },
                     ],
                 }
@@ -200,17 +206,19 @@ def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
     assert len(plan.shared_contexts) == 1
     assert plan.shared_contexts[0].context_id == "CTX_01"
     assert plan.shared_contexts[0].kind == "dict_enum"
+    assert plan.shared_contexts[0].anchors[0].tier == "frontend"
     assert diag.auto_filled_count == 0
     assert diag.covered_endpoints_by_llm == 2
 
     b_write = next(b for b in plan.behaviors if b.action_id == "B03_regenerate_slice")
     assert b_write.trigger_type == "button"
     assert b_write.is_write_op is True
-    assert b_write.module_group
+    assert b_write.anchors[0].tier == "backend_domain"
 
     b_read = next(b for b in plan.behaviors if b.action_id == "B08_query_list")
     assert b_read.trigger_type == "filter_query"
     assert b_read.is_write_op is False
+    assert b_read.anchors[0].tier == "sql"
 
 
 def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path: Path):
