@@ -60,14 +60,16 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 
 1. **通道 A：静态路由归一化 + SQLite 递归 CTE（`PathNormalizer` + `GraphStore.slice_by_route`）**
    * `PathNormalizer.from_project()` 自动探测前端代理配置（`vite.config.*`、`vue.config.js`、`next.config.*`、`nuxt.config.*`）与后端 `application.yml` / `.properties` 的 `context-path`，结合 `.casebuilder.yml` 中的 `gateway_prefixes` / `strip_suffixes`，将前端请求路径与后端注册路由对齐。
-   * 命中路由后，`GraphStore.slice_by_route(..., max_depth=4)` 沿 `calls` / `references` / `implements` 边执行递归 CTE 切片（受 `MAX_SLICE_NODES = 35` 预算控制），过滤噪声方法（如 `toString`、`getId`、`success`）与 DTO/VO 样板类，并自动关联 MyBatis XML Mapper 与 `@Table` / `@TableName` 实体提取物理表结构（`TableSchemaEntity`）。
+   * 命中路由后，`GraphStore.slice_by_route(..., max_depth=6)` 沿 `calls` / `references` / `implements`（实现展开上限 15）边执行递归 CTE 切片（受 `MAX_SLICE_NODES = 40` 预算控制），自动滤除 `<= 4` 行的 `get/set/is` 样板访问器、噪声方法（如 `toString`、`getId`、`success`）与 DTO/VO 样板类，并自动关联 MyBatis XML Mapper 与 `@Table` / `@TableName` 实体提取物理表结构（`TableSchemaEntity`）。
 2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
    * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层调用边（原生覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道）。
-   * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=4`）或目标函数符号（`max_depth=3`），并自动消解前端 API 封装文件中的未解析导出符号。
+   * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=6`）或目标函数符号（`max_depth=4`），并自动消解前端 API 封装文件中的未解析导出符号。
 3. **按接口链路分组、共享去重与三轮轮询预算（`ContextBuilder.format_backend_slices_with_ranges`）**
    * 后端切片按接口拆分为独立链路区块，稳定排序为 **写操作/状态变更接口 > 只读查询接口 > 外部未匹配接口**，并自动回标前端调用点（通道 B 跨层边 `source_file:source_line`，或通道 A 在已加载前端源码块中跳过 `import`/`export` 行的词边界定位）。
    * 跨链路复用（引用数 `>= 2`）的共享片段（如公共 Service / XML Mapper）抽离至末尾 `4.9` 节仅内联一次，各链路仅保留短指针；独占片段**仅在单条链路内部**执行同文件间距 `<= 30` 行的相邻合并，避免跨接口误并相邻 Controller 方法。
-   * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），总预算 `18,000` 字符按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML）→ Round 3 共享层与深层/XML 补充**，防止巨型查询接口饿死写接口核心逻辑；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
+   * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），单页基础预算 `18,000` 字符（渐进式动作单元通过 `_estimate_dynamic_backend_budget` 按可执行代码 `[start_line, end_line]` 行区间动态估算至最高 `32,000` 字符），按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML 及深层可执行方法）→ Round 3 共享层与 XML 补充**；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
+4. **渐进式披露（`S0 → S1 → 并行单元 → S4 合并`）**：
+   * 仅当 S0 预聚簇存在 `>= 7` 路由大控制器簇、`>= 2` 独立簇（且总命中 `>= 6`）或网络调用 `>= 12` 时触发 S1 拆解；单元隔离采用 `(METHOD, PathNormalizer)` 精确契约；S4 合并执行全字段递归 `BR_xxx` 重编号（禁止跨单元回退）与跨单元物理表规范化去重。
 
 ---
 

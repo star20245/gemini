@@ -29,6 +29,7 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 ### 2. 自适应探索预算与分离重试配额
 * **三档探索预算**（`max_steps` 默认 `5`，设 `1` 时为单轮直出）：
   * 存在 `HIGH` 级静态盲区（`ANOMALY_SHELL_COMPONENT` / `ANOMALY_ZERO_API` / `ANOMALY_PARTIAL_API_LOSS`）：分配 `max_steps - 1` 轮工具预算，并强制首轮调用只读工具（`require_initial_tool=True`）；
+  * 存在 `>= 2` 处 `[仅索引·未内联源码]` 深层缺口：按缺口数动态放宽至最多 `4` 轮工具预算，保障深层 Service 追读；
   * 存在 `MEDIUM` 级未命中后端或明显源码截断：分配 `min(max_steps - 1, 2)` 轮探索预算；
   * 静态切片完整（无上述异常）：跳过工具轮直接进入 `DRAFT` 模式输出终稿，仍保留 `min(max_steps - 1, 1)` 轮预算供驳回后按需补查。
 * **增量补丁（`FeaturePatchOutput`）与分离重试配额**：
@@ -78,6 +79,8 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 | `FORGED_EXTERNAL_BACKEND_ANCHOR` | `ISSUE` | 外部未命中后端接口的 `BACKEND_SERVICE` 规则伪造了本地后端行号锚点。 |
 | `PSEUDO_UI_INPUT` | `ISSUE` | Stage 2 用例将 `loading`、`dialogVisible`、`width` 等内部 UI 状态变量当作用户输入。 |
 | `INVALID_RULE_REF` | `ISSUE` | Stage 2 用例的 `related_rules` 引用了不存在的 `BR_xxx` 编号。 |
+| `INVALID_STEP_RULE_REF` | `ISSUE` | 子用例 `flow_steps[].business_rule` 引用了本单元 `business_rules` 中不存在的 `BR_xxx` 编号。 |
+| `EMPTY_SUB_USE_CASE_FIELD` | `ISSUE` | 子用例关键语义字段（`description` / `actors` / `flow_steps` / `form_fields` 等）出现 `"-"` / `"暂无"` / `"n/a"` 等无效占位符。 |
 | `UNRESOLVED_DICT_ENUM_HINT` | `WARNING` | 表单字段或规则引用未解析字典编码且同条描述内出现“例如/可选值/枚举值”等猜测枚举。 |
 | `UNVERIFIED_ACTOR` | `WARNING` | 零硬编码反向语料校验：子用例参与者既非通用兜底措辞、也未出现在角色快照或 `source_corpus` 中。 |
 | `MISSING_WRITE_ENDPOINT` | `WARNING` | 关键写操作接口（`save`/`delete`/`update`/`login`/`approve` 等）未在 `api_contracts` 中体现。 |

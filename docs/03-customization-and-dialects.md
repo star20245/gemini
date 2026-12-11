@@ -67,8 +67,8 @@ ui_extraction:
 backend_slicing:
   xml_vendor_suffixes: ["_dm"]      # 非常规数据库方言 Mapper XML 后缀
   noise_methods: ["buildResp"]      # 调用树过滤的通用包装方法名
-  max_slice_nodes: 35               # 单路由最大调用树节点数
-  max_prompt_slice_chars: 18000     # 单页后端切片总字符预算
+  max_slice_nodes: 40               # 单路由最大调用树节点数
+  max_prompt_slice_chars: 18000     # 单页后端切片基础字符预算（渐进单元按行区间动态扩至 32,000）
   max_single_snippet_chars: 4000    # 单文件代码片段字符上限
 ```
 
