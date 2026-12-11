@@ -33,9 +33,11 @@ from .schema import (
 
 
 class ActionPullBudget(BaseModel):
-    write_max_tool_turns: int = 6
-    read_max_tool_turns: int = 3
+    write_max_tool_turns: int = 8
+    read_max_tool_turns: int = 4
     max_calls_per_turn: int = 4
+    # Soft threshold: once cumulative chars_read reaches this threshold, subsequent oversized
+    # tool outputs are trimmed to soft_tool_output_chars instead of hard-stopping exploration.
     max_chars_per_action: int = 16_000
     soft_tool_output_chars: int = 3_000
     max_tool_output_chars: int = 6_000
@@ -239,19 +241,15 @@ class DemandDrivenActionRetriever:
         max_loop_turns = max_tool_turns + self.budget.max_format_retries + 4
 
         for _ in range(max_loop_turns):
-            if tool_turns >= max_tool_turns or chars_read >= self.budget.max_chars_per_action:
+            if tool_turns >= max_tool_turns:
                 if phase == "EXPLORE":
-                    stop_reason = (
-                        "budget_exhausted"
-                        if chars_read >= self.budget.max_chars_per_action
-                        else "max_tool_turns_reached"
-                    )
+                    stop_reason = "max_tool_turns_reached"
                     phase = "DRAFT"
                     messages.append(
                         {
                             "role": "user",
                             "content": (
-                                f"【直接输出模式 | {stop_reason}】探索工具已关闭。"
+                                "【直接输出模式 | max_tool_turns_reached】探索轮次已用尽，工具已关闭。"
                                 "请严格基于上述已读取的真实源码，直接输出合法的 ActionExtractionOutput JSON。"
                             ),
                         }
@@ -329,12 +327,13 @@ class DemandDrivenActionRetriever:
                         tres = exec_map[idx]
                         out_text = tres.output
                         if (
-                            chars_read >= self.budget.max_chars_per_action
+                            self.budget.max_chars_per_action > 0
+                            and chars_read >= self.budget.max_chars_per_action
                             and len(out_text) > self.budget.soft_tool_output_chars
                         ):
                             out_text = (
                                 out_text[: self.budget.soft_tool_output_chars]
-                                + "\n... (当前动作已达字符软预算，已截断)"
+                                + "\n... (当前动作已达字符软预算，本条输出已截断；可继续精准 read_code_lines)"
                             )
                         chars_read += len(out_text)
                         tool_calls_log.append(
@@ -376,7 +375,7 @@ class DemandDrivenActionRetriever:
             if isinstance(turn.parsed_dict, dict):
                 try:
                     extracted = ActionExtractionOutput.model_validate(turn.parsed_dict)
-                    if stop_reason not in ("budget_exhausted", "max_tool_turns_reached"):
+                    if stop_reason != "max_tool_turns_reached":
                         stop_reason = "done"
                     break
                 except Exception as exc:

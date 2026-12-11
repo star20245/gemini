@@ -340,9 +340,14 @@ def main() -> None:
     _add_client_args(p_s2)
     p_s2.add_argument("--action", default=None, help="Comma-separated action_id filter (e.g. ACT_01)")
     p_s2.add_argument("--filter", default=None, help="Substring filter on action name/endpoint (e.g. regenerateSlice)")
-    p_s2.add_argument("--write-max-steps", type=int, default=6)
-    p_s2.add_argument("--read-max-steps", type=int, default=3)
-    p_s2.add_argument("--action-char-budget", type=int, default=16_000)
+    p_s2.add_argument("--write-max-steps", type=int, default=8)
+    p_s2.add_argument("--read-max-steps", type=int, default=4)
+    p_s2.add_argument(
+        "--action-char-budget",
+        type=int,
+        default=16_000,
+        help="Soft char threshold for trimming subsequent oversized tool outputs (0 disables soft trim)",
+    )
     p_s2.add_argument("--workers", type=int, default=1, help="Concurrent worker threads for multi-action runs")
     _add_llm_args(p_s2)
     p_s2.set_defaults(func=_cmd_s2_pull)
