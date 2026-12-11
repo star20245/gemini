@@ -16,11 +16,16 @@ from .decomposer import (
     decompose_behaviors_with_diagnostics,
 )
 from .gate import validate_ledger
-from .projector import render_srs_markdown, render_tests_markdown
+from .projector import (
+    project_ledger_with_llm,
+    render_srs_markdown,
+    render_tests_markdown,
+)
 from .retriever import (
     ActionPullBudget,
     DemandDrivenActionRetriever,
     assemble_ledger,
+    merge_reflow_result,
 )
 from .schema import ActionEvidenceResult, BehaviorPlan, FactIndex, PageRuleLedger
 
@@ -306,6 +311,9 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
         for msg in skipped_traces:
             print(f"[S3 stale trace skipped] {msg}")
 
+        plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
+        ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
+
         for aid in r1.reflow_action_ids:
             behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
             if behavior is None:
@@ -326,13 +334,22 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
                 reflow_findings=action_findings,
                 previous_rules=prev_rules,
             )
-            existing[aid] = reflow_res
+            merged_res = merge_reflow_result(
+                existing.get(aid),
+                reflow_res,
+                prev_observed=ledger.observed_ranges_by_action.get(aid),
+                prev_behavior=ledger_behavior_map.get(aid),
+                fallback_shared_contexts=ledger.shared_contexts,
+                plan_ctx_ids=plan_ctx_ids,
+            )
+            existing[aid] = merged_res
             (traces_dir / f"{aid}.json").write_text(
-                reflow_res.model_dump_json(indent=2), encoding="utf-8"
+                merged_res.model_dump_json(indent=2), encoding="utf-8"
             )
             print(
-                f"[S3->S2 Reflow] {aid} | rules={len(reflow_res.rules)} "
-                f"tool_turns={reflow_res.trace.tool_turns} elapsed={reflow_res.trace.elapsed_ms}ms"
+                f"[S3->S2 Reflow] {aid} | rules={len(merged_res.rules)} "
+                f"observed_files={len(merged_res.trace.observed_ranges)} "
+                f"tool_turns={merged_res.trace.tool_turns} elapsed={merged_res.trace.elapsed_ms}ms"
             )
 
         final_ledger = assemble_ledger(plan, list(existing.values()))
@@ -355,18 +372,51 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
 
 
 def _cmd_s4_project(args: argparse.Namespace) -> None:
-    """S4: Project 06_ledger_final.json into 07_srs_view.md and 08_tests_view.md."""
+    """S4: Project 06_ledger_final.json into SRS and Test Markdown (0-LLM audit or lightweight tool-less LLM)."""
     work_dir = Path(args.dir)
     ledger = PageRuleLedger.model_validate_json(
         (work_dir / args.ledger_file).read_text(encoding="utf-8")
     )
-    (work_dir / "07_srs_view.md").write_text(
-        render_srs_markdown(ledger), encoding="utf-8"
+
+    audit_srs = render_srs_markdown(ledger)
+    audit_tests = render_tests_markdown(ledger)
+
+    if not args.llm:
+        (work_dir / "07_srs_view.md").write_text(audit_srs, encoding="utf-8")
+        (work_dir / "08_tests_view.md").write_text(audit_tests, encoding="utf-8")
+        print(f"[S4 0-LLM] Wrote 07_srs_view.md and 08_tests_view.md in {work_dir}")
+        return
+
+    # Always keep the deterministic 0-LLM white-box audit baseline alongside LLM deliverables
+    (work_dir / "07_ledger_audit_srs.md").write_text(audit_srs, encoding="utf-8")
+    (work_dir / "08_ledger_audit_tests.md").write_text(audit_tests, encoding="utf-8")
+
+    provider = _build_provider(args)
+    bundle = project_ledger_with_llm(
+        ledger,
+        provider,
+        max_retries=args.max_retries,
+        concurrent=not args.sequential,
     )
-    (work_dir / "08_tests_view.md").write_text(
-        render_tests_markdown(ledger), encoding="utf-8"
+    (work_dir / "07_srs_projected.json").write_text(
+        bundle.srs.model_dump_json(indent=2), encoding="utf-8"
     )
-    print(f"[S4] Wrote 07_srs_view.md and 08_tests_view.md in {work_dir}")
+    (work_dir / "08_tests_projected.json").write_text(
+        bundle.tests.model_dump_json(indent=2), encoding="utf-8"
+    )
+    (work_dir / "09_s4_projection_report.json").write_text(
+        bundle.report.model_dump_json(indent=2), encoding="utf-8"
+    )
+    (work_dir / "07_srs_view.md").write_text(bundle.srs_markdown, encoding="utf-8")
+    (work_dir / "08_tests_view.md").write_text(bundle.tests_markdown, encoding="utf-8")
+
+    print(
+        f"[S4 LLM] passed={bundle.report.passed} | metrics={bundle.report.metrics} "
+        f"| audit_baseline=07_ledger_audit_*.md"
+    )
+    for w in bundle.report.warnings:
+        print(f"  [S4 warn] {w}")
+    print(f"[S4 usage] {provider.get_usage_stats()}")
 
 
 def _add_client_args(p: argparse.ArgumentParser) -> None:
@@ -433,6 +483,14 @@ def main() -> None:
     p_s4 = sub.add_parser("s4-project", help="S4: Project 06_ledger_final.json into 07_srs_view.md & 08_tests_view.md")
     p_s4.add_argument("--dir", required=True)
     p_s4.add_argument("--ledger-file", default="06_ledger_final.json")
+    p_s4.add_argument(
+        "--llm",
+        action="store_true",
+        help="Use lightweight tool-less LLM projection (saves 0-LLM audit views as 07/08_ledger_audit_*.md)",
+    )
+    p_s4.add_argument("--max-retries", type=int, default=2, help="Max schema/provenance self-correction retries")
+    p_s4.add_argument("--sequential", action="store_true", help="Run SRS and Test projections sequentially")
+    _add_llm_args(p_s4)
     p_s4.set_defaults(func=_cmd_s4_project)
 
     args = parser.parse_args()

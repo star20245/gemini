@@ -5,7 +5,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel
 
@@ -41,8 +41,8 @@ from .schema import (
 _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "rules[].rule_id": "R1",
     "rules[].action_ids": ["ACT_01"],
-    "rules[].condition": "触发或判定条件（非空、语义自包含，禁止引用 R1/R2 等编号）",
-    "rules[].constraint_or_logic": "业务约束或核心处理逻辑（非空、语义自包含）",
+    "rules[].condition": "触发或判定条件（非空、业务口径、语义自包含，禁止引用 R1/R2 等编号）",
+    "rules[].constraint_or_logic": "业务约束或核心处理逻辑（非空、面向业务表达、语义自包含）",
     "rules[].outcome": "执行结果或错误提示（非空）",
     "rules[].is_negative_branch": True,
     "rules[].shared_context_refs": ["CTX_01"],
@@ -54,7 +54,7 @@ _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "updated_outputs": ["BwResult<Void>"],
     "affected_tables": ["table_name"],
     "new_shared_contexts[].context_id": "NEW_CTX_01",
-    "new_shared_contexts[].name": "新发现的共享上下文名称",
+    "new_shared_contexts[].name": "跨多个业务动作共享的上下文名称",
     "new_shared_contexts[].summary": "简要说明",
     "new_shared_contexts[].anchors[].file_path": "相对路径/Foo.java",
 }
@@ -197,8 +197,11 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
         f"```json\n{template}\n```\n"
         "- 枚举取值必须严格使用模板中列出的值；每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
-        "- 每条 RuleAtom 必须**语义自包含**：严禁在 condition / constraint_or_logic / outcome 中引用 `R1`、`R2`、`BR_xxx` 等临时或交叉规则编号，须直接写明具体业务前提。\n"
-        "- 共享上下文命名纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；仅对本动作新发现的后端/跨分支共享上下文在 `new_shared_contexts` 中使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名，避免与已有 `CTX_xx` 冲突。\n"
+        "- 规则质量与口径纪律：\n"
+        "  1) 每条 RuleAtom 必须**语义自包含**：严禁在 condition / constraint_or_logic / outcome 中引用 `R1`、`R2`、`BR_xxx` 等临时或交叉规则编号，须直接写明具体业务前提。\n"
+        "  2) **排除纯框架样板**：不要为通用的入口异常包装（如统一的 try/catch 捕获异常并返回通用失败提示）或纯切面/审计日志注解单独产出业务规则，除非存在特定业务分支或差异化拦截。\n"
+        "  3) **面向业务语言表述**：规则正文应聚焦业务条件、业务约束与用户可见结果（精确的类名、方法名、行号和 SQL 标识保留在 `anchors` 中即可，无需在正文堆砌内部符号）。\n"
+        "- 共享上下文纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；**仅当某状态、枚举字典、权限守卫或联动契约确实跨多个业务动作共享时**，才写入 `new_shared_contexts`（并使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名），单一动作的局部实现细节直接写入规则，不要升格为共享上下文。\n"
         "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
     )
 
@@ -284,14 +287,12 @@ class DemandDrivenActionRetriever:
             ledger=ledger,
         )
         registry = toolkit.build_registry(max_output_chars=self.budget.max_tool_output_chars)
-        # Ensure read_code_lines (already capped at 200 lines) is never post-truncated after ledger.register()
         if read_spec := registry.get("read_code_lines"):
             read_spec.max_output_chars = max(
                 read_spec.max_output_chars, self.budget.max_read_lines_output_chars
             )
 
         chars_state = {"read": 0}
-        # Pass dynamic max_chars into codegraph_explore BEFORE it registers rendered nodes in SourceLedger
         if cg_spec := registry.get("codegraph_explore"):
             def _bounded_cg_explore(args_obj: Any) -> str:
                 over_soft = (
@@ -399,7 +400,6 @@ class DemandDrivenActionRetriever:
                     response_schema=None if can_tools else ActionExtractionOutput,
                 )
 
-            # Native tool calls (EXPLORE phase)
             if turn.tool_calls:
                 messages.append(
                     turn.raw_assistant_msg
@@ -453,8 +453,6 @@ class DemandDrivenActionRetriever:
                     else:
                         tres = exec_map[idx]
                         out_text = tres.output
-                        # Never post-truncate read_code_lines or codegraph_explore after SourceLedger
-                        # registration (codegraph_explore already honors soft_tool_output_chars internally).
                         if (
                             tc.name not in ("read_code_lines", "codegraph_explore")
                             and self.budget.max_chars_per_action > 0
@@ -486,7 +484,6 @@ class DemandDrivenActionRetriever:
                     )
                 continue
 
-            # Truncation guard -> retry with reasoning_effort="none" without consuming tool_turns
             if turn.truncated:
                 format_retries += 1
                 draft_errors.append(f"turn {total_llm_turns}: truncated")
@@ -503,7 +500,6 @@ class DemandDrivenActionRetriever:
                 )
                 continue
 
-            # No tool calls -> validate structured output (with resilient list salvaging) or transition to DRAFT
             if isinstance(turn.parsed_dict, dict):
                 parsed_out, errs = _parse_action_output_resilient(turn.parsed_dict)
                 if parsed_out is not None:
@@ -533,7 +529,6 @@ class DemandDrivenActionRetriever:
                 )
                 continue
 
-            # Plain text response without JSON -> switch to DRAFT with explicit template + response_schema
             if can_tools:
                 phase = "DRAFT"
                 draft_errors.append(f"turn {total_llm_turns}: non-json text during EXPLORE, transitioning to DRAFT")
@@ -611,6 +606,109 @@ class DemandDrivenActionRetriever:
         )
 
 
+def merge_reflow_result(
+    prev_res: Optional[ActionEvidenceResult],
+    reflow_res: ActionEvidenceResult,
+    *,
+    prev_observed: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+    prev_behavior: Optional[BehaviorUnit] = None,
+    fallback_shared_contexts: Optional[List[SharedContextAtom]] = None,
+    plan_ctx_ids: Optional[Set[str]] = None,
+) -> ActionEvidenceResult:
+    """Merge an S3->S2 single-action reflow result with its prior R1 state so incremental
+    reflow preserves earlier observed_ranges, metadata, and referenced shared contexts."""
+    merged_obs: Dict[str, List[Tuple[int, int]]] = {}
+    for source in (
+        prev_observed or {},
+        prev_res.trace.observed_ranges if prev_res else {},
+        reflow_res.trace.observed_ranges,
+    ):
+        for fp, spans in source.items():
+            norm_fp = _norm_rel_path(fp)
+            merged_obs[norm_fp] = merge_ranges([*merged_obs.get(norm_fp, []), *spans])
+
+    merged_inputs = list(
+        dict.fromkeys(
+            [
+                *(prev_res.updated_inputs if prev_res else []),
+                *(prev_behavior.inputs if prev_behavior else []),
+                *reflow_res.updated_inputs,
+            ]
+        )
+    )
+    merged_outputs = list(
+        dict.fromkeys(
+            [
+                *(prev_res.updated_outputs if prev_res else []),
+                *(prev_behavior.outputs if prev_behavior else []),
+                *reflow_res.updated_outputs,
+            ]
+        )
+    )
+    merged_tables = list(
+        dict.fromkeys(
+            [
+                *(prev_res.affected_tables if prev_res else []),
+                *(prev_behavior.affected_tables if prev_behavior else []),
+                *reflow_res.affected_tables,
+            ]
+        )
+    )
+
+    final_rules = list(reflow_res.rules) if reflow_res.rules else list(prev_res.rules if prev_res else [])
+    referenced_cids: Set[str] = {
+        cid for r in final_rules for cid in r.shared_context_refs if cid
+    }
+    plan_ids = set(plan_ctx_ids or ())
+    fallback_by_id = {c.context_id: c for c in (fallback_shared_contexts or [])}
+
+    merged_ctxs: List[SharedContextAtom] = []
+    seen_ctx_ids: Set[str] = set()
+    seen_ctx_sigs: Set[Tuple[str, str]] = set()
+
+    # 1. Preserve any non-S1 shared_contexts referenced by reflowed rules from the R1 ledger
+    # under their exact referenced ID so assemble_ledger remaps them cleanly even if IDs shift.
+    for cid in sorted(referenced_cids):
+        if cid in plan_ids:
+            continue
+        ctx = fallback_by_id.get(cid)
+        if ctx is not None and cid not in seen_ctx_ids:
+            seen_ctx_ids.add(cid)
+            seen_ctx_sigs.add((ctx.kind, _norm_text(ctx.name)))
+            merged_ctxs.append(ctx)
+
+    # 2. Keep newly declared contexts from reflow_res, then carry forward any remaining R1 contexts.
+    for src_ctxs in (reflow_res.new_shared_contexts, prev_res.new_shared_contexts if prev_res else []):
+        for c in src_ctxs:
+            sig = (c.kind, _norm_text(c.name))
+            if c.context_id in seen_ctx_ids or sig in seen_ctx_sigs:
+                continue
+            seen_ctx_ids.add(c.context_id)
+            seen_ctx_sigs.add(sig)
+            merged_ctxs.append(c)
+
+    api_eps = list(
+        reflow_res.trace.api_endpoints
+        or (prev_res.trace.api_endpoints if prev_res else [])
+        or (prev_behavior.api_endpoints if prev_behavior else [])
+    )
+    merged_trace = reflow_res.trace.model_copy(
+        update={
+            "api_endpoints": api_eps,
+            "observed_ranges": merged_obs,
+        }
+    )
+    return ActionEvidenceResult(
+        action_id=reflow_res.action_id,
+        rules=final_rules,
+        updated_inputs=merged_inputs,
+        updated_outputs=merged_outputs,
+        affected_tables=merged_tables,
+        new_shared_contexts=merged_ctxs,
+        trace=merged_trace,
+    )
+
+
 def _merge_anchor_lists(
     existing: List[EvidenceAnchor], incoming: List[EvidenceAnchor]
 ) -> List[EvidenceAnchor]:
@@ -626,18 +724,63 @@ def _merge_anchor_lists(
     return merged
 
 
+def _anchors_strongly_overlap(
+    a_list: List[EvidenceAnchor],
+    b_list: List[EvidenceAnchor],
+    *,
+    min_lines: int = 3,
+    min_ratio: float = 0.5,
+) -> bool:
+    """Return True when two anchor lists share a substantial overlapping line block in the same file."""
+    for a in a_list:
+        afp = _norm_rel_path(a.file_path)
+        aspan = max(1, a.end_line - a.start_line + 1)
+        for b in b_list:
+            if afp != _norm_rel_path(b.file_path):
+                continue
+            bspan = max(1, b.end_line - b.start_line + 1)
+            min_span = min(aspan, bspan)
+            if min_span < min_lines:
+                continue
+            overlap = min(a.end_line, b.end_line) - max(a.start_line, b.start_line) + 1
+            if overlap >= min_lines and (overlap / min_span) >= min_ratio:
+                return True
+    return False
+
+
+def _find_matching_s2_context(
+    incoming: SharedContextAtom,
+    ctx_list: List[SharedContextAtom],
+    s1_ctx_ids: Set[str],
+) -> Optional[str]:
+    """Deterministically deduplicate S2-discovered contexts by dict_code or strong source anchor overlap."""
+    inc_dict = _norm_text(incoming.dict_code or "")
+    for existing in ctx_list:
+        if inc_dict and existing.dict_code and inc_dict == _norm_text(existing.dict_code):
+            return existing.context_id
+        if existing.context_id in s1_ctx_ids:
+            continue
+        if incoming.anchors and existing.anchors and _anchors_strongly_overlap(
+            incoming.anchors, existing.anchors
+        ):
+            return existing.context_id
+    return None
+
+
 def assemble_ledger(
     plan: BehaviorPlan,
     action_results: List[ActionEvidenceResult],
 ) -> PageRuleLedger:
     """S3 Assembly: merge per-action evidence with collision-free CTX renumbering,
-    per-action observed_ranges isolation, full-condition rule deduplication, and BR_xxx numbering."""
+    anchor-overlap S2 context deduplication, per-action observed_ranges isolation,
+    full-condition rule deduplication, and BR_xxx numbering."""
     results_by_id = {res.action_id: res for res in action_results}
 
     merged_behaviors: List[BehaviorUnit] = []
     ctx_list: List[SharedContextAtom] = []
     ctx_id_to_idx: Dict[str, int] = {}
     ctx_sig_to_id: Dict[Tuple[str, str], str] = {}
+    s1_ctx_ids: Set[str] = set()
     max_ctx_num = 0
 
     for c in plan.shared_contexts:
@@ -645,6 +788,7 @@ def assemble_ledger(
             continue
         ctx_id_to_idx[c.context_id] = len(ctx_list)
         ctx_list.append(c)
+        s1_ctx_ids.add(c.context_id)
         ctx_sig_to_id[(c.kind, _norm_text(c.name))] = c.context_id
         m = re.fullmatch(r"CTX_(\d+)", c.context_id.strip())
         if m:
@@ -682,17 +826,21 @@ def assemble_ledger(
             )
         )
 
-        # Remap new_shared_contexts for this action so concurrent actions never collide on CTX_01 / NEW_CTX_01
         act_remap: Dict[str, str] = {}
         for c in res.new_shared_contexts:
             sig = (c.kind, _norm_text(c.name))
-            if sig in ctx_sig_to_id:
-                target_id = ctx_sig_to_id[sig]
+            target_id = ctx_sig_to_id.get(sig) or _find_matching_s2_context(
+                c, ctx_list, s1_ctx_ids
+            )
+            if target_id is not None:
                 existing_idx = ctx_id_to_idx[target_id]
                 existing_ctx = ctx_list[existing_idx]
                 merged_anchors = _merge_anchor_lists(existing_ctx.anchors, c.anchors)
                 ctx_list[existing_idx] = existing_ctx.model_copy(
-                    update={"anchors": merged_anchors}
+                    update={
+                        "anchors": merged_anchors,
+                        "dict_code": existing_ctx.dict_code or c.dict_code,
+                    }
                 )
             else:
                 target_id = _alloc_ctx_id()
@@ -702,7 +850,6 @@ def assemble_ledger(
             act_remap[c.context_id] = target_id
         per_action_ctx_remaps[b.action_id] = act_remap
 
-        # Keep both per-action isolated observed ranges and page-wide merged union
         act_obs: Dict[str, List[Tuple[int, int]]] = {}
         for fp, rlist in res.trace.observed_ranges.items():
             norm_fp = _norm_rel_path(fp)

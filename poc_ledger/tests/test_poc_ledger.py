@@ -26,6 +26,8 @@ from poc_ledger import (
     build_test_scenarios,
     convert_to_fact_index,
     decompose_behaviors,
+    merge_reflow_result,
+    project_ledger_with_llm,
     render_srs_markdown,
     render_tests_markdown,
     validate_ledger,
@@ -450,6 +452,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     sys_content = provider.calls[0]["messages"][0]["content"]
     assert "permission_guard" in sys_content and "backend_domain" in sys_content
     assert "NEW_CTX_01" in sys_content and "语义自包含" in sys_content
+    assert "排除纯框架样板" in sys_content
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -781,7 +784,6 @@ def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_
         api_endpoints=["POST /kb/file/upload"],
     )
 
-    # Observed under repo_root-relative path (frontend_ui/src/...), anchored under client_root-relative path (src/...)
     r_observed = RuleAtom(
         rule_id="BR_001",
         action_ids=["ACT_01"],
@@ -799,7 +801,6 @@ def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_
             )
         ],
     )
-    # Same physical lines referenced via repo_root-relative path with same outcome -> overlap detected by G4
     r_dup_cross_root = RuleAtom(
         rule_id="BR_002",
         action_ids=["ACT_01"],
@@ -817,7 +818,6 @@ def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_
             )
         ],
     )
-    # Genuinely unobserved tail lines (L30-35) must STILL be caught by G1
     r_unobserved = RuleAtom(
         rule_id="BR_003",
         action_ids=["ACT_01"],
@@ -856,9 +856,110 @@ def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_
     assert dup_targets == ["BR_002"]
 
 
-def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct():
-    """Concurrent actions emitting NEW_CTX_01 must be cleanly renumbered without clobbering S1 CTX_01,
-    and two distinct rules sharing a >30-char condition prefix on the same anchor must not be falsely merged."""
+def test_s3_reflow_merge_preserves_r1_observed_ranges_metadata_and_contexts(tmp_path: Path):
+    """Incremental S3->S2 reflow must accumulate R1+R2 observed ranges, preserve R1 metadata/contexts,
+    and let R2 pass gate without amnesia."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "ServiceA.java").write_text("\n".join(f"// a {i}" for i in range(1, 41)), encoding="utf-8")
+    (tmp_path / "src" / "Query.xml").write_text("\n".join(f"<!-- x {i} -->" for i in range(1, 31)), encoding="utf-8")
+
+    ep = EndpointEntry(method="POST", path="/kb/file/queryList", is_write_op=False)
+    fact_index = FactIndex(entry_id="kn_file", page_title="知识文件库", endpoints=[ep])
+    behavior = BehaviorUnit(
+        action_id="ACT_02",
+        module_group="列表",
+        name="筛选查询",
+        trigger_type="filter_query",
+        is_write_op=False,
+        api_endpoints=["POST /kb/file/queryList"],
+    )
+    plan = BehaviorPlan(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        shared_contexts=[
+            SharedContextAtom(context_id="CTX_01", name="路由上下文", kind="state_var", summary="S1 上下文")
+        ],
+        behaviors=[behavior],
+    )
+
+    # R1 read ServiceA.java:1-30 and produced CTX_02 (originally NEW_CTX_01), but missed Query.xml:5-16
+    r1_res = ActionEvidenceResult(
+        action_id="ACT_02",
+        updated_inputs=["quickTag"],
+        affected_tables=["kb_knowledge_file"],
+        new_shared_contexts=[
+            SharedContextAtom(
+                context_id="NEW_CTX_01",
+                name="快捷标签覆盖口径",
+                kind="state_var",
+                summary="quickTag 覆盖下拉筛选",
+                anchors=[EvidenceAnchor(file_path="src/ServiceA.java", start_line=10, end_line=20, tier="backend_domain")],
+            )
+        ],
+        rules=[
+            RuleAtom(
+                rule_id="R1",
+                action_ids=["ACT_02"],
+                category="calculation",
+                condition="携带 quickTag",
+                constraint_or_logic="覆盖下拉条件",
+                outcome="返回标签过滤结果",
+                is_negative_branch=False,
+                shared_context_refs=["CTX_01", "NEW_CTX_01"],
+                anchors=[EvidenceAnchor(file_path="src/ServiceA.java", start_line=10, end_line=20, tier="backend_domain")],
+            ),
+            RuleAtom(
+                rule_id="R2",
+                action_ids=["ACT_02"],
+                category="calculation",
+                condition="分页查询",
+                constraint_or_logic="按上传时间倒序分页",
+                outcome="返回分页列表",
+                is_negative_branch=False,
+                anchors=[EvidenceAnchor(file_path="src/Query.xml", start_line=5, end_line=16, tier="sql")],
+            ),
+        ],
+        trace=ActionPullTrace(
+            action_id="ACT_02",
+            api_endpoints=["POST /kb/file/queryList"],
+            observed_ranges={"src/ServiceA.java": [(1, 30)]},
+        ),
+    )
+
+    r1_ledger = assemble_ledger(plan, [r1_res])
+    g1 = validate_ledger(r1_ledger, fact_index, tmp_path, enforce_observed=True)
+    assert g1.passed is False
+    assert g1.reflow_action_ids == ["ACT_02"]
+
+    # R2 reflow ONLY reads Query.xml:1-25, keeps R1 rules (referencing CTX_02), and returns empty metadata/new_ctxs
+    r2_raw = ActionEvidenceResult(
+        action_id="ACT_02",
+        rules=list(r1_ledger.rules),
+        trace=ActionPullTrace(
+            action_id="ACT_02",
+            api_endpoints=["POST /kb/file/queryList"],
+            observed_ranges={"src/Query.xml": [(1, 25)]},
+        ),
+    )
+    merged = merge_reflow_result(
+        None,  # Even if on-disk trace was overwritten, prev_observed + fallback_shared_contexts recovers R1 state
+        r2_raw,
+        prev_observed=r1_ledger.observed_ranges_by_action.get("ACT_02"),
+        prev_behavior=r1_ledger.behaviors[0],
+        fallback_shared_contexts=r1_ledger.shared_contexts,
+        plan_ctx_ids={"CTX_01"},
+    )
+    r2_ledger = assemble_ledger(plan, [merged])
+    g2 = validate_ledger(r2_ledger, fact_index, tmp_path, enforce_observed=True)
+    assert g2.passed is True
+    assert g2.metrics["valid_anchor_ratio"] == 1.0
+    assert "kb_knowledge_file" in r2_ledger.behaviors[0].affected_tables
+    assert len(r2_ledger.shared_contexts) == 2
+
+
+def test_s3_assemble_remaps_colliding_contexts_dedups_overlapping_s2_anchors_and_keeps_full_condition_distinct():
+    """Concurrent actions emitting NEW_CTX_01 are cleanly renumbered; S2 contexts sharing >=50% anchor overlap
+    deduplicate deterministically; rules sharing >30-char condition prefix on same anchor are NOT falsely merged."""
     b1 = BehaviorUnit(
         action_id="ACT_01",
         module_group="切片",
@@ -891,6 +992,9 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
     shared_anchor = EvidenceAnchor(
         file_path="src/Dispatch.java", start_line=10, end_line=25, tier="backend_domain"
     )
+    guard_anchor = EvidenceAnchor(
+        file_path="src/RecycleAccessGuard.java", start_line=27, end_line=58, tier="backend_domain"
+    )
     res1 = ActionEvidenceResult(
         action_id="ACT_01",
         new_shared_contexts=[
@@ -899,12 +1003,14 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
                 name="切片队列在队守卫",
                 kind="shared_guard",
                 summary="防止重切重复入队",
+                anchors=[EvidenceAnchor(file_path="src/Queue.java", start_line=1, end_line=20, tier="backend_domain")],
             ),
             SharedContextAtom(
                 context_id="NEW_CTX_02",
-                name="文档处理状态三元组",
+                name="回收站操作人上下文",
                 kind="state_var",
-                summary="dealStatus/dealBusiness/reviewStatus",
+                summary="RecycleOperator",
+                anchors=[guard_anchor],
             ),
         ],
         rules=[
@@ -945,12 +1051,15 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
                 name="Neo4j 图谱同步锁",
                 kind="shared_guard",
                 summary="防止并发推送冲突",
+                anchors=[EvidenceAnchor(file_path="src/SyncLock.java", start_line=1, end_line=15, tier="backend_domain")],
             ),
+            # Different name & kind, but exact same source anchor block as ACT_01's NEW_CTX_02 -> dedup to CTX_03!
             SharedContextAtom(
                 context_id="NEW_CTX_02",
-                name="文档处理状态三元组",
-                kind="state_var",
-                summary="dealStatus/dealBusiness/reviewStatus",
+                name="当前登录操作人 RecycleOperator",
+                kind="shared_guard",
+                summary="同源操作人守卫",
+                anchors=[guard_anchor],
             ),
         ],
         rules=[
@@ -982,7 +1091,7 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
     assert ctx_by_id == {
         "CTX_01": "路由策略上下文",
         "CTX_02": "切片队列在队守卫",
-        "CTX_03": "文档处理状态三元组",
+        "CTX_03": "回收站操作人上下文",
         "CTX_04": "Neo4j 图谱同步锁",
     }
     assert len(ledger.rules) == 3
@@ -1250,3 +1359,192 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
     assert len(scenarios) == 3
     assert "动作覆盖率**: 100.0%" in tests_md
     assert "规则覆盖率**: 100.0%" in tests_md
+
+
+def test_s4_toolless_llm_projector_validates_provenance_and_self_corrects():
+    """S4 tool-less LLM projector uses zero tools, catches fabricated BR_xxx via provenance retry,
+    splits mutually exclusive positive paths, and renders clean business SRS & QA Test views."""
+    ledger = PageRuleLedger(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        shared_contexts=[
+            SharedContextAtom(
+                context_id="CTX_01",
+                name="处理状态",
+                kind="dict_enum",
+                summary="启用/停用",
+                dict_code="StatusEnum",
+            )
+        ],
+        behaviors=[
+            BehaviorUnit(
+                action_id="ACT_01",
+                module_group="切片管理",
+                name="启停文件",
+                trigger_type="row_action",
+                ui_label="开始/停止处理",
+                is_write_op=True,
+                api_endpoints=["POST /kb/file/start", "POST /kb/file/stop"],
+            )
+        ],
+        rules=[
+            RuleAtom(
+                rule_id="BR_001",
+                action_ids=["ACT_01"],
+                category="state_transition",
+                condition="点击开始处理",
+                constraint_or_logic="将文件与切片启用",
+                outcome="状态变为启用",
+                is_negative_branch=False,
+                anchors=[EvidenceAnchor(file_path="src/Start.java", start_line=10, end_line=20)],
+            ),
+            RuleAtom(
+                rule_id="BR_002",
+                action_ids=["ACT_01"],
+                category="state_transition",
+                condition="点击停止处理",
+                constraint_or_logic="将文件与切片停用",
+                outcome="状态变为停用",
+                is_negative_branch=False,
+                anchors=[EvidenceAnchor(file_path="src/Stop.java", start_line=10, end_line=20)],
+            ),
+            RuleAtom(
+                rule_id="BR_003",
+                action_ids=["ACT_01"],
+                category="validation",
+                condition="执行异常",
+                constraint_or_logic="统一捕获返回操作失败",
+                outcome="返回失败提示",
+                is_negative_branch=True,
+                anchors=[EvidenceAnchor(file_path="src/Ctrl.java", start_line=5, end_line=12)],
+            ),
+        ],
+    )
+
+    provider = FakeProvider(
+        [
+            # SRS attempt 1: fabricates BR_999 -> triggers provenance self-correction
+            TurnResponse(
+                parsed_dict={
+                    "page_summary": "知识文件启停管理",
+                    "shared_contexts": [
+                        {
+                            "context_id": "CTX_01",
+                            "name": "处理状态",
+                            "kind": "dict_enum",
+                            "summary": "启用/停用状态",
+                            "source_ctx_ids": ["CTX_01"],
+                        }
+                    ],
+                    "common_error_handling": "入口统一捕获异常并回滚事务",
+                    "folded_boilerplate_rule_ids": ["BR_003"],
+                    "modules": [
+                        {
+                            "module_group": "切片管理",
+                            "summary": "文件启停控制",
+                            "action_ids": ["ACT_01"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_001",
+                                    "title": "启停切换",
+                                    "branch_type": "main_flow",
+                                    "action_ids": ["ACT_01"],
+                                    "description": "支持启用与停用切换",
+                                    "source_rule_ids": ["BR_001", "BR_999"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            # SRS attempt 2: fixes fabricated BR_999 -> BR_002
+            TurnResponse(
+                parsed_dict={
+                    "page_summary": "知识文件启停管理",
+                    "shared_contexts": [
+                        {
+                            "context_id": "CTX_01",
+                            "name": "处理状态",
+                            "kind": "dict_enum",
+                            "summary": "启用/停用状态",
+                            "source_ctx_ids": ["CTX_01"],
+                        }
+                    ],
+                    "common_error_handling": "入口统一捕获异常并回滚事务",
+                    "folded_boilerplate_rule_ids": ["BR_003"],
+                    "modules": [
+                        {
+                            "module_group": "切片管理",
+                            "summary": "文件启停控制",
+                            "action_ids": ["ACT_01"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_001",
+                                    "title": "启用文件与切片",
+                                    "branch_type": "main_flow",
+                                    "action_ids": ["ACT_01"],
+                                    "description": "启用后文件及关联切片同步生效",
+                                    "source_rule_ids": ["BR_001"],
+                                },
+                                {
+                                    "spec_id": "SPEC_002",
+                                    "title": "停用文件与切片",
+                                    "branch_type": "main_flow",
+                                    "action_ids": ["ACT_01"],
+                                    "description": "停用后文件及关联切片不再参与检索",
+                                    "source_rule_ids": ["BR_002"],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ),
+            # Tests attempt 1: splits mutually exclusive enable vs disable into 2 positive cases
+            TurnResponse(
+                parsed_dict={
+                    "design_notes": "将互斥的启用与停用拆分为独立正向用例，折叠通用异常捕获",
+                    "excluded_non_testable_rule_ids": ["BR_003"],
+                    "cases": [
+                        {
+                            "case_id": "TC_001",
+                            "module_group": "切片管理",
+                            "title": "启用知识文件-正常生效",
+                            "case_type": "positive",
+                            "priority": "P0",
+                            "action_ids": ["ACT_01"],
+                            "precondition": "存在已停用的知识文件",
+                            "steps": ["进入列表页", "点击目标行「开始处理」"],
+                            "expected_results": ["文件状态变为启用", "关联切片同步启用"],
+                            "source_rule_ids": ["BR_001"],
+                        },
+                        {
+                            "case_id": "TC_002",
+                            "module_group": "切片管理",
+                            "title": "停用知识文件-正常停用",
+                            "case_type": "positive",
+                            "priority": "P0",
+                            "action_ids": ["ACT_01"],
+                            "precondition": "存在已启用的知识文件",
+                            "steps": ["进入列表页", "点击目标行「停止处理」"],
+                            "expected_results": ["文件状态变为停用", "关联切片不再参与检索"],
+                            "source_rule_ids": ["BR_002"],
+                        },
+                    ],
+                }
+            ),
+        ]
+    )
+
+    bundle = project_ledger_with_llm(ledger, provider, concurrent=False)
+    assert bundle.report.passed is True
+    assert bundle.report.fabricated_srs_rule_ids == []
+    assert bundle.report.fabricated_test_rule_ids == []
+    assert bundle.report.metrics["srs_rule_accountability"] == 1.0
+    assert bundle.report.metrics["test_rule_accountability"] == 1.0
+    assert bundle.report.metrics["test_action_coverage"] == 1.0
+    assert all(not c["has_tools"] for c in provider.calls)
+    assert len(provider.calls) == 3
+    assert "BR_999" in provider.calls[1]["messages"][-1]["content"]
+    assert "`src/Start.java:10-20`" in bundle.srs_markdown
+    assert "启用知识文件-正常生效" in bundle.tests_markdown
+    assert "停用知识文件-正常停用" in bundle.tests_markdown
