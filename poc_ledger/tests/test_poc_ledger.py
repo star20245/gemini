@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from case_builder.llm.provider import IModelProvider, ToolCall, TurnResponse
 
@@ -24,7 +24,6 @@ from poc_ledger import (
     build_test_scenarios,
     convert_to_fact_index,
     decompose_behaviors,
-    ensure_behavior_coverage,
     render_srs_markdown,
     render_tests_markdown,
     validate_ledger,
@@ -297,7 +296,6 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert len(result.trace.tool_calls) == 2
     assert "src/action/RegenerateSlice.java" in result.trace.observed_ranges
     assert "src/action/AddApp.java" not in result.trace.observed_ranges
-    # Turn 1 used tools, Turn 3 retried with reasoning_effort="none" + ActionExtractionOutput schema
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -314,6 +312,100 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
     assert report.passed is True
     assert ledger.rules[0].rule_id == "BR_001"
+
+
+def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_path: Path):
+    """read_code_lines must never be post-truncated after SourceLedger registration, even past soft budget."""
+    (tmp_path / "src").mkdir(parents=True)
+    entry_f = tmp_path / "src" / "Entry.java"
+    entry_f.write_text("public class Entry {\n    void run() { target.execute(); }\n}\n", encoding="utf-8")
+
+    # 120 lines (~7.5KB > max_tool_output_chars=6000 and >> soft_tool_output_chars=400)
+    target_f = tmp_path / "src" / "LongAction.java"
+    target_lines = [f"    String line_{i:03d} = \"{'x' * 45}_END_{i:03d}\";" for i in range(1, 121)]
+    target_f.write_text("\n".join(target_lines) + "\n", encoding="utf-8")
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/kb/file/run",
+        is_write_op=True,
+        entry_symbol="run",
+        entry_file="src/Entry.java",
+        entry_start_line=1,
+        entry_end_line=3,
+    )
+    behavior = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="文件操作",
+        name="执行长动作",
+        trigger_type="button",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/run"],
+    )
+
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="tc_read",
+                        name="read_code_lines",
+                        arguments={"file_path": "src/LongAction.java", "start": 1, "end": 120},
+                    ),
+                    ToolCall(
+                        id="tc_search",
+                        name="search_code",
+                        arguments={"keyword": "END_", "scope": "all", "context_lines": 2},
+                    ),
+                ]
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "state_transition",
+                            "condition": "执行到尾部 L120",
+                            "constraint_or_logic": "完成处理",
+                            "outcome": "返回成功",
+                            "is_negative_branch": False,
+                            "anchors": [
+                                {
+                                    "file_path": "src/LongAction.java",
+                                    "start_line": 118,
+                                    "end_line": 120,
+                                    "tier": "backend_domain",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+
+    # Tiny soft threshold (50 chars) so Step 0 entry preview immediately exceeds it
+    retriever = DemandDrivenActionRetriever(
+        tmp_path,
+        budget=ActionPullBudget(
+            write_max_tool_turns=4,
+            max_chars_per_action=50,
+            soft_tool_output_chars=400,
+        ),
+    )
+    result = retriever.pull_action(behavior, {"POST /kb/file/run": ep}, [], provider)
+
+    # Inspect the tool messages actually sent to the LLM on Turn 2
+    turn2_msgs = provider.calls[1]["messages"]
+    read_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "read_code_lines")
+    search_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "search_code")
+
+    assert "END_001" in read_msg
+    assert "END_120" in read_msg
+    assert "已截断" not in read_msg
+    assert "已达字符软预算" in search_msg
+    assert result.trace.observed_ranges["src/LongAction.java"] == [(1, 120)]
 
 
 def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_path: Path):

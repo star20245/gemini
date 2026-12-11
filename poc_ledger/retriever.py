@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,11 +35,13 @@ class ActionPullBudget(BaseModel):
     write_max_tool_turns: int = 8
     read_max_tool_turns: int = 4
     max_calls_per_turn: int = 4
-    # Soft threshold: once cumulative chars_read reaches this threshold, subsequent oversized
-    # tool outputs are trimmed to soft_tool_output_chars instead of hard-stopping exploration.
+    # Soft threshold: once cumulative chars_read reaches this threshold, broad search/explore
+    # outputs tighten to soft_tool_output_chars; explicit read_code_lines is never post-truncated
+    # after SourceLedger registration so observed spans stay 100% honest and re-reads aren't blocked.
     max_chars_per_action: int = 16_000
     soft_tool_output_chars: int = 3_000
     max_tool_output_chars: int = 6_000
+    max_read_lines_output_chars: int = 24_000
     entry_preview_lines: int = 60
     max_format_retries: int = 2
     max_reflow_rounds: int = 1
@@ -184,6 +185,29 @@ class DemandDrivenActionRetriever:
             ledger=ledger,
         )
         registry = toolkit.build_registry(max_output_chars=self.budget.max_tool_output_chars)
+        # Ensure read_code_lines (already capped at 200 lines) is never post-truncated after ledger.register()
+        if read_spec := registry.get("read_code_lines"):
+            read_spec.max_output_chars = max(
+                read_spec.max_output_chars, self.budget.max_read_lines_output_chars
+            )
+
+        chars_state = {"read": 0}
+        # Pass dynamic max_chars into codegraph_explore BEFORE it registers rendered nodes in SourceLedger
+        if cg_spec := registry.get("codegraph_explore"):
+            def _bounded_cg_explore(args_obj: Any) -> str:
+                over_soft = (
+                    self.budget.max_chars_per_action > 0
+                    and chars_state["read"] >= self.budget.max_chars_per_action
+                )
+                cap = (
+                    min(self.budget.max_tool_output_chars, self.budget.soft_tool_output_chars)
+                    if over_soft
+                    else self.budget.max_tool_output_chars
+                )
+                return toolkit.codegraph_explore(args_obj.query, max_chars=cap)
+
+            cg_spec.handler = _bounded_cg_explore
+
         openai_tools = registry.to_openai_tools()
 
         max_tool_turns = (
@@ -197,6 +221,7 @@ class DemandDrivenActionRetriever:
         entry_snippets, chars_read = self._seed_entry_snippets(
             behavior, endpoints_by_key, toolkit
         )
+        chars_state["read"] = chars_read
         ctx_summary = [
             {"context_id": c.context_id, "name": c.name, "summary": c.summary}
             for c in shared_contexts
@@ -326,16 +351,20 @@ class DemandDrivenActionRetriever:
                     else:
                         tres = exec_map[idx]
                         out_text = tres.output
+                        # Never post-truncate read_code_lines or codegraph_explore after SourceLedger
+                        # registration (codegraph_explore already honors soft_tool_output_chars internally).
                         if (
-                            self.budget.max_chars_per_action > 0
+                            tc.name not in ("read_code_lines", "codegraph_explore")
+                            and self.budget.max_chars_per_action > 0
                             and chars_read >= self.budget.max_chars_per_action
                             and len(out_text) > self.budget.soft_tool_output_chars
                         ):
                             out_text = (
                                 out_text[: self.budget.soft_tool_output_chars]
-                                + "\n... (当前动作已达字符软预算，本条输出已截断；可继续精准 read_code_lines)"
+                                + "\n... (当前动作已达字符软预算，本条检索输出已截断；可继续精准 read_code_lines)"
                             )
                         chars_read += len(out_text)
+                        chars_state["read"] = chars_read
                         tool_calls_log.append(
                             ToolCallRecord(
                                 turn=tool_turns,
