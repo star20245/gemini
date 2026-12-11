@@ -1,85 +1,206 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 840" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif">
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b"/>
     </marker>
-    <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f43f5e"/>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#8b5cf6"/>
+    </marker>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#ec4899"/>
     </marker>
     <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#22c55e"/>
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#16a34a"/>
     </marker>
   </defs>
 
   <!-- Canvas -->
-  <rect width="960" height="420" fill="#ffffff"/>
+  <rect width="1120" height="840" fill="#ffffff"/>
 
-  <!-- Header -->
-  <text x="40" y="38" font-size="18" font-weight="700" fill="#0f172a">单轨实证与双层门禁流转</text>
-  <text x="40" y="58" font-size="11.5" fill="#64748b">静态上下文 → ReAct 调查 → 双层门禁自愈 → 顺序用例生成与交付隔离</text>
+  <!-- Title -->
+  <text x="560" y="34" font-size="17" font-weight="700" fill="#0f172a" text-anchor="middle">Code2Req v3 渐进式披露、实证调查与双层门禁数据流</text>
+  <text x="560" y="54" font-size="11" fill="#64748b" text-anchor="middle">双通道切片 → 复杂页阈值分流 (常规单页直出 / 复杂页 S0→S1→并行单元→S4 合并) → 双层门禁 → 顺序 Stage 2 与交付隔离</text>
 
-  <!-- ==================== Row 1: Main Pipeline Spine (y=102..170) ==================== -->
-  <rect x="36" y="102" width="152" height="68" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
-  <text x="112" y="131" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">上下文装配</text>
-  <text x="112" y="150" font-size="10" fill="#3b82f6" text-anchor="middle">双通道切片 · 初始账本</text>
+  <!-- ==================== Stage 1: Static Context & Ledger (y=72..196) ==================== -->
+  <rect x="28" y="72" width="1064" height="124" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="5,4" stroke-width="1.2"/>
+  <text x="42" y="90" font-size="11" font-weight="700" fill="#475569">阶段 1 · 确定性上下文装配与初始源码账本登记 (0 Token)</text>
 
-  <line x1="188" y1="136" x2="216" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <rect x="44" y="100" width="238" height="84" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+  <text x="163" y="119" font-size="11.5" font-weight="700" fill="#1e40af" text-anchor="middle">前端扫描与切片 (frontend/)</text>
+  <text x="163" y="136" font-size="9.5" fill="#1e3a8a" text-anchor="middle">入口组件 + 聚合子组件 + custom.js</text>
+  <text x="163" y="152" font-size="9.5" fill="#1e3a8a" text-anchor="middle">模板预算公平分配 + 大组件结构大纲</text>
+  <text x="163" y="168" font-size="9.1" fill="#2563eb" text-anchor="middle">NetworkCall + 权限标识 + 字典编码</text>
 
-  <rect x="220" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="296" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">EXPLORE</text>
-  <text x="296" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">按需调只读工具补查</text>
+  <rect x="304" y="100" width="256" height="84" rx="7" fill="#fefce8" stroke="#eab308" stroke-width="1.4"/>
+  <text x="432" y="119" font-size="11.5" font-weight="700" fill="#854d0e" text-anchor="middle">双通道后端切片 (ContextBuilder)</text>
+  <text x="432" y="136" font-size="9.5" fill="#713f12" text-anchor="middle">通道 A: PathNormalizer + 路由 CTE</text>
+  <text x="432" y="152" font-size="9.5" fill="#713f12" text-anchor="middle">通道 B: CodeGraph client→server 跨层边</text>
+  <text x="432" y="168" font-size="9.1" fill="#a16207" text-anchor="middle">可执行方法优先 · 同链路≤30行合并 · 18K预算</text>
 
-  <line x1="372" y1="136" x2="400" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <rect x="582" y="100" width="238" height="84" rx="7" fill="#fefce8" stroke="#eab308" stroke-width="1.4"/>
+  <text x="701" y="119" font-size="11.5" font-weight="700" fill="#854d0e" text-anchor="middle">先验目录与便携规则</text>
+  <text x="701" y="136" font-size="9.5" fill="#713f12" text-anchor="middle">DictCatalog 枚举 + 菜单/角色约束</text>
+  <text x="701" y="152" font-size="9.5" fill="#713f12" text-anchor="middle">锁定接口与物理表主键骨架</text>
+  <text x="701" y="168" font-size="9.1" fill="#a16207" text-anchor="middle">按需匹配 writer 规则 (≤10条 / ≤1K字)</text>
 
-  <rect x="404" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="480" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">DRAFT / PATCH</text>
-  <text x="480" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">结构化 SRS · 局部补丁</text>
+  <rect x="842" y="100" width="234" height="84" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="959" y="119" font-size="11.5" font-weight="700" fill="#1e293b" text-anchor="middle">SourceLedger 初始记账</text>
+  <text x="959" y="136" font-size="9.5" fill="#334155" text-anchor="middle">登记已展示文件与精确 [start, end]</text>
+  <text x="959" y="152" font-size="9.5" fill="#334155" text-anchor="middle">未内联符号标记“仅索引·禁直引”</text>
+  <text x="959" y="168" font-size="9.1" fill="#475569" text-anchor="middle">累积纯源码语料 source_corpus</text>
 
-  <line x1="556" y1="136" x2="584" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- ==================== Stage 2: Progressive Disclosure Fork & ReAct Gates (y=216..622) ==================== -->
+  <rect x="28" y="216" width="1064" height="406" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="5,4" stroke-width="1.2"/>
+  <text x="42" y="234" font-size="11" font-weight="700" fill="#475569">阶段 2 · 渐进式披露分流、ReAct 实证调查与双层门禁 (FeatureInvestigator)</text>
 
-  <rect x="588" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="664" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-1 确定性门禁</text>
-  <text x="664" y="150" font-size="10" fill="#db2777" text-anchor="middle">锚点 · 行区间 · rule_lint</text>
+  <!-- Decision Banner: _should_decompose -->
+  <rect x="44" y="244" width="1032" height="32" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="560" y="264" font-size="10.2" font-weight="700" fill="#1e40af" text-anchor="middle">复杂页分流门 (_should_decompose)：网络调用 ≥12 或 (命中切片 ≥6 且跨簇/大簇 ≥7) 或 (切片 ≥8 且 d0 ≥10K) → 走渐进式单元拆解；否则走单页直出</text>
 
-  <line x1="740" y1="136" x2="768" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- Left Lane: Progressive Disclosure S0 -> S1 -> Parallel Units -> S4 (x=44..332, y=288..608) -->
+  <rect x="44" y="288" width="288" height="320" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="188" y="306" font-size="10.8" font-weight="700" fill="#92400e" text-anchor="middle">复杂页渐进式披露 (Progressive Units)</text>
 
-  <rect x="772" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="848" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-2 语义盲审</text>
-  <text x="848" y="150" font-size="10" fill="#db2777" text-anchor="middle">零历史核验 · 区间诚实</text>
+  <rect x="58" y="314" width="260" height="58" rx="6" fill="#fefce8" stroke="#eab308" stroke-width="1.3"/>
+  <text x="188" y="331" font-size="10.5" font-weight="700" fill="#854d0e" text-anchor="middle">S0 轻量事实索引 (0-LLM · ~3K-8K字)</text>
+  <text x="188" y="346" font-size="9.1" fill="#713f12" text-anchor="middle">前端大纲 + (前端调用组件 × 后端控制器) 预聚簇</text>
+  <text x="188" y="360" font-size="9.0" fill="#a16207" text-anchor="middle">代表叶方法 · 物理表 · 落盘 progressive_index/*.md</text>
 
-  <!-- ==================== Row 2: Separated Feedback & Outcome Paths ==================== -->
-  <!-- Rejection retry feedback (dashed rose, x=664 & x=806) -->
-  <path d="M 664 170 L 664 216 L 296 216 L 296 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
-  <path d="M 806 170 L 806 216 L 480 216 L 480 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
+  <line x1="188" y1="372" x2="188" y2="384" stroke="#d97706" stroke-width="1.4" marker-end="url(#arr-amber)"/>
 
-  <rect x="356" y="203" width="248" height="26" rx="13" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="480" y="220" font-size="10.5" font-weight="600" fill="#be123c" text-anchor="middle">驳回自愈：缺源码回补查 · 矛盾走局部补丁</text>
+  <rect x="58" y="386" width="260" height="62" rx="6" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.3"/>
+  <text x="188" y="403" font-size="10.5" font-weight="700" fill="#5b21b6" text-anchor="middle">S1 动作单元规划与守恒 (PageBehaviorPlan)</text>
+  <text x="188" y="418" font-size="9.1" fill="#4c1d95" text-anchor="middle">拆分为 2~8 个互不重叠 BehaviorUnit (≤6路由/单元)</text>
+  <text x="188" y="432" font-size="9.0" fill="#6d28d9" text-anchor="middle">(method, path) 100% 路由守恒 · 独立子组件簇隔离</text>
 
-  <!-- PASS path (solid green from x=852) -->
-  <path d="M 852 170 L 852 260 L 244 260 L 244 288" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
-  <rect x="506" y="248" width="60" height="22" rx="11" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
-  <text x="536" y="263" font-size="10" font-weight="700" fill="#15803d" text-anchor="middle">PASS</text>
+  <line x1="188" y1="448" x2="188" y2="460" stroke="#8b5cf6" stroke-width="1.4" marker-end="url(#arr-purple)"/>
 
-  <!-- FAIL path (solid rose from x=896) -->
-  <path d="M 896 170 L 896 288" fill="none" stroke="#f43f5e" stroke-width="1.4" marker-end="url(#arr-rose)"/>
-  <rect x="869" y="228" width="54" height="22" rx="11" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="896" y="243" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">FAIL</text>
+  <rect x="58" y="462" width="260" height="60" rx="6" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="188" y="479" font-size="10.5" font-weight="700" fill="#1e40af" text-anchor="middle">U1..Uk 并行单元级调查 (ThreadPool)</text>
+  <text x="188" y="494" font-size="9.1" fill="#1e3a8a" text-anchor="middle">每单元独享 18K 后端切片预算 + 独立 SourceLedger</text>
+  <text x="188" y="508" font-size="9.0" fill="#2563eb" text-anchor="middle">共享上下文注入 · 独立执行右侧 ReAct + 双层门禁</text>
 
-  <!-- ==================== Row 3: Outcomes (y=292..360) ==================== -->
-  <rect x="136" y="292" width="216" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="244" y="321" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">顺序 Stage 2 用例生成</text>
-  <text x="244" y="340" font-size="10" fill="#7c3aed" text-anchor="middle">复用前缀缓存 · 用例门禁复核</text>
+  <line x1="188" y1="522" x2="188" y2="534" stroke="#16a34a" stroke-width="1.4" marker-end="url(#arr-green)"/>
 
-  <line x1="352" y1="326" x2="404" y2="326" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <rect x="58" y="536" width="260" height="62" rx="6" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.3"/>
+  <text x="188" y="553" font-size="10.5" font-weight="700" fill="#166534" text-anchor="middle">S4 确定性 0-LLM 跨单元资产合并</text>
+  <text x="188" y="568" font-size="9.1" fill="#14532d" text-anchor="middle">防级联 BR_xxx 全局重映射 + TC_xxx 重编号</text>
+  <text x="188" y="582" font-size="9.0" fill="#15803d" text-anchor="middle">接口合并 · 跨单元 table_schemas 前缀/别名规范去重</text>
 
-  <rect x="408" y="292" width="240" height="68" rx="10" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.2"/>
-  <text x="528" y="321" font-size="12.5" font-weight="600" fill="#166534" text-anchor="middle">正式交付 (features/)</text>
-  <text x="528" y="340" font-size="10" fill="#15803d" text-anchor="middle">Markdown · JSON · CSV · 数据字典</text>
+  <!-- Right Lane: Single-Unit / Single-Page ReAct Loop + Two-Tier Gates (x=352..1076, y=288..608) -->
+  <rect x="352" y="288" width="724" height="320" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="714" y="306" font-size="10.8" font-weight="700" fill="#334155" text-anchor="middle">单页 / 单动作单元 · 单轨 ReAct 调查循环与双层实证门禁</text>
 
-  <rect x="728" y="292" width="196" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="826" y="321" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">隔离舱 (drafts/)</text>
-  <text x="826" y="340" font-size="10" fill="#db2777" text-anchor="middle">撤回旧版 · 留待 --resume 重试</text>
+  <!-- Explore box -->
+  <rect x="366" y="318" width="164" height="118" rx="7" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+  <text x="448" y="338" font-size="11" font-weight="700" fill="#5b21b6" text-anchor="middle">EXPLORE 自主取证轮</text>
+  <text x="448" y="356" font-size="9.2" fill="#4c1d95" text-anchor="middle">HIGH 盲区强制首轮调工具</text>
+  <text x="448" y="372" font-size="9.2" fill="#4c1d95" text-anchor="middle">4 只读工具并行 (≤4/轮)</text>
+  <text x="448" y="388" font-size="9.2" fill="#4c1d95" text-anchor="middle">实时回写 SourceLedger</text>
+  <text x="448" y="404" font-size="8.9" fill="#6d28d9" text-anchor="middle">Append-Only 14K / 1.8K</text>
+  <text x="448" y="420" font-size="8.9" fill="#6d28d9" text-anchor="middle">保护 Prefix Cache 命中</text>
 
-  <!-- Footer Note -->
-  <text x="480" y="396" font-size="10.5" fill="#94a3b8" text-anchor="middle">单轮严格遵守 tools XOR json_schema；截断自动降思考重试，未通过门禁绝不污染正式交付</text>
+  <line x1="530" y1="377" x2="546" y2="377" stroke="#8b5cf6" stroke-width="1.5" marker-end="url(#arr-purple)"/>
+
+  <!-- Draft / Patch box -->
+  <rect x="550" y="318" width="166" height="118" rx="7" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4"/>
+  <text x="633" y="338" font-size="11" font-weight="700" fill="#5b21b6" text-anchor="middle">DRAFT / PATCH 终稿</text>
+  <text x="633" y="356" font-size="9.2" fill="#4c1d95" text-anchor="middle">response_format: json_schema</text>
+  <text x="633" y="372" font-size="9.2" fill="#4c1d95" text-anchor="middle">首稿 SrsDraftOutput</text>
+  <text x="633" y="388" font-size="9.2" fill="#4c1d95" text-anchor="middle">驳回走局部 FeaturePatch</text>
+  <text x="633" y="404" font-size="8.9" fill="#6d28d9" text-anchor="middle">from_patch 隔离全量重写</text>
+  <text x="633" y="420" font-size="8.9" fill="#6d28d9" text-anchor="middle">截断自动切 effort="none"</text>
+
+  <line x1="716" y1="377" x2="732" y2="377" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arr-pink)"/>
+
+  <!-- Tier-1 Critic box -->
+  <rect x="736" y="318" width="164" height="118" rx="7" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="818" y="338" font-size="11" font-weight="700" fill="#9d174d" text-anchor="middle">Tier-1 门禁 (Gate v5)</text>
+  <text x="818" y="356" font-size="9.2" fill="#831843" text-anchor="middle">文件/行区间/符号/防倒置</text>
+  <text x="818" y="372" font-size="9.2" fill="#831843" text-anchor="middle">子用例占位符与步骤BR引用</text>
+  <text x="818" y="388" font-size="9.2" fill="#831843" text-anchor="middle">外部未命中后端防伪造行号</text>
+  <text x="818" y="404" font-size="8.9" fill="#be185d" text-anchor="middle">语料角色核验 + 字典提醒</text>
+  <text x="818" y="420" font-size="8.9" fill="#be185d" text-anchor="middle">3 条语言无关 rule_lint</text>
+
+  <line x1="900" y1="377" x2="914" y2="377" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arr-pink)"/>
+
+  <!-- Tier-2 SemanticVerifier box -->
+  <rect x="918" y="318" width="146" height="118" rx="7" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="991" y="338" font-size="11" font-weight="700" fill="#9d174d" text-anchor="middle">Tier-2 语义盲审</text>
+  <text x="991" y="356" font-size="9.2" fill="#831843" text-anchor="middle">零历史 temp=0 并发</text>
+  <text x="991" y="372" font-size="9.2" fill="#831843" text-anchor="middle">闭合方法 + 注解上溯6行</text>
+  <text x="991" y="388" font-size="9.2" fill="#831843" text-anchor="middle">unobserved_spans 诚实性</text>
+  <text x="991" y="404" font-size="8.9" fill="#be185d" text-anchor="middle">规则 + SRS_BODY 核验</text>
+  <text x="991" y="420" font-size="8.9" fill="#be185d" text-anchor="middle">降思考重试 + 拆分二分</text>
+
+  <!-- Rejection Feedback Loop Bar (y=462..524) -->
+  <rect x="366" y="464" width="698" height="58" rx="7" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.2"/>
+  <text x="715" y="484" font-size="10.2" font-weight="700" fill="#be123c" text-anchor="middle">门禁驳回自愈回路（分离 evidence / semantic 重试配额）</text>
+  <text x="715" y="501" font-size="9.2" fill="#9f1239" text-anchor="middle">缺源码/未读行 → 授予 +1 工具轮回 EXPLORE 补查   |   语义矛盾 → 内联盲审磁盘源码 + 未证实子句进入局部 PATCH</text>
+  <text x="715" y="515" font-size="8.9" fill="#be123c" text-anchor="middle">渐进式单元模式：每个 BehaviorUnit 独立执行上述闭环，通过后再进入左侧 S4 确定性合并</text>
+
+  <!-- Feedback Arrows -->
+  <path d="M 818 436 L 818 462" stroke="#f43f5e" stroke-width="1.3" marker-end="url(#arr-pink)"/>
+  <path d="M 991 436 L 991 462" stroke="#f43f5e" stroke-width="1.3" marker-end="url(#arr-pink)"/>
+  <path d="M 448 464 L 448 438" stroke="#f43f5e" stroke-width="1.3" marker-end="url(#arr-pink)"/>
+  <path d="M 633 464 L 633 438" stroke="#f43f5e" stroke-width="1.3" marker-end="url(#arr-pink)"/>
+
+  <!-- Unit-level Stage 2 note box inside Right Lane (y=536..598) -->
+  <rect x="366" y="536" width="698" height="60" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.1"/>
+  <text x="715" y="556" font-size="10.2" font-weight="700" fill="#334155" text-anchor="middle">单元级 / 单页级顺序 Stage 2 测试生成（mode=full 且门禁通过后触发）</text>
+  <text x="715" y="573" font-size="9.2" fill="#475569" text-anchor="middle">前缀 ≤140K 直接复用对话 KV-Cache；超限自动序列化全量 SRS（含 buttons / form_fields / contracts）独立生成</text>
+  <text x="715" y="588" font-size="9.0" fill="#64748b" text-anchor="middle">渐进式模式下按写操作规模动态分配单单元用例预算，并在 S4 合并时重编全局 TC_001..TC_nnn 与 related_rules</text>
+
+  <!-- Cross-lane connectors between Left Progressive Lane and Right ReAct Lane -->
+  <line x1="318" y1="492" x2="350" y2="492" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <line x1="352" y1="566" x2="320" y2="566" stroke="#16a34a" stroke-width="1.5" marker-end="url(#arr-green)"/>
+
+  <!-- ==================== Stage 3: Delivery Gate & Isolation (y=642..772) ==================== -->
+  <rect x="28" y="642" width="1064" height="130" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="5,4" stroke-width="1.2"/>
+  <text x="42" y="660" font-size="11" font-weight="700" fill="#475569">阶段 3 · 交付隔离闸门、多格式导出与运行诊断</text>
+
+  <rect x="44" y="670" width="336" height="88" rx="7" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+  <text x="212" y="690" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">门禁通过 → 正式交付 (AssetRepository)</text>
+  <text x="212" y="708" font-size="9.5" fill="#14532d" text-anchor="middle">确定性补全权限/接口/表骨架与 verification_tier</text>
+  <text x="212" y="724" font-size="9.5" fill="#14532d" text-anchor="middle">O(1) 增量写入 features/*.md &amp; *.json</text>
+  <text x="212" y="740" font-size="9.1" fill="#15803d" text-anchor="middle">汇总 README / all_test_cases.json / CSV / 数据字典</text>
+
+  <rect x="402" y="670" width="336" height="88" rx="7" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.4"/>
+  <text x="570" y="690" font-size="11.5" font-weight="700" fill="#9d174d" text-anchor="middle">门禁失败 → 隔离舱 (drafts/)</text>
+  <text x="570" y="708" font-size="9.5" fill="#831843" text-anchor="middle">写入 drafts/&lt;sha256(key)&gt;.json 墓碑文件</text>
+  <text x="570" y="724" font-size="9.5" fill="#831843" text-anchor="middle">自动撤回该功能历史已发布正式文件</text>
+  <text x="570" y="740" font-size="9.1" fill="#be185d" text-anchor="middle">CLI 返回非零退出码 · --resume 优先重试修复</text>
+
+  <rect x="760" y="670" width="316" height="88" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="918" y="690" font-size="11.5" font-weight="700" fill="#1e293b" text-anchor="middle">运行账单与渐进式调试索引</text>
+  <text x="918" y="708" font-size="9.5" fill="#334155" text-anchor="middle">run_summary.json (RunTelemetry 账单与质量)</text>
+  <text x="918" y="724" font-size="9.5" fill="#334155" text-anchor="middle">run.log (分阶段耗时与详细执行日志)</text>
+  <text x="918" y="740" font-size="9.1" fill="#475569" text-anchor="middle">progressive_index/*.md (复杂页 S0 索引与 S1 拆解)</text>
+
+  <!-- Stage connectors -->
+  <line x1="560" y1="196" x2="560" y2="214" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="560" y1="622" x2="560" y2="640" stroke="#16a34a" stroke-width="1.5" marker-end="url(#arr-green)"/>
+
+  <!-- ==================== Legend (y=788..826) ==================== -->
+  <rect x="28" y="788" width="1064" height="38" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="52" y="800" width="14" height="14" rx="3" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="74" y="811" font-size="10.2" fill="#334155">入口分流与并行单元执行</text>
+
+  <rect x="234" y="800" width="14" height="14" rx="3" fill="#fefce8" stroke="#eab308" stroke-width="1.2"/>
+  <text x="256" y="811" font-size="10.2" fill="#334155">双通道切片、S0 索引与先验</text>
+
+  <rect x="444" y="800" width="14" height="14" rx="3" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.2"/>
+  <text x="466" y="811" font-size="10.2" fill="#334155">S1 拆解与 ReAct 模型推理</text>
+
+  <rect x="646" y="800" width="14" height="14" rx="3" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="668" y="811" font-size="10.2" fill="#334155">双层实证门禁与 drafts 隔离</text>
+
+  <rect x="854" y="800" width="14" height="14" rx="3" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="876" y="811" font-size="10.2" fill="#334155">S4 资产合并与正式交付</text>
 </svg>
