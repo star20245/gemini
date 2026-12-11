@@ -711,16 +711,32 @@ class FeatureInvestigator:
         return json.dumps(payload, ensure_ascii=False)
 
     @staticmethod
-    def _rewrite_br_refs(text: str, id_map: Dict[str, str], valid_global: Set[str]) -> str:
-        if not text or not id_map:
+    def _rewrite_br_refs(text: str, id_map: Dict[str, str]) -> str:
+        if not text:
             return text
-        def _repl(m: re.Match[str]) -> str:
-            tok = m.group(0).upper()
-            mapped = id_map.get(tok)
-            if mapped:
-                return mapped
-            return tok if tok in valid_global else tok
-        return _BR_ID_RE.sub(_repl, text)
+        if not id_map:
+            cleaned = _BR_ID_RE.sub("", text)
+        else:
+            def _repl(m: re.Match[str]) -> str:
+                tok = m.group(0).upper()
+                return id_map.get(tok, "")
+            cleaned = _BR_ID_RE.sub(_repl, text)
+        if cleaned == text:
+            return text
+        cleaned = re.sub(r"[（(]\s*[)）]", "", cleaned)
+        cleaned = re.sub(r"(?:[,，、;；]\s*){2,}", ", ", cleaned)
+        cleaned = re.sub(r"^\s*[,，、;；]+\s*|\s*[,，、;；]+\s*$", "", cleaned)
+        return cleaned.strip()
+
+    @classmethod
+    def _rewrite_br_refs_recursive(cls, value: Any, id_map: Dict[str, str]) -> Any:
+        if isinstance(value, str):
+            return cls._rewrite_br_refs(value, id_map) if _BR_ID_RE.search(value) else value
+        if isinstance(value, list):
+            return [cls._rewrite_br_refs_recursive(item, id_map) for item in value]
+        if isinstance(value, dict):
+            return {k: cls._rewrite_br_refs_recursive(v, id_map) for k, v in value.items()}
+        return value
 
     @classmethod
     def merge_unit_assets(
@@ -765,7 +781,6 @@ class FeatureInvestigator:
                     u_map[local_id] = gid
             unit_id_maps.append(u_map)
 
-        valid_global_ids = {r.rule_id.upper() for r in merged_rules}
         merged_ucs: List[SubUseCaseSpec] = []
         merged_tcs: List[TestCaseEntity] = []
         seen_tc_titles: Set[str] = set()
@@ -778,13 +793,8 @@ class FeatureInvestigator:
 
         for (_, u_asset, _), u_map in zip(unit_results, unit_id_maps):
             for uc in u_asset.sub_use_cases:
-                uc_copy = uc.model_copy(deep=True)
-                for st in uc_copy.flow_steps:
-                    if st.business_rule:
-                        st.business_rule = cls._rewrite_br_refs(st.business_rule, u_map, valid_global_ids)
-                if uc_copy.case_business_rules:
-                    uc_copy.case_business_rules = cls._rewrite_br_refs(uc_copy.case_business_rules, u_map, valid_global_ids)
-                merged_ucs.append(uc_copy)
+                uc_data = cls._rewrite_br_refs_recursive(uc.model_dump(), u_map)
+                merged_ucs.append(SubUseCaseSpec.model_validate(uc_data))
 
             for tc in u_asset.test_cases:
                 tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
@@ -795,13 +805,13 @@ class FeatureInvestigator:
                 new_refs: List[str] = []
                 for rid in tc.related_rules or []:
                     ru = str(rid).strip().upper()
-                    mapped = u_map.get(ru) or (ru if ru in valid_global_ids else "")
+                    mapped = u_map.get(ru, "")
                     if mapped and mapped not in new_refs:
                         new_refs.append(mapped)
-                merged_tcs.append(tc.model_copy(update={
-                    "case_id": f"TC_{len(merged_tcs) + 1:03d}",
-                    "related_rules": new_refs,
-                }))
+                tc_data = cls._rewrite_br_refs_recursive(tc.model_dump(), u_map)
+                tc_data["case_id"] = f"TC_{len(merged_tcs) + 1:03d}"
+                tc_data["related_rules"] = new_refs
+                merged_tcs.append(TestCaseEntity.model_validate(tc_data))
 
             for ac in u_asset.api_contracts:
                 ek = " ".join((ac.endpoint or "").split()).upper()
@@ -901,6 +911,7 @@ class FeatureInvestigator:
 
         merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
         sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
+        valid_global_ids = {r.rule_id.upper() for r in merged_rules}
         covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids
         tc_cov = round(len(covered_ids) / len(valid_global_ids), 4) if valid_global_ids else None
 

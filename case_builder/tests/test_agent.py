@@ -929,9 +929,15 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     }
                     return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
                 # Unit 2 has duplicate shared rule as BR_001 and its own BR_002 -> tests collision-free remapping (BR_001->BR_002, BR_002->BR_003 without chaining!)
+                # Also put BR_002 in form_fields and an unmapped phantom BR_009 in flow_steps to verify full-field rewrite & no cross-unit collision
                 d = {
                     "feature_name": "目录维护", "menu_path": "/UserPage", "api_endpoint": "/api/tree/op5",
-                    "sub_use_cases": [{"use_case_name": "目录子用例", "scene_type": "FORM", "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "保存", "business_rule": "BR_001, BR_002"}], "buttons": [{"name": "保存目录", "logic": "op5"}]}],
+                    "sub_use_cases": [{
+                        "use_case_name": "目录子用例", "scene_type": "FORM",
+                        "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "保存", "business_rule": "BR_001, BR_002"}],
+                        "form_fields": [{"label": "目录名", "widget_type": "输入框", "business_rule": "必填（BR_002）"}],
+                        "buttons": [{"name": "保存目录", "logic": "op5"}],
+                    }],
                     "business_rules": [
                         {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "共享规则"},
                         {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "U2 独有规则"},
@@ -956,8 +962,13 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     assert asset.agent_metadata["behavior_units"] == 2
     # Shared rule deduplicated -> 3 global BRs total
     assert [r.rule_id for r in asset.business_rules] == ["BR_001", "BR_002", "BR_003"]
-    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003 (no cascading BR_001->BR_002->BR_003 bug!)
+    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003 (and phantom BR_009 stripped!)
     assert asset.sub_use_cases[1].flow_steps[0].business_rule == "BR_002, BR_003"
+    # Unit 2 form_fields BR_002 MUST ALSO be rewritten to BR_003!
+    assert asset.sub_use_cases[1].form_fields[0].business_rule == "必填（BR_003）"
+    # Direct unit test: unmapped phantom BR_009 must be stripped, never collide with other units
+    assert FeatureInvestigator._rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
+    assert FeatureInvestigator._rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
     assert [tc.case_id for tc in asset.test_cases] == ["TC_001", "TC_002"]
     assert asset.test_cases[1].related_rules == ["BR_002", "BR_003"]
 
