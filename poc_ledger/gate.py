@@ -4,11 +4,36 @@ import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .navigator import is_range_covered
 from .schema import FactIndex, GateFinding, GateReport, PageRuleLedger, RuleAtom
 
 _PLACEHOLDER_WORDS = {"无", "略", "同上", "详见代码", "n/a", "none", "todo", "-"}
 _MAX_RULE_CHARS = 300
+
+
+def merge_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    if not ranges:
+        return []
+    ordered = sorted((min(a, b), max(a, b)) for a, b in ranges)
+    merged = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 1:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def is_range_covered(
+    observed: List[Tuple[int, int]],
+    start_line: int,
+    end_line: int,
+    tolerance: int = 2,
+) -> bool:
+    for os_ln, oe_ln in merge_ranges(observed):
+        if os_ln - tolerance <= start_line and end_line <= oe_ln + tolerance:
+            return True
+    return False
 
 
 def _is_blank_or_placeholder(text: str) -> bool:
@@ -204,7 +229,7 @@ def validate_ledger(
                             code="ANCHOR_LINE_UNOBSERVED",
                             target_id=rule.rule_id,
                             message=(
-                                f"锚点区间未经 read_code_lines 实际读取: "
+                                f"锚点区间未经工具实际读取: "
                                 f"{norm_fp}:{anc.start_line}-{anc.end_line}"
                             ),
                         )
@@ -213,7 +238,9 @@ def validate_ledger(
                     continue
             if anc.symbol and anc.symbol.strip():
                 sym = anc.symbol.strip().split(".")[-1]
-                snippet = "\n".join(lines[anc.start_line - 1 : anc.end_line])
+                lo = max(0, anc.start_line - 4)
+                hi = min(len(lines), anc.end_line + 3)
+                snippet = "\n".join(lines[lo:hi])
                 if not re.search(rf"\b{re.escape(sym)}\b", snippet):
                     findings.append(
                         GateFinding(

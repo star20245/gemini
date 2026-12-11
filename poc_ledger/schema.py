@@ -89,7 +89,7 @@ class BehaviorPlan(BaseModel):
 
 class RuleAtom(BaseModel):
     rule_id: str
-    action_ids: List[str]
+    action_ids: List[str] = Field(default_factory=list)
     category: Literal[
         "validation",
         "permission_guard",
@@ -105,18 +105,31 @@ class RuleAtom(BaseModel):
     anchors: List[EvidenceAnchor] = Field(default_factory=list)
 
 
+class ActionExtractionOutput(BaseModel):
+    """Structured output schema for S2 DRAFT phase (tools XOR response_format)."""
+
+    rules: List[RuleAtom] = Field(default_factory=list)
+    updated_inputs: List[str] = Field(default_factory=list)
+    updated_outputs: List[str] = Field(default_factory=list)
+    affected_tables: List[str] = Field(default_factory=list)
+    new_shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
+
+
 class ToolCallRecord(BaseModel):
-    step: int
+    turn: int
     tool: str
     args: Dict[str, Any] = Field(default_factory=dict)
+    ok: bool = True
     result_chars: int = 0
-    summary: str = ""
 
 
 class ActionPullTrace(BaseModel):
     action_id: str
-    steps_taken: int = 0
+    tool_turns: int = 0
+    total_llm_turns: int = 0
     chars_read: int = 0
+    elapsed_ms: int = 0
+    codegraph_indexed: bool = False
     observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
     tool_calls: List[ToolCallRecord] = Field(default_factory=list)
     stop_reason: str = "done"

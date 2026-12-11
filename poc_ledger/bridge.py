@@ -79,7 +79,8 @@ def default_is_write_endpoint(method: str, path: str) -> bool:
 
 def _extract_entry_meta(entry: Any) -> Tuple[str, str]:
     title = (
-        getattr(entry, "title", None)
+        getattr(entry, "entry_title", None)
+        or getattr(entry, "title", None)
         or getattr(entry, "menu_name", None)
         or getattr(entry, "entry_name", None)
         or getattr(entry, "name", None)
@@ -209,7 +210,7 @@ def convert_to_fact_index(
     callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
     include_unmatched: bool = False,
 ) -> FactIndex:
-    """S0: Build an ultra-lightweight FactIndex with entry coordinates ONLY (no call_tree)."""
+    """S0: Build an ultra-lightweight FactIndex with entry coordinates ONLY (no call_tree / dirty tables)."""
     endpoints: List[EndpointEntry] = []
     seen_ep = set()
 
@@ -233,14 +234,9 @@ def convert_to_fact_index(
             callsites = list(callsite_finder(bs, network_calls, ui_rules) or [])
 
         entry_symbol, entry_file, entry_start, entry_end = _extract_entry_coordinate(bs)
-        tables = list(
-            dict.fromkeys(
-                (getattr(ts, "table_name", "") or "").strip()
-                for ts in (getattr(bs, "table_schemas", None) or [])
-                if (getattr(ts, "table_name", "") or "").strip()
-            )
-        )
 
+        # Intentionally leave tables=[] at S0: pre-expanded BackendSlice.table_schemas can
+        # include unrelated XML tables from execute() fanout; real tables are discovered in S2.
         endpoints.append(
             EndpointEntry(
                 method=method,
@@ -251,7 +247,7 @@ def convert_to_fact_index(
                 entry_start_line=entry_start,
                 entry_end_line=entry_end,
                 frontend_call_sites=callsites,
-                tables=tables,
+                tables=[],
             )
         )
 
@@ -265,6 +261,11 @@ def convert_to_fact_index(
 
 
 def _discover_entries_from_builder(builder: Any) -> List[Any]:
+    """Discover ClientEntry list using ContextBuilder.scan_entries() (v3-clean) with fallbacks."""
+    if callable(getattr(builder, "scan_entries", None)):
+        return list(builder.scan_entries() or [])
+
+    client_root = getattr(builder, "client_root", None)
     for owner in (
         builder,
         getattr(builder, "client_adapter", None),
@@ -274,10 +275,10 @@ def _discover_entries_from_builder(builder: Any) -> List[Any]:
             continue
         fn = getattr(owner, "discover_entries", None)
         if callable(fn):
-            entries = fn()
+            entries = fn(client_root) if client_root else fn()
             if entries is not None:
                 return list(entries)
-    raise RuntimeError("无法在 ContextBuilder 上定位 discover_entries()。")
+    raise RuntimeError("无法在 ContextBuilder 上定位 scan_entries() / discover_entries()。")
 
 
 def _match_entries(entries: Iterable[Any], queries: Sequence[str]) -> List[Any]:
@@ -299,7 +300,7 @@ def export_fact_index_from_case_builder(
     project_root: Path,
     out_dir: Path,
     *,
-    client_root: Optional[Path] = None,
+    client_dir: Optional[Path] = None,
     entry_queries: Sequence[str] = (),
     include_unmatched: bool = False,
     list_only: bool = False,
@@ -308,14 +309,12 @@ def export_fact_index_from_case_builder(
     from case_builder.config import PipelineConfig
     from case_builder.context.builder import ContextBuilder
 
-    cfg_kwargs: Dict[str, Any] = {
-        "project_root": str(project_root.resolve()),
-        "auto_index": False,
-    }
-    if client_root is not None:
-        cfg_kwargs["client_root"] = str(client_root.resolve())
-
-    builder = ContextBuilder(PipelineConfig(**cfg_kwargs))
+    cfg = PipelineConfig(
+        project_root=str(project_root.resolve()),
+        client_dir=str(client_dir.resolve()) if client_dir is not None else None,
+        auto_index=False,
+    )
+    builder = ContextBuilder(cfg)
     all_entries = _discover_entries_from_builder(builder)
 
     if list_only:

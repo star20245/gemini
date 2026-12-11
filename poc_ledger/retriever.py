@@ -1,19 +1,29 @@
 from __future__ import annotations
 
 import json
-import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
-from .navigator import CodeNavigator, merge_ranges
+from case_builder.agent.ledger import SourceLedger
+from case_builder.agent.tools import LocalCodeGraphToolkit
+from case_builder.llm.provider import IModelProvider, llm_call_stage
+from case_builder.llm.schema import format_validation_error
+from case_builder.workspace.graph_store import GraphStore
+from case_builder.workspace.repo_index import RepoIndex
+
+from .gate import merge_ranges
 from .schema import (
     ActionEvidenceResult,
+    ActionExtractionOutput,
     ActionPullTrace,
     BehaviorPlan,
     BehaviorUnit,
     EndpointEntry,
-    FactIndex,
     GateFinding,
     PageRuleLedger,
     RuleAtom,
@@ -21,144 +31,170 @@ from .schema import (
     ToolCallRecord,
 )
 
-ChatCallable = Callable[[List[Dict[str, str]]], str]
-
 
 class ActionPullBudget(BaseModel):
-    write_max_steps: int = 6
-    read_max_steps: int = 3
-    max_chars_per_action: int = 12_000
-    max_lines_per_read: int = 120
+    write_max_tool_turns: int = 6
+    read_max_tool_turns: int = 3
+    max_calls_per_turn: int = 4
+    max_chars_per_action: int = 16_000
+    soft_tool_output_chars: int = 3_000
+    max_tool_output_chars: int = 6_000
     entry_preview_lines: int = 60
+    max_format_retries: int = 2
     max_reflow_rounds: int = 1
 
 
-def _extract_json_payload(raw: str) -> str:
-    text = raw.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if fence:
-        return fence.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
+def export_observed_ranges(
+    ledger: SourceLedger,
+    project_root: Path,
+    client_root: Optional[Path] = None,
+) -> Dict[str, List[Tuple[int, int]]]:
+    """Serialize SourceLedger observed spans into relative-path -> [(start, end)] dict."""
+    proj = project_root.resolve()
+    cli = client_root.resolve() if client_root else proj
+    out: Dict[str, List[Tuple[int, int]]] = {}
+
+    with ledger._lock:
+        snapshot = dict(ledger._observed_ranges)
+
+    for path_key, spans in snapshot.items():
+        rel = path_key.as_posix()
+        for base in (proj, cli):
+            try:
+                rel = path_key.resolve().relative_to(base).as_posix()
+                break
+            except ValueError:
+                continue
+
+        if spans is None:
+            lines = ledger.read_lines(path_key)
+            end_ln = len(lines) if lines else 100_000
+            merged = [(1, max(1, end_ln))]
+        else:
+            merged = SourceLedger.merge_spans(spans, gap=1)
+
+        if merged:
+            out[rel] = merge_ranges([*out.get(rel, []), *merged])
+    return out
 
 
-def _build_action_system_prompt(max_steps: int, is_write_op: bool) -> str:
+def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
     depth_guidance = (
-        "当前动作是【写操作/状态变更】：请务必顺着真实字段类型与调用链向下追到真正的业务校验、状态拦截、落库或异步任务实现，不要停留在薄层 Controller 转发壳；优先挖出异常/拦截分支（is_negative_branch=true）。"
+        "当前动作是【写操作/状态变更】：请顺着真实调用链追到核心业务校验、状态流转、写库或异步任务实现，"
+        "不要停留在薄层 Controller/Facade 转发壳；优先提取异常/拦截分支（is_negative_branch=true）。"
         if is_write_op
-        else "当前动作是【只读查询】：重点确认筛选条件、排序分页、权限过滤与返回口径即可，取证充分后尽早止损，无需深挖底层框架。"
+        else "当前动作是【只读查询】：确认筛选条件、排序分页、权限过滤与返回口径即可，证据充分后尽早停止工具调用并输出结案 JSON。"
     )
     return (
         "你是代码取证与规则提炼专家，正在执行【阶段 S2：围绕单个 BehaviorUnit 的按需渐进取证】。\n"
-        f"{depth_guidance}\n"
-        f"你最多可执行 {max_steps} 轮工具调用。每轮必须且只能输出一个合法 JSON 对象，格式为以下二者之一：\n"
-        "1) 调用只读工具继续取证：\n"
-        '   {"tool": "read_code_lines", "args": {"file_path": "...", "start_line": 1, "end_line": 80}, "why": "..."}\n'
-        '   {"tool": "find_symbol", "args": {"symbol": "RegenerateSlice", "file_hint": "action"}, "why": "..."}\n'
-        '   {"tool": "search_code", "args": {"query": "regenerateSliceService", "path_prefix": "..."}, "why": "..."}\n'
-        "2) 取证充分后立即止损提交结果：\n"
-        "   {\n"
-        '     "done": true,\n'
-        '     "updated_inputs": ["字段1(必填)"],\n'
-        '     "updated_outputs": ["返回/反馈"],\n'
-        '     "affected_tables": ["table_name"],\n'
-        '     "new_shared_contexts": [],\n'
-        '     "rules": [\n'
-        "       {\n"
-        '         "rule_id": "R1",\n'
-        '         "action_ids": ["ACT_01"],\n'
-        '         "category": "validation|permission_guard|state_transition|calculation|ui_interaction",\n'
-        '         "condition": "触发或判定条件",\n'
-        '         "constraint_or_logic": "业务约束或处理逻辑",\n'
-        '         "outcome": "执行结果或错误提示",\n'
-        '         "is_negative_branch": true,\n'
-        '         "shared_context_refs": [],\n'
-        '         "anchors": [{"file_path": "...", "start_line": 10, "end_line": 20, "symbol": "...", "tier": "backend_domain"}]\n'
-        "       }\n"
-        "     ]\n"
-        "   }\n"
-        "硬性防幻觉纪律：\n"
-        "- 当你看到类似 `fooService.execute(...)` 这种通用方法名时，先用 read_code_lines 查看当前类字段/导入声明以确定真实类名，再用 find_symbol 精确定位目标类，切勿猜测。\n"
-        "- 每条 RuleAtom 的 anchors 必须严格落在你已通过 read_code_lines 实际读到过的真实文件与行号范围内。\n"
-        "- 跳过纯 getter/setter/DTO 结构体与无关 XML 样板，只取证支撑业务规则的核心代码。"
+        f"{depth_guidance}\n\n"
+        "可用只读工具（由本地 CodeGraph SQLite 图谱与 SourceLedger 驱动，支持单轮并行调用多个工具）：\n"
+        "1. `codegraph_explore`（首选）：按类名/符号名/路径查 CodeGraph 节点，一次返回带行号源码片段及 2 跳调用与实现关系。\n"
+        "2. `outline_file`：查看大文件的类字段/方法大纲与行号，避免盲读上百行无关代码。\n"
+        "3. `read_code_lines`：按精确行号区间精读源码（单次最多 200 行）。\n"
+        "4. `search_code`：按关键字或正则检索字段声明/调用点（支持 `path_glob` 与 `context_lines`）。\n\n"
+        f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
+        "- 遇到 `xxxService.execute(...)` 等通用方法名委托时，优先用 `search_code(keyword='xxxService', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
+        "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并输出结构化 ActionExtractionOutput JSON。\n"
+        "- 每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
+        "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
     )
 
 
-def _execute_tool(nav: CodeNavigator, tool: str, args: Dict[str, Any]) -> Tuple[str, str]:
-    if tool == "read_code_lines":
-        fp = str(args.get("file_path") or "")
-        s = int(args.get("start_line") or 1)
-        e = int(args["end_line"]) if args.get("end_line") is not None else None
-        out = nav.read_code_lines(fp, s, e)
-        return out, f"read {fp}:{s}-{e or '?'}"
-    if tool == "find_symbol":
-        sym = str(args.get("symbol") or "")
-        hint = args.get("file_hint")
-        out = nav.find_symbol(sym, file_hint=str(hint) if hint else None)
-        return out, f"find_symbol {sym}"
-    if tool == "search_code":
-        q = str(args.get("query") or "")
-        prefix = args.get("path_prefix")
-        out = nav.search_code(q, path_prefix=str(prefix) if prefix else None)
-        return out, f"search_code {q}"
-    return f"[ERROR] 不支持的工具名: {tool}，请使用 read_code_lines / find_symbol / search_code", f"invalid:{tool}"
+def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
+    txt = (content or "").strip()
+    if len(txt) > limit:
+        txt = txt[:limit] + "\n... [内容过长已折叠]"
+    return {"role": "assistant", "content": txt or "[空响应]"}
 
 
 class DemandDrivenActionRetriever:
-    """S2: Per-BehaviorUnit bounded progressive retrieval loop (zero static 24k pre-packing)."""
+    """S2: Per-BehaviorUnit native tool loop backed by CodeGraph (GraphStore + LocalCodeGraphToolkit + SourceLedger)."""
 
     def __init__(
         self,
-        navigator: CodeNavigator,
+        project_root: Path,
+        *,
+        client_root: Optional[Path] = None,
+        repo_index: Optional[RepoIndex] = None,
+        graph_store: Optional[GraphStore] = None,
         budget: Optional[ActionPullBudget] = None,
     ) -> None:
-        self.navigator = navigator
+        self.project_root = project_root.resolve()
+        self.client_root = client_root.resolve() if client_root else self.project_root
+        self.repo_index = repo_index or RepoIndex(str(self.project_root))
+        self.graph_store = graph_store or GraphStore(
+            str(self.project_root), repo_index=self.repo_index
+        )
         self.budget = budget or ActionPullBudget()
+
+    def _seed_entry_snippets(
+        self,
+        behavior: BehaviorUnit,
+        endpoints_by_key: Dict[str, EndpointEntry],
+        toolkit: LocalCodeGraphToolkit,
+    ) -> Tuple[List[str], int]:
+        """Step 0: Read ONLY depth=0 entry method(s) via toolkit so SourceLedger records exact spans."""
+        snippets: List[str] = []
+        chars = 0
+        for ep_key in behavior.api_endpoints:
+            ep = endpoints_by_key.get(ep_key)
+            if ep is None or not ep.entry_file:
+                continue
+            s = max(1, ep.entry_start_line)
+            e = ep.entry_end_line if ep.entry_end_line >= s else s + self.budget.entry_preview_lines - 1
+            if self.graph_store.is_indexed():
+                if enc := self.graph_store.find_enclosing_node(ep.entry_file, s):
+                    s = max(1, enc[0])
+                    e = max(s, enc[1])
+            e = min(e, s + self.budget.entry_preview_lines - 1)
+            code = toolkit.read_code_lines(ep.entry_file, start=s, end=e)
+            chars += len(code)
+            snippets.append(
+                f"### 入口 `{ep_key}` ({ep.entry_symbol or 'entry'} @ {ep.entry_file}:{s}-{e})\n"
+                f"```\n{code}\n```"
+            )
+        return snippets, chars
 
     def pull_action(
         self,
         behavior: BehaviorUnit,
         endpoints_by_key: Dict[str, EndpointEntry],
         shared_contexts: List[SharedContextAtom],
-        chat_fn: ChatCallable,
+        provider: IModelProvider,
         *,
         reflow_findings: Optional[List[GateFinding]] = None,
         previous_rules: Optional[List[RuleAtom]] = None,
     ) -> ActionEvidenceResult:
-        """Pull evidence strictly for ONE BehaviorUnit until sufficient or stop-loss hits."""
-        action_nav = self.navigator.fork_for_action(
-            max_read_chars=self.budget.max_chars_per_action,
-            max_lines_per_call=self.budget.max_lines_per_read,
+        """Execute bounded EXPLORE (native CodeGraph tools) -> DRAFT (schema JSON) for ONE BehaviorUnit."""
+        t0 = time.monotonic()
+        ledger = SourceLedger(
+            str(self.project_root),
+            str(self.client_root),
+            repo_index=self.repo_index,
+            graph_store=self.graph_store,
         )
-        max_steps = (
-            self.budget.write_max_steps
+        toolkit = LocalCodeGraphToolkit(
+            project_root=str(self.project_root),
+            client_root=str(self.client_root),
+            repo_index=self.repo_index,
+            graph_store=self.graph_store,
+            ledger=ledger,
+        )
+        registry = toolkit.build_registry(max_output_chars=self.budget.max_tool_output_chars)
+        openai_tools = registry.to_openai_tools()
+
+        max_tool_turns = (
+            self.budget.write_max_tool_turns
             if behavior.is_write_op
-            else self.budget.read_max_steps
+            else self.budget.read_max_tool_turns
         )
         if reflow_findings:
-            max_steps = min(max_steps, 4)
+            max_tool_turns = min(max_tool_turns, 4)
 
-        # Load ONLY the entry method coordinate(s) for this single action (Step 0).
-        entry_snippets: List[str] = []
-        for ep_key in behavior.api_endpoints:
-            ep = endpoints_by_key.get(ep_key)
-            if ep is None or not ep.entry_file:
-                continue
-            end_ln = (
-                ep.entry_end_line
-                if ep.entry_end_line >= ep.entry_start_line
-                else ep.entry_start_line + self.budget.entry_preview_lines - 1
-            )
-            end_ln = min(end_ln, ep.entry_start_line + self.budget.entry_preview_lines - 1)
-            code = action_nav.read_code_lines(ep.entry_file, ep.entry_start_line, end_ln)
-            entry_snippets.append(
-                f"### 入口 `{ep_key}` ({ep.entry_symbol or 'entry'} @ {ep.entry_file}:{ep.entry_start_line})\n"
-                f"```\n{code}\n```"
-            )
-
+        entry_snippets, chars_read = self._seed_entry_snippets(
+            behavior, endpoints_by_key, toolkit
+        )
         ctx_summary = [
             {"context_id": c.context_id, "name": c.name, "summary": c.summary}
             for c in shared_contexts
@@ -166,8 +202,12 @@ class DemandDrivenActionRetriever:
         user_sections = [
             f"## 目标业务动作（单动作聚焦）\n{behavior.model_dump_json(indent=2)}",
             f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}",
-            "## 起始后端入口源码（未预展开调用树，请按需逐跳取证）\n"
-            + ("\n\n".join(entry_snippets) if entry_snippets else "（该动作暂无定位到的后端入口，可用 search_code / find_symbol 查证）"),
+            "## 起始后端入口源码（未预展开调用树，请使用 CodeGraph 工具按需逐跳取证）\n"
+            + (
+                "\n\n".join(entry_snippets)
+                if entry_snippets
+                else "（该动作暂无定位到的后端入口，请用 codegraph_explore / search_code 查证）"
+            ),
         ]
         if reflow_findings:
             user_sections.append(
@@ -180,116 +220,241 @@ class DemandDrivenActionRetriever:
                 + json.dumps([r.model_dump() for r in previous_rules], ensure_ascii=False, indent=2)
             )
 
-        messages: List[Dict[str, str]] = [
-            {"role": "system", "content": _build_action_system_prompt(max_steps, behavior.is_write_op)},
+        messages: List[Dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": _build_action_system_prompt(max_tool_turns, behavior.is_write_op),
+            },
             {"role": "user", "content": "\n\n".join(user_sections)},
         ]
 
-        tool_calls: List[ToolCallRecord] = []
-        stop_reason = "max_steps_reached"
-        parsed_done: Optional[Dict[str, Any]] = None
+        tool_calls_log: List[ToolCallRecord] = []
+        tool_turns = 0
+        total_llm_turns = 0
+        format_retries = 0
+        phase = "EXPLORE"
+        stop_reason = "done"
+        disable_reasoning_next = False
+        extracted: Optional[ActionExtractionOutput] = None
+        max_loop_turns = max_tool_turns + self.budget.max_format_retries + 4
 
-        for step in range(1, max_steps + 2):
-            raw = chat_fn(messages)
-            messages.append({"role": "assistant", "content": raw})
-            try:
-                obj = json.loads(_extract_json_payload(raw))
-            except Exception as exc:
-                if step > max_steps:
-                    stop_reason = f"parse_error:{exc}"
+        for _ in range(max_loop_turns):
+            if tool_turns >= max_tool_turns or chars_read >= self.budget.max_chars_per_action:
+                if phase == "EXPLORE":
+                    stop_reason = (
+                        "budget_exhausted"
+                        if chars_read >= self.budget.max_chars_per_action
+                        else "max_tool_turns_reached"
+                    )
+                    phase = "DRAFT"
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"【直接输出模式 | {stop_reason}】探索工具已关闭。"
+                                "请严格基于上述已读取的真实源码，直接输出合法的 ActionExtractionOutput JSON。"
+                            ),
+                        }
+                    )
+
+            can_tools = phase == "EXPLORE"
+            effort = "none" if disable_reasoning_next else None
+            disable_reasoning_next = False
+
+            total_llm_turns += 1
+            stage = "POC_S2_EXPLORE" if can_tools else "POC_S2_DRAFT"
+            with llm_call_stage(stage):
+                turn = provider.chat_turn(
+                    messages,
+                    tools=openai_tools if can_tools else None,
+                    tool_choice="auto" if can_tools else None,
+                    temperature=0.0,
+                    max_tokens=8192,
+                    reasoning_effort=effort,
+                    response_schema=None if can_tools else ActionExtractionOutput,
+                )
+
+            # Native tool calls (EXPLORE phase)
+            if turn.tool_calls:
+                messages.append(
+                    turn.raw_assistant_msg
+                    or {
+                        "role": "assistant",
+                        "content": turn.content,
+                        "tool_calls": [
+                            {
+                                "id": c.id,
+                                "type": "function",
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": c.arguments
+                                    if isinstance(c.arguments, str)
+                                    else json.dumps(c.arguments, ensure_ascii=False),
+                                },
+                            }
+                            for c in turn.tool_calls
+                        ],
+                    }
+                )
+                if not can_tools:
+                    for tc in turn.tool_calls:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": "[工具已关闭] 请直接输出 ActionExtractionOutput JSON。",
+                            }
+                        )
+                    continue
+
+                tool_turns += 1
+                batch = turn.tool_calls[: self.budget.max_calls_per_turn]
+                exec_map = {}
+                if len(batch) >= 2:
+                    with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                        futs = {
+                            idx: pool.submit(registry.execute, tc.name, tc.arguments)
+                            for idx, tc in enumerate(batch)
+                        }
+                        exec_map = {idx: f.result() for idx, f in futs.items()}
+                else:
+                    for idx, tc in enumerate(batch):
+                        exec_map[idx] = registry.execute(tc.name, tc.arguments)
+
+                for idx, tc in enumerate(turn.tool_calls):
+                    if idx >= self.budget.max_calls_per_turn:
+                        out_text = f"[已跳过] 单轮工具调用超过上限 ({self.budget.max_calls_per_turn})"
+                    else:
+                        tres = exec_map[idx]
+                        out_text = tres.output
+                        if (
+                            chars_read >= self.budget.max_chars_per_action
+                            and len(out_text) > self.budget.soft_tool_output_chars
+                        ):
+                            out_text = (
+                                out_text[: self.budget.soft_tool_output_chars]
+                                + "\n... (当前动作已达字符软预算，已截断)"
+                            )
+                        chars_read += len(out_text)
+                        tool_calls_log.append(
+                            ToolCallRecord(
+                                turn=tool_turns,
+                                tool=tc.name,
+                                args=tres.normalized_args or tc.arguments,
+                                ok=tres.ok,
+                                result_chars=len(out_text),
+                            )
+                        )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": out_text,
+                        }
+                    )
+                continue
+
+            # Truncation guard -> retry with reasoning_effort="none" without consuming tool_turns
+            if turn.truncated:
+                format_retries += 1
+                disable_reasoning_next = True
+                phase = "DRAFT"
+                if format_retries > self.budget.max_format_retries:
+                    stop_reason = "truncated"
                     break
                 messages.append(
                     {
                         "role": "user",
-                        "content": f"[FORMAT_ERROR] 返回不是合法 JSON（{exc}）。请严格输出工具调用 JSON 或 done=true 结案 JSON。",
+                        "content": "上一轮输出因触及长度上限被截断，请精简描述并直接输出完整合法的 ActionExtractionOutput JSON。",
                     }
                 )
                 continue
 
-            if obj.get("done") is True or "rules" in obj:
-                parsed_done = obj
-                stop_reason = "done"
-                break
+            # No tool calls -> validate structured output or transition to DRAFT
+            if isinstance(turn.parsed_dict, dict):
+                try:
+                    extracted = ActionExtractionOutput.model_validate(turn.parsed_dict)
+                    if stop_reason not in ("budget_exhausted", "max_tool_turns_reached"):
+                        stop_reason = "done"
+                    break
+                except Exception as exc:
+                    format_retries += 1
+                    phase = "DRAFT"
+                    if format_retries > self.budget.max_format_retries:
+                        stop_reason = f"schema_error:{exc}"
+                        break
+                    err = format_validation_error(
+                        exc,
+                        raw_data=turn.parsed_dict,
+                        root_model=ActionExtractionOutput,
+                        max_groups=5,
+                        max_chars=600,
+                    )
+                    messages.append(_compact_assistant_msg(turn.content))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"### [JSON Schema 校验失败 - 请仅修正以下字段后重新输出合法 JSON]\n{err}",
+                        }
+                    )
+                    continue
 
-            tool_name = str(obj.get("tool") or "").strip()
-            tool_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
-
-            if step > max_steps or action_nav.remaining_chars < 80:
-                stop_reason = (
-                    "budget_exhausted" if action_nav.remaining_chars < 80 else "max_steps_reached"
-                )
+            # Plain text response without JSON -> switch to DRAFT with response_schema
+            if can_tools:
+                phase = "DRAFT"
+                messages.append(_compact_assistant_msg(turn.content))
                 messages.append(
                     {
                         "role": "user",
-                        "content": (
-                            f"[STOP_LOSS:{stop_reason}] 已达当前动作取证上限，禁止继续调用工具。"
-                            "请立刻基于已观察到的源码输出 `{\"done\": true, \"rules\": [...], ...}` 结案 JSON。"
-                        ),
+                        "content": "探索已完成，请严格按照 ActionExtractionOutput JSON Schema 输出最终结构化 JSON。",
                     }
                 )
-                final_raw = chat_fn(messages)
-                try:
-                    parsed_done = json.loads(_extract_json_payload(final_raw))
-                except Exception:
-                    parsed_done = None
-                break
+                continue
 
-            tool_out, summary = _execute_tool(action_nav, tool_name, tool_args)
-            tool_calls.append(
-                ToolCallRecord(
-                    step=step,
-                    tool=tool_name,
-                    args=tool_args,
-                    result_chars=len(tool_out),
-                    summary=summary,
-                )
-            )
-            remaining_steps = max_steps - step
+            format_retries += 1
+            if format_retries > self.budget.max_format_retries:
+                stop_reason = "invalid_json"
+                break
+            messages.append(_compact_assistant_msg(turn.content))
             messages.append(
                 {
                     "role": "user",
-                    "content": (
-                        f"[TOOL_RESULT step={step} | remaining_steps={remaining_steps} | "
-                        f"remaining_chars={action_nav.remaining_chars}]\n{tool_out}"
-                    ),
+                    "content": "输出不是合法 JSON 对象，请直接输出以 `{` 开头、以 `}` 结尾的 ActionExtractionOutput JSON。",
                 }
             )
 
         rules: List[RuleAtom] = []
-        new_ctxs: List[SharedContextAtom] = []
         updated_inputs: List[str] = []
         updated_outputs: List[str] = []
         affected_tables: List[str] = []
+        new_ctxs: List[SharedContextAtom] = []
 
-        if isinstance(parsed_done, dict):
-            updated_inputs = [str(x) for x in parsed_done.get("updated_inputs") or [] if str(x).strip()]
-            updated_outputs = [str(x) for x in parsed_done.get("updated_outputs") or [] if str(x).strip()]
-            affected_tables = [str(x) for x in parsed_done.get("affected_tables") or [] if str(x).strip()]
-            for raw_ctx in parsed_done.get("new_shared_contexts") or []:
-                try:
-                    new_ctxs.append(SharedContextAtom.model_validate(raw_ctx))
-                except Exception:
-                    continue
-            for idx, raw_r in enumerate(parsed_done.get("rules") or [], start=1):
-                if not isinstance(raw_r, dict):
-                    continue
-                fixed = dict(raw_r)
-                fixed.setdefault("rule_id", f"{behavior.action_id}_R{idx}")
-                if not fixed.get("action_ids"):
-                    fixed["action_ids"] = [behavior.action_id]
-                elif behavior.action_id not in fixed["action_ids"]:
-                    fixed["action_ids"] = [behavior.action_id, *fixed["action_ids"]]
-                try:
-                    rules.append(RuleAtom.model_validate(fixed))
-                except Exception:
-                    continue
+        if extracted is not None:
+            updated_inputs = [x.strip() for x in extracted.updated_inputs if x.strip()]
+            updated_outputs = [x.strip() for x in extracted.updated_outputs if x.strip()]
+            affected_tables = [x.strip() for x in extracted.affected_tables if x.strip()]
+            new_ctxs = list(extracted.new_shared_contexts)
+            for idx, r in enumerate(extracted.rules, start=1):
+                rid = r.rule_id.strip() if r.rule_id else f"{behavior.action_id}_R{idx}"
+                aids = list(r.action_ids) if r.action_ids else [behavior.action_id]
+                if behavior.action_id not in aids:
+                    aids = [behavior.action_id, *aids]
+                rules.append(r.model_copy(update={"rule_id": rid, "action_ids": aids}))
 
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         trace = ActionPullTrace(
             action_id=behavior.action_id,
-            steps_taken=len(tool_calls),
-            chars_read=action_nav.chars_read,
-            observed_ranges=action_nav.observed_ranges,
-            tool_calls=tool_calls,
+            tool_turns=tool_turns,
+            total_llm_turns=total_llm_turns,
+            chars_read=chars_read,
+            elapsed_ms=elapsed_ms,
+            codegraph_indexed=self.graph_store.is_indexed(),
+            observed_ranges=export_observed_ranges(
+                ledger, self.project_root, self.client_root
+            ),
+            tool_calls=tool_calls_log,
             stop_reason=stop_reason,
         )
         return ActionEvidenceResult(
@@ -310,7 +475,6 @@ def assemble_ledger(
     """S3 Assembly: merge per-action evidence, deduplicate shared rules, and re-number BR_xxx."""
     results_by_id = {res.action_id: res for res in action_results}
 
-    # 1. Enrich behaviors & collect shared contexts + observed_ranges
     merged_behaviors: List[BehaviorUnit] = []
     ctx_by_id: Dict[str, SharedContextAtom] = {
         c.context_id: c for c in plan.shared_contexts
@@ -341,7 +505,6 @@ def assemble_ledger(
     for fp in list(observed_ranges.keys()):
         observed_ranges[fp] = merge_ranges(observed_ranges[fp])
 
-    # 2. Deduplicate cross-action shared rules by canonical anchor signature + category + branch
     dedup_rules: List[RuleAtom] = []
     sig_to_idx: Dict[Tuple[Any, ...], int] = {}
 
@@ -375,7 +538,6 @@ def assemble_ledger(
                 sig_to_idx[dedup_key] = len(dedup_rules)
                 dedup_rules.append(rule)
 
-    # 3. Assign clean sequential BR_001..BR_N IDs
     numbered_rules = [
         r.model_copy(update={"rule_id": f"BR_{idx:03d}"})
         for idx, r in enumerate(dedup_rules, start=1)

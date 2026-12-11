@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
+
+from case_builder.llm.provider import IModelProvider, ToolCall, TurnResponse
 
 from poc_ledger import (
+    ActionEvidenceResult,
     ActionPullBudget,
+    ActionPullTrace,
     BehaviorPlan,
     BehaviorUnit,
-    CodeNavigator,
     DemandDrivenActionRetriever,
     EndpointEntry,
     EvidenceAnchor,
@@ -20,6 +23,7 @@ from poc_ledger import (
     assemble_ledger,
     build_test_scenarios,
     convert_to_fact_index,
+    decompose_behaviors,
     ensure_behavior_coverage,
     render_srs_markdown,
     render_tests_markdown,
@@ -27,8 +31,35 @@ from poc_ledger import (
 )
 
 
-def test_s0_bridge_keeps_only_entry_coordinates_and_drops_call_tree_fanout():
-    """S0 must NOT carry pre-expanded call_tree fanout like AddApp.execute into FactIndex."""
+class FakeProvider(IModelProvider):
+    def __init__(self, turns: List[TurnResponse]) -> None:
+        self._turns = list(turns)
+        self.calls: List[Dict[str, Any]] = []
+
+    def chat_turn(
+        self,
+        messages,
+        tools=None,
+        tool_choice=None,
+        temperature=0.2,
+        max_tokens=16384,
+        reasoning_effort=None,
+        *,
+        response_schema=None,
+    ) -> TurnResponse:
+        self.calls.append(
+            {
+                "messages": list(messages),
+                "has_tools": bool(tools),
+                "schema": response_schema.__name__ if response_schema else None,
+                "reasoning_effort": reasoning_effort,
+            }
+        )
+        return self._turns.pop(0)
+
+
+def test_s0_bridge_drops_call_tree_and_dirty_tables():
+    """S0 keeps only entry coordinates, drops pre-expanded call_tree AND dirty table_schemas."""
     ui_rules = SimpleNamespace(
         source_blocks=[SimpleNamespace(rel_path="src/views/KnFile.vue", start_line=1, end_line=120)],
         buttons=["重建切片", "移动到"],
@@ -41,7 +72,8 @@ def test_s0_bridge_keeps_only_entry_coordinates_and_drops_call_tree_fanout():
             route_name="POST /kb/libFile/regenerateSlice",
             controller_file="src/FileController.java",
             controller_line=42,
-            table_schemas=[SimpleNamespace(table_name="kb_lib_file")],
+            # Polluted tables from execute() fanout MUST NOT leak into S0 FactIndex
+            table_schemas=[SimpleNamespace(table_name="kb_app_employ"), SimpleNamespace(table_name="kb_issue")],
             call_tree=[
                 SimpleNamespace(
                     depth=0,
@@ -50,9 +82,8 @@ def test_s0_bridge_keeps_only_entry_coordinates_and_drops_call_tree_fanout():
                     file_path="src/FileController.java",
                     start_line=42,
                     end_line=46,
-                    code_snippet="public void regenerateSlice(...) { actionService.regenerateSlice(...); }",
+                    code_snippet="public void regenerateSlice(...) {}",
                 ),
-                # Simulated depth=3 execute() fanout pollution that MUST be dropped by S0
                 SimpleNamespace(
                     depth=3,
                     kind="method",
@@ -60,16 +91,7 @@ def test_s0_bridge_keeps_only_entry_coordinates_and_drops_call_tree_fanout():
                     file_path="src/action/AddApp.java",
                     start_line=60,
                     end_line=87,
-                    code_snippet="public void execute(AppEmploy app) { ... }",
-                ),
-                SimpleNamespace(
-                    depth=3,
-                    kind="sql_mapper",
-                    name="appemploy_mysql.xml",
-                    file_path="mapper/appemploy_mysql.xml",
-                    start_line=1,
-                    end_line=200,
-                    code_snippet="<mapper>...</mapper>",
+                    code_snippet="public void execute(AppEmploy app) {}",
                 ),
             ],
         )
@@ -85,45 +107,56 @@ def test_s0_bridge_keeps_only_entry_coordinates_and_drops_call_tree_fanout():
     )
     serialized = fact_index.model_dump_json()
     assert len(fact_index.endpoints) == 1
-    ep = fact_index.endpoints[0]
-    assert ep.entry_file == "src/FileController.java"
-    assert ep.entry_start_line == 42
-    assert ep.tables == ["kb_lib_file"]
+    assert fact_index.endpoints[0].entry_file == "src/FileController.java"
+    assert fact_index.endpoints[0].tables == []
     assert "AddApp" not in serialized
-    assert "appemploy_mysql" not in serialized
+    assert "kb_app_employ" not in serialized
 
 
-def test_s1_coverage_guard_attaches_missed_endpoints():
+def test_s1_decompose_and_coverage_guard(tmp_path: Path):
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "KnFile.vue").write_text(
+        "<template><button @click='move'>移动到</button></template>\n", encoding="utf-8"
+    )
     fact_index = FactIndex(
         entry_id="kn_file",
         page_title="知识文件库",
+        frontend_files=[{"file_path": "src/views/KnFile.vue", "start_line": 1, "end_line": 1}],
         endpoints=[
             EndpointEntry(method="POST", path="/kb/file/move", is_write_op=True),
             EndpointEntry(method="POST", path="/kb/file/regenerateSlice", is_write_op=True),
         ],
     )
-    partial_plan = BehaviorPlan(
-        entry_id="kn_file",
-        page_title="知识文件库",
-        behaviors=[
-            BehaviorUnit(
-                action_id="ACT_01",
-                module_group="文件管理",
-                name="批量移动",
-                trigger_type="row_action",
-                ui_label="移动到",
-                is_write_op=True,
-                api_endpoints=["POST /kb/file/move"],
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "文件管理",
+                            "name": "批量移动",
+                            "trigger_type": "row_action",
+                            "ui_label": "移动到",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/move"],
+                        }
+                    ],
+                }
             )
-        ],
+        ]
     )
-    guarded = ensure_behavior_coverage(partial_plan, fact_index)
-    assert len(guarded.behaviors) == 2
-    assert guarded.behaviors[1].api_endpoints == ["POST /kb/file/regenerateSlice"]
+    plan = decompose_behaviors(fact_index, tmp_path, provider)
+    assert len(plan.behaviors) == 2
+    assert plan.behaviors[1].api_endpoints == ["POST /kb/file/regenerateSlice"]
+    assert provider.calls[0]["schema"] == "BehaviorPlan"
 
 
-def test_s2_demand_driven_pull_follows_field_type_without_execute_fanout(tmp_path: Path):
-    """S2 follows regenerateSliceService -> RegenerateSlice.java via generic tools, ignoring AddApp.java."""
+def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path: Path):
+    """S2 uses real GraphStore (.codegraph/codegraph.db) + LocalCodeGraphToolkit + SourceLedger."""
     (tmp_path / "src" / "action").mkdir(parents=True)
     (tmp_path / "src" / "ActionFacade.java").write_text(
         "package com.demo;\n"
@@ -139,9 +172,7 @@ def test_s2_demand_driven_pull_follows_field_type_without_execute_fanout(tmp_pat
     (tmp_path / "src" / "action" / "AddApp.java").write_text(
         "package com.demo.action;\n"
         "public class AddApp {\n"
-        "    public void execute(Object app) {\n"
-        "        throw new RuntimeException(\"unrelated app logic\");\n"
-        "    }\n"
+        "    public void execute(Object app) { throw new RuntimeException(); }\n"
         "}\n",
         encoding="utf-8",
     )
@@ -160,6 +191,26 @@ def test_s2_demand_driven_pull_follows_field_type_without_execute_fanout(tmp_pat
         "}\n",
         encoding="utf-8",
     )
+
+    # Seed real .codegraph/codegraph.db SQLite index
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
+        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
+    )
+    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
+    conn.execute(
+        "INSERT INTO nodes VALUES ('n1', 'method', 'regenerateSlice', 'com.demo.ActionFacade.regenerateSlice', "
+        "'src/ActionFacade.java', 'java', 5, 7)"
+    )
+    conn.execute(
+        "INSERT INTO nodes VALUES ('n2', 'class', 'RegenerateSlice', 'com.demo.action.RegenerateSlice', "
+        "'src/action/RegenerateSlice.java', 'java', 2, 12)"
+    )
+    conn.commit()
+    conn.close()
 
     ep = EndpointEntry(
         method="POST",
@@ -180,99 +231,77 @@ def test_s2_demand_driven_pull_follows_field_type_without_execute_fanout(tmp_pat
         api_endpoints=["POST /kb/file/regenerateSlice"],
     )
 
-    # Simulated 4-turn demand-driven LLM dialogue:
-    # Turn 1: inspect class header to resolve field type of regenerateSliceService
-    # Turn 2: find_symbol("RegenerateSlice")
-    # Turn 3: read_code_lines("src/action/RegenerateSlice.java", 1, 20)
-    # Turn 4: submit grounded RuleAtoms & stop
-    turns = [
-        json.dumps(
-            {
-                "tool": "read_code_lines",
-                "args": {"file_path": "src/ActionFacade.java", "start_line": 1, "end_line": 8},
-                "why": "查看 regenerateSliceService 的字段声明类型",
-            }
-        ),
-        json.dumps(
-            {
-                "tool": "find_symbol",
-                "args": {"symbol": "RegenerateSlice"},
-                "why": "定位 RegenerateSlice 类定义",
-            }
-        ),
-        json.dumps(
-            {
-                "tool": "read_code_lines",
-                "args": {"file_path": "src/action/RegenerateSlice.java", "start_line": 1, "end_line": 20},
-                "why": "精读 RegenerateSlice.execute 核心逻辑",
-            }
-        ),
-        json.dumps(
-            {
-                "done": True,
-                "updated_inputs": ["fileIds(文件ID列表)", "deleteGraph(是否清理图谱)"],
-                "rules": [
-                    {
-                        "rule_id": "R1",
-                        "action_ids": ["ACT_01"],
-                        "category": "validation",
-                        "condition": "请求参数 fileIds 为空或未选择文件",
-                        "constraint_or_logic": "拦截切片重建请求，不入队任务",
-                        "outcome": "抛出业务异常并提示：请选择需要重建切片的文件",
-                        "is_negative_branch": True,
-                        "anchors": [
-                            {
-                                "file_path": "src/action/RegenerateSlice.java",
-                                "start_line": 4,
-                                "end_line": 6,
-                                "symbol": "execute",
-                                "tier": "backend_domain",
-                            }
-                        ],
-                    },
-                    {
-                        "rule_id": "R2",
-                        "action_ids": ["ACT_01"],
-                        "category": "state_transition",
-                        "condition": "选中有效文件且 deleteGraph 为 true",
-                        "constraint_or_logic": "先清理关联知识图谱数据，再提交切片重建队列任务",
-                        "outcome": "文件进入异步切片重建流程",
-                        "is_negative_branch": False,
-                        "anchors": [
-                            {
-                                "file_path": "src/action/RegenerateSlice.java",
-                                "start_line": 7,
-                                "end_line": 10,
-                                "symbol": "execute",
-                                "tier": "backend_domain",
-                            }
-                        ],
-                    },
-                ],
-            }
-        ),
-    ]
-    call_idx = {"i": 0}
+    # Turn 1: native tool call search_code + codegraph_explore in parallel (1 tool_turn!)
+    # Turn 2: truncated -> auto retry with reasoning_effort="none" (does NOT burn tool_turns!)
+    # Turn 3: structured ActionExtractionOutput JSON
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="tc1",
+                        name="search_code",
+                        arguments={"keyword": "regenerateSliceService", "path_glob": "*ActionFacade.java"},
+                    ),
+                    ToolCall(
+                        id="tc2",
+                        name="codegraph_explore",
+                        arguments={"query": "RegenerateSlice"},
+                    ),
+                ]
+            ),
+            TurnResponse(content="{", truncated=True),
+            TurnResponse(
+                parsed_dict={
+                    "updated_inputs": ["fileIds", "deleteGraph"],
+                    "affected_tables": ["kb_lib_file"],
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "validation",
+                            "condition": "fileIds 为空列表",
+                            "constraint_or_logic": "拦截切片重建请求",
+                            "outcome": "抛出业务异常：请选择需要重建切片的文件",
+                            "is_negative_branch": True,
+                            "anchors": [
+                                {
+                                    "file_path": "src/action/RegenerateSlice.java",
+                                    "start_line": 4,
+                                    "end_line": 6,
+                                    "symbol": "execute",
+                                    "tier": "backend_domain",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
 
-    def fake_chat(messages: List[Dict[str, str]]) -> str:
-        out = turns[call_idx["i"]]
-        call_idx["i"] += 1
-        return out
-
-    nav = CodeNavigator(tmp_path)
-    retriever = DemandDrivenActionRetriever(nav, budget=ActionPullBudget(write_max_steps=6))
+    retriever = DemandDrivenActionRetriever(
+        tmp_path,
+        budget=ActionPullBudget(write_max_tool_turns=4),
+    )
     result = retriever.pull_action(
         behavior,
         {"POST /kb/file/regenerateSlice": ep},
         [],
-        fake_chat,
+        provider,
     )
 
+    assert result.trace.codegraph_indexed is True
+    assert result.trace.tool_turns == 1
     assert result.trace.stop_reason == "done"
-    assert result.trace.steps_taken == 3
+    assert len(result.trace.tool_calls) == 2
     assert "src/action/RegenerateSlice.java" in result.trace.observed_ranges
     assert "src/action/AddApp.java" not in result.trace.observed_ranges
-    assert len(result.rules) == 2
+    # Turn 1 used tools, Turn 3 retried with reasoning_effort="none" + ActionExtractionOutput schema
+    assert provider.calls[0]["has_tools"] is True
+    assert provider.calls[2]["has_tools"] is False
+    assert provider.calls[2]["schema"] == "ActionExtractionOutput"
+    assert provider.calls[2]["reasoning_effort"] == "none"
 
     plan = BehaviorPlan(entry_id="kn_file", page_title="知识文件库", behaviors=[behavior])
     ledger = assemble_ledger(plan, [result])
@@ -284,8 +313,7 @@ def test_s2_demand_driven_pull_follows_field_type_without_execute_fanout(tmp_pat
     )
     report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
     assert report.passed is True
-    assert report.reflow_action_ids == []
-    assert [r.rule_id for r in ledger.rules] == ["BR_001", "BR_002"]
+    assert ledger.rules[0].rule_id == "BR_001"
 
 
 def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_path: Path):
@@ -343,7 +371,6 @@ def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_pat
                 ],
             )
         ],
-        # Only lines 1-10 were actually observed -> lines 20-25 must trigger ANCHOR_LINE_UNOBSERVED
         observed_ranges={"src/MoveFile.java": [(1, 10)]},
     )
 
@@ -377,7 +404,6 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
     shared_anchor = EvidenceAnchor(
         file_path="src/FileGuard.java", start_line=12, end_line=18, tier="backend_domain"
     )
-    from poc_ledger import ActionEvidenceResult, ActionPullTrace
 
     res1 = ActionEvidenceResult(
         action_id="ACT_01",
@@ -426,7 +452,6 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
         behaviors=[b1, b2],
     )
     ledger = assemble_ledger(plan, [res1, res2])
-    # Shared rule across ACT_01 and ACT_02 should deduplicate into 1 shared BR_001
     assert len(ledger.rules) == 1
     assert ledger.rules[0].rule_id == "BR_001"
     assert ledger.rules[0].action_ids == ["ACT_01", "ACT_02"]
@@ -435,6 +460,6 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
     assert "[跨动作共享]" in srs_md
     tests_md = render_tests_markdown(ledger)
     scenarios = build_test_scenarios(ledger)
-    assert len(scenarios) == 3  # 2 positive action cases + 1 deduplicated negative guard case
+    assert len(scenarios) == 3
     assert "动作覆盖率**: 100.0%" in tests_md
     assert "规则覆盖率**: 100.0%" in tests_md

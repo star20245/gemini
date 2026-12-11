@@ -1,4 +1,4 @@
-"""Isolated 5-stage PoC package: S0 FactIndex -> S1 Decompose -> S2 Demand-Driven Pull -> S3 RuleLedger & Gate -> S4 Dual-View Projection."""
+"""Isolated 5-stage PoC package backed by case_builder's GraphStore, LocalCodeGraphToolkit, SourceLedger & UniversalOpenAICompatibleProvider."""
 
 from .bridge import (
     convert_to_fact_index,
@@ -11,8 +11,7 @@ from .decomposer import (
     decompose_behaviors,
     ensure_behavior_coverage,
 )
-from .gate import validate_ledger
-from .navigator import CodeNavigator, is_range_covered, merge_ranges
+from .gate import is_range_covered, merge_ranges, validate_ledger
 from .projector import (
     build_test_scenarios,
     compute_test_target_bounds,
@@ -23,9 +22,11 @@ from .retriever import (
     ActionPullBudget,
     DemandDrivenActionRetriever,
     assemble_ledger,
+    export_observed_ranges,
 )
 from .schema import (
     ActionEvidenceResult,
+    ActionExtractionOutput,
     ActionPullTrace,
     BehaviorPlan,
     BehaviorUnit,
@@ -43,11 +44,11 @@ from .schema import (
 
 __all__ = [
     "ActionEvidenceResult",
+    "ActionExtractionOutput",
     "ActionPullBudget",
     "ActionPullTrace",
     "BehaviorPlan",
     "BehaviorUnit",
-    "CodeNavigator",
     "DemandDrivenActionRetriever",
     "EndpointEntry",
     "EvidenceAnchor",
@@ -69,6 +70,7 @@ __all__ = [
     "default_is_write_endpoint",
     "ensure_behavior_coverage",
     "export_fact_index_from_case_builder",
+    "export_observed_ranges",
     "is_range_covered",
     "merge_ranges",
     "render_srs_markdown",

@@ -1,51 +1,66 @@
 from __future__ import annotations
 
 import json
-import re
-from typing import Callable, Dict, List, Tuple
+from pathlib import Path
+from typing import List, Optional, Tuple
 
-from .navigator import CodeNavigator
+from case_builder.agent.ledger import SourceLedger
+from case_builder.llm.provider import IModelProvider, llm_call_stage
+from case_builder.utils import render_numbered_lines
+from case_builder.workspace.repo_index import RepoIndex
+
 from .schema import BehaviorPlan, BehaviorUnit, FactIndex
-
-ChatCallable = Callable[[List[Dict[str, str]]], str]
-
-
-def _extract_json_payload(raw: str) -> str:
-    text = raw.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if fence:
-        return fence.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
 
 
 def build_decompose_prompts(
     fact_index: FactIndex,
-    navigator: CodeNavigator,
+    project_root: Path,
     *,
+    client_root: Optional[Path] = None,
+    repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
 ) -> Tuple[str, str]:
-    """S1: Build compact prompts to decompose frontend + endpoint table into BehaviorUnits."""
-    fe_nav = navigator.fork_for_action(
-        max_read_chars=frontend_char_budget,
-        max_lines_per_call=300,
-    )
+    """S1: Build compact prompts from frontend source + lightweight endpoint table."""
+    proj = project_root.resolve()
+    cli = client_root.resolve() if client_root else proj
+    ridx = repo_index or RepoIndex(str(proj))
+    ledger = SourceLedger(str(proj), str(cli), repo_index=ridx)
+
     fe_blocks: List[str] = []
+    used_chars = 0
     for ref in fact_index.frontend_files:
-        if fe_nav.remaining_chars < 120:
+        remaining = frontend_char_budget - used_chars
+        if remaining < 200:
             break
-        end_ln = ref.end_line if ref.end_line >= ref.start_line else ref.start_line + 299
-        snippet = fe_nav.read_code_lines(ref.file_path, ref.start_line, end_ln)
-        if not snippet.startswith("[ERROR]"):
-            fe_blocks.append(f"### 前端文件: {ref.file_path} ({ref.role})\n```\n{snippet}\n```")
+        abs_p = ledger.safe_resolve(ref.file_path)
+        if not abs_p:
+            continue
+        lines = ridx.read_lines(abs_p)
+        if not lines:
+            continue
+        s = max(1, ref.start_line)
+        e = min(len(lines), ref.end_line) if ref.end_line >= s else min(len(lines), s + 299)
+        rendered, actual_end, _ = render_numbered_lines(
+            lines,
+            start_line=s,
+            end_line=e,
+            char_budget=min(remaining, 10_000),
+            truncation_hint="// ... (前端片段达预算截断)",
+        )
+        if rendered:
+            fe_blocks.append(
+                f"### 前端文件: {ref.file_path} (L{s}-L{actual_end}, {ref.role})\n```\n{rendered}\n```"
+            )
+            used_chars += len(rendered)
 
     ep_lines: List[str] = []
     for i, ep in enumerate(fact_index.endpoints, start=1):
         kind = "WRITE" if ep.is_write_op else "READ"
-        callsites = f" | 前端调用点: {', '.join(ep.frontend_call_sites)}" if ep.frontend_call_sites else ""
+        callsites = (
+            f" | 前端调用点: {', '.join(ep.frontend_call_sites)}"
+            if ep.frontend_call_sites
+            else ""
+        )
         entry_loc = f"{ep.entry_file}:{ep.entry_start_line}" if ep.entry_file else "未定位"
         ep_lines.append(
             f"{i:2d}. [{kind}] `{ep.method} {ep.path}` -> 后端入口 `{ep.entry_symbol or 'entry'}` ({entry_loc}){callsites}"
@@ -57,7 +72,7 @@ def build_decompose_prompts(
         "1. 提炼页面级共享状态与上下文（shared_contexts，如全局策略变量、树联动参数、公共权限/字典）。\n"
         "2. 将页面所有交互控件（按钮、行操作、表单提交、列表筛选、树事件）与后端接口聚合成清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n"
         "硬性约束：\n"
-        "- 每个后端接口（METHOD /path）必须且准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
+        "- 每个后端接口（METHOD /path）必须准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
         "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
         "- 本阶段**不需要**编造后端业务规则（RuleAtom 留给 S2 按需取证阶段）。\n"
         "- 仅输出合法的 BehaviorPlan JSON（包含 entry_id, page_title, shared_contexts, behaviors）。"
@@ -105,7 +120,7 @@ def ensure_behavior_coverage(
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[key],
-                affected_tables=list(ep.tables),
+                affected_tables=[],
             )
         )
         covered_apis.add(key)
@@ -132,7 +147,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[f"{ep.method} {ep.path}"],
-                affected_tables=list(ep.tables),
+                affected_tables=[],
             )
         )
     return BehaviorPlan(
@@ -145,20 +160,27 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
 
 def decompose_behaviors(
     fact_index: FactIndex,
-    navigator: CodeNavigator,
-    chat_fn: ChatCallable,
+    project_root: Path,
+    provider: IModelProvider,
     *,
+    client_root: Optional[Path] = None,
+    repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
 ) -> BehaviorPlan:
-    """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
+    """Execute S1 via IModelProvider.generate_structured_json with deterministic coverage guard."""
     sys_p, usr_p = build_decompose_prompts(
-        fact_index, navigator, frontend_char_budget=frontend_char_budget
+        fact_index,
+        project_root,
+        client_root=client_root,
+        repo_index=repo_index,
+        frontend_char_budget=frontend_char_budget,
     )
-    raw = chat_fn(
-        [
-            {"role": "system", "content": sys_p},
-            {"role": "user", "content": usr_p},
-        ]
-    )
-    plan = BehaviorPlan.model_validate_json(_extract_json_payload(raw))
+    with llm_call_stage("POC_S1_DECOMPOSE"):
+        plan = provider.generate_structured_json(
+            sys_p,
+            usr_p,
+            BehaviorPlan,
+            temperature=0.0,
+            max_tokens=8192,
+        )
     return ensure_behavior_coverage(plan, fact_index)

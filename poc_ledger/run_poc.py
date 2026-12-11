@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from case_builder.llm.provider import UniversalOpenAICompatibleProvider
 
 from .bridge import export_fact_index_from_case_builder
 from .decomposer import (
@@ -14,56 +16,41 @@ from .decomposer import (
     decompose_behaviors,
 )
 from .gate import validate_ledger
-from .navigator import CodeNavigator
 from .projector import render_srs_markdown, render_tests_markdown
 from .retriever import (
     ActionPullBudget,
-    ChatCallable,
     DemandDrivenActionRetriever,
     assemble_ledger,
 )
 from .schema import ActionEvidenceResult, BehaviorPlan, FactIndex, PageRuleLedger
 
 
-def make_openai_chat_fn(
-    *,
-    base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
-    model: Optional[str] = None,
-    timeout: int = 120,
-) -> ChatCallable:
-    """Zero-dependency OpenAI-compatible chat completion caller for PoC runs."""
-    url_root = (
-        base_url
-        or os.getenv("CODEGRAPH_LLM_BASE_URL")
-        or os.getenv("OPENAI_BASE_URL")
-        or ""
-    ).rstrip("/")
-    key = api_key or os.getenv("CODEGRAPH_LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-    mdl = model or os.getenv("CODEGRAPH_LLM_MODEL") or os.getenv("OPENAI_MODEL") or ""
-    if not url_root or not mdl:
-        raise ValueError(
-            "未配置 LLM 参数：请传入 --base-url / --model（或设置 CODEGRAPH_LLM_BASE_URL / CODEGRAPH_LLM_MODEL / OPENAI_* 环境变量）。"
-        )
-    endpoint = url_root if url_root.endswith("/chat/completions") else f"{url_root}/chat/completions"
+def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvider:
+    base_url = (
+        args.base_url
+        or os.environ.get("CODEGRAPH_LLM_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    )
+    model = (
+        args.model
+        or os.environ.get("CODEGRAPH_LLM_MODEL")
+        or os.environ.get("OPENAI_MODEL", "Qoder-dsf4.1")
+    )
+    api_key = (
+        args.api_key
+        or os.environ.get("CODEGRAPH_LLM_API_KEY")
+        or os.environ.get("OPENAI_API_KEY", "")
+    )
+    return UniversalOpenAICompatibleProvider(
+        base_url=base_url,
+        api_key=api_key,
+        model_name=model,
+    )
 
-    def _call(messages: List[Dict[str, str]]) -> str:
-        payload = json.dumps(
-            {
-                "model": mdl,
-                "messages": messages,
-                "temperature": 0.0,
-            }
-        ).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"] or "")
 
-    return _call
+def _resolve_client_dir(args: argparse.Namespace) -> Optional[Path]:
+    raw = getattr(args, "client_dir", None) or getattr(args, "client_root", None)
+    return Path(raw) if raw else None
 
 
 def _cmd_s0_index(args: argparse.Namespace) -> None:
@@ -72,7 +59,7 @@ def _cmd_s0_index(args: argparse.Namespace) -> None:
     export_fact_index_from_case_builder(
         project_root=Path(args.repo_root),
         out_dir=Path(args.out),
-        client_root=Path(args.client_root) if args.client_root else None,
+        client_dir=_resolve_client_dir(args),
         entry_queries=queries,
         include_unmatched=args.include_unmatched,
         list_only=args.list_entries,
@@ -85,14 +72,14 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
     )
-    nav = CodeNavigator(
-        Path(args.repo_root),
-        client_root=Path(args.client_root) if args.client_root else None,
-    )
+    client_dir = _resolve_client_dir(args)
 
     if args.dry_run:
         sys_p, usr_p = build_decompose_prompts(
-            fact_index, nav, frontend_char_budget=args.frontend_budget
+            fact_index,
+            Path(args.repo_root),
+            client_root=client_dir,
+            frontend_char_budget=args.frontend_budget,
         )
         out = work_dir / "02_s1_prompt_preview.json"
         out.write_text(
@@ -111,14 +98,17 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         print(f"[S1 dry-run] user_prompt_chars={len(usr_p)} -> {out}")
         return
 
+    provider = None
     if args.fallback_by_endpoint:
         plan = build_fallback_behavior_plan(fact_index)
     else:
-        chat_fn = make_openai_chat_fn(
-            base_url=args.base_url, api_key=args.api_key, model=args.model
-        )
+        provider = _build_provider(args)
         plan = decompose_behaviors(
-            fact_index, nav, chat_fn, frontend_char_budget=args.frontend_budget
+            fact_index,
+            Path(args.repo_root),
+            provider,
+            client_root=client_dir,
+            frontend_char_budget=args.frontend_budget,
         )
 
     out_file = work_dir / "02_behavior_plan.json"
@@ -127,10 +117,12 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         f"[S1] Wrote {out_file} | behaviors={len(plan.behaviors)} "
         f"shared_contexts={len(plan.shared_contexts)}"
     )
+    if provider is not None:
+        print(f"[S1 usage] {provider.get_usage_stats()}")
 
 
 def _cmd_s2_pull(args: argparse.Namespace) -> None:
-    """S2: Run demand-driven progressive retrieval per BehaviorUnit."""
+    """S2: Run CodeGraph-backed demand-driven progressive retrieval per BehaviorUnit."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
@@ -138,19 +130,17 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
     plan = BehaviorPlan.model_validate_json(
         (work_dir / "02_behavior_plan.json").read_text(encoding="utf-8")
     )
-    nav = CodeNavigator(
-        Path(args.repo_root),
-        client_root=Path(args.client_root) if args.client_root else None,
-    )
     budget = ActionPullBudget(
-        write_max_steps=args.write_max_steps,
-        read_max_steps=args.read_max_steps,
+        write_max_tool_turns=args.write_max_steps,
+        read_max_tool_turns=args.read_max_steps,
         max_chars_per_action=args.action_char_budget,
     )
-    retriever = DemandDrivenActionRetriever(nav, budget=budget)
-    chat_fn = make_openai_chat_fn(
-        base_url=args.base_url, api_key=args.api_key, model=args.model
+    retriever = DemandDrivenActionRetriever(
+        Path(args.repo_root),
+        client_root=_resolve_client_dir(args),
+        budget=budget,
     )
+    provider = _build_provider(args)
 
     ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
     target_behaviors = list(plan.behaviors)
@@ -172,21 +162,30 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
 
     traces_dir = work_dir / "03_action_traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
-    results: List[ActionEvidenceResult] = []
+    workers = max(1, min(int(args.workers), len(target_behaviors)))
 
-    for b in target_behaviors:
-        res = retriever.pull_action(b, ep_map, plan.shared_contexts, chat_fn)
-        results.append(res)
+    def _run_one(b):
+        res = retriever.pull_action(b, ep_map, plan.shared_contexts, provider)
         (traces_dir / f"{b.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
         )
         print(
-            f"[S2] {b.action_id} ({b.name}) | rules={len(res.rules)} "
-            f"steps={res.trace.steps_taken} chars={res.trace.chars_read} "
-            f"stop={res.trace.stop_reason}"
+            f"[S2] {b.action_id} ({b.name}) | cg={res.trace.codegraph_indexed} "
+            f"rules={len(res.rules)} tool_turns={res.trace.tool_turns} "
+            f"llm_turns={res.trace.total_llm_turns} chars={res.trace.chars_read} "
+            f"elapsed={res.trace.elapsed_ms}ms stop={res.trace.stop_reason}"
         )
+        return res
 
-    # Assemble using all existing traces in 03_action_traces so partial/single-action runs work cleanly
+    if workers == 1:
+        for b in target_behaviors:
+            _run_one(b)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_one, b) for b in target_behaviors]
+            for fut in as_completed(futs):
+                fut.result()
+
     all_results: List[ActionEvidenceResult] = []
     for trace_file in sorted(traces_dir.glob("*.json")):
         all_results.append(
@@ -199,6 +198,7 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
         f"[S2->S3] Assembled {out_ledger} | rules={len(ledger.rules)} "
         f"observed_files={len(ledger.observed_ranges)}"
     )
+    print(f"[S2 usage] {provider.get_usage_stats()}")
 
 
 def _cmd_s3_gate(args: argparse.Namespace) -> None:
@@ -214,9 +214,9 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
         (work_dir / "04_ledger_raw.json").read_text(encoding="utf-8")
     )
     repo_root = Path(args.repo_root)
-    client_root = Path(args.client_root) if args.client_root else None
+    client_dir = _resolve_client_dir(args)
 
-    r1 = validate_ledger(ledger, fact_index, repo_root, client_root=client_root)
+    r1 = validate_ledger(ledger, fact_index, repo_root, client_root=client_dir)
     (work_dir / "05_gate_report_r1.json").write_text(
         r1.model_dump_json(indent=2), encoding="utf-8"
     )
@@ -227,11 +227,8 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
 
     final_ledger = ledger
     if not r1.passed and args.reflow and r1.reflow_action_ids:
-        nav = CodeNavigator(repo_root, client_root=client_root)
-        retriever = DemandDrivenActionRetriever(nav)
-        chat_fn = make_openai_chat_fn(
-            base_url=args.base_url, api_key=args.api_key, model=args.model
-        )
+        retriever = DemandDrivenActionRetriever(repo_root, client_root=client_dir)
+        provider = _build_provider(args)
         ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
         traces_dir = work_dir / "03_action_traces"
         existing: Dict[str, ActionEvidenceResult] = {
@@ -255,7 +252,7 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
                 behavior,
                 ep_map,
                 plan.shared_contexts,
-                chat_fn,
+                provider,
                 reflow_findings=action_findings,
                 previous_rules=prev_rules,
             )
@@ -265,12 +262,12 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
             )
             print(
                 f"[S3->S2 Reflow] {aid} | rules={len(reflow_res.rules)} "
-                f"steps={reflow_res.trace.steps_taken}"
+                f"tool_turns={reflow_res.trace.tool_turns} elapsed={reflow_res.trace.elapsed_ms}ms"
             )
 
         final_ledger = assemble_ledger(plan, list(existing.values()))
         r2 = validate_ledger(
-            final_ledger, fact_index, repo_root, client_root=client_root
+            final_ledger, fact_index, repo_root, client_root=client_dir
         )
         (work_dir / "05_gate_report_r2.json").write_text(
             r2.model_dump_json(indent=2), encoding="utf-8"
@@ -279,6 +276,7 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
             f"[S3 R2] passed={r2.passed} | findings={len(r2.findings)} "
             f"| reflow_actions={r2.reflow_action_ids} | metrics={r2.metrics}"
         )
+        print(f"[S3 usage] {provider.get_usage_stats()}")
 
     (work_dir / "06_ledger_final.json").write_text(
         final_ledger.model_dump_json(indent=2), encoding="utf-8"
@@ -301,6 +299,10 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
     print(f"[S4] Wrote 07_srs_view.md and 08_tests_view.md in {work_dir}")
 
 
+def _add_client_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--client-dir", "--client-root", dest="client_dir", default=None, help="Frontend root directory")
+
+
 def _add_llm_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--base-url", default=None, help="OpenAI-compatible base URL")
     p.add_argument("--api-key", default=None, help="API key")
@@ -309,13 +311,13 @@ def _add_llm_args(p: argparse.ArgumentParser) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="5-Stage Rule Ledger + Demand-Driven Progressive Retrieval PoC CLI"
+        description="5-Stage CodeGraph-backed Rule Ledger + Demand-Driven PoC CLI"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_s0 = sub.add_parser("s0-index", help="S0: Export lightweight 01_fact_index.json (no call_tree)")
     p_s0.add_argument("--repo-root", required=True)
-    p_s0.add_argument("--client-root", default=None)
+    _add_client_args(p_s0)
     p_s0.add_argument("--entry", default="", help="Comma-separated page filters")
     p_s0.add_argument("--out", default="poc_out")
     p_s0.add_argument("--include-unmatched", action="store_true")
@@ -325,34 +327,35 @@ def main() -> None:
     p_s1 = sub.add_parser("s1-decompose", help="S1: Decompose into 02_behavior_plan.json")
     p_s1.add_argument("--dir", required=True)
     p_s1.add_argument("--repo-root", required=True)
-    p_s1.add_argument("--client-root", default=None)
+    _add_client_args(p_s1)
     p_s1.add_argument("--frontend-budget", type=int, default=28_000)
     p_s1.add_argument("--fallback-by-endpoint", action="store_true", help="0-LLM 1-endpoint-per-action plan")
     p_s1.add_argument("--dry-run", action="store_true", help="Only measure S1 prompt size")
     _add_llm_args(p_s1)
     p_s1.set_defaults(func=_cmd_s1_decompose)
 
-    p_s2 = sub.add_parser("s2-pull", help="S2: Demand-driven progressive pull per BehaviorUnit")
+    p_s2 = sub.add_parser("s2-pull", help="S2: CodeGraph demand-driven progressive pull per BehaviorUnit")
     p_s2.add_argument("--dir", required=True)
     p_s2.add_argument("--repo-root", required=True)
-    p_s2.add_argument("--client-root", default=None)
+    _add_client_args(p_s2)
     p_s2.add_argument("--action", default=None, help="Comma-separated action_id filter (e.g. ACT_01)")
     p_s2.add_argument("--filter", default=None, help="Substring filter on action name/endpoint (e.g. regenerateSlice)")
     p_s2.add_argument("--write-max-steps", type=int, default=6)
     p_s2.add_argument("--read-max-steps", type=int, default=3)
-    p_s2.add_argument("--action-char-budget", type=int, default=12_000)
+    p_s2.add_argument("--action-char-budget", type=int, default=16_000)
+    p_s2.add_argument("--workers", type=int, default=1, help="Concurrent worker threads for multi-action runs")
     _add_llm_args(p_s2)
     p_s2.set_defaults(func=_cmd_s2_pull)
 
     p_s3 = sub.add_parser("s3-gate", help="S3: G1-G5 gate + optional single-action S3->S2 reflow")
     p_s3.add_argument("--dir", required=True)
     p_s3.add_argument("--repo-root", required=True)
-    p_s3.add_argument("--client-root", default=None)
+    _add_client_args(p_s3)
     p_s3.add_argument("--reflow", action="store_true", help="Execute max 1 S3->S2 reflow on failing action_ids")
     _add_llm_args(p_s3)
     p_s3.set_defaults(func=_cmd_s3_gate)
 
-    p_s4 = sub.add_parser("s4-project", help="S4: Project 06_ledger_final.json into SRS & Test Markdown")
+    p_s4 = sub.add_parser("s4-project", help="S4: Project 06_ledger_final.json into 07_srs_view.md & 08_tests_view.md")
     p_s4.add_argument("--dir", required=True)
     p_s4.add_argument("--ledger-file", default="06_ledger_final.json")
     p_s4.set_defaults(func=_cmd_s4_project)
