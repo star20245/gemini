@@ -31,6 +31,7 @@ from poc_ledger import (
     validate_ledger,
 )
 from poc_ledger.decomposer import decompose_behaviors_with_diagnostics
+from poc_ledger.run_poc import load_matching_traces
 
 
 class FakeProvider(IModelProvider):
@@ -438,6 +439,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     )
 
     assert result.trace.codegraph_indexed is True
+    assert result.trace.api_endpoints == ["POST /kb/file/regenerateSlice"]
     assert result.trace.tool_turns == 1
     assert result.trace.format_retries == 1
     assert any("truncated" in e for e in result.trace.draft_errors)
@@ -447,6 +449,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert "src/action/AddApp.java" not in result.trace.observed_ranges
     sys_content = provider.calls[0]["messages"][0]["content"]
     assert "permission_guard" in sys_content and "backend_domain" in sys_content
+    assert "NEW_CTX_01" in sys_content and "语义自包含" in sys_content
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -688,6 +691,272 @@ def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_pat
     assert "ANCHOR_LINE_UNOBSERVED" in codes
     assert "WRITE_ACTION_NO_RULE" in codes
     assert report.reflow_action_ids == ["ACT_01", "ACT_02"]
+
+
+def test_s3_gate_isolates_observed_ranges_by_action_and_reflows_only_missing_action(tmp_path: Path):
+    """Per-action observed_ranges_by_action prevents ACT_01's reads from masking ACT_02's unobserved anchor
+    and only marks ACT_02 (not ACT_01) for reflow."""
+    svc = tmp_path / "src" / "SharedService.java"
+    svc.parent.mkdir(parents=True)
+    svc.write_text("\n".join(f"// line {i}" for i in range(1, 61)), encoding="utf-8")
+
+    fact_index = FactIndex(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        endpoints=[
+            EndpointEntry(method="POST", path="/kb/file/move", is_write_op=True),
+            EndpointEntry(method="POST", path="/kb/file/delete", is_write_op=True),
+        ],
+    )
+    b1 = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="文件操作",
+        name="移动文件",
+        trigger_type="row_action",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/move"],
+    )
+    b2 = BehaviorUnit(
+        action_id="ACT_02",
+        module_group="文件操作",
+        name="删除文件",
+        trigger_type="row_action",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/delete"],
+    )
+    ledger = PageRuleLedger(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        behaviors=[b1, b2],
+        rules=[
+            RuleAtom(
+                rule_id="BR_001",
+                action_ids=["ACT_01", "ACT_02"],
+                category="permission_guard",
+                condition="文档处于处理中",
+                constraint_or_logic="禁止并发修改",
+                outcome="抛出处理中异常",
+                is_negative_branch=True,
+                anchors=[
+                    EvidenceAnchor(
+                        file_path="src/SharedService.java",
+                        start_line=20,
+                        end_line=25,
+                        tier="backend_domain",
+                    )
+                ],
+            )
+        ],
+        # Page-wide union contains L1-50, but ONLY ACT_01 read it; ACT_02 never read L20-25.
+        observed_ranges={"src/SharedService.java": [(1, 50)]},
+        observed_ranges_by_action={
+            "ACT_01": {"src/SharedService.java": [(1, 50)]},
+            "ACT_02": {"src/SharedService.java": [(1, 10)]},
+        },
+    )
+
+    report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
+    assert report.passed is False
+    unobs = [f for f in report.findings if f.code == "ANCHOR_LINE_UNOBSERVED"]
+    assert len(unobs) == 1
+    assert "ACT_02" in unobs[0].message and "ACT_01" not in unobs[0].message
+    assert report.reflow_action_ids == ["ACT_02"]
+
+
+def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct():
+    """Concurrent actions emitting NEW_CTX_01 must be cleanly renumbered without clobbering S1 CTX_01,
+    and two distinct rules sharing a >30-char condition prefix on the same anchor must not be falsely merged."""
+    b1 = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="切片",
+        name="重切",
+        trigger_type="row_action",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/regenerateSlice"],
+    )
+    b2 = BehaviorUnit(
+        action_id="ACT_02",
+        module_group="图谱",
+        name="重推",
+        trigger_type="row_action",
+        is_write_op=True,
+        api_endpoints=["POST /kb/graph/repush"],
+    )
+    plan = BehaviorPlan(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        shared_contexts=[
+            SharedContextAtom(
+                context_id="CTX_01",
+                name="路由策略上下文",
+                kind="state_var",
+                summary="S1 路由变量",
+            )
+        ],
+        behaviors=[b1, b2],
+    )
+    shared_anchor = EvidenceAnchor(
+        file_path="src/Dispatch.java", start_line=10, end_line=25, tier="backend_domain"
+    )
+    res1 = ActionEvidenceResult(
+        action_id="ACT_01",
+        new_shared_contexts=[
+            SharedContextAtom(
+                context_id="NEW_CTX_01",
+                name="切片队列在队守卫",
+                kind="shared_guard",
+                summary="防止重切重复入队",
+            ),
+            SharedContextAtom(
+                context_id="NEW_CTX_02",
+                name="文档处理状态三元组",
+                kind="state_var",
+                summary="dealStatus/dealBusiness/reviewStatus",
+            ),
+        ],
+        rules=[
+            RuleAtom(
+                rule_id="R1",
+                action_ids=["ACT_01"],
+                category="state_transition",
+                condition="知识库切分策略 kb.getSplitStrategy() == SplitStrategyEnum.TYPICAL",
+                constraint_or_logic="走 TYPICAL 清理重建路径",
+                outcome="重建 TYPICAL 图谱",
+                is_negative_branch=False,
+                shared_context_refs=["CTX_01", "NEW_CTX_01"],
+                anchors=[shared_anchor],
+            ),
+            RuleAtom(
+                rule_id="R2",
+                action_ids=["ACT_01"],
+                category="state_transition",
+                condition="知识库切分策略 kb.getSplitStrategy() == SplitStrategyEnum.SOFTWARE_HIS",
+                constraint_or_logic="走 SOFTWARE_HIS 退役重建路径",
+                outcome="重建 SOFTWARE_HIS 图谱",
+                is_negative_branch=False,
+                shared_context_refs=["NEW_CTX_02"],
+                anchors=[shared_anchor],
+            ),
+        ],
+        trace=ActionPullTrace(
+            action_id="ACT_01",
+            api_endpoints=["POST /kb/file/regenerateSlice"],
+            observed_ranges={"src/Dispatch.java": [(1, 30)]},
+        ),
+    )
+    res2 = ActionEvidenceResult(
+        action_id="ACT_02",
+        new_shared_contexts=[
+            # Same local ID NEW_CTX_01, different concept -> must allocate CTX_04
+            SharedContextAtom(
+                context_id="NEW_CTX_01",
+                name="Neo4j 图谱同步锁",
+                kind="shared_guard",
+                summary="防止并发推送冲突",
+            ),
+            # Same concept as ACT_01's NEW_CTX_02 -> must deduplicate to CTX_03
+            SharedContextAtom(
+                context_id="NEW_CTX_02",
+                name="文档处理状态三元组",
+                kind="state_var",
+                summary="dealStatus/dealBusiness/reviewStatus",
+            ),
+        ],
+        rules=[
+            RuleAtom(
+                rule_id="R1",
+                action_ids=["ACT_02"],
+                category="permission_guard",
+                condition="推送锁已占用",
+                constraint_or_logic="拒绝并发重推",
+                outcome="返回锁定提示",
+                is_negative_branch=True,
+                shared_context_refs=["CTX_01", "NEW_CTX_01", "NEW_CTX_02"],
+                anchors=[
+                    EvidenceAnchor(
+                        file_path="src/Repush.java", start_line=5, end_line=12, tier="backend_domain"
+                    )
+                ],
+            )
+        ],
+        trace=ActionPullTrace(
+            action_id="ACT_02",
+            api_endpoints=["POST /kb/graph/repush"],
+            observed_ranges={"src/Repush.java": [(1, 20)]},
+        ),
+    )
+
+    ledger = assemble_ledger(plan, [res1, res2])
+    ctx_by_id = {c.context_id: c.name for c in ledger.shared_contexts}
+    assert ctx_by_id == {
+        "CTX_01": "路由策略上下文",
+        "CTX_02": "切片队列在队守卫",
+        "CTX_03": "文档处理状态三元组",
+        "CTX_04": "Neo4j 图谱同步锁",
+    }
+    # Full condition prevents false merge of TYPICAL vs SOFTWARE_HIS sharing the same anchor block
+    assert len(ledger.rules) == 3
+    assert ledger.rules[0].shared_context_refs == ["CTX_01", "CTX_02"]
+    assert ledger.rules[1].shared_context_refs == ["CTX_03"]
+    assert ledger.rules[2].shared_context_refs == ["CTX_01", "CTX_04", "CTX_03"]
+    assert set(ledger.observed_ranges_by_action.keys()) == {"ACT_01", "ACT_02"}
+    assert "src/Dispatch.java" not in ledger.observed_ranges_by_action["ACT_02"]
+
+
+def test_run_poc_skips_stale_and_legacy_traces_on_plan_change(tmp_path: Path):
+    """load_matching_traces skips stale traces from an earlier fallback plan and untagged legacy traces."""
+    traces_dir = tmp_path / "03_action_traces"
+    traces_dir.mkdir()
+
+    plan = BehaviorPlan(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        behaviors=[
+            BehaviorUnit(
+                action_id="ACT_03",
+                module_group="目录树",
+                name="目录树加载",
+                trigger_type="tree_event",
+                is_write_op=False,
+                api_endpoints=["POST /kb/catalogTree/queryList"],
+            ),
+            BehaviorUnit(
+                action_id="ACT_13",
+                module_group="切片",
+                name="重新生成切片",
+                trigger_type="row_action",
+                is_write_op=True,
+                api_endpoints=["POST /kb/libFile/regenerateSlice"],
+            ),
+        ],
+    )
+
+    # Legacy ACT_03.json without api_endpoints signature
+    legacy = ActionEvidenceResult(
+        action_id="ACT_03",
+        trace=ActionPullTrace(action_id="ACT_03", api_endpoints=[]),
+    )
+    (traces_dir / "ACT_03.json").write_text(legacy.model_dump_json(), encoding="utf-8")
+
+    # Stale ACT_99.json whose action_id no longer exists in plan
+    orphan = ActionEvidenceResult(
+        action_id="ACT_99",
+        trace=ActionPullTrace(action_id="ACT_99", api_endpoints=["POST /kb/old"]),
+    )
+    (traces_dir / "ACT_99.json").write_text(orphan.model_dump_json(), encoding="utf-8")
+
+    # Valid ACT_13.json matching current plan endpoints
+    valid = ActionEvidenceResult(
+        action_id="ACT_13",
+        trace=ActionPullTrace(
+            action_id="ACT_13", api_endpoints=["POST /kb/libFile/regenerateSlice"]
+        ),
+    )
+    (traces_dir / "ACT_13.json").write_text(valid.model_dump_json(), encoding="utf-8")
+
+    matched, skipped = load_matching_traces(traces_dir, plan)
+    assert list(matched.keys()) == ["ACT_13"]
+    assert len(skipped) == 2
 
 
 def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tmp_path: Path):

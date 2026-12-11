@@ -5,7 +5,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from case_builder.llm.provider import UniversalOpenAICompatibleProvider
 
@@ -23,6 +23,46 @@ from .retriever import (
     assemble_ledger,
 )
 from .schema import ActionEvidenceResult, BehaviorPlan, FactIndex, PageRuleLedger
+
+
+def load_matching_traces(
+    traces_dir: Path, plan: BehaviorPlan
+) -> Tuple[Dict[str, ActionEvidenceResult], List[str]]:
+    """Load only on-disk action traces whose action_id and api_endpoints match the current BehaviorPlan."""
+    plan_ep_map = {
+        b.action_id: sorted(ep.strip() for ep in b.api_endpoints if ep.strip())
+        for b in plan.behaviors
+    }
+    matched: Dict[str, ActionEvidenceResult] = {}
+    skipped: List[str] = []
+    if not traces_dir.is_dir():
+        return matched, skipped
+
+    for trace_file in sorted(traces_dir.glob("*.json")):
+        res = ActionEvidenceResult.model_validate_json(
+            trace_file.read_text(encoding="utf-8")
+        )
+        expected_eps = plan_ep_map.get(res.action_id)
+        if expected_eps is None:
+            skipped.append(
+                f"{trace_file.name}: action_id '{res.action_id}' not in current BehaviorPlan"
+            )
+            continue
+        actual_eps = sorted(
+            ep.strip() for ep in res.trace.api_endpoints if ep.strip()
+        )
+        if expected_eps and not actual_eps:
+            skipped.append(
+                f"{trace_file.name}: legacy trace missing api_endpoints signature (expected {expected_eps})"
+            )
+            continue
+        if actual_eps != expected_eps:
+            skipped.append(
+                f"{trace_file.name}: stale trace endpoints mismatch ({actual_eps} != {expected_eps})"
+            )
+            continue
+        matched[res.action_id] = res
+    return matched, skipped
 
 
 def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvider:
@@ -218,16 +258,15 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
             for fut in as_completed(futs):
                 fut.result()
 
-    all_results: List[ActionEvidenceResult] = []
-    for trace_file in sorted(traces_dir.glob("*.json")):
-        all_results.append(
-            ActionEvidenceResult.model_validate_json(trace_file.read_text(encoding="utf-8"))
-        )
-    ledger = assemble_ledger(plan, all_results)
+    matched_traces, skipped_traces = load_matching_traces(traces_dir, plan)
+    for msg in skipped_traces:
+        print(f"[S2->S3 stale trace skipped] {msg}")
+    ledger = assemble_ledger(plan, list(matched_traces.values()))
     out_ledger = work_dir / "04_ledger_raw.json"
     out_ledger.write_text(ledger.model_dump_json(indent=2), encoding="utf-8")
     print(
-        f"[S2->S3] Assembled {out_ledger} | rules={len(ledger.rules)} "
+        f"[S2->S3] Assembled {out_ledger} | matched_actions={len(matched_traces)}/{len(plan.behaviors)} "
+        f"rules={len(ledger.rules)} shared_contexts={len(ledger.shared_contexts)} "
         f"observed_files={len(ledger.observed_ranges)}"
     )
     print(f"[S2 usage] {provider.get_usage_stats()}")
@@ -263,10 +302,9 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
         provider = _build_provider(args)
         ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
         traces_dir = work_dir / "03_action_traces"
-        existing: Dict[str, ActionEvidenceResult] = {
-            f.stem: ActionEvidenceResult.model_validate_json(f.read_text(encoding="utf-8"))
-            for f in sorted(traces_dir.glob("*.json"))
-        }
+        existing, skipped_traces = load_matching_traces(traces_dir, plan)
+        for msg in skipped_traces:
+            print(f"[S3 stale trace skipped] {msg}")
 
         for aid in r1.reflow_action_ids:
             behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
@@ -283,7 +321,7 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
             reflow_res = retriever.pull_action(
                 behavior,
                 ep_map,
-                plan.shared_contexts,
+                ledger.shared_contexts,
                 provider,
                 reflow_findings=action_findings,
                 previous_rules=prev_rules,

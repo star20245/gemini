@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,6 +28,7 @@ from .schema import (
     BehaviorPlan,
     BehaviorUnit,
     EndpointEntry,
+    EvidenceAnchor,
     GateFinding,
     PageRuleLedger,
     RuleAtom,
@@ -35,38 +37,44 @@ from .schema import (
 )
 
 
+# Literal enums (category / anchors[].tier / kind) are rendered natively from Pydantic.
 _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "rules[].rule_id": "R1",
     "rules[].action_ids": ["ACT_01"],
-    "rules[].category": "validation | permission_guard | state_transition | calculation | ui_interaction",
-    "rules[].condition": "触发或判定条件（非空）",
-    "rules[].constraint_or_logic": "业务约束或核心处理逻辑（非空）",
+    "rules[].condition": "触发或判定条件（非空、语义自包含，禁止引用 R1/R2 等编号）",
+    "rules[].constraint_or_logic": "业务约束或核心处理逻辑（非空、语义自包含）",
     "rules[].outcome": "执行结果或错误提示（非空）",
     "rules[].is_negative_branch": True,
-    "rules[].shared_context_refs": [],
+    "rules[].shared_context_refs": ["CTX_01"],
     "rules[].anchors[].file_path": "相对路径/Foo.java",
     "rules[].anchors[].start_line": 10,
     "rules[].anchors[].end_line": 20,
     "rules[].anchors[].symbol": "execute",
-    "rules[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
     "updated_inputs": ["fileIds"],
     "updated_outputs": ["BwResult<Void>"],
     "affected_tables": ["table_name"],
-    "new_shared_contexts[].context_id": "CTX_01",
-    "new_shared_contexts[].name": "共享状态名",
-    "new_shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
+    "new_shared_contexts[].context_id": "NEW_CTX_01",
+    "new_shared_contexts[].name": "新发现的共享上下文名称",
     "new_shared_contexts[].summary": "简要说明",
-    "new_shared_contexts[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
+    "new_shared_contexts[].anchors[].file_path": "相对路径/Foo.java",
 }
 
 
 def render_action_output_template() -> str:
-    """Render exact ActionExtractionOutput JSON template with explicit Literal enum options."""
+    """Render exact ActionExtractionOutput JSON template with Literal enums from Pydantic."""
     return render_pydantic_prompt_template(
         ActionExtractionOutput,
         field_examples=_ACTION_OUTPUT_FIELD_EXAMPLES,
         indent=2,
     )
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _norm_rel_path(fp: str) -> str:
+    return (fp or "").replace("\\", "/").lstrip("./")
 
 
 def _parse_action_output_resilient(
@@ -163,7 +171,8 @@ def export_observed_ranges(
             merged = SourceLedger.merge_spans(spans, gap=1)
 
         if merged:
-            out[rel] = merge_ranges([*out.get(rel, []), *merged])
+            norm_rel = _norm_rel_path(rel)
+            out[norm_rel] = merge_ranges([*out.get(norm_rel, []), *merged])
     return out
 
 
@@ -188,6 +197,8 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
         f"```json\n{template}\n```\n"
         "- 枚举取值必须严格使用模板中列出的值；每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
+        "- 每条 RuleAtom 必须**语义自包含**：严禁在 condition / constraint_or_logic / outcome 中引用 `R1`、`R2`、`BR_xxx` 等临时或交叉规则编号，须直接写明具体业务前提。\n"
+        "- 共享上下文命名纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；仅对本动作新发现的后端/跨分支共享上下文在 `new_shared_contexts` 中使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名，避免与已有 `CTX_xx` 冲突。\n"
         "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
     )
 
@@ -575,6 +586,7 @@ class DemandDrivenActionRetriever:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         trace = ActionPullTrace(
             action_id=behavior.action_id,
+            api_endpoints=list(behavior.api_endpoints),
             tool_turns=tool_turns,
             total_llm_turns=total_llm_turns,
             format_retries=format_retries,
@@ -599,24 +611,65 @@ class DemandDrivenActionRetriever:
         )
 
 
+def _merge_anchor_lists(
+    existing: List[EvidenceAnchor], incoming: List[EvidenceAnchor]
+) -> List[EvidenceAnchor]:
+    merged = list(existing)
+    seen = {
+        (_norm_rel_path(a.file_path), a.start_line, a.end_line) for a in existing
+    }
+    for a in incoming:
+        key = (_norm_rel_path(a.file_path), a.start_line, a.end_line)
+        if key not in seen:
+            seen.add(key)
+            merged.append(a)
+    return merged
+
+
 def assemble_ledger(
     plan: BehaviorPlan,
     action_results: List[ActionEvidenceResult],
 ) -> PageRuleLedger:
-    """S3 Assembly: merge per-action evidence, deduplicate shared rules, and re-number BR_xxx."""
+    """S3 Assembly: merge per-action evidence with collision-free CTX renumbering,
+    per-action observed_ranges isolation, full-condition rule deduplication, and BR_xxx numbering."""
     results_by_id = {res.action_id: res for res in action_results}
 
     merged_behaviors: List[BehaviorUnit] = []
-    ctx_by_id: Dict[str, SharedContextAtom] = {
-        c.context_id: c for c in plan.shared_contexts
-    }
+    ctx_list: List[SharedContextAtom] = []
+    ctx_id_to_idx: Dict[str, int] = {}
+    ctx_sig_to_id: Dict[Tuple[str, str], str] = {}
+    max_ctx_num = 0
+
+    for c in plan.shared_contexts:
+        if c.context_id in ctx_id_to_idx:
+            continue
+        ctx_id_to_idx[c.context_id] = len(ctx_list)
+        ctx_list.append(c)
+        ctx_sig_to_id[(c.kind, _norm_text(c.name))] = c.context_id
+        m = re.fullmatch(r"CTX_(\d+)", c.context_id.strip())
+        if m:
+            max_ctx_num = max(max_ctx_num, int(m.group(1)))
+
+    next_ctx_num = max(max_ctx_num + 1, len(ctx_list) + 1)
+
+    def _alloc_ctx_id() -> str:
+        nonlocal next_ctx_num
+        while f"CTX_{next_ctx_num:02d}" in ctx_id_to_idx:
+            next_ctx_num += 1
+        cid = f"CTX_{next_ctx_num:02d}"
+        next_ctx_num += 1
+        return cid
+
     observed_ranges: Dict[str, List[Tuple[int, int]]] = {}
+    observed_ranges_by_action: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+    per_action_ctx_remaps: Dict[str, Dict[str, str]] = {}
 
     for b in plan.behaviors:
         res = results_by_id.get(b.action_id)
         if res is None:
             merged_behaviors.append(b)
             continue
+
         merged_behaviors.append(
             b.model_copy(
                 update={
@@ -628,10 +681,34 @@ def assemble_ledger(
                 }
             )
         )
+
+        # Remap new_shared_contexts for this action so concurrent actions never collide on CTX_01 / NEW_CTX_01
+        act_remap: Dict[str, str] = {}
         for c in res.new_shared_contexts:
-            ctx_by_id.setdefault(c.context_id, c)
+            sig = (c.kind, _norm_text(c.name))
+            if sig in ctx_sig_to_id:
+                target_id = ctx_sig_to_id[sig]
+                existing_idx = ctx_id_to_idx[target_id]
+                existing_ctx = ctx_list[existing_idx]
+                merged_anchors = _merge_anchor_lists(existing_ctx.anchors, c.anchors)
+                ctx_list[existing_idx] = existing_ctx.model_copy(
+                    update={"anchors": merged_anchors}
+                )
+            else:
+                target_id = _alloc_ctx_id()
+                ctx_id_to_idx[target_id] = len(ctx_list)
+                ctx_sig_to_id[sig] = target_id
+                ctx_list.append(c.model_copy(update={"context_id": target_id}))
+            act_remap[c.context_id] = target_id
+        per_action_ctx_remaps[b.action_id] = act_remap
+
+        # Keep both per-action isolated observed ranges and page-wide merged union
+        act_obs: Dict[str, List[Tuple[int, int]]] = {}
         for fp, rlist in res.trace.observed_ranges.items():
-            observed_ranges.setdefault(fp, []).extend(rlist)
+            norm_fp = _norm_rel_path(fp)
+            act_obs[norm_fp] = merge_ranges([*act_obs.get(norm_fp, []), *rlist])
+            observed_ranges.setdefault(norm_fp, []).extend(rlist)
+        observed_ranges_by_action[b.action_id] = act_obs
 
     for fp in list(observed_ranges.keys()):
         observed_ranges[fp] = merge_ranges(observed_ranges[fp])
@@ -643,21 +720,35 @@ def assemble_ledger(
         res = results_by_id.get(b.action_id)
         if res is None:
             continue
+        act_remap = per_action_ctx_remaps.get(b.action_id, {})
         for rule in res.rules:
+            remapped_ctxs = list(
+                dict.fromkeys(
+                    act_remap.get(cid, cid) for cid in rule.shared_context_refs if cid
+                )
+            )
+            norm_rule = rule.model_copy(update={"shared_context_refs": remapped_ctxs})
             anchor_sig = tuple(
-                sorted((a.file_path, a.start_line, a.end_line) for a in rule.anchors)
+                sorted(
+                    (_norm_rel_path(a.file_path), a.start_line, a.end_line)
+                    for a in norm_rule.anchors
+                )
             )
             dedup_key = (
                 anchor_sig,
-                rule.category,
-                rule.is_negative_branch,
-                rule.condition.strip()[:30],
+                norm_rule.category,
+                norm_rule.is_negative_branch,
+                _norm_text(norm_rule.condition),
             )
             if anchor_sig and dedup_key in sig_to_idx:
                 existing = dedup_rules[sig_to_idx[dedup_key]]
-                merged_aids = list(dict.fromkeys([*existing.action_ids, *rule.action_ids]))
+                merged_aids = list(
+                    dict.fromkeys([*existing.action_ids, *norm_rule.action_ids])
+                )
                 merged_ctxs = list(
-                    dict.fromkeys([*existing.shared_context_refs, *rule.shared_context_refs])
+                    dict.fromkeys(
+                        [*existing.shared_context_refs, *norm_rule.shared_context_refs]
+                    )
                 )
                 dedup_rules[sig_to_idx[dedup_key]] = existing.model_copy(
                     update={
@@ -667,7 +758,7 @@ def assemble_ledger(
                 )
             else:
                 sig_to_idx[dedup_key] = len(dedup_rules)
-                dedup_rules.append(rule)
+                dedup_rules.append(norm_rule)
 
     numbered_rules = [
         r.model_copy(update={"rule_id": f"BR_{idx:03d}"})
@@ -677,8 +768,9 @@ def assemble_ledger(
     return PageRuleLedger(
         entry_id=plan.entry_id,
         page_title=plan.page_title,
-        shared_contexts=list(ctx_by_id.values()),
+        shared_contexts=ctx_list,
         behaviors=merged_behaviors,
         rules=numbered_rules,
         observed_ranges=observed_ranges,
+        observed_ranges_by_action=observed_ranges_by_action,
     )

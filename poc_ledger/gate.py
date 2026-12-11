@@ -178,7 +178,8 @@ def validate_ledger(
     seen_rule_ids: Set[str] = set()
     total_anchors = 0
     valid_anchors = 0
-    has_observed_trace = bool(ledger.observed_ranges)
+    has_per_action_observed = bool(ledger.observed_ranges_by_action)
+    has_observed_trace = bool(ledger.observed_ranges) or has_per_action_observed
 
     def _mark_rule_reflow(rule: RuleAtom) -> None:
         for aid in rule.action_ids:
@@ -267,6 +268,9 @@ def validate_ledger(
                 _mark_rule_reflow(rule)
 
         rule_valid_anchors = 0
+        rule_unobserved_aids: Set[str] = set()
+        valid_rule_aids = [aid for aid in rule.action_ids if aid in behavior_map]
+
         for anc in rule.anchors:
             total_anchors += 1
             if anc.start_line < 1 or anc.end_line < anc.start_line:
@@ -311,22 +315,50 @@ def validate_ledger(
                 continue
             if enforce_observed and has_observed_trace:
                 norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
-                obs = ledger.observed_ranges.get(norm_fp, [])
-                if not is_range_covered(obs, anc.start_line, anc.end_line):
-                    findings.append(
-                        GateFinding(
-                            gate="G1",
-                            severity="ERROR",
-                            code="ANCHOR_LINE_UNOBSERVED",
-                            target_id=rule.rule_id,
-                            message=(
-                                f"锚点区间未经工具实际读取: "
-                                f"{norm_fp}:{anc.start_line}-{anc.end_line}"
-                            ),
+                if has_per_action_observed and valid_rule_aids:
+                    unobserved_aids = [
+                        aid
+                        for aid in valid_rule_aids
+                        if not is_range_covered(
+                            ledger.observed_ranges_by_action.get(aid, {}).get(norm_fp, []),
+                            anc.start_line,
+                            anc.end_line,
                         )
-                    )
-                    _mark_rule_reflow(rule)
-                    continue
+                    ]
+                    if unobserved_aids:
+                        findings.append(
+                            GateFinding(
+                                gate="G1",
+                                severity="ERROR",
+                                code="ANCHOR_LINE_UNOBSERVED",
+                                target_id=rule.rule_id,
+                                message=(
+                                    f"锚点区间未经动作 {', '.join(unobserved_aids)} 实际读取: "
+                                    f"{norm_fp}:{anc.start_line}-{anc.end_line}"
+                                ),
+                            )
+                        )
+                        for aid in unobserved_aids:
+                            reflow_action_ids.add(aid)
+                            rule_unobserved_aids.add(aid)
+                        continue
+                else:
+                    obs = ledger.observed_ranges.get(norm_fp, [])
+                    if not is_range_covered(obs, anc.start_line, anc.end_line):
+                        findings.append(
+                            GateFinding(
+                                gate="G1",
+                                severity="ERROR",
+                                code="ANCHOR_LINE_UNOBSERVED",
+                                target_id=rule.rule_id,
+                                message=(
+                                    f"锚点区间未经工具实际读取: "
+                                    f"{norm_fp}:{anc.start_line}-{anc.end_line}"
+                                ),
+                            )
+                        )
+                        _mark_rule_reflow(rule)
+                        continue
             if anc.symbol and anc.symbol.strip():
                 if not _anchor_matches_symbol(
                     anc,
@@ -351,19 +383,27 @@ def validate_ledger(
             valid_anchors += 1
 
         if rule_valid_anchors == 0:
-            findings.append(
-                GateFinding(
-                    gate="G1",
-                    severity="ERROR",
-                    code="MISSING_VALID_EVIDENCE",
-                    target_id=rule.rule_id,
-                    message="规则缺少任何有效的源码证据锚点",
+            # When per-action observation check already isolated the failing action(s),
+            # avoid blaming sibling actions that DID observe the anchor.
+            if rule_unobserved_aids and valid_rule_aids and len(rule_unobserved_aids) < len(valid_rule_aids):
+                pass
+            else:
+                findings.append(
+                    GateFinding(
+                        gate="G1",
+                        severity="ERROR",
+                        code="MISSING_VALID_EVIDENCE",
+                        target_id=rule.rule_id,
+                        message="规则缺少任何有效的源码证据锚点",
+                    )
                 )
-            )
-            patch_targets.append(
-                {"target_id": rule.rule_id, "reason": "补齐有效文件与行号锚点"}
-            )
-            _mark_rule_reflow(rule)
+                patch_targets.append(
+                    {"target_id": rule.rule_id, "reason": "补齐有效文件与行号锚点"}
+                )
+                if rule_unobserved_aids:
+                    reflow_action_ids.update(rule_unobserved_aids)
+                else:
+                    _mark_rule_reflow(rule)
 
     covered_labels = {(b.ui_label or "").strip() for b in ledger.behaviors if b.ui_label}
     for fa in fact_index.frontend_actions:

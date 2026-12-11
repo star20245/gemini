@@ -125,6 +125,7 @@ class ToolCallRecord(BaseModel):
 
 class ActionPullTrace(BaseModel):
     action_id: str
+    api_endpoints: List[str] = Field(default_factory=list)
     tool_turns: int = 0
     total_llm_turns: int = 0
     format_retries: int = 0
@@ -157,6 +158,9 @@ class PageRuleLedger(BaseModel):
     behaviors: List[BehaviorUnit] = Field(default_factory=list)
     rules: List[RuleAtom] = Field(default_factory=list)
     observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
+    observed_ranges_by_action: Dict[str, Dict[str, List[Tuple[int, int]]]] = Field(
+        default_factory=dict
+    )
 
 
 class GateFinding(BaseModel):
