@@ -532,27 +532,31 @@ class ContextBuilder:
             if nc.source_line > 0 and nc.api_file:
                 _add_ptr(nc.api_file.replace("\\", "/"), nc.source_line, nc.callee_name)
 
-        # Channel A: identifier word-boundary scan in loaded ui_rules.source_blocks (skip import/export)
-        if len(pointers) < 2 and ui_rules is not None and ui_rules.source_blocks:
+        # Channel A: identifier word-boundary scan across full frontend files (skip import/export)
+        if len(pointers) < 2 and ui_rules is not None:
             callees = list(dict.fromkeys((nc.callee_name or "").strip() for nc in matched_calls if (nc.callee_name or "").strip()))
+            scan_rels = list(dict.fromkeys(
+                r.replace("\\", "/")
+                for r in [
+                    *(ui_rules.aggregated_components or []),
+                    *(sb.rel_path for sb in (ui_rules.source_blocks or []) if sb.rel_path),
+                ]
+                if r
+            ))
+            # Prefer view/component files over pure API definition modules when searching callsites
+            scan_rels.sort(key=lambda r: (1 if "/api/" in f"/{r.lower()}" else 0))
             for callee in callees:
                 if len(pointers) >= 2:
                     break
                 pat = re.compile(rf"(?<![\w$]){re.escape(callee)}(?![\w$])")
-                for sb in ui_rules.source_blocks:
+                for rel in scan_rels:
                     if len(pointers) >= 2:
                         break
-                    rel = (sb.rel_path or "").replace("\\", "/")
-                    if not rel:
-                        continue
                     lines = self.client_index.read_lines(rel)
                     if not lines:
                         continue
-                    s_ln = max(1, int(sb.start_line or 1))
-                    e_ln = min(len(lines), int(sb.end_line or len(lines)))
                     in_import = False
-                    for ln in range(s_ln, e_ln + 1):
-                        raw_ln = lines[ln - 1]
+                    for ln, raw_ln in enumerate(lines, 1):
                         st = raw_ln.strip()
                         if in_import:
                             if re.search(r"\bfrom\s*['\"]", st) or ";" in st or "}" in st:
@@ -909,18 +913,35 @@ class ContextBuilder:
             lines.append(f"- 权限标识: {', '.join(f'`{p}`' for p in ui_rules.permissions[:15])}")
         return "\n".join(lines) if lines else "暂无关联文件索引"
 
-    @staticmethod
-    def format_locked_skeleton(network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
+    def _is_call_matched_in_slices(self, method: str, raw_path: str, backend_slices: List[BackendSlice]) -> bool:
+        m_u = (method or "").strip().upper()
+        call_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(raw_path or "")}
+        raw_l = (raw_path or "").strip().lower()
+        for s in backend_slices:
+            if not s.matched:
+                continue
+            sm = (s.route_method or "").strip().upper()
+            if m_u and sm and m_u != sm and sm != "ANY":
+                continue
+            sp_l = (s.route_path or "").strip().lower()
+            if raw_l and sp_l and (raw_l == sp_l or raw_l in sp_l or sp_l in raw_l):
+                return True
+            if call_cands:
+                s_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(s.route_path or "")}
+                if call_cands & s_cands:
+                    return True
+        return False
+
+    def format_locked_skeleton(self, network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
         lines: List[str] = []
         if network_calls:
-            matched_map = {f"{s.route_method} {s.route_path}": s.matched for s in backend_slices}
             seen_eps: Set[str] = set()
             ep_lines: List[str] = []
             for c in network_calls:
                 ep = f"{c.method} {c.path}"
                 if ep.lower() not in seen_eps:
                     seen_eps.add(ep.lower())
-                    is_m = matched_map.get(ep, any(s.matched and c.path in s.route_path for s in backend_slices))
+                    is_m = self._is_call_matched_in_slices(c.method, c.path, backend_slices)
                     ep_lines.append(f"  * `{ep}` [{'源码实证' if is_m else '契约推演'}]")
             if ep_lines:
                 lines.append("- 已锁定接口主键 (`api_contracts[].endpoint` 原样复用):")
@@ -994,8 +1015,62 @@ class ContextBuilder:
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
         )
 
+    def _select_representative_leaf(self, s: BackendSlice) -> Optional[Any]:
+        """Select the most semantically representative executable method in a route slice using pure structural signals."""
+        exec_items = [
+            it for it in s.call_tree
+            if it.depth > 0
+            and not self._is_noise_call_item(it)
+            and not self._is_xml_snippet(it.file_path, it.kind)
+            and self._is_executable_kind(it.kind)
+        ]
+        if not exec_items:
+            return None
+        # Within the same source file, keep the shallowest entry method(s) to avoid picking deeper private helpers over the class's primary entry
+        min_depth_by_file: Dict[str, int] = {}
+        for it in exec_items:
+            fp = (it.file_path or "").replace("\\", "/").lower()
+            if fp not in min_depth_by_file or it.depth < min_depth_by_file[fp]:
+                min_depth_by_file[fp] = it.depth
+        exec_items = [
+            it for it in exec_items
+            if it.depth == min_depth_by_file.get((it.file_path or "").replace("\\", "/").lower(), it.depth)
+        ]
+        segs = [seg for seg in (s.route_path or s.route_name or "").split("/") if seg and not seg.startswith((":", "{", "$"))]
+        raw_stems = [re.sub(r"\.[a-z0-9]+$", "", seg.lower()) for seg in segs[-2:]]
+        stems: List[str] = []
+        for seg in segs[-2:]:
+            base = re.sub(r"\.[a-z0-9]+$", "", seg)
+            if len(base) >= 3:
+                stems.append(base.lower())
+            for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)", base):
+                if len(part) >= 4:
+                    stems.append(part.lower())
+        stems = list(dict.fromkeys(stems))
+
+        def _score(it: Any) -> Tuple[int, int, int]:
+            fname = os.path.splitext(os.path.basename(it.file_path or ""))[0].lower()
+            mname = (it.name or "").lower()
+            stem_score = 0
+            for st in stems:
+                if st in raw_stems and (st == mname or st in mname or st in fname):
+                    stem_score = max(stem_score, 18)
+                elif st in mname or st in fname:
+                    stem_score = max(stem_score, 10)
+            score = stem_score
+            if it.depth >= 2:
+                score += 16
+            snip_len = len((it.code_snippet or "").strip())
+            if 0 < snip_len < 120:
+                score -= 10
+            elif snip_len >= 300:
+                score += 6
+            return (score, min(it.depth, 4), snip_len)
+
+        return max(exec_items, key=_score)
+
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
-        """S0: 0-LLM lightweight fact index (~3k-6k chars) for progressive disclosure decomposition."""
+        """S0: 0-LLM lightweight fact index (~3k-8k chars) for progressive disclosure decomposition."""
         lines: List[str] = [
             f"## 页面骨架事实索引: {ctx.entry.entry_title} (`{ctx.entry.route_path}`)",
             f"- 入口文件: `{ctx.entry.component_path}`",
@@ -1015,10 +1090,16 @@ class ContextBuilder:
             for idx, rel in enumerate(fe_files[:12]):
                 lc = self.client_index.line_count(rel)
                 sym_str = ""
+                syms: List[Dict[str, Any]] = []
                 if self.graph_store.is_indexed():
                     syms = self.graph_store.get_file_symbols(self._to_project_rel(rel), limit=12)
                     if syms:
                         sym_str = " | 符号: " + ", ".join(f"{s['name']}(L{s['start_line']}-{s['end_line']})" for s in syms)
+                if lc is not None and lc >= 120:
+                    fine_syms = [s for s in syms if (s["end_line"] - s["start_line"]) < int(lc * 0.8)]
+                    if len(fine_syms) < 3:
+                        if outline := self.client_adapter.extract_component_outline(self.client_root, rel):
+                            sym_str += f" | {outline}"
                 lines.append(f"- [{'主入口' if idx == 0 else '关联文件'}] `{rel}` ({f'{lc} 行' if lc is not None else '未知行数'}{sym_str})")
 
         if ctx.ui_rules.permissions:
@@ -1026,28 +1107,48 @@ class ContextBuilder:
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
 
-        lines.append("\n### 后端路由与深层叶方法地图 (供 S1 拆分为 2~4 个互不重叠的动作单元)")
-        for idx, s in enumerate(ctx.backend_slices, 1):
-            rw = "WRITE" if self._is_write_slice(s) else "READ"
-            rpath = s.route_path or s.route_name
-            if not s.matched:
-                callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
-                cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
-                lines.append(f"- R{idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}")
-                continue
-            exec_items = [
-                it for it in s.call_tree
-                if not self._is_noise_call_item(it) and not self._is_xml_snippet(it.file_path, it.kind) and self._is_executable_kind(it.kind)
-            ]
-            deepest = max(exec_items, key=lambda it: (it.depth, len(it.code_snippet or ""))) if exec_items else None
-            leaf_txt = f" | 叶方法(d{deepest.depth}): {os.path.basename(deepest.file_path)}:{deepest.name}" if (deepest and deepest.depth > 0) else ""
-            tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))[:4]
-            tbl_txt = f" | 表: {', '.join(tables)}" if tables else ""
+        lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端控制器预聚簇)")
+        entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
+        route_rows: List[Tuple[str, str, str, BackendSlice, List[str]]] = []
+        for s in ctx.backend_slices:
             callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
-            cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
-            lines.append(
-                f"- R{idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {os.path.basename(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
-            )
+            first_fe = callsites[0].split("`")[1].split(":")[0].replace("\\", "/") if (callsites and "`" in callsites[0]) else (ctx.entry.component_path or "").replace("\\", "/")
+            ctrl_name = os.path.basename(s.controller_file) if (s.matched and s.controller_file) else "external"
+            rpath = (s.route_path or s.route_name or "").strip()
+            route_rows.append((first_fe, ctrl_name, rpath.lower(), s, callsites))
+        route_rows.sort(key=lambda item: (0 if item[0].lower() != entry_fe_norm else 1, item[0].lower(), item[1].lower(), item[2]))
+
+        clusters: Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]] = {}
+        for fe_f, ctrl_n, _, s, cs in route_rows:
+            clusters.setdefault((fe_f, ctrl_n), []).append((s, cs))
+
+        r_idx = 0
+        for (fe_f, ctrl_n), items in clusters.items():
+            is_sub_comp = bool(fe_f and entry_fe_norm and fe_f.lower() != entry_fe_norm)
+            if is_sub_comp and len(items) >= 3:
+                tag = "独立子组件簇 · 单独成单元，不与主入口混装"
+            elif len(items) > 6:
+                tag = "大控制器簇 · 请按弹窗/交互闭环拆分为多个纯净单元"
+            elif len(items) >= 2:
+                tag = "独立控制器原子簇 · 保持完整或仅与强调用闭环路由合并"
+            else:
+                tag = "单路由 · 按调用闭环归入关联单元"
+            lines.append(f"\n#### 簇: `{fe_f or 'entry'}` × `{ctrl_n}` ({len(items)} 路由 | {tag})")
+            for s, callsites in items:
+                r_idx += 1
+                rw = "WRITE" if self._is_write_slice(s) else "READ"
+                rpath = s.route_path or s.route_name
+                cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
+                if not s.matched:
+                    lines.append(f"- R{r_idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}")
+                    continue
+                deepest = self._select_representative_leaf(s)
+                leaf_txt = f" | 代表方法(d{deepest.depth}): {os.path.basename(deepest.file_path)}:{deepest.name}" if deepest else ""
+                tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))[:4]
+                tbl_txt = f" | 表: {', '.join(tables)}" if tables else ""
+                lines.append(
+                    f"- R{r_idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {os.path.basename(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
+                )
         return "\n".join(lines)
 
     def build_unit_context(
@@ -1093,6 +1194,11 @@ class ContextBuilder:
         wanted_fe = {f.replace("\\", "/").strip().lower() for f in frontend_files if f and f.strip()}
         entry_rel_l = (ctx.entry.component_path or "").replace("\\", "/").lower()
         wanted_dirs = {os.path.dirname(f) for f in wanted_fe if "/" in f}
+        known_views = {
+            r.replace("\\", "/").strip().lower()
+            for r in [ctx.entry.component_path, *(ctx.ui_rules.aggregated_components or [])]
+            if r
+        }
 
         def _fe_selected(rel_path: str) -> bool:
             rl = (rel_path or "").replace("\\", "/").strip().lower()
@@ -1102,7 +1208,7 @@ class ContextBuilder:
                 return True
             if rl in wanted_fe or any(rl.endswith("/" + w) or w.endswith("/" + rl) for w in wanted_fe):
                 return True
-            if os.path.dirname(rl) in wanted_dirs and not rl.endswith(".vue"):
+            if os.path.dirname(rl) in wanted_dirs and rl not in known_views:
                 return True
             return False
 
@@ -1144,6 +1250,7 @@ class ContextBuilder:
             f"【渐进式披露 · 业务动作单元 {unit_id}：{unit_name}】",
             f"- 你只负责本单元归属的功能与接口：{net_summary}",
             "- **严禁**为其他单元归属的接口或功能编写子用例、业务规则或测试用例；仅针对本单元输出完整、精确、无幻觉的局部 SRS、规则与契约。",
+            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 聚焦真实业务校验、状态流转、异常与权限分支（建议 **4~12 条**），**严禁**编造仅描述“Controller 接收参数并透传委派给 Service/Action，不含额外校验”的低价值规则，遇到委派层请直读深层实现类。",
         ]
         if frontend_focus:
             scope_banner_parts.append(f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）")
@@ -1182,8 +1289,7 @@ class ContextBuilder:
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
         )
 
-    @staticmethod
-    def enrich_deterministic_appendix(asset: FeatureAsset, ctx: EntryContext) -> None:
+    def enrich_deterministic_appendix(self, asset: FeatureAsset, ctx: EntryContext) -> None:
         if ctx.ui_rules.permissions:
             if asset.access_control is None:
                 asset.access_control = AccessControlSpec(roles_or_permissions=list(ctx.ui_rules.permissions))
@@ -1195,17 +1301,16 @@ class ContextBuilder:
             def _ek(ep: str) -> str:
                 return " ".join((ep or "").split()).upper()
 
-            matched_map = {f"{s.route_method.upper()} {s.route_path}".upper(): s.matched for s in ctx.backend_slices}
             by_ep = {_ek(c.endpoint): c for c in asset.api_contracts if _ek(c.endpoint)}
             for nc in ctx.network_calls:
                 ep = f"{(nc.method or 'POST').upper()} {nc.path}".strip()
                 ek = _ek(ep)
                 if not ek:
                     continue
-                is_m = matched_map.get(ek, any(s.matched and nc.path and nc.path in s.route_path for s in ctx.backend_slices))
+                is_m = self._is_call_matched_in_slices(nc.method, nc.path, ctx.backend_slices)
                 gtype = "源码实证" if is_m else "契约推演"
                 if ek in by_ep:
-                    if not by_ep[ek].grounding_type.strip():
+                    if is_m or not by_ep[ek].grounding_type.strip():
                         by_ep[ek].grounding_type = gtype
                 else:
                     ac = ApiContractEntity(endpoint=ep, purpose=f"前端调用 {nc.callee_name}" if nc.callee_name else "关联业务接口", grounding_type=gtype)

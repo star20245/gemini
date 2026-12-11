@@ -360,3 +360,78 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
     assert u_ctx.backend_slices[0].route_path == "/lib/moveFile"
     assert "业务动作单元 U1：文件移动" in u_ctx.user_prompt
     assert "klLibId 必填" in u_ctx.user_prompt
+
+
+def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_unit(tmp_path):
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.agent.runner import FeatureInvestigator
+
+    big_vue_lines = [
+        '<template><div><el-dialog title="过期复核"></el-dialog></div></template>',
+        "<script>",
+        "import { submitExpireReview } from '@/api/expireApis'",
+        "export default {",
+        "  methods: {",
+    ]
+    big_vue_lines.extend(["    // pad line" for _ in range(220)])
+    big_vue_lines.extend([
+        "    handleExpireSubmit() {",
+        "      return submitExpireReview(this.form)",
+        "    }",
+        "  }",
+        "}",
+        "</script>",
+    ])
+    comp = tmp_path / "src" / "views" / "BigExpire.vue"
+    comp.parent.mkdir(parents=True, exist_ok=True)
+    comp.write_text("\n".join(big_vue_lines), encoding="utf-8")
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    s_expire = _make_slice("r_exp", "POST", "/libFile/expire/queryPage", "ExpireCtrl.java", 10, [
+        _make_node(0, "method", "queryPage", "ExpireCtrl.java", 10, 20, "void queryPage() {}"),
+        _make_node(2, "method", "queryPage", "ExpireService.java", 40, 70, "void queryPage() { " + ("/* core business logic */ " * 15) + "}"),
+        _make_node(3, "method", "firstString", "ExpireService.java", 90, 95, "String firstString() { return \"\"; }"),
+    ])
+    leaf = builder._select_representative_leaf(s_expire)
+    assert leaf is not None and leaf.name == "queryPage"
+
+    # Simulate truncated source_block ending at line 30 while callsite is at line 227
+    from case_builder.frontend import NetworkCall, UIRules
+    from case_builder.frontend.models import SourceBlockSpec
+    ui = UIRules(
+        aggregated_components=["src/views/BigExpire.vue"],
+        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/BigExpire.vue", start_line=1, end_line=30, content="")],
+    )
+    calls = [NetworkCall(method="POST", path="/libFile/expire/queryPage.do", callee_name="handleExpireSubmit")]
+    ptrs = builder._find_frontend_callsites(s_expire, calls, ui)
+    assert any("BigExpire.vue:22" in p for p in ptrs), ptrs
+
+    # PathNormalizer strips .do suffix so locked skeleton marks it as 源码实证 (not 契约推演)
+    skel = builder.format_locked_skeleton(calls, [s_expire])
+    assert "[源码实证]" in skel and "[契约推演]" not in skel
+
+    outline = builder.client_adapter.extract_component_outline(builder.client_root, "src/views/BigExpire.vue")
+    assert "过期复核" in outline and "handleExpireSubmit" in outline
+
+    # Heavy unit (>7 routes) splits when total units < PROGRESSIVE_MAX_UNITS
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="大页", route_path="/big", component_path="src/views/BigExpire.vue"),
+        ui_rules=ui,
+        network_calls=[],
+        backend_slices=[_make_slice(f"r{i}", "POST", f"/api/op{i}", "Ctrl.java", i + 1, []) for i in range(12)],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    heavy_plan = PageBehaviorPlan(
+        page_summary="测试",
+        shared_context="ctx",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="重单元", route_paths=[f"/api/op{i}" for i in range(10)]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="轻单元", route_paths=["/api/op10", "/api/op11"]),
+        ],
+    )
+    reconciled = FeatureInvestigator._reconcile_behavior_plan(heavy_plan, ctx)
+    assert reconciled is not None
+    assert len(reconciled.units) == 3
+    assert all(len(u.route_paths) <= 7 for u in reconciled.units)

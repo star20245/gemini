@@ -76,7 +76,7 @@ SRS_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品需�
 3. 严格实证与防盲猜保底：`code_anchor` 中文件路径与行号必须真实存在于本轮已展示或工具读取过的文件中，**严禁猜测未展示的行号**；若某子断言依赖未展示的常量定义、模板绑定或后端实现且当前无工具可查，必须删去该子断言或收窄至已见源码可证实的范围；无本地源码外部接口写 `【契约推演】`。
 4. 原子规则、多段锚点与防以偏概全：
    - 一条 `business_rules` 只描述一个可被锚点源码直接证实的原子行为（数值/默认值/边界/状态值/提示文案必须与源码逐字一致），**建议提炼 6~15 条**，保持凝练且避免在不同字段间重复拷贝；
-   - 规则涉及同文件常量定义或前端模板绑定+脚本逻辑时，用逗号合并多段行号（`path/File.vue:44-53,100-113`），跨文件用分号（`A.vue:10-20; B.java:30-45`）；
+   - 规则涉及同文件常量定义或前端模板绑定+脚本逻辑时，用逗号合并多段行号（`path/ViewFile:44-53,100-113`），跨文件用分号（`FrontendFile:10-20; BackendFile:30-45`）；
    - **禁止以偏概全**：未逐项核实全部字段/分支/接口前，严禁写“所有/全部/统一/均……”，须准确限定作用域或列明例外分支。
 5. 确定性主键复用：已锁定的 `api_contracts` 与 `table_schemas` 主键原样复用，聚焦核心业务接口语义，无需机械铺陈样板字段。
 
@@ -99,14 +99,20 @@ def _build_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -
 
 STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
 
-_S1_DECOMPOSE_SYSTEM_PROMPT = """你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 后端路由单行地图），将该复杂页面拆分为 **2~4 个互不重叠的高内聚业务动作单元（Behavior Units）**，并提炼页面级共享上下文。
+_S1_PLAN_TPL = render_pydantic_prompt_template(PageBehaviorPlan, indent=None)
 
-【拆解规则】
+_S1_DECOMPOSE_SYSTEM_PROMPT = f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端控制器预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
+
+【通用拆解原则】
 1. `route_paths` 必须原样取自输入索引中的路由路径，**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
-2. 按业务动作内聚划分（例如：列表查询与筛选 / 文件上传与判重覆盖 / 行内写操作群 / 目录树维护与复核），每单元尽量包含 2~9 条关联路由；
-3. `shared_context` 提炼跨单元共享的全局参数、模式/策略开关、树与列表联动关系、公共权限或字典；
-4. `frontend_files` 列出本单元需要阅读的前端文件相对路径（主入口文件或独立子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗或按钮；
-5. 仅输出单个符合 `PageBehaviorPlan` 结构的合法 JSON 对象。"""
+2. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
+   - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
+   - **独立控制器原子簇**：标注为「独立控制器原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；
+   - **大控制器簇**：标注为「大控制器簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~6 条强关联路由）；
+3. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
+4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
+5. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
+{_S1_PLAN_TPL}"""
 
 
 @dataclass
@@ -430,7 +436,13 @@ class FeatureInvestigator:
     PROGRESSIVE_MIN_NETWORK_CALLS = 12
     PROGRESSIVE_ALT_MIN_SLICES = 8
     PROGRESSIVE_ALT_MIN_D0_CHARS = 10_000
-    PROGRESSIVE_MAX_UNITS = 4
+    PROGRESSIVE_MAX_UNITS = 8
+
+    @classmethod
+    def _unit_capacity_bounds(cls, total_routes: int) -> Tuple[int, int]:
+        max_units = max(2, min(cls.PROGRESSIVE_MAX_UNITS, max(2, (max(1, total_routes) + 2) // 3)))
+        max_per_unit = 6
+        return max_units, max_per_unit
 
     def _should_decompose(self, ctx: EntryContext, context_builder: Optional[Any]) -> bool:
         if context_builder is None or self.max_steps <= 1:
@@ -465,7 +477,7 @@ class FeatureInvestigator:
         for idx, u in enumerate(plan.units, 1):
             kept_routes: List[str] = []
             for raw_rp in u.route_paths or []:
-                rp_l = (raw_rp or "").strip().lower()
+                rp_l = re.sub(r"^(?:get|post|put|delete|patch|head|options|all|any)\s+", "", (raw_rp or "").strip().lower())
                 if not rp_l:
                     continue
                 matched_canon = canon_by_lower.get(rp_l)
@@ -518,8 +530,10 @@ class FeatureInvestigator:
             best_u.route_paths.append(cp)
             assigned_lower.add(cl)
 
-        # Cap at PROGRESSIVE_MAX_UNITS by merging smallest adjacent units
-        while len(clean_units) > FeatureInvestigator.PROGRESSIVE_MAX_UNITS:
+        max_units, max_per_unit = FeatureInvestigator._unit_capacity_bounds(len(slice_paths))
+
+        # Cap at max_units by merging smallest adjacent units
+        while len(clean_units) > max_units:
             min_idx = min(range(len(clean_units) - 1), key=lambda i: len(clean_units[i].route_paths) + len(clean_units[i + 1].route_paths))
             a_u = clean_units[min_idx]
             b_u = clean_units.pop(min_idx + 1)
@@ -527,6 +541,45 @@ class FeatureInvestigator:
             a_u.route_paths.extend(b_u.route_paths)
             a_u.frontend_files = list(dict.fromkeys([*a_u.frontend_files, *b_u.frontend_files]))
             a_u.frontend_focus = "；".join(filter(None, [a_u.frontend_focus, b_u.frontend_focus]))
+
+        # Split any overloaded unit (> max_per_unit) along controller boundary first (never blindly halve across a sub-component)
+        while len(clean_units) < max_units:
+            heavy_idx = next(
+                (i for i, u in enumerate(clean_units) if len(u.route_paths) > max_per_unit),
+                None,
+            )
+            if heavy_idx is None:
+                break
+            hu = clean_units[heavy_idx]
+            by_ctrl: Dict[str, List[str]] = {}
+            for rp in hu.route_paths:
+                ck = ctrl_by_path.get(rp.lower(), "") or "default"
+                by_ctrl.setdefault(ck, []).append(rp)
+            if len(by_ctrl) >= 2:
+                # Partition by controller groups without splitting any controller cluster in half
+                ordered_groups = sorted(by_ctrl.values(), key=len, reverse=True)
+                left_routes: List[str] = list(ordered_groups[0])
+                right_routes: List[str] = []
+                for grp in ordered_groups[1:]:
+                    if len(left_routes) + len(grp) <= max_per_unit and len(right_routes) > 0:
+                        left_routes.extend(grp)
+                    else:
+                        right_routes.extend(grp)
+            else:
+                mid = len(hu.route_paths) // 2
+                left_routes, right_routes = hu.route_paths[:mid], hu.route_paths[mid:]
+            if not left_routes or not right_routes:
+                break
+            hu.route_paths = left_routes
+            orig_name = hu.unit_name
+            hu.unit_name = f"{orig_name}（A）"
+            clean_units.insert(heavy_idx + 1, BehaviorUnitPlan(
+                unit_id="",
+                unit_name=f"{orig_name}（B）",
+                route_paths=right_routes,
+                frontend_files=list(hu.frontend_files),
+                frontend_focus=hu.frontend_focus,
+            ))
 
         for idx, u in enumerate(clean_units, 1):
             u.unit_id = f"U{idx}"
@@ -537,27 +590,36 @@ class FeatureInvestigator:
             units=clean_units,
         )
 
-    def _decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Optional[PageBehaviorPlan]:
+    def _decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
         fact_index = context_builder.build_lightweight_fact_index(ctx)
         msgs = [
             {"role": "system", "content": _S1_DECOMPOSE_SYSTEM_PROMPT},
             {"role": "user", "content": fact_index},
         ]
         try:
-            with llm_call_stage("EXPLORE"):
-                turn = self.provider.chat_turn(
-                    msgs, temperature=0.1, max_tokens=4096, reasoning_effort="none", response_schema=PageBehaviorPlan,
-                )
-            if turn.truncated or not isinstance(turn.parsed_dict, dict):
-                logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", turn.truncated)
-                return None
+            turn = None
+            for attempt in range(2):
+                with llm_call_stage("EXPLORE"):
+                    turn = self.provider.chat_turn(
+                        msgs, temperature=0.1, max_tokens=4096, reasoning_effort="none", response_schema=PageBehaviorPlan,
+                    )
+                if not turn.truncated and isinstance(turn.parsed_dict, dict):
+                    break
+                if attempt == 0:
+                    msgs = list(msgs) + [
+                        {"role": "assistant", "content": (turn.content or "")[:400]},
+                        {"role": "user", "content": "上轮输出未解析为合法 JSON 对象，请仅输出单个以 `{` 开头、`}` 结尾且符合模板字段名的合法 JSON 对象，严禁输出任何解释文本或 Markdown 说明。"},
+                    ]
+            if turn is None or turn.truncated or not isinstance(turn.parsed_dict, dict):
+                logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", getattr(turn, "truncated", None))
+                return None, fact_index
             raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
-            return self._reconcile_behavior_plan(raw_plan, ctx)
+            return self._reconcile_behavior_plan(raw_plan, ctx), fact_index
         except GatewayRequestError:
             raise
         except Exception as exc:
             logger.warning("[S1-Decompose] 拆解失败，回退单单元模式: %s", exc)
-            return None
+            return None, fact_index
 
     @staticmethod
     def _serialize_srs_for_stage2(asset: FeatureAsset) -> str:
@@ -608,6 +670,7 @@ class FeatureInvestigator:
         ctx: EntryContext,
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
         plan: PageBehaviorPlan,
+        fact_index: str = "",
     ) -> Tuple[FeatureAsset, CriticReport]:
         """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
         from .critic import CriticFinding
@@ -808,6 +871,10 @@ class FeatureInvestigator:
             "critic_warnings": list(merged_critic.warnings),
             "applied_rules": applied_all,
             "test_case_rule_coverage": tc_cov,
+            "progressive_debug": {
+                "s0_fact_index": fact_index,
+                "s1_plan": plan.model_dump(),
+            },
         }
         return merged_asset, merged_critic
 
@@ -819,7 +886,7 @@ class FeatureInvestigator:
         *,
         mode: str = "full",
     ) -> Optional[Tuple[FeatureAsset, CriticReport]]:
-        plan = self._decompose_behavior_units(ctx, context_builder)
+        plan, fact_index = self._decompose_behavior_units(ctx, context_builder)
         if plan is None or len(plan.units) < 2:
             return None
 
@@ -898,7 +965,7 @@ class FeatureInvestigator:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
                 toolkit.ledger.register(obs, origin="tool")
 
-        return self.merge_unit_assets(ctx, unit_results, plan)
+        return self.merge_unit_assets(ctx, unit_results, plan, fact_index=fact_index)
 
     def investigate(
         self,

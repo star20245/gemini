@@ -29,7 +29,7 @@ def test_no_vue_or_project_leakage_in_core_modules():
         ROOT / "agent" / "runner.py",
         ROOT / "agent" / "verifier.py",
     ]
-    forbidden = ("x-page", "custom.js", "bw_", "vue_adapter")
+    forbidden = ("x-page", "custom.js", "bw_", "vue_adapter", ".vue", "beforeDestroy", "templateDir")
     for fp in core_files:
         text = fp.read_text(encoding="utf-8")
         for token in forbidden:

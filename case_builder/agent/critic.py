@@ -131,6 +131,24 @@ def verify_asset(
         findings.append(CriticFinding(code="EMPTY_RULES", message="business_rules 为空，必须提炼可实证的业务规则。"))
     if require_test_cases and not asset.test_cases:
         findings.append(CriticFinding(code="EMPTY_CASES", stage="STAGE2_CASES", message="test_cases 为空，full 模式下必须输出端到端测试用例。"))
+    _placeholders = {"-", "--", "---", "—", "n/a", "na", "null", "none", "暂无", "待补充"}
+    rule_ids = {(r.rule_id or "").strip().upper() for r in asset.business_rules if (r.rule_id or "").strip()}
+    for uc in asset.sub_use_cases:
+        for fname, fval in (("description(描述)", uc.description), ("post_condition(后置条件)", uc.post_condition), ("actors(参与者)", uc.actors)):
+            if (fval or "").strip().lower() in _placeholders:
+                findings.append(CriticFinding(
+                    code="EMPTY_SUB_USE_CASE_FIELD",
+                    message=f"子用例 `{uc.use_case_name}` 的 `{fname}` 为无效占位符 `{fval!r}`，请基于源码补全真实语义。",
+                ))
+        if rule_ids:
+            for st in uc.flow_steps:
+                step_refs = re.findall(r"\bBR_[A-Za-z0-9_]+\b", st.business_rule or "", flags=re.IGNORECASE)
+                bad_refs = [ref for ref in step_refs if ref.upper() not in rule_ids]
+                if bad_refs:
+                    findings.append(CriticFinding(
+                        code="INVALID_STEP_RULE_REF",
+                        message=f"子用例 `{uc.use_case_name}` 步骤 {st.step_no} 引用了不存在的规则编号: {', '.join(bad_refs)}。",
+                    ))
 
     # 2. Source anchor grounding & line-span verification
     total_rules = len(asset.business_rules)
@@ -203,7 +221,6 @@ def verify_asset(
                     findings.append(CriticFinding(code="FORGED_EXTERNAL_BACKEND_ANCHOR", message=f"外部未命中后端接口的规则 {rule.rule_id} 伪造了后端行号锚点 `{rule.code_anchor}`。"))
 
     # 4. Pseudo UI inputs & related_rules validity (Stage 2)
-    rule_ids = {(r.rule_id or "").strip().upper() for r in asset.business_rules if (r.rule_id or "").strip()}
     for tc in asset.test_cases:
         if PSEUDO_INPUT_RE.search(tc.input_and_steps or ""):
             findings.append(CriticFinding(code="PSEUDO_UI_INPUT", stage="STAGE2_CASES", message=f"用例 {tc.case_id} 将内部 UI/Loading 状态变量当作用户输入项。"))

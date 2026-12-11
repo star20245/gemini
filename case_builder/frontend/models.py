@@ -107,3 +107,6 @@ class IClientAdapter(ABC):
 
     def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:
         return ""
+
+    def extract_component_outline(self, client_root: str, rel_path: str) -> str:
+        return ""

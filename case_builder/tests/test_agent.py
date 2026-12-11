@@ -90,6 +90,15 @@ def test_critic_grounding_and_rule_lint(tmp_path: Path):
         "feature_name": "用户页",
         "menu_path": "/UserPage",
         "api_endpoint": "POST /user/save",
+        "sub_use_cases": [
+            {
+                "use_case_name": "保存用户",
+                "scene_type": "FORM",
+                "description": "-",
+                "post_condition": "保存完成",
+                "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_PERM_001"}],
+            }
+        ],
         "business_rules": [
             {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Ghost.java:10-20", "description": "所有接口均校验长度不超过200"},
         ],
@@ -103,6 +112,8 @@ def test_critic_grounding_and_rule_lint(tmp_path: Path):
     assert "UNOBSERVED_ANCHOR" in codes
     assert "PSEUDO_UI_INPUT" in codes
     assert "INVALID_RULE_REF" in codes
+    assert "EMPTY_SUB_USE_CASE_FIELD" in codes
+    assert "INVALID_STEP_RULE_REF" in codes
     assert "RULE_LINT_GLOBAL_CLAIM" in codes
 
 

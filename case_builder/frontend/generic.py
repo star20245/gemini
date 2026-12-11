@@ -255,6 +255,32 @@ class GenericClientAdapter(IClientAdapter):
             rules.source_blocks.append(SourceBlockSpec(rel_path=component_path.replace("\\", "/"), title="源码片段", start_line=1, end_line=actual_end, truncated=truncated))
         return rules
 
+    _GENERIC_OUTLINE_SKIP = frozenset({"if", "for", "while", "switch", "catch", "else", "return", "try", "finally", "constructor"})
+    _GENERIC_FUNC_RE = re.compile(
+        r"""^\s*(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]{2,})\s*\(|"""
+        r"""(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]{2,})\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"""
+    )
+
+    def extract_component_outline(self, client_root: str, rel_path: str) -> str:
+        full = os.path.join(client_root, rel_path)
+        text = self._read(full) if os.path.isfile(full) else ""
+        if not text:
+            return ""
+        funcs: List[str] = []
+        seen: Set[str] = set()
+        for ln, raw in enumerate(text.splitlines(), 1):
+            st = raw.strip()
+            if not st or st.startswith(("//", "/*", "*")):
+                continue
+            if mm := self._GENERIC_FUNC_RE.match(raw):
+                name = mm.group(1) or mm.group(2) or ""
+                if name and name not in self._GENERIC_OUTLINE_SKIP and name not in seen:
+                    seen.add(name)
+                    funcs.append(f"{name}(L{ln})")
+                    if len(funcs) >= 18:
+                        break
+        return ("函数: " + ", ".join(funcs)) if funcs else ""
+
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
 

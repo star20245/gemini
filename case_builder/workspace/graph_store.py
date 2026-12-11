@@ -793,16 +793,22 @@ class GraphStore:
                             impl_files.append(fpath)
                             bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=2, code_snippet=self._read_source_snippet(fpath, sline, eline)))
                     if impl_files:
-                        called = {it.name for it in bslice.call_tree if it.kind == "method"}
+                        called = sorted({it.name for it in bslice.call_tree if it.kind == "method" and it.name})
+                        if called:
+                            c_ph = ",".join(["?"] * len(called))
+                            src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))}) AND src.name IN ({c_ph})"
+                            src_params = tuple(impl_files) + tuple(called)
+                        else:
+                            src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))})"
+                            src_params = tuple(impl_files)
                         for nid, kind, name, fpath, sline, eline in c.execute(
                             f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
-                            f"WHERE src.file_path IN ({','.join(['?'] * len(impl_files))}) AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} LIMIT 20",
-                            tuple(impl_files) + lp,
+                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} LIMIT 20",
+                            src_params + lp,
                         ).fetchall():
                             if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
-                                if not called or kind in ("class", "interface") or name in called or any(k in fpath.lower() for k in ("dao", "mapper", "repo")):
-                                    seen_ids.add(nid)
-                                    bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=3, code_snippet=self._read_source_snippet(fpath, sline, eline)))
+                                seen_ids.add(nid)
+                                bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=3, code_snippet=self._read_source_snippet(fpath, sline, eline)))
 
                 self._append_related_xml_and_entities(bslice, bslice.controller_file)
                 self._extract_table_schemas(bslice)
@@ -821,7 +827,7 @@ class GraphStore:
             matched=True, route_id=rid, route_name=route_dict.get("name", ""), route_method=route_dict.get("method", "GET"),
             route_path=route_dict.get("path", ""), controller_file=route_dict.get("file_path", ""), controller_line=route_dict.get("start_line", 0),
         )
-        self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth)
+        self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth, skip_test_files=True)
         if not bslice.notes.startswith("切片过程发生异常"):
             with self._lock:
                 self._route_slice_cache[(rid, max_depth)] = bslice.model_copy(deep=True)

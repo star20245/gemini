@@ -193,11 +193,11 @@ class BehaviorUnitPlan(LLMBaseModel):
 
 
 class PageBehaviorPlan(LLMBaseModel):
-    """S1 Behavior Decomposer output for heavy pages: shared state + 2~4 cohesive behavior units."""
+    """S1 Behavior Decomposer output for heavy pages: shared state + cohesive behavior units."""
 
     page_summary: str = Field(default="", description="整页 1-2 句话业务功能总述")
-    shared_context: str = Field(default="", description="跨动作单元共享的页面上下文 (路由参数、全局模式开关、树与列表联动、公共字典与权限)")
-    units: List[BehaviorUnitPlan] = Field(default_factory=list, description="2~4 个互不重叠的高内聚业务动作单元")
+    shared_context: str = Field(default="", description="跨动作单元共享的页面上下文 (路由参数、全局模式开关、组件联动、公共字典与权限)")
+    units: List[BehaviorUnitPlan] = Field(default_factory=list, description="互不重叠的高内聚业务动作单元列表")
 
     @model_validator(mode="before")
     @classmethod

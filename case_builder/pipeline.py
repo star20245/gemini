@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -113,7 +114,7 @@ class PipelineOrchestrator:
             asset, critic = self.investigator.investigate(ctx, toolkit, mode=self.mode, context_builder=self.context)
 
         if critic.passed:
-            ContextBuilder.enrich_deterministic_appendix(asset, ctx)
+            self.context.enrich_deterministic_appendix(asset, ctx)
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
@@ -133,6 +134,24 @@ class PipelineOrchestrator:
             asset.agent_metadata["menu_code"] = ctx.menu_code
         if ctx.referenced_dict_codes:
             asset.agent_metadata["referenced_dict_codes"] = ctx.referenced_dict_codes
+        prog_dbg = asset.agent_metadata.pop("progressive_debug", None)
+        if isinstance(prog_dbg, dict) and prog_dbg.get("s0_fact_index"):
+            try:
+                dbg_dir = os.path.join(self.output_dir, "progressive_index")
+                os.makedirs(dbg_dir, exist_ok=True)
+                safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", entry.entry_title or entry.entry_id).strip("_") or "entry"
+                s1_plan = prog_dbg.get("s1_plan") or {}
+                s1_lines = ["\n## S1 业务动作拆解结果"]
+                if s1_plan.get("shared_context"):
+                    s1_lines.append(f"- 共享上下文: {s1_plan['shared_context']}")
+                for u in s1_plan.get("units") or []:
+                    s1_lines.append(f"- `{u.get('unit_id')}` **{u.get('unit_name')}** ({len(u.get('route_paths') or [])} 路由): {', '.join(u.get('route_paths') or [])}")
+                    if u.get("frontend_focus"):
+                        s1_lines.append(f"  - 前端聚焦: {u['frontend_focus']}")
+                with open(os.path.join(dbg_dir, f"{safe_name}.md"), "w", encoding="utf-8") as df:
+                    df.write(prog_dbg["s0_fact_index"].rstrip() + "\n" + "\n".join(s1_lines) + "\n")
+            except OSError:
+                pass
 
         logger.info(
             "[%s] steps=%s | tools=%s | Critic=%s (grounding=%.2f)",

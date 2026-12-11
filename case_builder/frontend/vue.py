@@ -532,16 +532,45 @@ class VueAdapter(IClientAdapter):
             if is_shell and min_script:
                 rules.unresolved_shells.append(component_path.replace("\\", "/"))
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
-        rem_tpl = 4000
         seen: Set[str] = set()
         extra_cfgs = list(dict.fromkeys(["custom.js", "custom.ts", "config.js", "rules.js", *(getattr(ui_d, "field_config_files", None) or [])]))
 
+        # Pre-collect valid components and allocate template budgets fairly (no single file starves siblings)
+        comp_items: List[Tuple[str, str, str, List[Tuple[int, List[str]]]]] = []
         for vrel in [component_path] + child_rels:
             vfull = os.path.join(client_root, vrel)
             if not os.path.isfile(vfull) or vfull in seen:
                 continue
             seen.add(vfull)
             comp_content = self._read_text(client_root, vfull)
+            tpl_blocks = self._extract_tag_blocks_with_lines(comp_content, "template")
+            comp_items.append((vrel, vfull, comp_content, tpl_blocks))
+
+        tpl_comps = [(vrel, tb[0][1]) for vrel, _, _, tb in comp_items if tb]
+        tpl_budgets: Dict[str, int] = {}
+        if len(tpl_comps) == 1:
+            vrel, t_lines = tpl_comps[0]
+            tpl_budgets[vrel] = min(sum(len(ln) + 1 for ln in t_lines), 4000)
+        elif tpl_comps:
+            # Fair two-pass allocation: guarantee every component a template floor, then distribute remainder
+            total_tpl_cap = min(8000, max(4000, len(tpl_comps) * 1600))
+            floor_each = max(1000, total_tpl_cap // (len(tpl_comps) + 1))
+            rem = total_tpl_cap
+            for vrel, t_lines in tpl_comps:
+                need = sum(len(ln) + 1 for ln in t_lines)
+                alloc = min(need, floor_each)
+                tpl_budgets[vrel] = alloc
+                rem -= alloc
+            for vrel, t_lines in tpl_comps:
+                if rem <= 0:
+                    break
+                need = sum(len(ln) + 1 for ln in t_lines) - tpl_budgets[vrel]
+                if need > 0:
+                    extra = min(need, rem)
+                    tpl_budgets[vrel] += extra
+                    rem -= extra
+
+        for vrel, vfull, comp_content, tpl_blocks in comp_items:
             vdir = os.path.dirname(vfull)
             self._extract_dict_and_permission_refs(comp_content, rules)
             for ename in extra_cfgs:
@@ -553,16 +582,13 @@ class VueAdapter(IClientAdapter):
             limit = 8000 if (vrel == component_path or vrel in promoted) else 4000
             norm_vrel = vrel.replace("\\", "/")
 
-            tpl_blocks = self._extract_tag_blocks_with_lines(comp_content, "template")
-            if tpl_blocks and rem_tpl > 0:
+            if tpl_blocks and tpl_budgets.get(vrel, 0) > 0:
                 t_start, t_lines = tpl_blocks[0]
-                t_budget = min(sum(len(ln) + 1 for ln in t_lines), rem_tpl)
-                if t_budget > 0:
-                    rem_tpl -= t_budget
-                    t_ex, t_end, t_trunc = render_numbered_lines(t_lines, start_line=1, display_start_line=t_start, char_budget=t_budget)
-                    if t_ex:
-                        rules.raw_snippets.append(f"### 组件模板 ({vrel})\n```html\n{t_ex}\n```")
-                        rules.source_blocks.append(SourceBlockSpec(rel_path=norm_vrel, title="组件模板", lang="html", start_line=t_start, end_line=t_end, truncated=t_trunc))
+                t_budget = tpl_budgets[vrel]
+                t_ex, t_end, t_trunc = render_numbered_lines(t_lines, start_line=1, display_start_line=t_start, char_budget=t_budget)
+                if t_ex:
+                    rules.raw_snippets.append(f"### 组件模板 ({vrel})\n```html\n{t_ex}\n```")
+                    rules.source_blocks.append(SourceBlockSpec(rel_path=norm_vrel, title="组件模板", lang="html", start_line=t_start, end_line=t_end, truncated=t_trunc))
 
             scr_blocks = self._extract_tag_blocks_with_lines(comp_content, "script")
             if scr_blocks:
@@ -700,3 +726,57 @@ class VueAdapter(IClientAdapter):
                 seen_k.add(k)
                 unique.append(c)
         return unique, unresolved
+
+    _VUE_OUTLINE_SKIP = frozenset({
+        "if", "for", "while", "switch", "catch", "else", "return", "try", "finally",
+        "data", "props", "computed", "watch", "methods", "components", "created",
+        "mounted", "beforeDestroy", "destroyed", "activated", "deactivated", "setup",
+    })
+    _VUE_TITLE_RE = re.compile(r"""\btitle\s*=\s*["']([^"'<>{}]{2,24})["']""")
+    _VUE_METHOD_RE = re.compile(
+        r"""^\s*(?:(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]{2,})\s*\(|"""
+        r"""(?:async\s+)?([A-Za-z_$][\w$]{2,})\s*\([^)]*\)\s*\{|"""
+        r"""(?:const|let|var)\s+([A-Za-z_$][\w$]{2,})\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"""
+    )
+
+    def extract_component_outline(self, client_root: str, rel_path: str) -> str:
+        full = os.path.join(client_root, rel_path)
+        if not os.path.isfile(full):
+            return ""
+        text = self._read_text(client_root, full)
+        if not text:
+            return ""
+        titles: List[str] = []
+        seen_t: Set[str] = set()
+        methods: List[str] = []
+        seen_m: Set[str] = set()
+        for t_start, t_lines in self._extract_tag_blocks_with_lines(text, "template"):
+            for offset, raw in enumerate(t_lines):
+                if len(titles) >= 8:
+                    break
+                for tm in self._VUE_TITLE_RE.finditer(raw):
+                    tval = tm.group(1).strip()
+                    if tval and tval not in seen_t and not tval.startswith(":"):
+                        seen_t.add(tval)
+                        titles.append(f"{tval}(L{t_start + offset})")
+        scr_blocks = self._extract_tag_blocks_with_lines(text, "script")
+        if not scr_blocks and not rel_path.lower().endswith(".vue"):
+            scr_blocks = [(1, text.splitlines())]
+        for s_start, s_lines in scr_blocks:
+            for offset, raw in enumerate(s_lines):
+                if len(methods) >= 18:
+                    break
+                st = raw.strip()
+                if not st or st.startswith(("//", "/*", "*")):
+                    continue
+                if mm := self._VUE_METHOD_RE.match(raw):
+                    mname = mm.group(1) or mm.group(2) or mm.group(3) or ""
+                    if mname and mname not in self._VUE_OUTLINE_SKIP and mname not in seen_m:
+                        seen_m.add(mname)
+                        methods.append(f"{mname}(L{s_start + offset})")
+        parts: List[str] = []
+        if titles:
+            parts.append("弹窗/标题: " + ", ".join(titles))
+        if methods:
+            parts.append("方法: " + ", ".join(methods))
+        return " | ".join(parts)
