@@ -343,13 +343,13 @@ class ContextBuilder:
                 "file_path": tgt.get("target_file") or "", "start_line": tgt.get("target_start_line") or 0,
                 "language": tgt.get("target_language") or "",
             }
-            return self.graph_store.slice_by_route(rdict, max_depth=4)
-        return self.graph_store.slice_by_symbol(tgt, max_depth=3)
+            return self.graph_store.slice_by_route(rdict, max_depth=6)
+        return self.graph_store.slice_by_symbol(tgt, max_depth=4)
 
     def match_and_slice_call(self, raw_path: str, http_method: str, *, fallback_external: bool = True) -> Optional[BackendSlice]:
         matched = self.normalizer.find_best_route_match(raw_path, http_method, self.registered_routes)
         if matched:
-            return self.graph_store.slice_by_route(matched, max_depth=4)
+            return self.graph_store.slice_by_route(matched, max_depth=6)
         return self.graph_store.create_external_slice(raw_path, http_method) if fallback_external else None
 
     def _match_catalog_dicts_in_components(self, component_paths: List[str]) -> List[str]:
@@ -599,15 +599,34 @@ class ContextBuilder:
                     merged_cands[k] = (depth, kind, name, code, {k})
         return sorted(merged_cands.items(), key=lambda kv: (kv[1][0], 1 if self._is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[0][0], kv[0][1]))
 
+    def _estimate_dynamic_backend_budget(self, slices: List[BackendSlice], *, ceiling: int = 32_000) -> int:
+        """Estimate backend prompt budget from actual executable [start_line, end_line] snippet sizes."""
+        seen: Set[Tuple[str, int, int]] = set()
+        exec_chars = 0
+        for s in slices or []:
+            for it in s.call_tree:
+                if not it.code_snippet or not self._is_executable_kind(it.kind) or self._is_xml_snippet(it.file_path, it.kind):
+                    continue
+                k = (it.file_path, it.start_line, it.end_line)
+                if k not in seen:
+                    seen.add(k)
+                    exec_chars += min(len(it.code_snippet), self.max_single_snippet_chars)
+        floor = self.max_backend_slice_chars
+        if exec_chars <= 0:
+            return floor
+        return min(max(floor, ceiling), max(floor, int(exec_chars * 1.15) + 4_000))
+
     def format_backend_slices_with_ranges(
         self,
         slices: List[BackendSlice],
         *,
         network_calls: Optional[List[NetworkCall]] = None,
         ui_rules: Optional[UIRules] = None,
+        max_slice_chars: Optional[int] = None,
     ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
         if not slices:
             return "未关联或未检测到后端调用切片。", {}
+        effective_max_chars = int(max_slice_chars) if max_slice_chars is not None else self.max_backend_slice_chars
 
         # 1. Stable priority sort: matched write > matched read > unmatched external
         def _chain_prio(pair: Tuple[int, BackendSlice]) -> Tuple[int, int]:
@@ -684,7 +703,7 @@ class ContextBuilder:
                 if sl > 0:
                     kept_end = min(el, sl + max(1, len(cut.splitlines())) - 1) if el >= sl else sl + max(1, len(cut.splitlines())) - 1
             block = f"#### `{name}` ({fp}:{sl}-{el})\n```{lang}\n{trimmed}\n```"
-            if used_chars + len(block) > self.max_backend_slice_chars and used_chars > 0:
+            if used_chars + len(block) > effective_max_chars and used_chars > 0:
                 omitted += 1
                 return None
             used_chars += len(block)
@@ -1277,8 +1296,9 @@ class ContextBuilder:
             "source_blocks": unit_blocks,
         })
 
+        unit_budget = self._estimate_dynamic_backend_budget(unit_slices, ceiling=32_000)
         backend_text, included_ranges = self.format_backend_slices_with_ranges(
-            unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules
+            unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules, max_slice_chars=unit_budget
         )
         manifest = self.build_evidence_manifest(
             ctx.entry, unit_ui_rules, unit_calls, unit_slices, {}, set(included_ranges.keys())
@@ -1296,7 +1316,7 @@ class ContextBuilder:
             f"【渐进式披露 · 业务动作单元 {unit_id}：{unit_name}】",
             f"- 你只负责本单元归属的功能与接口：{net_summary}",
             "- **严禁**为其他单元归属的接口或功能编写子用例、业务规则或测试用例；仅针对本单元输出完整、精确、无幻觉的局部 SRS、规则与契约。",
-            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 聚焦真实业务校验、状态流转、异常与权限分支（建议 **4~12 条**），**严禁**编造仅描述“Controller 接收参数并透传委派给 Service/Action，不含额外校验”的低价值规则，遇到委派层请直读深层实现类。",
+            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 按本单元各接口及深层 Service 的真实校验、状态流转、写库与异常分支如实提炼（不设条数压缩上限，严禁跳过任何写接口的深层业务实现），**严禁**编造仅描述“Controller 接收参数并透传委派给 Service/Action，不含额外校验”的低价值规则，遇到委派层请直读深层实现类。",
         ]
         if frontend_focus:
             scope_banner_parts.append(f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）")

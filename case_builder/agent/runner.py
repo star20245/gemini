@@ -849,8 +849,13 @@ class FeatureInvestigator:
                         ex_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", ex_tn))
                         ex_suffix = ex_tn.split("_", 1)[1] if ("_" in ex_tn and ex_ascii) else ex_tn
                         ex_ent = re.split(r"[（(/\s,，]", (existing.entity_name or "").strip(), 1)[0].strip().lower()
-                        # 1. Same ASCII table stem after stripping a single module prefix (e.g., kb_knowledge_file <-> knowledge_file)
-                        if is_ascii_ident and ex_ascii and (raw_tn == ex_suffix or stripped_suffix == ex_tn):
+                        # 1. Same ASCII table stem after stripping a single module prefix or underscores (e.g. kb_knowledge_file <-> knowledge_file <-> KnowledgeFile)
+                        if is_ascii_ident and ex_ascii and (
+                            raw_tn == ex_suffix
+                            or stripped_suffix == ex_tn
+                            or raw_tn.replace("_", "") == ex_suffix.replace("_", "")
+                            or stripped_suffix.replace("_", "") == ex_tn.replace("_", "")
+                        ):
                             target_idx = idx_t
                             break
                         # 2. Same primary entity identifier when at least one entry lacks a physical ASCII table name (e.g., Chinese alias)
@@ -1099,10 +1104,18 @@ class FeatureInvestigator:
         has_med = any(a.severity == "MEDIUM" for a in ctx.anomalies)
         has_trunc = any(a.code == "ANOMALY_TRUNCATED_SOURCE" for a in ctx.anomalies)
         trunc_hits = ctx.source_corpus.count("已截断") + ctx.source_corpus.count("已省略")
-        heavy_low = has_trunc and (trunc_hits >= 1 or len(ctx.backend_slices) >= 3)
+        unread_idx_hits = ctx.source_corpus.count("仅索引·未内联源码")
+        heavy_low = (has_trunc and (trunc_hits >= 1 or len(ctx.backend_slices) >= 3)) or unread_idx_hits >= 2
 
         raw_explore = 0 if self.max_steps == 1 else (self.max_steps - 1)
-        explore_budget = raw_explore if has_high else (min(raw_explore, 2) if (has_med or heavy_low) else min(raw_explore, 1))
+        if has_high:
+            explore_budget = raw_explore
+        elif unread_idx_hits >= 2 and raw_explore > 0:
+            explore_budget = min(max(raw_explore, 4), max(2, 1 + (unread_idx_hits + 2) // 3))
+        elif has_med or heavy_low:
+            explore_budget = min(raw_explore, 2)
+        else:
+            explore_budget = min(raw_explore, 1)
         start_with_tools = bool(explore_budget > 0 and (has_high or has_med or heavy_low))
         critic_budget = 0 if self.max_steps == 1 else self.max_critic_retries
 

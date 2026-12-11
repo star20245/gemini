@@ -525,3 +525,16 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     )
     assert inv._should_decompose(ctx_dual_6, builder)
 
+    # 5. Range-based dynamic backend budget scales smoothly with executable snippet volume and respects floor/ceiling
+    small_budget = builder._estimate_dynamic_backend_budget([s_create], ceiling=32_000)
+    assert small_budget == builder.max_backend_slice_chars
+    big_slices = [
+        _make_slice(f"big{i}", "POST", f"/big/op{i}", "BigCtrl.java", 10, [
+            _make_node(2, "method", f"exec{i}", f"BigSvc{i}.java", 10, 120, "x" * 3500),
+        ])
+        for i in range(6)
+    ]
+    big_budget = builder._estimate_dynamic_backend_budget(big_slices, ceiling=32_000)
+    assert builder.max_backend_slice_chars < big_budget <= 32_000
+
+

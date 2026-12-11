@@ -62,7 +62,7 @@ class GraphStore:
     }
     DEFAULT_IGNORE_SEGMENTS = frozenset({"node_modules", ".git", ".codegraph", "dist", "target", "__pycache__", ".venv", "venv"})
     CTE_NOISE_METHODS = ("success", "fail", "ok", "error", "toString", "equals", "hashCode", "getId", "setId", "builder", "build")
-    MAX_SLICE_NODES = 35
+    MAX_SLICE_NODES = 40
     CROSS_TIER_CLIENT_TO_SERVER = "client→server"
     FRONTEND_TRAVERSAL_LANGS = ("typescript", "javascript", "tsx", "jsx", "vue", "svelte", "astro")
     _TEST_FILE_RE = re.compile(r"(?:^|/)(?:__tests__|tests|test)/|\.(?:test|spec)\.[^/]+$|_tests?\.[a-z0-9]+$", re.I)
@@ -760,6 +760,7 @@ class GraphStore:
             SELECT e.target, ct.depth + 1 FROM edges e JOIN call_tree ct ON e.source = ct.node_id JOIN nodes n ON e.target = n.id
             WHERE e.kind IN ('calls', 'references') AND ct.depth < ? {lc} {nc}
               AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
+              AND NOT (n.kind IN ('method', 'function') AND (n.end_line - n.start_line) <= 3 AND (n.name GLOB 'get[A-Z]*' OR n.name GLOB 'set[A-Z]*' OR n.name GLOB 'is[A-Z]*'))
         )
         SELECT DISTINCT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, MIN(ct.depth)
         FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.start_line ASC LIMIT ?;
@@ -803,7 +804,7 @@ class GraphStore:
                             src_params = tuple(impl_files)
                         for nid, kind, name, fpath, sline, eline in c.execute(
                             f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
-                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} LIMIT 20",
+                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} LIMIT 15",
                             src_params + lp,
                         ).fetchall():
                             if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
@@ -818,7 +819,7 @@ class GraphStore:
             logger.warning("[GraphStore] 切片失败: %s", e)
         return bslice
 
-    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 4) -> BackendSlice:
+    def slice_by_route(self, route_dict: Dict[str, Any], max_depth: int = 6) -> BackendSlice:
         rid = route_dict["id"]
         with self._lock:
             if (rid, max_depth) in self._route_slice_cache:

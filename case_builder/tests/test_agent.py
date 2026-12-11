@@ -947,6 +947,7 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     ],
                     "table_schemas": [
                         {"table_name": "demo_item", "entity_name": "DemoItem", "primary_key": "id", "key_columns": ["id"], "source_anchor": "DemoService.java:10-20"},
+                        {"table_name": "DemoItem（示例条目表）", "entity_name": "OtherAlias", "primary_key": "id", "key_columns": ["id"], "source_anchor": "DemoService.java:30-40"},
                         {"table_name": "示例条目表（视图模型）", "entity_name": "DemoItem", "primary_key": "id", "key_columns": ["id"], "source_anchor": "DemoView.java:1-5"},
                     ],
                 }
