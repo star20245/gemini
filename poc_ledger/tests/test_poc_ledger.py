@@ -747,7 +747,6 @@ def test_s3_gate_isolates_observed_ranges_by_action_and_reflows_only_missing_act
                 ],
             )
         ],
-        # Page-wide union contains L1-50, but ONLY ACT_01 read it; ACT_02 never read L20-25.
         observed_ranges={"src/SharedService.java": [(1, 50)]},
         observed_ranges_by_action={
             "ACT_01": {"src/SharedService.java": [(1, 50)]},
@@ -761,6 +760,100 @@ def test_s3_gate_isolates_observed_ranges_by_action_and_reflows_only_missing_act
     assert len(unobs) == 1
     assert "ACT_02" in unobs[0].message and "ACT_01" not in unobs[0].message
     assert report.reflow_action_ids == ["ACT_02"]
+
+
+def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_path: Path):
+    """Paths relative to repo_root vs client_root (any directory name) resolve to the same physical file."""
+    repo_root = tmp_path / "repo"
+    client_root = repo_root / "frontend_ui"
+    vue_file = client_root / "src" / "views" / "Page.vue"
+    vue_file.parent.mkdir(parents=True)
+    vue_file.write_text("\n".join(f"// vue line {i}" for i in range(1, 36)), encoding="utf-8")
+
+    ep = EndpointEntry(method="POST", path="/kb/file/upload", is_write_op=True)
+    fact_index = FactIndex(entry_id="kn_file", page_title="知识文件库", endpoints=[ep])
+    behavior = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="文件操作",
+        name="上传文件",
+        trigger_type="button",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/upload"],
+    )
+
+    # Observed under repo_root-relative path (frontend_ui/src/...), anchored under client_root-relative path (src/...)
+    r_observed = RuleAtom(
+        rule_id="BR_001",
+        action_ids=["ACT_01"],
+        category="ui_interaction",
+        condition="未选择上传文件",
+        constraint_or_logic="阻止提交并提示选择文件",
+        outcome="提示请先选择文件",
+        is_negative_branch=True,
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/views/Page.vue",
+                start_line=10,
+                end_line=15,
+                tier="frontend",
+            )
+        ],
+    )
+    # Same physical lines referenced via repo_root-relative path with same outcome -> overlap detected by G4
+    r_dup_cross_root = RuleAtom(
+        rule_id="BR_002",
+        action_ids=["ACT_01"],
+        category="ui_interaction",
+        condition="文件列表为空时点击确认",
+        constraint_or_logic="校验文件列表",
+        outcome="提示请先选择文件",
+        is_negative_branch=True,
+        anchors=[
+            EvidenceAnchor(
+                file_path="frontend_ui/src/views/Page.vue",
+                start_line=12,
+                end_line=16,
+                tier="frontend",
+            )
+        ],
+    )
+    # Genuinely unobserved tail lines (L30-35) must STILL be caught by G1
+    r_unobserved = RuleAtom(
+        rule_id="BR_003",
+        action_ids=["ACT_01"],
+        category="validation",
+        condition="文件大小超限",
+        constraint_or_logic="拒绝上传",
+        outcome="提示文件过大",
+        is_negative_branch=True,
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/views/Page.vue",
+                start_line=30,
+                end_line=35,
+                tier="frontend",
+            )
+        ],
+    )
+
+    ledger = PageRuleLedger(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        behaviors=[behavior],
+        rules=[r_observed, r_dup_cross_root, r_unobserved],
+        observed_ranges={"frontend_ui/src/views/Page.vue": [(1, 20)]},
+        observed_ranges_by_action={
+            "ACT_01": {"frontend_ui/src/views/Page.vue": [(1, 20)]}
+        },
+    )
+
+    report = validate_ledger(
+        ledger, fact_index, repo_root, client_root=client_root, enforce_observed=True
+    )
+    unobs_targets = [f.target_id for f in report.findings if f.code == "ANCHOR_LINE_UNOBSERVED"]
+    dup_targets = [f.target_id for f in report.findings if f.code == "POTENTIAL_DUPLICATE_RULE"]
+    assert unobs_targets == ["BR_003"]
+    assert dup_targets == ["BR_002"]
 
 
 def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct():
@@ -847,14 +940,12 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
     res2 = ActionEvidenceResult(
         action_id="ACT_02",
         new_shared_contexts=[
-            # Same local ID NEW_CTX_01, different concept -> must allocate CTX_04
             SharedContextAtom(
                 context_id="NEW_CTX_01",
                 name="Neo4j 图谱同步锁",
                 kind="shared_guard",
                 summary="防止并发推送冲突",
             ),
-            # Same concept as ACT_01's NEW_CTX_02 -> must deduplicate to CTX_03
             SharedContextAtom(
                 context_id="NEW_CTX_02",
                 name="文档处理状态三元组",
@@ -894,7 +985,6 @@ def test_s3_assemble_remaps_colliding_contexts_and_keeps_full_condition_distinct
         "CTX_03": "文档处理状态三元组",
         "CTX_04": "Neo4j 图谱同步锁",
     }
-    # Full condition prevents false merge of TYPICAL vs SOFTWARE_HIS sharing the same anchor block
     assert len(ledger.rules) == 3
     assert ledger.rules[0].shared_context_refs == ["CTX_01", "CTX_02"]
     assert ledger.rules[1].shared_context_refs == ["CTX_03"]
@@ -931,21 +1021,18 @@ def test_run_poc_skips_stale_and_legacy_traces_on_plan_change(tmp_path: Path):
         ],
     )
 
-    # Legacy ACT_03.json without api_endpoints signature
     legacy = ActionEvidenceResult(
         action_id="ACT_03",
         trace=ActionPullTrace(action_id="ACT_03", api_endpoints=[]),
     )
     (traces_dir / "ACT_03.json").write_text(legacy.model_dump_json(), encoding="utf-8")
 
-    # Stale ACT_99.json whose action_id no longer exists in plan
     orphan = ActionEvidenceResult(
         action_id="ACT_99",
         trace=ActionPullTrace(action_id="ACT_99", api_endpoints=["POST /kb/old"]),
     )
     (traces_dir / "ACT_99.json").write_text(orphan.model_dump_json(), encoding="utf-8")
 
-    # Valid ACT_13.json matching current plan endpoints
     valid = ActionEvidenceResult(
         action_id="ACT_13",
         trace=ActionPullTrace(

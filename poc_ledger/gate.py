@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -45,11 +46,39 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip()).lower()
 
 
-def _anchors_overlap(a_list: List[EvidenceAnchor], b_list: List[EvidenceAnchor]) -> bool:
+def _resolve_file_path(roots: List[Path], rel_path: str) -> Optional[Path]:
+    clean = (rel_path or "").replace("\\", "/").lstrip("./")
+    if not clean:
+        return None
+    for root in roots:
+        resolved_root = root.resolve()
+        full = (resolved_root / clean).resolve()
+        try:
+            full.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if full.is_file():
+            return full
+    return None
+
+
+def _canonical_path_key(roots: List[Path], rel_path: str) -> str:
+    """Resolve rel_path against configured roots to a canonical physical file key when present on disk."""
+    full = _resolve_file_path(roots, rel_path)
+    if full is not None:
+        return os.path.normcase(str(full)).replace("\\", "/")
+    return (rel_path or "").replace("\\", "/").lstrip("./")
+
+
+def _anchors_overlap(
+    a_list: List[EvidenceAnchor],
+    b_list: List[EvidenceAnchor],
+    canon_fn: Optional[Callable[[str], str]] = None,
+) -> bool:
     for a in a_list:
-        afp = a.file_path.replace("\\", "/").lstrip("./")
+        afp = canon_fn(a.file_path) if canon_fn else a.file_path.replace("\\", "/").lstrip("./")
         for b in b_list:
-            bfp = b.file_path.replace("\\", "/").lstrip("./")
+            bfp = canon_fn(b.file_path) if canon_fn else b.file_path.replace("\\", "/").lstrip("./")
             if afp == bfp and a.start_line <= b.end_line and b.start_line <= a.end_line:
                 return True
     return False
@@ -58,15 +87,9 @@ def _anchors_overlap(a_list: List[EvidenceAnchor], b_list: List[EvidenceAnchor])
 def _read_file_lines_from_roots(
     roots: List[Path], rel_path: str
 ) -> Optional[List[str]]:
-    clean = rel_path.replace("\\", "/").lstrip("./")
-    for root in roots:
-        full = (root / clean).resolve()
-        try:
-            full.relative_to(root.resolve())
-        except ValueError:
-            continue
-        if full.is_file():
-            return full.read_text(encoding="utf-8", errors="replace").splitlines()
+    full = _resolve_file_path(roots, rel_path)
+    if full is not None:
+        return full.read_text(encoding="utf-8", errors="replace").splitlines()
     return None
 
 
@@ -86,6 +109,8 @@ def _anchor_matches_symbol(
     anc: EvidenceAnchor,
     lines: List[str],
     *,
+    roots: List[Path],
+    repo_root: Path,
     graph_store: Optional[Any],
     file_symbols_cache: Dict[str, List[Dict[str, Any]]],
 ) -> bool:
@@ -101,24 +126,31 @@ def _anchor_matches_symbol(
         return True
 
     norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
+    resolved_file = _resolve_file_path(roots, anc.file_path)
+    graph_fp = norm_fp
+    if resolved_file is not None:
+        try:
+            graph_fp = resolved_file.relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            pass
 
     # 2. Enclosing AST node check via CodeGraph when indexed
     if graph_store is not None and graph_store.is_indexed():
-        if norm_fp not in file_symbols_cache:
+        if graph_fp not in file_symbols_cache:
             try:
-                file_symbols_cache[norm_fp] = list(
-                    graph_store.get_file_symbols(norm_fp, limit=500) or []
+                file_symbols_cache[graph_fp] = list(
+                    graph_store.get_file_symbols(graph_fp, limit=500) or []
                 )
             except Exception:
-                file_symbols_cache[norm_fp] = []
-        for node in file_symbols_cache[norm_fp]:
+                file_symbols_cache[graph_fp] = []
+        for node in file_symbols_cache[graph_fp]:
             ns = int(node.get("start_line") or 0)
             ne = int(node.get("end_line") or 0)
             nname = str(node.get("name") or "").split(".")[-1].split("#")[-1].strip()
             if ns <= anc.start_line <= ne and nname == sym:
                 return True
         try:
-            enc = graph_store.find_enclosing_node(norm_fp, anc.start_line)
+            enc = graph_store.find_enclosing_node(graph_fp, anc.start_line)
         except Exception:
             enc = None
         if enc:
@@ -159,9 +191,15 @@ def validate_ledger(
     patch_targets: List[Dict[str, str]] = []
     reflow_action_ids: Set[str] = set()
     file_cache: Dict[str, Optional[List[str]]] = {}
+    canon_cache: Dict[str, str] = {}
     file_symbols_cache: Dict[str, List[Dict[str, Any]]] = {}
     roots = [repo_root] + ([client_root] if client_root else [])
     active_graph = graph_store if graph_store is not None else _try_open_graph_store(repo_root)
+
+    def get_canon_key(fp: str) -> str:
+        if fp not in canon_cache:
+            canon_cache[fp] = _canonical_path_key(roots, fp)
+        return canon_cache[fp]
 
     def get_lines(fp: str) -> Optional[List[str]]:
         if fp not in file_cache:
@@ -172,14 +210,29 @@ def validate_ledger(
             )
         return file_cache[fp]
 
+    # Canonicalize observed ranges against configured roots so paths relative to
+    # repo_root and client_root always align to the exact same physical file.
+    canon_observed: Dict[str, List[Tuple[int, int]]] = {}
+    for fp, spans in ledger.observed_ranges.items():
+        ck = get_canon_key(fp)
+        canon_observed[ck] = merge_ranges([*canon_observed.get(ck, []), *spans])
+
+    canon_observed_by_action: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+    for aid, fp_map in ledger.observed_ranges_by_action.items():
+        act_canon: Dict[str, List[Tuple[int, int]]] = {}
+        for fp, spans in fp_map.items():
+            ck = get_canon_key(fp)
+            act_canon[ck] = merge_ranges([*act_canon.get(ck, []), *spans])
+        canon_observed_by_action[aid] = act_canon
+
     ctx_ids: Set[str] = {c.context_id for c in ledger.shared_contexts}
     behavior_map = {b.action_id: b for b in ledger.behaviors}
     rules_by_action: Dict[str, List[RuleAtom]] = {aid: [] for aid in behavior_map}
     seen_rule_ids: Set[str] = set()
     total_anchors = 0
     valid_anchors = 0
-    has_per_action_observed = bool(ledger.observed_ranges_by_action)
-    has_observed_trace = bool(ledger.observed_ranges) or has_per_action_observed
+    has_per_action_observed = bool(canon_observed_by_action)
+    has_observed_trace = bool(canon_observed) or has_per_action_observed
 
     def _mark_rule_reflow(rule: RuleAtom) -> None:
         for aid in rule.action_ids:
@@ -315,12 +368,13 @@ def validate_ledger(
                 continue
             if enforce_observed and has_observed_trace:
                 norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
+                anc_ck = get_canon_key(anc.file_path)
                 if has_per_action_observed and valid_rule_aids:
                     unobserved_aids = [
                         aid
                         for aid in valid_rule_aids
                         if not is_range_covered(
-                            ledger.observed_ranges_by_action.get(aid, {}).get(norm_fp, []),
+                            canon_observed_by_action.get(aid, {}).get(anc_ck, []),
                             anc.start_line,
                             anc.end_line,
                         )
@@ -343,7 +397,7 @@ def validate_ledger(
                             rule_unobserved_aids.add(aid)
                         continue
                 else:
-                    obs = ledger.observed_ranges.get(norm_fp, [])
+                    obs = canon_observed.get(anc_ck, [])
                     if not is_range_covered(obs, anc.start_line, anc.end_line):
                         findings.append(
                             GateFinding(
@@ -363,6 +417,8 @@ def validate_ledger(
                 if not _anchor_matches_symbol(
                     anc,
                     lines,
+                    roots=roots,
+                    repo_root=repo_root,
                     graph_store=active_graph,
                     file_symbols_cache=file_symbols_cache,
                 ):
@@ -488,7 +544,7 @@ def validate_ledger(
             if (
                 norm_out
                 and norm_out == _normalize_text(prev.outcome)
-                and _anchors_overlap(rule.anchors, prev.anchors)
+                and _anchors_overlap(rule.anchors, prev.anchors, canon_fn=get_canon_key)
             ):
                 dup_of = prev.rule_id
                 break
