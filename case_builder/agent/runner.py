@@ -832,19 +832,53 @@ class FeatureInvestigator:
                         cur.error_handling = ac.error_handling
 
             for ts in u_asset.table_schemas:
-                tk = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
-                if not tk:
+                raw_tn = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
+                if not raw_tn:
                     continue
-                if tk not in table_idx:
-                    table_idx[tk] = len(merged_tables)
+                is_ascii_ident = bool(re.match(r"^[a-z][a-z0-9_]*$", raw_tn))
+                # Suffix after stripping a single module prefix (e.g. kb_knowledge_file -> knowledge_file)
+                stripped_suffix = raw_tn.split("_", 1)[1] if ("_" in raw_tn and is_ascii_ident) else raw_tn
+                ent_head = re.split(r"[（(/\s,，]", (ts.entity_name or "").strip(), 1)[0].strip().lower()
+
+                target_idx: Optional[int] = None
+                if raw_tn in table_idx:
+                    target_idx = table_idx[raw_tn]
+                else:
+                    for idx_t, existing in enumerate(merged_tables):
+                        ex_tn = re.split(r"[（(\s]", (existing.table_name or "").strip(), 1)[0].strip().lower()
+                        ex_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", ex_tn))
+                        ex_suffix = ex_tn.split("_", 1)[1] if ("_" in ex_tn and ex_ascii) else ex_tn
+                        ex_ent = re.split(r"[（(/\s,，]", (existing.entity_name or "").strip(), 1)[0].strip().lower()
+                        # 1. Same ASCII table stem after stripping a single module prefix (e.g., kb_knowledge_file <-> knowledge_file)
+                        if is_ascii_ident and ex_ascii and (raw_tn == ex_suffix or stripped_suffix == ex_tn):
+                            target_idx = idx_t
+                            break
+                        # 2. Same primary entity identifier when at least one entry lacks a physical ASCII table name (e.g., Chinese alias)
+                        if (not is_ascii_ident or not ex_ascii) and ent_head and len(ent_head) >= 4 and ent_head == ex_ent:
+                            target_idx = idx_t
+                            break
+
+                if target_idx is None:
+                    table_idx[raw_tn] = len(merged_tables)
                     merged_tables.append(ts.model_copy(deep=True))
                 else:
-                    cur_t = merged_tables[table_idx[tk]]
+                    cur_t = merged_tables[target_idx]
+                    cur_tn = re.split(r"[（(\s]", (cur_t.table_name or "").strip(), 1)[0].strip().lower()
+                    cur_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", cur_tn))
+                    # Prefer canonical prefixed physical table name (e.g. kb_knowledge_file over knowledge_file or Chinese alias)
+                    if (is_ascii_ident and not cur_ascii) or (
+                        is_ascii_ident and cur_ascii and "_" in raw_tn and len(raw_tn) > len(cur_tn) and raw_tn.endswith("_" + cur_tn)
+                    ):
+                        cur_t.table_name = ts.table_name
+                        table_idx[raw_tn] = target_idx
                     cur_t.entity_name = cur_t.entity_name or ts.entity_name
                     cur_t.primary_key = cur_t.primary_key or ts.primary_key
                     if len(ts.key_columns or []) > len(cur_t.key_columns or []):
                         cur_t.key_columns = list(ts.key_columns)
-                    cur_t.source_anchor = cur_t.source_anchor or ts.source_anchor
+                    if (ts.source_anchor or "").endswith(".xml") and not (cur_t.source_anchor or "").endswith(".xml"):
+                        cur_t.source_anchor = ts.source_anchor
+                    else:
+                        cur_t.source_anchor = cur_t.source_anchor or ts.source_anchor
 
             if u_asset.access_control:
                 for p in u_asset.access_control.roles_or_permissions:

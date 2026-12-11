@@ -926,6 +926,9 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                             {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "U1 规则1"},
                             {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "共享规则"},
                         ],
+                        "table_schemas": [
+                            {"table_name": "sys_demo_item", "entity_name": "DemoItem", "primary_key": "id", "key_columns": ["id", "name"], "source_anchor": "demo_mysql.xml"},
+                        ],
                     }
                     return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
                 # Unit 2 has duplicate shared rule as BR_001 and its own BR_002 -> tests collision-free remapping (BR_001->BR_002, BR_002->BR_003 without chaining!)
@@ -941,6 +944,10 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     "business_rules": [
                         {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "共享规则"},
                         {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "U2 独有规则"},
+                    ],
+                    "table_schemas": [
+                        {"table_name": "demo_item", "entity_name": "DemoItem", "primary_key": "id", "key_columns": ["id"], "source_anchor": "DemoService.java:10-20"},
+                        {"table_name": "示例条目表（视图模型）", "entity_name": "DemoItem", "primary_key": "id", "key_columns": ["id"], "source_anchor": "DemoView.java:1-5"},
                     ],
                 }
                 return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
@@ -971,6 +978,9 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     assert FeatureInvestigator._rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
     assert [tc.case_id for tc in asset.test_cases] == ["TC_001", "TC_002"]
     assert asset.test_cases[1].related_rules == ["BR_002", "BR_003"]
+    # Prefixed physical table + unprefixed stem + Chinese alias with same entity merge into 1 canonical row
+    assert len(asset.table_schemas) == 1
+    assert asset.table_schemas[0].table_name == "sys_demo_item"
 
 
 def test_stage2_fallback_serialization_preserves_buttons_and_contracts():
