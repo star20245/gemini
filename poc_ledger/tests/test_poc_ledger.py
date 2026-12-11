@@ -154,6 +154,60 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     assert provider.calls[0]["schema"] == "BehaviorPlan"
 
 
+def test_s1_coerces_drifted_llm_keys_and_enums(tmp_path: Path):
+    """S1 prompt includes template and adapts common LLM drift (id -> action_id, click -> button)."""
+    fact_index = FactIndex(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        endpoints=[
+            EndpointEntry(method="POST", path="/kb/file/regenerateSlice", is_write_op=True),
+            EndpointEntry(method="POST", path="/kb/file/queryList", is_write_op=False),
+        ],
+    )
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "shared_contexts": [
+                        {"name": "切分策略", "type": "dict", "description": "TYPICAL / SOFTWARE_HIS"}
+                    ],
+                    "behaviors": [
+                        {
+                            "id": "B03_regenerate_slice",
+                            "name": "重建切片",
+                            "trigger_type": "click",
+                            "api_endpoints": ["POST /kb/file/regenerateSlice"],
+                        },
+                        {
+                            "id": "B08_query_list",
+                            "name": "查询列表",
+                            "trigger_type": "query",
+                            "api_endpoints": ["POST /kb/file/queryList"],
+                        },
+                    ],
+                }
+            )
+        ]
+    )
+    sys_msg = provider  # placeholder before call
+    plan = decompose_behaviors(fact_index, tmp_path, provider)
+    sys_msg = provider.calls[0]["messages"][0]["content"]
+    assert "action_id" in sys_msg and "module_group" in sys_msg and "row_action" in sys_msg
+
+    assert len(plan.shared_contexts) == 1
+    assert plan.shared_contexts[0].context_id == "CTX_01"
+    assert plan.shared_contexts[0].kind == "dict_enum"
+
+    b_write = next(b for b in plan.behaviors if b.action_id == "B03_regenerate_slice")
+    assert b_write.trigger_type == "button"
+    assert b_write.is_write_op is True
+    assert b_write.module_group
+
+    b_read = next(b for b in plan.behaviors if b.action_id == "B08_query_list")
+    assert b_read.trigger_type == "filter_query"
+    assert b_read.is_write_op is False
+
+
 def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path: Path):
     """S2 uses real GraphStore (.codegraph/codegraph.db) + LocalCodeGraphToolkit + SourceLedger."""
     (tmp_path / "src" / "action").mkdir(parents=True)
@@ -544,7 +598,6 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
     """G1 resolves enclosing method symbol via CodeGraph/upward scan; G4 does not truncate shared condition prefixes."""
     (tmp_path / "src").mkdir(parents=True)
     action_f = tmp_path / "src" / "RegenerateSlice.java"
-    # Method execute() declared on L3, body spans L3..L45; two disjoint branches at L25-29 and L30-35
     lines = [
         "package com.demo;",
         "public class RegenerateSlice {",
@@ -552,12 +605,12 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
     ]
     lines += [f"        int filler_{i} = {i};" for i in range(4, 25)]
     lines += [
-        "        if (kb.getSplitStrategy() == SplitStrategyEnum.TYPICAL) {",  # L25
+        "        if (kb.getSplitStrategy() == SplitStrategyEnum.TYPICAL) {",
         "            docDeleteService.deleteDocumentGraphForRegenerate(fileId);",
         "            typicalGraphDictSeeder.ensureProfessionAndDomain(file);",
         "        }",
         "        // separator",
-        "        if (kb.getSplitStrategy() == SplitStrategyEnum.SOFTWARE_HIS) {",  # L30
+        "        if (kb.getSplitStrategy() == SplitStrategyEnum.SOFTWARE_HIS) {",
         "            projectGraphDeleteService.deleteDocumentGraphForRegenerate(fileId);",
         "            projectFileGraphService.ensureForFiles(fileIds);",
         "        }",
@@ -566,7 +619,6 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
     ]
     action_f.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Seed CodeGraph DB with enclosing method node execute (L3..L34)
     db_dir = tmp_path / ".codegraph"
     db_dir.mkdir()
     conn = sqlite3.connect(str(db_dir / "codegraph.db"))
@@ -593,7 +645,6 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
         api_endpoints=["POST /kb/file/regenerateSlice"],
     )
 
-    # Two rules sharing a >40-char condition prefix (TYPICAL vs SOFTWARE_HIS) anchored deep inside execute()
     r_typical = RuleAtom(
         rule_id="BR_005",
         action_ids=["ACT_03"],
@@ -630,7 +681,6 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
             )
         ],
     )
-    # Genuine bogus symbol must STILL trigger ANCHOR_SYMBOL_MISMATCH
     r_bad_sym = RuleAtom(
         rule_id="BR_007",
         action_ids=["ACT_03"],
@@ -649,7 +699,6 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
             )
         ],
     )
-    # Genuine exact-condition duplicate must STILL trigger POTENTIAL_DUPLICATE_RULE
     r_real_dup = r_his.model_copy(update={"rule_id": "BR_008"})
 
     ledger = PageRuleLedger(

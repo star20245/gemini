@@ -1,15 +1,220 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from case_builder.agent.ledger import SourceLedger
 from case_builder.llm.provider import IModelProvider, llm_call_stage
+from case_builder.llm.schema import parse_model_list_resilient, render_pydantic_prompt_template
 from case_builder.utils import render_numbered_lines
 from case_builder.workspace.repo_index import RepoIndex
 
-from .schema import BehaviorPlan, BehaviorUnit, FactIndex
+from .bridge import default_is_write_endpoint
+from .schema import BehaviorPlan, BehaviorUnit, FactIndex, SharedContextAtom
+
+_BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
+    "entry_id": "entry_id",
+    "page_title": "页面标题",
+    "shared_contexts[].context_id": "CTX_01",
+    "shared_contexts[].name": "共享上下文名称",
+    "shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
+    "shared_contexts[].summary": "共享状态或联动说明",
+    "behaviors[].action_id": "ACT_01",
+    "behaviors[].module_group": "模块分组名",
+    "behaviors[].name": "业务动作名称",
+    "behaviors[].trigger_type": "button | row_action | form_submit | filter_query | tree_event | auto_load",
+    "behaviors[].ui_label": "按钮或操作文案",
+    "behaviors[].is_write_op": True,
+    "behaviors[].inputs": ["参数或字段"],
+    "behaviors[].outputs": ["返回或结果"],
+    "behaviors[].api_endpoints": ["POST /path"],
+    "behaviors[].affected_tables": [],
+    "behaviors[].shared_context_refs": ["CTX_01"],
+}
+
+
+def render_behavior_plan_template() -> str:
+    """Render exact BehaviorPlan JSON template with explicit field names and Literal enums."""
+    return render_pydantic_prompt_template(
+        BehaviorPlan,
+        field_examples=_BEHAVIOR_PLAN_EXAMPLES,
+        indent=2,
+    )
+
+
+def _normalize_trigger_type(raw: Any, is_write_op: bool, apis: List[str]) -> str:
+    val = str(raw or "").strip().lower()
+    allowed = {"button", "row_action", "form_submit", "filter_query", "tree_event", "auto_load"}
+    if val in allowed:
+        return val
+    if any(k in val for k in ("tree", "catalog", "node", "树", "目录")):
+        return "tree_event"
+    if any(k in val for k in ("row", "table", "line", "行")):
+        return "row_action"
+    if any(k in val for k in ("form", "submit", "表单", "提交")):
+        return "form_submit"
+    if any(k in val for k in ("query", "search", "filter", "list", "page", "筛选", "查询", "搜索")):
+        return "filter_query"
+    if any(k in val for k in ("load", "init", "mount", "自动")):
+        return "auto_load"
+    if val in ("click", "btn", "action", "点击", "按钮"):
+        return "button" if is_write_op else "filter_query"
+    joined_api = " ".join(apis).lower()
+    if any(k in joined_api for k in ("query", "list", "page", "search", "tree", "getbyid")):
+        return "filter_query"
+    return "button" if is_write_op else "filter_query"
+
+
+def _normalize_ctx_kind(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("state_var", "dict_enum", "permission", "shared_guard"):
+        return val
+    if any(k in val for k in ("dict", "enum", "字典", "枚举", "策略")):
+        return "dict_enum"
+    if any(k in val for k in ("perm", "auth", "role", "权限", "校验")):
+        return "permission"
+    if any(k in val for k in ("guard", "lock", "queue", "守卫", "联动")):
+        return "shared_guard"
+    return "state_var"
+
+
+def _coerce_str_list(val: Any) -> List[str]:
+    if not isinstance(val, list):
+        return []
+    out: List[str] = []
+    for item in val:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                out.append(s)
+        elif isinstance(item, dict):
+            s = str(item.get("path") or item.get("endpoint") or item.get("name") or item.get("label") or "").strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _infer_write_op(raw_b: Dict[str, Any], apis: List[str], ep_write_map: Dict[str, bool]) -> bool:
+    if isinstance(raw_b.get("is_write_op"), bool):
+        return raw_b["is_write_op"]
+    for api in apis:
+        if api in ep_write_map:
+            if ep_write_map[api]:
+                return True
+        else:
+            parts = api.strip().split(None, 1)
+            if len(parts) == 2 and default_is_write_endpoint(parts[0], parts[1]):
+                return True
+    if apis:
+        return False
+    op_type = str(raw_b.get("op_type") or raw_b.get("type") or raw_b.get("kind") or "").lower()
+    return any(k in op_type for k in ("write", "mutat", "写", "删", "改", "移", "传", "切"))
+
+
+def _coerce_raw_plan(raw_dict: Dict[str, Any], fact_index: FactIndex) -> Dict[str, Any]:
+    """Adapt common LLM key/enum variations (e.g. id -> action_id, click -> button) before Pydantic validation."""
+    ep_write_map = {f"{ep.method} {ep.path}": ep.is_write_op for ep in fact_index.endpoints}
+
+    coerced_ctxs: List[Dict[str, Any]] = []
+    for idx, c in enumerate(raw_dict.get("shared_contexts") or [], start=1):
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or c.get("title") or c.get("label") or f"共享上下文_{idx}").strip()
+        summary = str(c.get("summary") or c.get("description") or c.get("desc") or name).strip()
+        cid = str(c.get("context_id") or c.get("id") or f"CTX_{idx:02d}").strip()
+        coerced_ctxs.append(
+            {
+                "context_id": cid or f"CTX_{idx:02d}",
+                "name": name or f"共享上下文_{idx}",
+                "kind": _normalize_ctx_kind(c.get("kind") or c.get("type") or c.get("category")),
+                "summary": summary or name,
+                "dict_code": c.get("dict_code"),
+                "anchors": c.get("anchors") if isinstance(c.get("anchors"), list) else [],
+            }
+        )
+
+    raw_behaviors = raw_dict.get("behaviors")
+    if not isinstance(raw_behaviors, list):
+        raw_behaviors = raw_dict.get("actions") or raw_dict.get("behavior_units") or []
+
+    coerced_behaviors: List[Dict[str, Any]] = []
+    for idx, b in enumerate(raw_behaviors, start=1):
+        if not isinstance(b, dict):
+            continue
+        raw_id = str(b.get("action_id") or b.get("id") or f"ACT_{idx:02d}").strip()
+        safe_id = re.sub(r"[^0-9A-Za-z_-]+", "_", raw_id).strip("_") or f"ACT_{idx:02d}"
+        apis = _coerce_str_list(b.get("api_endpoints") or b.get("apis") or b.get("endpoints"))
+        is_write = _infer_write_op(b, apis, ep_write_map)
+        name = str(b.get("name") or b.get("title") or b.get("action_name") or safe_id).strip()
+        mod_group = str(
+            b.get("module_group")
+            or b.get("group")
+            or b.get("module")
+            or ("写操作" if is_write else "查询与展示")
+        ).strip()
+        ui_lbl = b.get("ui_label")
+        if ui_lbl is None:
+            ui_lbl = b.get("button_text") or b.get("label")
+        ui_lbl_clean = str(ui_lbl).strip() if ui_lbl is not None and str(ui_lbl).strip() else None
+
+        coerced_behaviors.append(
+            {
+                "action_id": safe_id,
+                "module_group": mod_group or ("写操作" if is_write else "查询与展示"),
+                "name": name or safe_id,
+                "trigger_type": _normalize_trigger_type(
+                    b.get("trigger_type") or b.get("trigger") or b.get("interaction_type"),
+                    is_write,
+                    apis,
+                ),
+                "ui_label": ui_lbl_clean,
+                "is_write_op": is_write,
+                "inputs": _coerce_str_list(b.get("inputs")),
+                "outputs": _coerce_str_list(b.get("outputs")),
+                "api_endpoints": apis,
+                "affected_tables": [],
+                "shared_context_refs": _coerce_str_list(
+                    b.get("shared_context_refs") or b.get("context_refs")
+                ),
+                "anchors": b.get("anchors") if isinstance(b.get("anchors"), list) else [],
+            }
+        )
+
+    return {
+        "entry_id": str(raw_dict.get("entry_id") or fact_index.entry_id),
+        "page_title": str(raw_dict.get("page_title") or fact_index.page_title),
+        "shared_contexts": coerced_ctxs,
+        "behaviors": coerced_behaviors,
+    }
+
+
+def parse_behavior_plan_resilient(raw_dict: Dict[str, Any], fact_index: FactIndex) -> BehaviorPlan:
+    """Validate BehaviorPlan directly, falling back to schema-field coercion + resilient item parsing."""
+    try:
+        return BehaviorPlan.model_validate(raw_dict)
+    except Exception:
+        adapted = _coerce_raw_plan(raw_dict, fact_index)
+        try:
+            return BehaviorPlan.model_validate(adapted)
+        except Exception:
+            parsed_ctxs = parse_model_list_resilient(
+                adapted.get("shared_contexts") or [],
+                SharedContextAtom,
+                field_name="shared_contexts",
+            )
+            parsed_beh = parse_model_list_resilient(
+                adapted.get("behaviors") or [],
+                BehaviorUnit,
+                field_name="behaviors",
+            )
+            return BehaviorPlan(
+                entry_id=fact_index.entry_id,
+                page_title=fact_index.page_title,
+                shared_contexts=parsed_ctxs.valid_items,
+                behaviors=parsed_beh.valid_items,
+            )
 
 
 def build_decompose_prompts(
@@ -66,6 +271,7 @@ def build_decompose_prompts(
             f"{i:2d}. [{kind}] `{ep.method} {ep.path}` -> 后端入口 `{ep.entry_symbol or 'entry'}` ({entry_loc}){callsites}"
         )
 
+    plan_template = render_behavior_plan_template()
     system_prompt = (
         "你是软件架构与需求分析专家，负责【阶段 S1：业务动作拆解】。\n"
         "请阅读前端页面源码与轻量后端接口表，完成两件事：\n"
@@ -75,7 +281,8 @@ def build_decompose_prompts(
         "- 每个后端接口（METHOD /path）必须准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
         "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
         "- 本阶段**不需要**编造后端业务规则（RuleAtom 留给 S2 按需取证阶段）。\n"
-        "- 仅输出合法的 BehaviorPlan JSON（包含 entry_id, page_title, shared_contexts, behaviors）。"
+        "- 仅输出合法的 BehaviorPlan JSON，必须严格使用以下字段名与枚举取值：\n"
+        f"```json\n{plan_template}\n```"
     )
 
     user_prompt = (
@@ -167,8 +374,7 @@ def _decompose_with_provider(
     repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
 ) -> BehaviorPlan:
-    """Try structured JSON output first; fall back to chat_turn + JSON extraction for gateways/models
-    that reject or struggle with response_format.json_schema."""
+    """Run S1 structured extraction and coerce/salvage minor LLM schema naming drift."""
     sys_p, usr_p = build_decompose_prompts(
         fact_index,
         project_root,
@@ -178,6 +384,17 @@ def _decompose_with_provider(
     )
     with llm_call_stage("POC_S1_DECOMPOSE"):
         try:
+            turn = provider.chat_turn(
+                [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": usr_p},
+                ],
+                temperature=0.0,
+                max_tokens=8192,
+                response_schema=BehaviorPlan,
+            )
+            if isinstance(turn.parsed_dict, dict):
+                return parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
             return provider.generate_structured_json(
                 sys_p,
                 usr_p,
@@ -196,7 +413,7 @@ def _decompose_with_provider(
                 response_schema=None,
             )
             if isinstance(turn.parsed_dict, dict):
-                return BehaviorPlan.model_validate(turn.parsed_dict)
+                return parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
             raise
 
 
