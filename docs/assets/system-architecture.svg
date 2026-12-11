@@ -13,7 +13,7 @@
 
   <!-- Header -->
   <text x="40" y="38" font-size="18" font-weight="700" fill="#0f172a">Code2Req v3.0 系统架构</text>
-  <text x="40" y="58" font-size="11.5" fill="#64748b">5 层单向依赖 · 同步单轨并发 · 双层实证门禁</text>
+  <text x="40" y="58" font-size="11.5" fill="#64748b">5 层单向依赖 · 复杂页渐进式披露 · 双层实证门禁</text>
 
   <!-- ==================== Left Stack (x=36..692) ==================== -->
 
@@ -27,7 +27,7 @@
 
   <rect x="266" y="109" width="212" height="48" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
   <text x="372" y="130" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">PipelineOrchestrator</text>
-  <text x="372" y="146" font-size="10" fill="#3b82f6" text-anchor="middle">同步并发调度 · 内容哈希续跑</text>
+  <text x="372" y="146" font-size="10" fill="#3b82f6" text-anchor="middle">并发调度 · SHA256 续跑 · S0/S1 快照</text>
 
   <rect x="496" y="109" width="180" height="48" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1"/>
   <text x="586" y="130" font-size="12.5" font-weight="600" fill="#854d0e" text-anchor="middle">AuditRunner</text>
@@ -38,8 +38,8 @@
   <text x="52" y="209" font-size="10.5" font-weight="600" fill="#64748b">Layer 3 · 实证智能体与模型网关 (agent/ · llm/)</text>
 
   <rect x="52" y="219" width="146" height="48" rx="8" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1"/>
-  <text x="125" y="240" font-size="12" font-weight="600" fill="#4c1d95" text-anchor="middle">AgentLoop</text>
-  <text x="125" y="256" font-size="10" fill="#7c3aed" text-anchor="middle">单轨 ReAct 调查</text>
+  <text x="125" y="240" font-size="12" font-weight="600" fill="#4c1d95" text-anchor="middle">渐进式调查循环</text>
+  <text x="125" y="256" font-size="10" fill="#7c3aed" text-anchor="middle">S0→S1→并行单元→S4 合并</text>
 
   <rect x="212" y="219" width="146" height="48" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
   <text x="285" y="240" font-size="12" font-weight="600" fill="#1e293b" text-anchor="middle">SourceLedger</text>
@@ -63,7 +63,7 @@
 
   <rect x="266" y="329" width="212" height="48" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1"/>
   <text x="372" y="350" font-size="12.5" font-weight="600" fill="#854d0e" text-anchor="middle">ContextBuilder</text>
-  <text x="372" y="366" font-size="10" fill="#a16207" text-anchor="middle">双通道切片 · 结构化异常探测</text>
+  <text x="372" y="366" font-size="10" fill="#a16207" text-anchor="middle">双通道切片 · S0 预聚簇 · 单元隔离</text>
 
   <rect x="496" y="329" width="180" height="48" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1"/>
   <text x="586" y="350" font-size="12.5" font-weight="600" fill="#854d0e" text-anchor="middle">Catalog &amp; Rules</text>
@@ -103,7 +103,7 @@
 
   <rect x="742" y="414" width="166" height="68" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
   <text x="825" y="443" font-size="12" font-weight="600" fill="#1e293b" text-anchor="middle">运行观测</text>
-  <text x="825" y="461" font-size="10" fill="#475569" text-anchor="middle">run_summary · run.log</text>
+  <text x="825" y="461" font-size="10" fill="#475569" text-anchor="middle">run_summary · log · progressive_index</text>
 
   <!-- ==================== Connectors ==================== -->
   <line x1="364" y1="170" x2="364" y2="188" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arr)"/>
