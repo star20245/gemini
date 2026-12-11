@@ -104,10 +104,10 @@ _S1_PLAN_TPL = render_pydantic_prompt_template(PageBehaviorPlan, indent=None)
 _S1_DECOMPOSE_SYSTEM_PROMPT = f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端控制器预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
 
 【通用拆解原则】
-1. `route_paths` 必须原样取自输入索引中的路由路径，**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
+1. `route_paths` 必须原样取自输入索引中的路由（**带方法前缀**，如 `POST /system/user`、`PUT /system/user`、`IPC get_channels`），**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
 2. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
    - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
-   - **独立控制器原子簇**：标注为「独立控制器原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；
+   - **独立控制器原子簇**：标注为「独立控制器原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
    - **大控制器簇**：标注为「大控制器簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~6 条强关联路由）；
 3. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
 4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
@@ -432,15 +432,16 @@ class FeatureInvestigator:
             else:
                 r.verification_tier = "ANCHOR"
 
-    PROGRESSIVE_MIN_MATCHED_SLICES = 10
+    PROGRESSIVE_MIN_MATCHED_SLICES = 6
+    PROGRESSIVE_LARGE_CLUSTER_MIN = 7
     PROGRESSIVE_MIN_NETWORK_CALLS = 12
-    PROGRESSIVE_ALT_MIN_SLICES = 8
+    PROGRESSIVE_ALT_MIN_SLICES = 6
     PROGRESSIVE_ALT_MIN_D0_CHARS = 10_000
     PROGRESSIVE_MAX_UNITS = 8
 
     @classmethod
     def _unit_capacity_bounds(cls, total_routes: int) -> Tuple[int, int]:
-        max_units = max(2, min(cls.PROGRESSIVE_MAX_UNITS, max(2, (max(1, total_routes) + 2) // 3)))
+        max_units = max(2, min(cls.PROGRESSIVE_MAX_UNITS, max(2, (max(1, total_routes) + 1) // 2)))
         max_per_unit = 6
         return max_units, max_per_unit
 
@@ -448,7 +449,23 @@ class FeatureInvestigator:
         if context_builder is None or self.max_steps <= 1:
             return False
         matched = [s for s in ctx.backend_slices if s.matched]
-        if len(matched) >= self.PROGRESSIVE_MIN_MATCHED_SLICES or len(ctx.network_calls) >= self.PROGRESSIVE_MIN_NETWORK_CALLS:
+        if len(ctx.network_calls) >= self.PROGRESSIVE_MIN_NETWORK_CALLS:
+            return True
+        if len(matched) < self.PROGRESSIVE_MIN_MATCHED_SLICES:
+            return False
+        if hasattr(context_builder, "compute_fact_clusters"):
+            clusters = context_builder.compute_fact_clusters(ctx)
+            matched_clusters = [
+                [s for s, _ in items if s.matched]
+                for items in clusters.values()
+            ]
+            matched_clusters = [c for c in matched_clusters if c]
+            max_cluster_size = max((len(c) for c in matched_clusters), default=0)
+            if max_cluster_size >= self.PROGRESSIVE_LARGE_CLUSTER_MIN:
+                return True
+            if len(matched_clusters) >= 2:
+                return True
+        elif len(matched) >= self.PROGRESSIVE_LARGE_CLUSTER_MIN:
             return True
         if len(matched) >= self.PROGRESSIVE_ALT_MIN_SLICES:
             d0_chars = sum(
@@ -461,28 +478,66 @@ class FeatureInvestigator:
         return False
 
     @staticmethod
+    def _split_route_spec(raw: str) -> Tuple[str, str]:
+        txt = (raw or "").strip()
+        m = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|ALL|ANY)\s+(.+)$", txt, re.IGNORECASE)
+        if m:
+            return m.group(1).strip().upper(), m.group(2).strip()
+        return "", txt
+
+    @staticmethod
     def _reconcile_behavior_plan(plan: PageBehaviorPlan, ctx: EntryContext) -> Optional[PageBehaviorPlan]:
-        """Deterministically guarantee 100% non-overlapping route assignment and <=4 balanced units."""
+        """Deterministically guarantee 100% non-overlapping (method, path) route assignment and balanced units."""
         all_slices = list(ctx.backend_slices)
-        slice_paths = [(s.route_path or s.route_name or "").strip() for s in all_slices if (s.route_path or s.route_name or "").strip()]
-        if not slice_paths:
+        canon_specs: List[Tuple[str, str, str, str]] = []
+        seen_canon: Set[str] = set()
+        for s in all_slices:
+            rp = (s.route_path or s.route_name or "").strip()
+            if not rp:
+                continue
+            rm = (s.route_method or "").strip().upper()
+            canon = f"{rm} {rp}" if rm and not rp.upper().startswith(f"{rm} ") else rp
+            ck = canon.lower()
+            if ck in seen_canon:
+                continue
+            seen_canon.add(ck)
+            canon_specs.append((canon, rm, rp.lower(), (s.controller_file or "").lower()))
+        if not canon_specs:
             return None
 
-        # Map lowercase route path -> canonical route path
-        canon_by_lower = {p.lower(): p for p in slice_paths}
+        canon_by_exact = {canon.lower(): canon for canon, _, _, _ in canon_specs}
+        ctrl_by_canon = {canon.lower(): ctrl for canon, _, _, ctrl in canon_specs}
         assigned_lower: Set[str] = set()
         clean_units: List[BehaviorUnitPlan] = []
         default_fe = [ctx.entry.component_path] if ctx.entry.component_path else []
 
+        def _match_unassigned(raw_rp: str) -> Optional[str]:
+            txt = (raw_rp or "").strip()
+            if not txt:
+                return None
+            tl = txt.lower()
+            if tl in canon_by_exact and tl not in assigned_lower:
+                return canon_by_exact[tl]
+            req_m, req_p = FeatureInvestigator._split_route_spec(txt)
+            req_pl = req_p.strip().lower()
+            req_pl_no_do = re.sub(r"\.do$", "", req_pl)
+            if not req_pl:
+                return None
+            # 1. Exact (method, path) match (including optional .do suffix strip)
+            for canon, sm, sp_l, _ in canon_specs:
+                if canon.lower() in assigned_lower:
+                    continue
+                if req_m and sm and req_m != sm and sm not in ("ANY", "ALL"):
+                    continue
+                sp_no_do = re.sub(r"\.do$", "", sp_l)
+                if req_pl == sp_l or req_pl_no_do == sp_no_do:
+                    return canon
+            return None
+
         for idx, u in enumerate(plan.units, 1):
             kept_routes: List[str] = []
             for raw_rp in u.route_paths or []:
-                rp_l = re.sub(r"^(?:get|post|put|delete|patch|head|options|all|any)\s+", "", (raw_rp or "").strip().lower())
-                if not rp_l:
-                    continue
-                matched_canon = canon_by_lower.get(rp_l)
-                if matched_canon is None:
-                    matched_canon = next((cp for lp, cp in canon_by_lower.items() if rp_l in lp or lp in rp_l), None)
+                matched_canon = _match_unassigned(raw_rp)
                 if matched_canon and matched_canon.lower() not in assigned_lower:
                     assigned_lower.add(matched_canon.lower())
                     kept_routes.append(matched_canon)
@@ -500,23 +555,21 @@ class FeatureInvestigator:
         if len(clean_units) < 2:
             return None
 
-        # Assign any omitted routes to the best matching unit (same controller file or longest prefix)
-        ctrl_by_path = {(s.route_path or s.route_name or "").strip().lower(): (s.controller_file or "").lower() for s in all_slices}
-        for cp in slice_paths:
-            cl = cp.lower()
+        # Assign any omitted routes to the best matching unit (same controller file or longest shared path prefix)
+        for canon, _, sp_l, c_ctrl in canon_specs:
+            cl = canon.lower()
             if cl in assigned_lower:
                 continue
-            c_ctrl = ctrl_by_path.get(cl, "")
             best_u = clean_units[0]
             best_score = -1
             for u in clean_units:
                 score = 0
                 for ur in u.route_paths:
-                    if c_ctrl and ctrl_by_path.get(ur.lower(), "") == c_ctrl:
+                    if c_ctrl and ctrl_by_canon.get(ur.lower(), "") == c_ctrl:
                         score += 10
-                    # Shared path segments
-                    segs_a = [seg for seg in cl.split("/") if seg]
-                    segs_b = [seg for seg in ur.lower().split("/") if seg]
+                    _, ur_p = FeatureInvestigator._split_route_spec(ur)
+                    segs_a = [seg for seg in sp_l.split("/") if seg]
+                    segs_b = [seg for seg in ur_p.lower().split("/") if seg]
                     common = 0
                     for sa, sb in zip(segs_a, segs_b):
                         if sa == sb:
@@ -527,14 +580,20 @@ class FeatureInvestigator:
                 if score > best_score:
                     best_score = score
                     best_u = u
-            best_u.route_paths.append(cp)
+            best_u.route_paths.append(canon)
             assigned_lower.add(cl)
 
-        max_units, max_per_unit = FeatureInvestigator._unit_capacity_bounds(len(slice_paths))
+        max_units, max_per_unit = FeatureInvestigator._unit_capacity_bounds(len(canon_specs))
 
-        # Cap at max_units by merging smallest adjacent units
+        # Cap at max_units by preferring same-controller adjacent pairs first, then smallest adjacent pair
         while len(clean_units) > max_units:
-            min_idx = min(range(len(clean_units) - 1), key=lambda i: len(clean_units[i].route_paths) + len(clean_units[i + 1].route_paths))
+            def _merge_cost(i: int) -> Tuple[int, int]:
+                c_a = {ctrl_by_canon.get(r.lower(), "") for r in clean_units[i].route_paths} - {""}
+                c_b = {ctrl_by_canon.get(r.lower(), "") for r in clean_units[i + 1].route_paths} - {""}
+                diff_ctrl_penalty = 0 if (c_a & c_b) else 1
+                return (diff_ctrl_penalty, len(clean_units[i].route_paths) + len(clean_units[i + 1].route_paths))
+
+            min_idx = min(range(len(clean_units) - 1), key=_merge_cost)
             a_u = clean_units[min_idx]
             b_u = clean_units.pop(min_idx + 1)
             a_u.unit_name = f"{a_u.unit_name}与{b_u.unit_name}"
@@ -553,10 +612,9 @@ class FeatureInvestigator:
             hu = clean_units[heavy_idx]
             by_ctrl: Dict[str, List[str]] = {}
             for rp in hu.route_paths:
-                ck = ctrl_by_path.get(rp.lower(), "") or "default"
+                ck = ctrl_by_canon.get(rp.lower(), "") or "default"
                 by_ctrl.setdefault(ck, []).append(rp)
             if len(by_ctrl) >= 2:
-                # Partition by controller groups without splitting any controller cluster in half
                 ordered_groups = sorted(by_ctrl.values(), key=len, reverse=True)
                 left_routes: List[str] = list(ordered_groups[0])
                 right_routes: List[str] = []

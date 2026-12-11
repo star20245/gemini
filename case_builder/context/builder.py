@@ -509,9 +509,7 @@ class ContextBuilder:
             if bs_method and nc_method and bs_method != nc_method and bs_method != "ANY":
                 continue
             nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(nc.path or "")}
-            if (bs_cands and nc_cands and (bs_cands & nc_cands)) or (
-                nc.path and bs.route_path and nc.path.lower() in bs.route_path.lower()
-            ):
+            if bs_cands and nc_cands and (bs_cands & nc_cands):
                 matched_calls.append(nc)
         if not matched_calls:
             return []
@@ -1069,6 +1067,41 @@ class ContextBuilder:
 
         return max(exec_items, key=_score)
 
+    def compute_fact_clusters(
+        self,
+        ctx: EntryContext,
+    ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
+        """Deterministically group backend slices by (frontend_callsite_file, backend_controller_file)."""
+        entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
+        route_rows: List[Tuple[str, str, str, str, BackendSlice, List[str]]] = []
+        for s in ctx.backend_slices:
+            callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
+            first_fe = (
+                callsites[0].split("`")[1].split(":")[0].replace("\\", "/")
+                if (callsites and "`" in callsites[0])
+                else (ctx.entry.component_path or "").replace("\\", "/")
+            )
+            ctrl_name = os.path.basename(s.controller_file) if (s.matched and s.controller_file) else "external"
+            rpath = (s.route_path or s.route_name or "").strip()
+            rmethod = (s.route_method or "").strip().upper()
+            route_rows.append((first_fe, ctrl_name, rpath.lower(), rmethod, s, callsites))
+        route_rows.sort(
+            key=lambda item: (0 if item[0].lower() != entry_fe_norm else 1, item[0].lower(), item[1].lower(), item[2], item[3])
+        )
+
+        clusters: Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]] = {}
+        for fe_f, ctrl_n, _, _, s, cs in route_rows:
+            clusters.setdefault((fe_f, ctrl_n), []).append((s, cs))
+        return clusters
+
+    @staticmethod
+    def _split_route_spec(raw: str) -> Tuple[str, str]:
+        txt = (raw or "").strip()
+        m = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|ALL|ANY)\s+(.+)$", txt, re.IGNORECASE)
+        if m:
+            return m.group(1).strip().upper(), m.group(2).strip()
+        return "", txt
+
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
         """S0: 0-LLM lightweight fact index (~3k-8k chars) for progressive disclosure decomposition."""
         lines: List[str] = [
@@ -1109,18 +1142,7 @@ class ContextBuilder:
 
         lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端控制器预聚簇)")
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
-        route_rows: List[Tuple[str, str, str, BackendSlice, List[str]]] = []
-        for s in ctx.backend_slices:
-            callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
-            first_fe = callsites[0].split("`")[1].split(":")[0].replace("\\", "/") if (callsites and "`" in callsites[0]) else (ctx.entry.component_path or "").replace("\\", "/")
-            ctrl_name = os.path.basename(s.controller_file) if (s.matched and s.controller_file) else "external"
-            rpath = (s.route_path or s.route_name or "").strip()
-            route_rows.append((first_fe, ctrl_name, rpath.lower(), s, callsites))
-        route_rows.sort(key=lambda item: (0 if item[0].lower() != entry_fe_norm else 1, item[0].lower(), item[1].lower(), item[2]))
-
-        clusters: Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]] = {}
-        for fe_f, ctrl_n, _, s, cs in route_rows:
-            clusters.setdefault((fe_f, ctrl_n), []).append((s, cs))
+        clusters = self.compute_fact_clusters(ctx)
 
         r_idx = 0
         for (fe_f, ctrl_n), items in clusters.items():
@@ -1164,31 +1186,55 @@ class ContextBuilder:
         sibling_units_summary: str = "",
     ) -> EntryContext:
         """Build a self-contained EntryContext for one Behavior Unit with a dedicated 18K backend budget."""
-        norm_targets = {p.strip().lower() for p in route_paths if p and p.strip()}
+        parsed_targets: List[Tuple[str, Set[str]]] = []
+        for raw_p in route_paths:
+            if not raw_p or not raw_p.strip():
+                continue
+            tm, tp = self._split_route_spec(raw_p)
+            tcands = {p.lower() for p in self.normalizer.generate_candidate_paths(tp)}
+            if tp:
+                tcands.add(tp.strip().lower())
+            if raw_p.strip():
+                tcands.add(raw_p.strip().lower())
+            parsed_targets.append((tm, tcands))
+
+        def _methods_compatible(m1: str, m2: str) -> bool:
+            if not m1 or not m2 or m1 in ("ANY", "ALL") or m2 in ("ANY", "ALL"):
+                return True
+            return m1 == m2
 
         def _slice_matches(s: BackendSlice) -> bool:
-            cands = {(s.route_path or "").strip().lower(), (s.route_name or "").strip().lower()}
-            if cands & norm_targets:
-                return True
-            sp = (s.route_path or "").strip().lower()
-            return bool(sp and any(tp in sp or sp in tp for tp in norm_targets if len(tp) >= 4))
+            sm = (s.route_method or "").strip().upper()
+            sp = (s.route_path or "").strip()
+            sn = (s.route_name or "").strip()
+            scands = {p.lower() for p in self.normalizer.generate_candidate_paths(sp)}
+            if sp:
+                scands.add(sp.lower())
+            if sn:
+                scands.add(sn.lower())
+            return any(_methods_compatible(tm, sm) and bool(scands & tcands) for tm, tcands in parsed_targets)
 
         unit_slices = [s for s in ctx.backend_slices if _slice_matches(s)]
         if not unit_slices:
             unit_slices = list(ctx.backend_slices)
 
-        slice_paths_lower = {(s.route_path or "").strip().lower() for s in unit_slices if s.route_path}
+        slice_match_specs: List[Tuple[str, Set[str]]] = []
+        for s in unit_slices:
+            sm = (s.route_method or "").strip().upper()
+            sp = (s.route_path or s.route_name or "").strip()
+            sc = {p.lower() for p in self.normalizer.generate_candidate_paths(sp)}
+            if sp:
+                sc.add(sp.lower())
+            slice_match_specs.append((sm, sc))
+
         unit_calls: List[NetworkCall] = []
         for nc in ctx.network_calls:
-            np_l = (nc.path or "").strip().lower()
-            if np_l in norm_targets or np_l in slice_paths_lower:
-                unit_calls.append(nc)
-                continue
-            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(nc.path or "")}
-            if any(
-                (nc_cands & {p.lower() for p in self.normalizer.generate_candidate_paths(s.route_path or "")})
-                for s in unit_slices if s.route_path
-            ):
+            nm = (nc.method or "").strip().upper()
+            np_raw = (nc.path or "").strip()
+            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(np_raw)}
+            if np_raw:
+                nc_cands.add(np_raw.lower())
+            if any(_methods_compatible(nm, sm) and bool(nc_cands & sc) for sm, sc in slice_match_specs):
                 unit_calls.append(nc)
 
         wanted_fe = {f.replace("\\", "/").strip().lower() for f in frontend_files if f and f.strip()}

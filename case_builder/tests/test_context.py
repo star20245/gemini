@@ -435,3 +435,93 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
     assert reconciled is not None
     assert len(reconciled.units) == 3
     assert all(len(u.route_paths) <= 7 for u in reconciled.units)
+
+
+def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_path: Path):
+    """RESTful prefix paths never bleed across units, same-path different-method routes never collide, and 1-cluster<=6 stays single-pass."""
+    from case_builder.agent.runner import FeatureInvestigator
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, NetworkCall, UIRules
+    from case_builder.frontend.models import SourceBlockSpec
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+
+    comp = tmp_path / "src" / "views" / "Plans.vue"
+    comp.parent.mkdir(parents=True, exist_ok=True)
+    comp.write_text(
+        "<template><div/></template>\n<script>\nexport default {\n  methods: {\n"
+        "    createPlan() { return apiCreatePlan(); },\n"
+        "    deletePlan() { return apiDeletePlan(); },\n"
+        "  }\n}\n</script>\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    ui = UIRules(
+        aggregated_components=["src/views/Plans.vue"],
+        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/Plans.vue", start_line=1, end_line=10, content="")],
+    )
+    s_create = _make_slice("r_create", "POST", "/kbHealth/plans", "PlanCtrl.java", 10, [])
+    s_update = _make_slice("r_update", "PUT", "/kbHealth/plans", "PlanCtrl.java", 20, [])
+    s_delete = _make_slice("r_delete", "POST", "/kbHealth/plans/{id}/delete", "PlanCtrl.java", 30, [])
+    s_list = _make_slice("r_list", "GET", "/kbHealth/plans/list", "PlanCtrl.java", 40, [])
+    calls = [
+        NetworkCall(method="POST", path="/kbHealth/plans", callee_name="apiCreatePlan"),
+        NetworkCall(method="PUT", path="/kbHealth/plans", callee_name="apiUpdatePlan"),
+        NetworkCall(method="POST", path="/kbHealth/plans/{id}/delete", callee_name="apiDeletePlan"),
+        NetworkCall(method="GET", path="/kbHealth/plans/list", callee_name="apiListPlans"),
+    ]
+
+    # 1. _find_frontend_callsites must NOT leak apiCreatePlan (/kbHealth/plans) onto /kbHealth/plans/{id}/delete
+    del_ptrs = builder._find_frontend_callsites(s_delete, calls, ui)
+    assert any("apiDeletePlan" in p for p in del_ptrs), del_ptrs
+    assert not any("apiCreatePlan" in p for p in del_ptrs), del_ptrs
+
+    # 2. _reconcile_behavior_plan preserves BOTH POST /kbHealth/plans and PUT /kbHealth/plans without collision
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="方案", route_path="/plans", component_path="src/views/Plans.vue"),
+        ui_rules=ui,
+        network_calls=calls,
+        backend_slices=[s_create, s_update, s_delete, s_list],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    plan = PageBehaviorPlan(
+        page_summary="方案管理",
+        shared_context="共享状态",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="新建与修改", route_paths=["POST /kbHealth/plans", "PUT /kbHealth/plans"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="列表与删除", route_paths=["GET /kbHealth/plans/list", "POST /kbHealth/plans/{id}/delete"]),
+        ],
+    )
+    rec = FeatureInvestigator._reconcile_behavior_plan(plan, ctx)
+    assert rec is not None
+    all_assigned = [r for u in rec.units for r in u.route_paths]
+    assert "POST /kbHealth/plans" in all_assigned
+    assert "PUT /kbHealth/plans" in all_assigned
+    assert len(all_assigned) == 4
+
+    # 3. build_unit_context isolates U2 so POST /kbHealth/plans NEVER leaks into U2
+    u2_ctx = builder.build_unit_context(
+        ctx, unit_id="U2", unit_name="列表与删除",
+        route_paths=rec.units[1].route_paths, frontend_files=["src/views/Plans.vue"],
+    )
+    u2_endpoints = {(s.route_method, s.route_path) for s in u2_ctx.backend_slices}
+    assert u2_endpoints == {("GET", "/kbHealth/plans/list"), ("POST", "/kbHealth/plans/{id}/delete")}, u2_endpoints
+
+    # 4. S0 structural cluster gate: 6 routes in 1 single controller does NOT decompose; 6 routes across 2 controllers DOES
+    inv = FeatureInvestigator(None, max_steps=3, semantic_critic="off")
+    ctx_single_6 = EntryContext(
+        entry=ctx.entry, ui_rules=ui, network_calls=[],
+        backend_slices=[_make_slice(f"s{i}", "POST", f"/single/op{i}", "SingleCtrl.java", i + 1, []) for i in range(6)],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    assert not inv._should_decompose(ctx_single_6, builder)
+
+    ctx_dual_6 = EntryContext(
+        entry=ctx.entry, ui_rules=ui, network_calls=[],
+        backend_slices=[
+            _make_slice(f"d{i}", "POST", f"/dual/op{i}", "CtrlA.java" if i < 3 else "CtrlB.java", i + 1, [])
+            for i in range(6)
+        ],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    assert inv._should_decompose(ctx_dual_6, builder)
+
