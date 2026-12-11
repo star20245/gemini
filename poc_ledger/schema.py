@@ -127,6 +127,8 @@ class ActionPullTrace(BaseModel):
     action_id: str
     tool_turns: int = 0
     total_llm_turns: int = 0
+    format_retries: int = 0
+    draft_errors: List[str] = Field(default_factory=list)
     chars_read: int = 0
     elapsed_ms: int = 0
     codegraph_indexed: bool = False

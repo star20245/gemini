@@ -11,7 +11,11 @@ from pydantic import BaseModel
 from case_builder.agent.ledger import SourceLedger
 from case_builder.agent.tools import LocalCodeGraphToolkit
 from case_builder.llm.provider import IModelProvider, llm_call_stage
-from case_builder.llm.schema import format_validation_error
+from case_builder.llm.schema import (
+    format_validation_error,
+    parse_model_list_resilient,
+    render_pydantic_prompt_template,
+)
 from case_builder.workspace.graph_store import GraphStore
 from case_builder.workspace.repo_index import RepoIndex
 
@@ -29,6 +33,88 @@ from .schema import (
     SharedContextAtom,
     ToolCallRecord,
 )
+
+
+_ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
+    "rules[].rule_id": "R1",
+    "rules[].action_ids": ["ACT_01"],
+    "rules[].category": "validation | permission_guard | state_transition | calculation | ui_interaction",
+    "rules[].condition": "触发或判定条件（非空）",
+    "rules[].constraint_or_logic": "业务约束或核心处理逻辑（非空）",
+    "rules[].outcome": "执行结果或错误提示（非空）",
+    "rules[].is_negative_branch": True,
+    "rules[].shared_context_refs": [],
+    "rules[].anchors[].file_path": "相对路径/Foo.java",
+    "rules[].anchors[].start_line": 10,
+    "rules[].anchors[].end_line": 20,
+    "rules[].anchors[].symbol": "execute",
+    "rules[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
+    "updated_inputs": ["fileIds"],
+    "updated_outputs": ["BwResult<Void>"],
+    "affected_tables": ["table_name"],
+    "new_shared_contexts[].context_id": "CTX_01",
+    "new_shared_contexts[].name": "共享状态名",
+    "new_shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
+    "new_shared_contexts[].summary": "简要说明",
+    "new_shared_contexts[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
+}
+
+
+def render_action_output_template() -> str:
+    """Render exact ActionExtractionOutput JSON template with explicit Literal enum options."""
+    return render_pydantic_prompt_template(
+        ActionExtractionOutput,
+        field_examples=_ACTION_OUTPUT_FIELD_EXAMPLES,
+        indent=2,
+    )
+
+
+def _parse_action_output_resilient(
+    raw_dict: Dict[str, Any],
+) -> Tuple[Optional[ActionExtractionOutput], List[str]]:
+    """Validate ActionExtractionOutput; on partial list error, salvage valid RuleAtoms via parse_model_list_resilient."""
+    try:
+        return ActionExtractionOutput.model_validate(raw_dict), []
+    except Exception as exc:
+        raw_rules = raw_dict.get("rules")
+        if isinstance(raw_rules, list) and raw_rules:
+            parsed_rules = parse_model_list_resilient(
+                raw_rules, RuleAtom, field_name="rules", max_errors=5
+            )
+            if parsed_rules.valid_items:
+                raw_ctxs = raw_dict.get("new_shared_contexts")
+                valid_ctxs: List[SharedContextAtom] = []
+                ctx_errors: List[str] = []
+                if isinstance(raw_ctxs, list) and raw_ctxs:
+                    parsed_ctxs = parse_model_list_resilient(
+                        raw_ctxs,
+                        SharedContextAtom,
+                        field_name="new_shared_contexts",
+                        max_errors=3,
+                    )
+                    valid_ctxs = parsed_ctxs.valid_items
+                    ctx_errors = parsed_ctxs.errors
+
+                def _str_list(val: Any) -> List[str]:
+                    return [str(x).strip() for x in val if str(x).strip()] if isinstance(val, list) else []
+
+                salvaged = ActionExtractionOutput(
+                    rules=parsed_rules.valid_items,
+                    updated_inputs=_str_list(raw_dict.get("updated_inputs")),
+                    updated_outputs=_str_list(raw_dict.get("updated_outputs")),
+                    affected_tables=_str_list(raw_dict.get("affected_tables")),
+                    new_shared_contexts=valid_ctxs,
+                )
+                return salvaged, [*parsed_rules.errors, *ctx_errors]
+
+        err = format_validation_error(
+            exc,
+            raw_data=raw_dict,
+            root_model=ActionExtractionOutput,
+            max_groups=5,
+            max_chars=600,
+        )
+        return None, [err]
 
 
 class ActionPullBudget(BaseModel):
@@ -88,6 +174,7 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         if is_write_op
         else "当前动作是【只读查询】：确认筛选条件、排序分页、权限过滤与返回口径即可，证据充分后尽早停止工具调用并输出结案 JSON。"
     )
+    template = render_action_output_template()
     return (
         "你是代码取证与规则提炼专家，正在执行【阶段 S2：围绕单个 BehaviorUnit 的按需渐进取证】。\n"
         f"{depth_guidance}\n\n"
@@ -98,8 +185,9 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "4. `search_code`：按关键字或正则检索字段声明/调用点（支持 `path_glob` 与 `context_lines`）。\n\n"
         f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
         "- 遇到 `xxxService.execute(...)` 等通用方法名委托时，优先用 `search_code(keyword='xxxService', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
-        "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并输出结构化 ActionExtractionOutput JSON。\n"
-        "- 每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
+        "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
+        f"```json\n{template}\n```\n"
+        "- 枚举取值必须严格使用模板中列出的值；每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
         "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
     )
 
@@ -256,6 +344,7 @@ class DemandDrivenActionRetriever:
         ]
 
         tool_calls_log: List[ToolCallRecord] = []
+        draft_errors: List[str] = []
         tool_turns = 0
         total_llm_turns = 0
         format_retries = 0
@@ -264,6 +353,7 @@ class DemandDrivenActionRetriever:
         disable_reasoning_next = False
         extracted: Optional[ActionExtractionOutput] = None
         max_loop_turns = max_tool_turns + self.budget.max_format_retries + 4
+        output_template = render_action_output_template()
 
         for _ in range(max_loop_turns):
             if tool_turns >= max_tool_turns:
@@ -274,8 +364,9 @@ class DemandDrivenActionRetriever:
                         {
                             "role": "user",
                             "content": (
-                                "【直接输出模式 | max_tool_turns_reached】探索轮次已用尽，工具已关闭。"
-                                "请严格基于上述已读取的真实源码，直接输出合法的 ActionExtractionOutput JSON。"
+                                "【直接输出模式 | max_tool_turns_reached】探索轮次已用尽，工具已关闭。\n"
+                                "请严格基于上述已读取的真实源码，按以下 JSON 模板直接输出结案 JSON（不要省略 rules）：\n"
+                                f"```json\n{output_template}\n```"
                             ),
                         }
                     )
@@ -387,6 +478,7 @@ class DemandDrivenActionRetriever:
             # Truncation guard -> retry with reasoning_effort="none" without consuming tool_turns
             if turn.truncated:
                 format_retries += 1
+                draft_errors.append(f"turn {total_llm_turns}: truncated")
                 disable_reasoning_next = True
                 phase = "DRAFT"
                 if format_retries > self.budget.max_format_retries:
@@ -400,48 +492,54 @@ class DemandDrivenActionRetriever:
                 )
                 continue
 
-            # No tool calls -> validate structured output or transition to DRAFT
+            # No tool calls -> validate structured output (with resilient list salvaging) or transition to DRAFT
             if isinstance(turn.parsed_dict, dict):
-                try:
-                    extracted = ActionExtractionOutput.model_validate(turn.parsed_dict)
+                parsed_out, errs = _parse_action_output_resilient(turn.parsed_dict)
+                if parsed_out is not None:
+                    if errs:
+                        draft_errors.extend(errs)
+                    extracted = parsed_out
                     if stop_reason != "max_tool_turns_reached":
                         stop_reason = "done"
                     break
-                except Exception as exc:
-                    format_retries += 1
-                    phase = "DRAFT"
-                    if format_retries > self.budget.max_format_retries:
-                        stop_reason = f"schema_error:{exc}"
-                        break
-                    err = format_validation_error(
-                        exc,
-                        raw_data=turn.parsed_dict,
-                        root_model=ActionExtractionOutput,
-                        max_groups=5,
-                        max_chars=600,
-                    )
-                    messages.append(_compact_assistant_msg(turn.content))
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": f"### [JSON Schema 校验失败 - 请仅修正以下字段后重新输出合法 JSON]\n{err}",
-                        }
-                    )
-                    continue
 
-            # Plain text response without JSON -> switch to DRAFT with response_schema
-            if can_tools:
+                format_retries += 1
+                err_msg = errs[0] if errs else "schema validation failed"
+                draft_errors.append(f"turn {total_llm_turns}: {err_msg}")
                 phase = "DRAFT"
+                if format_retries > self.budget.max_format_retries:
+                    stop_reason = f"schema_error:{err_msg[:120]}"
+                    break
                 messages.append(_compact_assistant_msg(turn.content))
                 messages.append(
                     {
                         "role": "user",
-                        "content": "探索已完成，请严格按照 ActionExtractionOutput JSON Schema 输出最终结构化 JSON。",
+                        "content": (
+                            f"### [JSON Schema 校验失败 - 请仅修正以下字段并保留全部 rules]\n{err_msg}\n\n"
+                            f"请严格对照标准字段名与枚举取值：\n```json\n{output_template}\n```"
+                        ),
+                    }
+                )
+                continue
+
+            # Plain text response without JSON -> switch to DRAFT with explicit template + response_schema
+            if can_tools:
+                phase = "DRAFT"
+                draft_errors.append(f"turn {total_llm_turns}: non-json text during EXPLORE, transitioning to DRAFT")
+                messages.append(_compact_assistant_msg(turn.content))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "探索已完成，请严格按照以下 JSON 模板输出最终结构化 JSON（不要省略 rules）：\n"
+                            f"```json\n{output_template}\n```"
+                        ),
                     }
                 )
                 continue
 
             format_retries += 1
+            draft_errors.append(f"turn {total_llm_turns}: invalid_json")
             if format_retries > self.budget.max_format_retries:
                 stop_reason = "invalid_json"
                 break
@@ -449,7 +547,10 @@ class DemandDrivenActionRetriever:
             messages.append(
                 {
                     "role": "user",
-                    "content": "输出不是合法 JSON 对象，请直接输出以 `{` 开头、以 `}` 结尾的 ActionExtractionOutput JSON。",
+                    "content": (
+                        "输出不是合法 JSON 对象，请直接输出以 `{` 开头、以 `}` 结尾的 JSON，严格遵循以下模板：\n"
+                        f"```json\n{output_template}\n```"
+                    ),
                 }
             )
 
@@ -476,6 +577,8 @@ class DemandDrivenActionRetriever:
             action_id=behavior.action_id,
             tool_turns=tool_turns,
             total_llm_turns=total_llm_turns,
+            format_retries=format_retries,
+            draft_errors=draft_errors,
             chars_read=chars_read,
             elapsed_ms=elapsed_ms,
             codegraph_indexed=self.graph_store.is_indexed(),

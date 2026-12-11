@@ -230,9 +230,6 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
         api_endpoints=["POST /kb/file/regenerateSlice"],
     )
 
-    # Turn 1: native tool call search_code + codegraph_explore in parallel (1 tool_turn!)
-    # Turn 2: truncated -> auto retry with reasoning_effort="none" (does NOT burn tool_turns!)
-    # Turn 3: structured ActionExtractionOutput JSON
     provider = FakeProvider(
         [
             TurnResponse(
@@ -292,10 +289,15 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
 
     assert result.trace.codegraph_indexed is True
     assert result.trace.tool_turns == 1
+    assert result.trace.format_retries == 1
+    assert any("truncated" in e for e in result.trace.draft_errors)
     assert result.trace.stop_reason == "done"
     assert len(result.trace.tool_calls) == 2
     assert "src/action/RegenerateSlice.java" in result.trace.observed_ranges
     assert "src/action/AddApp.java" not in result.trace.observed_ranges
+    # System prompt must include explicit ActionExtractionOutput template with enum options
+    sys_content = provider.calls[0]["messages"][0]["content"]
+    assert "permission_guard" in sys_content and "backend_domain" in sys_content
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -320,7 +322,6 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
     entry_f = tmp_path / "src" / "Entry.java"
     entry_f.write_text("public class Entry {\n    void run() { target.execute(); }\n}\n", encoding="utf-8")
 
-    # 120 lines (~7.5KB > max_tool_output_chars=6000 and >> soft_tool_output_chars=400)
     target_f = tmp_path / "src" / "LongAction.java"
     target_lines = [f"    String line_{i:03d} = \"{'x' * 45}_END_{i:03d}\";" for i in range(1, 121)]
     target_f.write_text("\n".join(target_lines) + "\n", encoding="utf-8")
@@ -385,7 +386,6 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
         ]
     )
 
-    # Tiny soft threshold (50 chars) so Step 0 entry preview immediately exceeds it
     retriever = DemandDrivenActionRetriever(
         tmp_path,
         budget=ActionPullBudget(
@@ -396,7 +396,6 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
     )
     result = retriever.pull_action(behavior, {"POST /kb/file/run": ep}, [], provider)
 
-    # Inspect the tool messages actually sent to the LLM on Turn 2
     turn2_msgs = provider.calls[1]["messages"]
     read_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "read_code_lines")
     search_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "search_code")
@@ -406,6 +405,74 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
     assert "已截断" not in read_msg
     assert "已达字符软预算" in search_msg
     assert result.trace.observed_ranges["src/LongAction.java"] == [(1, 120)]
+
+
+def test_s2_resilient_list_salvages_valid_rules_and_records_draft_errors(tmp_path: Path):
+    """One malformed RuleAtom enum must NOT discard valid RuleAtoms or silently yield rules=[]."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "Entry.java").write_text("public class Entry {\n  void run() {}\n}\n", encoding="utf-8")
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/kb/file/run",
+        is_write_op=True,
+        entry_symbol="run",
+        entry_file="src/Entry.java",
+        entry_start_line=1,
+        entry_end_line=3,
+    )
+    behavior = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="文件操作",
+        name="执行动作",
+        trigger_type="button",
+        is_write_op=True,
+        api_endpoints=["POST /kb/file/run"],
+    )
+
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "affected_tables": ["kb_knowledge_file"],
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "validation",
+                            "condition": "参数为空",
+                            "constraint_or_logic": "拦截请求",
+                            "outcome": "返回失败",
+                            "is_negative_branch": True,
+                            "anchors": [
+                                {"file_path": "src/Entry.java", "start_line": 1, "end_line": 3, "tier": "backend_domain"}
+                            ],
+                        },
+                        {
+                            "rule_id": "R2",
+                            "action_ids": ["ACT_01"],
+                            "category": "INVALID_ENUM_VALUE",
+                            "condition": "坏规则",
+                            "constraint_or_logic": "坏规则",
+                            "outcome": "坏规则",
+                            "is_negative_branch": False,
+                            "anchors": [],
+                        },
+                    ],
+                }
+            )
+        ]
+    )
+
+    retriever = DemandDrivenActionRetriever(tmp_path)
+    result = retriever.pull_action(behavior, {"POST /kb/file/run": ep}, [], provider)
+
+    assert len(result.rules) == 1
+    assert result.rules[0].rule_id == "R1"
+    assert result.affected_tables == ["kb_knowledge_file"]
+    assert result.trace.stop_reason == "done"
+    assert len(result.trace.draft_errors) == 1
+    assert "rules[1]" in result.trace.draft_errors[0]
 
 
 def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_path: Path):
