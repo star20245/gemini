@@ -8,7 +8,11 @@ from pydantic import BaseModel, Field
 
 from case_builder.agent.ledger import SourceLedger
 from case_builder.llm.provider import IModelProvider, llm_call_stage
-from case_builder.llm.schema import parse_model_list_resilient, render_pydantic_prompt_template
+from case_builder.llm.schema import (
+    format_validation_error,
+    parse_model_list_resilient,
+    render_pydantic_prompt_template,
+)
 from case_builder.utils import render_numbered_lines
 from case_builder.workspace.repo_index import RepoIndex
 
@@ -16,33 +20,30 @@ from .schema import BehaviorPlan, BehaviorUnit, FactIndex, SharedContextAtom
 
 
 class DecomposeDiagnostics(BaseModel):
-    """Explicit S1 telemetry so fallback/coverage gaps stay visible without silent heuristics."""
+    """Explicit S1 telemetry so validation retries and coverage gaps stay visible without silent heuristics."""
 
     llm_behaviors_count: int = 0
     auto_filled_count: int = 0
     llm_shared_contexts_count: int = 0
     total_endpoints: int = 0
     covered_endpoints_by_llm: int = 0
+    format_retries: int = 0
     used_schema_fallback: bool = False
     warnings: List[str] = Field(default_factory=list)
 
 
+# Literal enums (kind / trigger_type / anchors[].tier) are rendered automatically
+# from Pydantic model definitions by render_pydantic_prompt_template().
 _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "entry_id": "entry_id",
     "page_title": "页面标题",
     "shared_contexts[].context_id": "CTX_01",
     "shared_contexts[].name": "共享上下文名称",
-    "shared_contexts[].kind": "state_var | dict_enum | permission | shared_guard",
     "shared_contexts[].summary": "共享状态或联动说明",
     "shared_contexts[].anchors[].file_path": "相对路径",
-    "shared_contexts[].anchors[].start_line": 1,
-    "shared_contexts[].anchors[].end_line": 10,
-    "shared_contexts[].anchors[].symbol": "symbol",
-    "shared_contexts[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
     "behaviors[].action_id": "ACT_01",
     "behaviors[].module_group": "模块分组名",
     "behaviors[].name": "业务动作名称",
-    "behaviors[].trigger_type": "button | row_action | form_submit | filter_query | tree_event | auto_load",
     "behaviors[].ui_label": "按钮或操作文案",
     "behaviors[].is_write_op": True,
     "behaviors[].inputs": ["参数或字段"],
@@ -51,20 +52,23 @@ _BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
     "behaviors[].affected_tables": [],
     "behaviors[].shared_context_refs": ["CTX_01"],
     "behaviors[].anchors[].file_path": "相对路径",
-    "behaviors[].anchors[].start_line": 1,
-    "behaviors[].anchors[].end_line": 10,
-    "behaviors[].anchors[].symbol": "symbol",
-    "behaviors[].anchors[].tier": "frontend | backend_entry | backend_domain | sql",
 }
 
 
 def render_behavior_plan_template() -> str:
-    """Render exact BehaviorPlan JSON template with explicit field names and Literal enums."""
+    """Render exact BehaviorPlan JSON template with Literal enums sourced directly from Pydantic."""
     return render_pydantic_prompt_template(
         BehaviorPlan,
         field_examples=_BEHAVIOR_PLAN_EXAMPLES,
         indent=2,
     )
+
+
+def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
+    txt = (content or "").strip()
+    if len(txt) > limit:
+        txt = txt[:limit] + "\n... [内容过长已折叠]"
+    return {"role": "assistant", "content": txt or "[空响应]"}
 
 
 def parse_behavior_plan_resilient(
@@ -203,6 +207,7 @@ def ensure_behavior_coverage_with_diagnostics(
     fact_index: FactIndex,
     *,
     warnings: Optional[List[str]] = None,
+    format_retries: int = 0,
     used_schema_fallback: bool = False,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
     """Deterministic S1 coverage guard + explicit diagnostics."""
@@ -260,6 +265,7 @@ def ensure_behavior_coverage_with_diagnostics(
         llm_shared_contexts_count=llm_ctx_count,
         total_endpoints=len(canonical_keys),
         covered_endpoints_by_llm=covered_by_llm_count,
+        format_retries=format_retries,
         used_schema_fallback=used_schema_fallback,
         warnings=diag_warnings,
     )
@@ -316,8 +322,9 @@ def decompose_behaviors_with_diagnostics(
     client_root: Optional[Path] = None,
     repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
+    max_format_retries: int = 2,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
-    """Execute S1 decomposition and return (BehaviorPlan, DecomposeDiagnostics)."""
+    """Execute S1 decomposition with strict Pydantic validation and error-feedback self-correction."""
     sys_p, usr_p = build_decompose_prompts(
         fact_index,
         project_root,
@@ -325,53 +332,128 @@ def decompose_behaviors_with_diagnostics(
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
     )
+    plan_template = render_behavior_plan_template()
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": sys_p},
+        {"role": "user", "content": usr_p},
+    ]
+
     warnings: List[str] = []
     used_schema_fallback = False
+    use_schema = True
+    disable_reasoning_next = False
+    format_retries = 0
+    plan: Optional[BehaviorPlan] = None
+    last_raw_dict: Optional[Dict[str, Any]] = None
+    max_attempts = max_format_retries + 2
 
     with llm_call_stage("POC_S1_DECOMPOSE"):
-        try:
-            turn = provider.chat_turn(
-                [
-                    {"role": "system", "content": sys_p},
-                    {"role": "user", "content": usr_p},
-                ],
-                temperature=0.0,
-                max_tokens=8192,
-                response_schema=BehaviorPlan,
-            )
-            if isinstance(turn.parsed_dict, dict):
-                plan, parse_warns = parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
-                warnings.extend(parse_warns)
-            else:
-                plan = provider.generate_structured_json(
-                    sys_p,
-                    usr_p,
-                    BehaviorPlan,
+        for attempt in range(1, max_attempts + 1):
+            effort = "none" if disable_reasoning_next else None
+            disable_reasoning_next = False
+            try:
+                turn = provider.chat_turn(
+                    messages,
                     temperature=0.0,
                     max_tokens=8192,
+                    reasoning_effort=effort,
+                    response_schema=BehaviorPlan if use_schema else None,
                 )
-        except Exception as schema_exc:
-            used_schema_fallback = True
-            warnings.append(f"schema_mode_exception: {str(schema_exc).splitlines()[0][:160]}")
-            turn = provider.chat_turn(
-                [
-                    {"role": "system", "content": sys_p},
-                    {"role": "user", "content": usr_p},
-                ],
-                temperature=0.0,
-                max_tokens=8192,
-                response_schema=None,
-            )
-            if isinstance(turn.parsed_dict, dict):
-                plan, parse_warns = parse_behavior_plan_resilient(turn.parsed_dict, fact_index)
-                warnings.extend(parse_warns)
-            else:
+            except Exception as schema_exc:
+                if use_schema:
+                    used_schema_fallback = True
+                    use_schema = False
+                    warnings.append(
+                        f"schema_mode_exception: {str(schema_exc).splitlines()[0][:160]}"
+                    )
+                    continue
                 raise
+
+            if turn.truncated:
+                format_retries += 1
+                disable_reasoning_next = True
+                warnings.append(f"attempt {attempt}: truncated")
+                if format_retries > max_format_retries:
+                    break
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一轮输出因触及长度上限被截断，请精简描述并直接输出完整合法的 BehaviorPlan JSON。"
+                        ),
+                    }
+                )
+                continue
+
+            if isinstance(turn.parsed_dict, dict):
+                last_raw_dict = turn.parsed_dict
+                try:
+                    validated = BehaviorPlan.model_validate(turn.parsed_dict)
+                    dedup_ctxs: List[SharedContextAtom] = []
+                    seen_ctx = set()
+                    for c in validated.shared_contexts:
+                        if c.context_id not in seen_ctx:
+                            seen_ctx.add(c.context_id)
+                            dedup_ctxs.append(c)
+                    plan = BehaviorPlan(
+                        entry_id=fact_index.entry_id,
+                        page_title=fact_index.page_title,
+                        shared_contexts=dedup_ctxs,
+                        behaviors=list(validated.behaviors),
+                    )
+                    break
+                except Exception as exc:
+                    err_msg = format_validation_error(
+                        exc,
+                        raw_data=turn.parsed_dict,
+                        root_model=BehaviorPlan,
+                        max_groups=6,
+                        max_chars=800,
+                    )
+                    warnings.append(f"attempt {attempt} validation_error: {err_msg}")
+                    format_retries += 1
+                    if format_retries > max_format_retries:
+                        break
+                    messages.append(_compact_assistant_msg(turn.content))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"### [JSON Schema 校验失败 - 请仅修正以下字段并输出完整合法的 BehaviorPlan JSON]\n"
+                                f"{err_msg}\n\n"
+                                f"请严格对照标准字段名与枚举取值：\n```json\n{plan_template}\n```"
+                            ),
+                        }
+                    )
+                    continue
+
+            format_retries += 1
+            warnings.append(f"attempt {attempt}: invalid_json")
+            if format_retries > max_format_retries:
+                break
+            messages.append(_compact_assistant_msg(turn.content))
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "输出不是合法 JSON 对象，请直接输出以 `{` 开头、以 `}` 结尾的 BehaviorPlan JSON：\n"
+                        f"```json\n{plan_template}\n```"
+                    ),
+                }
+            )
+
+    if plan is None:
+        if last_raw_dict is not None:
+            plan, salvage_warns = parse_behavior_plan_resilient(last_raw_dict, fact_index)
+            warnings.extend(salvage_warns)
+        else:
+            raise ValueError("S1 decompose failed to produce a valid JSON object from LLM.")
 
     return ensure_behavior_coverage_with_diagnostics(
         plan,
         fact_index,
         warnings=warnings,
+        format_retries=format_retries,
         used_schema_fallback=used_schema_fallback,
     )
 
@@ -384,6 +466,7 @@ def decompose_behaviors(
     client_root: Optional[Path] = None,
     repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
+    max_format_retries: int = 2,
 ) -> BehaviorPlan:
     """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
     plan, _ = decompose_behaviors_with_diagnostics(
@@ -393,5 +476,6 @@ def decompose_behaviors(
         client_root=client_root,
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
+        max_format_retries=max_format_retries,
     )
     return plan

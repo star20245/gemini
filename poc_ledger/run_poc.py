@@ -138,6 +138,7 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
             f"[S1 diag] llm_behaviors={diag_payload['llm_behaviors_count']} "
             f"llm_covered_apis={diag_payload['covered_endpoints_by_llm']}/{diag_payload['total_endpoints']} "
             f"auto_filled={diag_payload['auto_filled_count']} "
+            f"retries={diag_payload['format_retries']} "
             f"fallback={diag_payload['used_schema_fallback']} -> {diag_file}"
         )
         for w in diag_payload.get("warnings") or []:

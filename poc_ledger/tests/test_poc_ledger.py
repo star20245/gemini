@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from case_builder.llm.provider import IModelProvider, ToolCall, TurnResponse
+from case_builder.llm.schema import render_pydantic_prompt_template
 
 from poc_ledger import (
     ActionEvidenceResult,
@@ -56,6 +58,15 @@ class FakeProvider(IModelProvider):
             }
         )
         return self._turns.pop(0)
+
+
+def test_schema_template_renders_nested_literal_enums_automatically():
+    """render_pydantic_prompt_template must render Literal enums natively instead of null."""
+    rendered = json.loads(render_pydantic_prompt_template(BehaviorPlan))
+    assert rendered["shared_contexts"][0]["kind"] == "state_var | dict_enum | permission | shared_guard"
+    assert rendered["shared_contexts"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | sql"
+    assert rendered["behaviors"][0]["trigger_type"] == "button | row_action | form_submit | filter_query | tree_event | auto_load"
+    assert rendered["behaviors"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | sql"
 
 
 def test_s0_bridge_drops_call_tree_and_dirty_tables():
@@ -154,11 +165,89 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     assert diag.llm_behaviors_count == 1
     assert diag.covered_endpoints_by_llm == 1
     assert diag.auto_filled_count == 1
+    assert diag.format_retries == 0
     assert provider.calls[0]["schema"] == "BehaviorPlan"
 
 
+def test_s1_validation_error_self_correction_loop(tmp_path: Path):
+    """On Pydantic validation error, S1 feeds exact error back to LLM to self-correct without heuristics."""
+    fact_index = FactIndex(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        endpoints=[
+            EndpointEntry(method="POST", path="/kb/file/regenerateSlice", is_write_op=True),
+        ],
+    )
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "切片管理",
+                            "name": "重建切片",
+                            "trigger_type": "button",
+                            "ui_label": "重建切片",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/regenerateSlice"],
+                            "anchors": [
+                                {
+                                    "file_path": "src/views/KnFile.vue",
+                                    "start_line": 10,
+                                    "end_line": 12,
+                                    "tier": "ui",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "切片管理",
+                            "name": "重建切片",
+                            "trigger_type": "button",
+                            "ui_label": "重建切片",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/regenerateSlice"],
+                            "anchors": [
+                                {
+                                    "file_path": "src/views/KnFile.vue",
+                                    "start_line": 10,
+                                    "end_line": 12,
+                                    "tier": "frontend",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+
+    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
+    assert diag.format_retries == 1
+    assert diag.llm_behaviors_count == 1
+    assert diag.covered_endpoints_by_llm == 1
+    assert diag.auto_filled_count == 0
+    assert plan.behaviors[0].anchors[0].tier == "frontend"
+    assert len(provider.calls) == 2
+    retry_prompt = provider.calls[1]["messages"][-1]["content"]
+    assert "anchors[0].tier" in retry_prompt
+
+
 def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path):
-    """S1 includes schema template in prompt and salvages valid items without guessing tiers or stripping anchors."""
+    """When retries are exhausted, S1 salvages only strictly valid items without guessing tiers or stripping anchors."""
     fact_index = FactIndex(
         entry_id="kn_file",
         page_title="知识文件库",
@@ -200,9 +289,12 @@ def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path)
             )
         ]
     )
-    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
+    plan, diag = decompose_behaviors_with_diagnostics(
+        fact_index, tmp_path, provider, max_format_retries=0
+    )
     sys_msg = provider.calls[0]["messages"][0]["content"]
     assert "action_id" in sys_msg and "module_group" in sys_msg and "row_action" in sys_msg
+    assert "frontend | backend_entry | backend_domain | sql" in sys_msg
 
     assert len(plan.shared_contexts) == 1
     assert plan.shared_contexts[0].context_id == "CTX_01"

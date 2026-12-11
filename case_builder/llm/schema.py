@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Generic, Iterable, List, Optional, Sequence, Set, Tuple, Type, TypeVar, Union, get_args, get_origin
+from typing import Any, Dict, Generic, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Type, TypeVar, Union, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
@@ -33,6 +33,11 @@ def _build_field_example(
     unwrapped = _unwrap_optional(annotation)
     origin = get_origin(unwrapped)
 
+    if origin is Literal:
+        largs = get_args(unwrapped)
+        if largs:
+            return largs[0] if len(largs) == 1 else " | ".join(str(a) for a in largs)
+
     if isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel):
         return _model_to_example_dict(unwrapped, f"{field_path}.", exclude_paths, field_examples, empty_collections)
 
@@ -41,6 +46,10 @@ def _build_field_example(
             return []
         args = get_args(unwrapped)
         elem = _unwrap_optional(args[0]) if args else str
+        if get_origin(elem) is Literal:
+            largs = get_args(elem)
+            if largs:
+                return [largs[0] if len(largs) == 1 else " | ".join(str(a) for a in largs)]
         if isinstance(elem, type) and issubclass(elem, BaseModel):
             return [_model_to_example_dict(elem, f"{field_path}[].", exclude_paths, field_examples, empty_collections)]
         if elem is int:
