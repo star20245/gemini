@@ -46,17 +46,17 @@ _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "rules[].outcome": "执行结果或错误提示（非空）",
     "rules[].is_negative_branch": True,
     "rules[].shared_context_refs": ["CTX_01"],
-    "rules[].anchors[].file_path": "相对路径/Foo.java",
+    "rules[].anchors[].file_path": "相对路径/目标文件",
     "rules[].anchors[].start_line": 10,
     "rules[].anchors[].end_line": 20,
-    "rules[].anchors[].symbol": "execute",
-    "updated_inputs": ["fileIds"],
-    "updated_outputs": ["BwResult<Void>"],
+    "rules[].anchors[].symbol": "method_or_symbol",
+    "updated_inputs": ["参数或字段名"],
+    "updated_outputs": ["返回结构或业务反馈"],
     "affected_tables": ["table_name"],
     "new_shared_contexts[].context_id": "NEW_CTX_01",
     "new_shared_contexts[].name": "跨多个业务动作共享的上下文名称",
     "new_shared_contexts[].summary": "简要说明",
-    "new_shared_contexts[].anchors[].file_path": "相对路径/Foo.java",
+    "new_shared_contexts[].anchors[].file_path": "相对路径/目标文件",
 }
 
 
@@ -193,14 +193,14 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "3. `read_code_lines`：按精确行号区间精读源码（单次最多 200 行）。\n"
         "4. `search_code`：按关键字或正则检索字段声明/调用点（支持 `path_glob` 与 `context_lines`）。\n\n"
         f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
-        "- 遇到 `xxxService.execute(...)` 等通用方法名委托时，优先用 `search_code(keyword='xxxService', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
+        "- 遇到通用接口或委托方法（如 `handler.execute(...)` / `service.process(...)`）时，优先用 `search_code(keyword='字段名', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
         "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
         f"```json\n{template}\n```\n"
         "- 枚举取值必须严格使用模板中列出的值；每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
         "- 规则质量与口径纪律：\n"
         "  1) 每条 RuleAtom 必须**语义自包含**：严禁在 condition / constraint_or_logic / outcome 中引用 `R1`、`R2`、`BR_xxx` 等临时或交叉规则编号，须直接写明具体业务前提。\n"
         "  2) **排除纯框架样板**：不要为通用的入口异常包装（如统一的 try/catch 捕获异常并返回通用失败提示）或纯切面/审计日志注解单独产出业务规则，除非存在特定业务分支或差异化拦截。\n"
-        "  3) **面向业务语言表述**：规则正文应聚焦业务条件、业务约束与用户可见结果（精确的类名、方法名、行号和 SQL 标识保留在 `anchors` 中即可，无需在正文堆砌内部符号）。\n"
+        "  3) **面向业务语言表述**：规则正文应聚焦业务条件、业务约束与用户可见结果（精确的文件路径、符号名和行号保留在 `anchors` 中即可，无需在正文堆砌内部实现标识）。\n"
         "- 共享上下文纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；**仅当某状态、枚举字典、权限守卫或联动契约确实跨多个业务动作共享时**，才写入 `new_shared_contexts`（并使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名），单一动作的局部实现细节直接写入规则，不要升格为共享上下文。\n"
         "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
     )

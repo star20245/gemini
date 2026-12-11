@@ -360,7 +360,7 @@ _MODULE_SRS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "rules[].spec_id": "SPEC_01",
     "rules[].title": "简短业务规则标题",
     "rules[].action_ids": ["ACT_01"],
-    "rules[].description": "面向产品/测试的清晰业务规则表述（不堆砌内部类名/SQL ID）",
+    "rules[].description": "面向产品/测试的清晰业务规则表述（不堆砌底层代码符号或内部实现标识）",
     "rules[].source_rule_ids": ["BR_001"],
 }
 
@@ -369,7 +369,7 @@ _MODULE_TESTS_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "excluded_non_testable_rule_ids": ["BR_004"],
     "cases[].case_id": "TC_01",
     "cases[].module_group": "模块分组名称",
-    "cases[].title": "场景标题（如：新增目录-正常创建 / 重新切片-特定策略勾选清理图谱）",
+    "cases[].title": "场景标题（动作名称-具体业务分支或校验场景）",
     "cases[].action_ids": ["ACT_01"],
     "cases[].precondition": "具体可构造的黑盒前置数据与页面状态",
     "cases[].steps": ["1. 具体界面交互步骤", "2. 填写表单并提交"],
@@ -532,7 +532,7 @@ def build_s4_header_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
         "你没有源码工具，严禁编造输入中不存在的上下文编号（CTX_xx）或业务事实。\n"
         "任务：\n"
         "1. 用 2~3 句话概括页面核心职责（`page_summary`）。\n"
-        "2. 对 `shared_contexts` 去重瘦身：语义重复的 `CTX_xx` 合并为 1 条，并在 `source_ctx_ids` 列出全部来源 ID；仅保留真正跨多个动作共享的页面级上下文（剔除单一动作的局部 SQL/分页实现细节），使用面向业务的清晰表述。\n"
+        "2. 对 `shared_contexts` 去重瘦身：语义重复的 `CTX_xx` 合并为 1 条，并在 `source_ctx_ids` 列出全部来源 ID；仅保留真正跨多个动作共享的页面级上下文（剔除仅用于单一动作的局部实现细节），使用面向业务的清晰表述。\n"
         "3. 提炼 `common_error_handling`：概括页面级统一异常提示与写操作事务回滚约定。\n"
         "4. 仅输出合法的 ProjectedPageHeader JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
@@ -599,7 +599,7 @@ def build_s4_module_srs_prompts(
         "输入是已通过代码证据门禁校验的本模块动作与规则子集。**严禁编造输入中不存在的业务事实、规则编号（BR_xxx）或动作编号（ACT_xx）**。\n\n"
         "重组与提纯要求：\n"
         "1. **折叠框架样板**：通用入口 `try/catch` 兜底提示、纯审计日志注解等框架样板无需单列业务规则，将其 `BR_xxx` 登记到 `folded_boilerplate_rule_ids`。\n"
-        "2. **白盒转业务语言**：将内部类名、方法名、低代码 SQL 标识、事务传播参数翻译为产品与测试可读的业务口径（保留精确的错误提示文案、状态流转、权限边界与数据口径）；逻辑互补或跨动作重复的规则可适度合并并在 `source_rule_ids` 全部列出。\n"
+        "2. **白盒转业务语言**：将内部类名、方法名、数据访问标识与框架/事务实现细节翻译为产品与测试可读的业务口径（保留精确的错误提示文案、状态流转、权限边界与数据口径）；逻辑互补或跨动作重复的规则可适度合并并在 `source_rule_ids` 全部列出。\n"
         "3. **全量溯源**：本块输入中的每一条 `BR_xxx` 必须要么出现在某条 `rules[].source_rule_ids` 中，要么登记在 `folded_boilerplate_rule_ids` 中，确保零遗漏、零编造。\n"
         "4. 仅输出合法的 ProjectedModuleSrsChunk JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
@@ -627,9 +627,9 @@ def build_s4_module_tests_prompts(
         "你是资深测试架构师，负责【阶段 S4-Test：单模块规则账本到可执行黑盒测试用例的无工具投射】。\n"
         "输入是已通过代码证据门禁校验的本模块动作与规则子集。**严禁编造输入中不存在的业务规则、规则编号（BR_xxx）或动作编号（ACT_xx）**。\n\n"
         "用例编排与收敛要求：\n"
-        "1. **正向用例按互斥业务路径拆分**：同一动作下若包含互斥业务分支（如新增 vs 编辑、启用 vs 停用、不同策略分支、不同下载类型、续期 vs 删除、重做 vs 续跑），必须拆分为独立的 `positive` 用例；同一主流程内的串行步骤保留在同一条端到端正向用例中。\n"
+        "1. **正向用例按互斥业务路径拆分**：同一动作下若包含互斥的执行路径、模式分支或策略分支（例如不同的操作模式、条件分支或生命周期流转），必须拆分为独立的 `positive` 用例；同一主流程内的串行步骤保留在同一条端到端正向用例中。\n"
         "2. **异常/边界/并发用例按黑盒等价类收敛**：同一校验维度的细分拦截合理归类为清晰的 `negative` / `boundary` / `state_or_concurrency` 用例；纯框架异常捕获、审计日志注解或无法从黑盒构造的内部保护登记到 `excluded_non_testable_rule_ids`。\n"
-        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部方法名、SQL ID 与事务术语）。\n"
+        "3. **黑盒可执行表达**：`precondition` 写明具体业务数据与前置状态；`steps` 写成顺序的真实页面交互步骤；`expected_results` 写明界面提示文案、状态变化或业务结果（去除内部代码符号与底层框架术语）。\n"
         "4. **全量动作与规则溯源**：本块输入中的每一个 `BehaviorUnit`（`ACT_xx`）必须至少被 1 条用例覆盖；本块每一条 `BR_xxx` 必须要么出现在用例的 `source_rule_ids` 中，要么登记在 `excluded_non_testable_rule_ids` 中。\n"
         "5. 仅输出合法的 ProjectedModuleTestsChunk JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"

@@ -470,7 +470,7 @@ def main() -> None:
     p_s2.add_argument("--repo-root", required=True)
     _add_client_args(p_s2)
     p_s2.add_argument("--action", default=None, help="Comma-separated action_id filter (e.g. ACT_01)")
-    p_s2.add_argument("--filter", default=None, help="Substring filter on action name/endpoint (e.g. regenerateSlice)")
+    p_s2.add_argument("--filter", default=None, help="Substring filter on action name/endpoint (e.g. keyword)")
     p_s2.add_argument("--write-max-steps", type=int, default=8)
     p_s2.add_argument("--read-max-steps", type=int, default=4)
     p_s2.add_argument(
