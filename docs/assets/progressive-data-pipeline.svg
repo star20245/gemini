@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 456" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#6366f1"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#10b981"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="960" height="456" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="36" y="36" font-size="18" font-weight="700" fill="#0f172a">v3.0 渐进式披露与动态区间预算数据处理流</text>
+  <text x="36" y="56" font-size="11.5" fill="#64748b">S0 确定性预聚簇 → 结构化门禁分流 → S1 (METHOD+Path) 单元隔离 → 按代码行区间动态预算深挖 → S4 确定性合并</text>
+
+  <!-- ==================== Row 1: Scan, S0, Gate, Single-Pass (y=86..174) ==================== -->
+  <!-- Step 1: Dual-Channel Scan -->
+  <rect x="36" y="86" width="200" height="88" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="136" y="110" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">1. 双通道扫描与深层切片</text>
+  <text x="136" y="129" font-size="10" fill="#2563eb" text-anchor="middle">PathNormalizer + CodeGraph 跨层边</text>
+  <text x="136" y="145" font-size="10" fill="#3b82f6" text-anchor="middle">CTE max_depth=6 · 节点上限 40</text>
+  <text x="136" y="161" font-size="10" fill="#3b82f6" text-anchor="middle">滤除 ≤4 行 get/set/is 样板噪音</text>
+
+  <line x1="236" y1="130" x2="268" y2="130" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <!-- Step 2: S0 Fact Index -->
+  <rect x="272" y="86" width="224" height="88" rx="10" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="384" y="110" font-size="12.5" font-weight="600" fill="#312e81" text-anchor="middle">2. S0 轻量事实索引 (0-LLM)</text>
+  <text x="384" y="129" font-size="10" fill="#4338ca" text-anchor="middle">(前端组件 × 后端 Controller) 预聚簇</text>
+  <text x="384" y="145" font-size="10" fill="#4f46e5" text-anchor="middle">独立子组件簇 · 原子簇 · 大控制器簇</text>
+  <text x="384" y="161" font-size="10" fill="#4f46e5" text-anchor="middle">全文件符号大纲 + 精确前端调用点</text>
+
+  <line x1="496" y1="130" x2="528" y2="130" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <!-- Step 3: Structural Gate -->
+  <rect x="532" y="86" width="190" height="88" rx="10" fill="#fffbeb" stroke="#fde68a" stroke-width="1.2"/>
+  <text x="627" y="110" font-size="12.5" font-weight="600" fill="#92400e" text-anchor="middle">3. S0 结构化门禁分流</text>
+  <text x="627" y="129" font-size="10" fill="#b45309" text-anchor="middle">大簇 ≥7 或 多簇 ≥6 路由</text>
+  <text x="627" y="145" font-size="10" fill="#b45309" text-anchor="middle">或 网络调用 ≥12 / 入口 ≥10K 字符</text>
+  <text x="627" y="161" font-size="10" fill="#d97706" text-anchor="middle">单原子簇 ≤6 路由自动保持整页</text>
+
+  <!-- Gate -> Single-pass -->
+  <line x1="722" y1="130" x2="758" y2="130" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="740" y="122" font-size="9.5" fill="#64748b" text-anchor="middle">否</text>
+
+  <!-- Single-pass box -->
+  <rect x="762" y="86" width="162" height="88" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="843" y="112" font-size="12.5" font-weight="600" fill="#334155" text-anchor="middle">常规页 · 单轮直通</text>
+  <text x="843" y="132" font-size="10" fill="#475569" text-anchor="middle">18,000 基础切片预算</text>
+  <text x="843" y="148" font-size="10" fill="#475569" text-anchor="middle">完整单表单/单列表闭环</text>
+  <text x="843" y="164" font-size="10" fill="#64748b" text-anchor="middle">零拆碎开销 · 直出终稿</text>
+
+  <!-- Gate -> S1 elbow -->
+  <path d="M 627 174 L 627 196 L 136 196 L 136 220" fill="none" stroke="#6366f1" stroke-width="1.4" marker-end="url(#arr-indigo)"/>
+  <rect x="348" y="186" width="114" height="18" rx="4" fill="#eef2ff"/>
+  <text x="405" y="199" font-size="9.5" font-weight="600" fill="#4f46e5" text-anchor="middle">是 · 触发渐进式拆解</text>
+
+  <!-- ==================== Row 2: S1, Parallel Units, S4 Merge (y=224..326) ==================== -->
+  <!-- S1 -->
+  <rect x="36" y="224" width="200" height="100" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
+  <text x="136" y="248" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">4. S1 业务动作拆解</text>
+  <text x="136" y="268" font-size="10" fill="#6d28d9" text-anchor="middle">PageBehaviorPlan (100% 路由分配)</text>
+  <text x="136" y="284" font-size="10" fill="#7c3aed" text-anchor="middle">保留 METHOD + PATH 联合键</text>
+  <text x="136" y="300" font-size="10" fill="#7c3aed" text-anchor="middle">放宽单元上限防机械拼盘</text>
+  <text x="136" y="316" font-size="10" fill="#7c3aed" text-anchor="middle">提炼页面级 shared_context</text>
+
+  <line x1="236" y1="274" x2="268" y2="274" stroke="#6366f1" stroke-width="1.4" marker-end="url(#arr-indigo)"/>
+
+  <!-- Parallel Units -->
+  <rect x="272" y="224" width="388" height="100" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 3"/>
+  <text x="466" y="246" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="middle">5. 并行动作单元调查 (ThreadPoolExecutor)</text>
+  <rect x="286" y="256" width="174" height="56" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="373" y="274" font-size="10" font-weight="600" fill="#1e293b" text-anchor="middle">精确隔离与动态预算</text>
+  <text x="373" y="290" font-size="9.5" fill="#475569" text-anchor="middle">(METHOD, PathNormalizer) 匹配</text>
+  <text x="373" y="304" font-size="9.5" fill="#475569" text-anchor="middle">按代码行区间估算预算 (18K~32K)</text>
+
+  <rect x="472" y="256" width="174" height="56" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="559" y="274" font-size="10" font-weight="600" fill="#1e293b" text-anchor="middle">缺口驱动取证与双层门禁</text>
+  <text x="559" y="290" font-size="9.5" fill="#475569" text-anchor="middle">按未内联索引缺口扩探索 (≤4轮)</text>
+  <text x="559" y="304" font-size="9.5" fill="#475569" text-anchor="middle">无压条上限 + Tier-1/2 + Stage2</text>
+
+  <line x1="660" y1="274" x2="692" y2="274" stroke="#6366f1" stroke-width="1.4" marker-end="url(#arr-indigo)"/>
+
+  <!-- S4 Merge -->
+  <rect x="696" y="224" width="228" height="100" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
+  <text x="810" y="248" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">6. S4 确定性合并 (0-LLM)</text>
+  <text x="810" y="268" font-size="10" fill="#be185d" text-anchor="middle">全字段递归 BR_xxx 无冲突重编号</text>
+  <text x="810" y="284" font-size="10" fill="#be185d" text-anchor="middle">禁止跨单元编号回退杜绝错链</text>
+  <text x="810" y="300" font-size="10" fill="#db2777" text-anchor="middle">CamelCase ↔ snake_case 库表去重</text>
+  <text x="810" y="316" font-size="10" fill="#db2777" text-anchor="middle">加权汇总 Critic &amp; 规则实证率</text>
+
+  <!-- Merge & Single-Pass -> Output -->
+  <line x1="843" y1="174" x2="843" y2="210" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M 843 210 L 938 210 L 938 394 L 928 394" fill="none" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+  <line x1="810" y1="324" x2="810" y2="358" stroke="#10b981" stroke-width="1.5" marker-end="url(#arr-emerald)"/>
+
+  <!-- ==================== Row 3: Output Bar (y=362..424) ==================== -->
+  <rect x="36" y="362" width="888" height="62" rx="10" fill="#ecfdf5" stroke="#bbf7d0" stroke-width="1.2"/>
+  <text x="480" y="388" font-size="13" font-weight="700" fill="#065f46" text-anchor="middle">7. 交付与可追溯资产落盘 (AssetRepository)</text>
+  <text x="480" y="409" font-size="10.5" fill="#047857" text-anchor="middle">features/&lt;功能名&gt;.md/.json (SRS · 契约 · 库表 · 规则 · 用例)  |  progressive_index/&lt;功能名&gt;.md (S0/S1 快照)  |  run_summary.json (质量/账单)</text>
+</svg>

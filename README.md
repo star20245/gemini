@@ -10,6 +10,8 @@
 
 ![v3.0 系统总体架构图](docs/assets/system-architecture.svg)
 
+![v3.0 渐进式披露与动态区间预算数据处理流](docs/assets/progressive-data-pipeline.svg)
+
 ![v3.0 智能体实证与双层门禁流转图](docs/assets/verification-flow.svg)
 
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
