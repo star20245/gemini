@@ -310,3 +310,53 @@ def test_shared_pointer_survives_call_tree_truncation_and_multiline_import_skipp
     assert "`src/views/MultiImport.tsx:2`" not in formatted
     # 2. All 25 chains MUST keep their '- 复用共享片段: `mapper/DeptMapper.xml:1-30` (见 4.9 节)' pointer even when call tree is truncated
     assert formatted.count("- 复用共享片段: `mapper/DeptMapper.xml:1-30` (见 4.9 节)") == 25
+
+
+def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_path: Path):
+    """S0 fact index stays compact, deep executable methods beat DTO classes, and build_unit_context isolates slices."""
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "LibPage.tsx").write_text("export default function LibPage() { return null; }\n", encoding="utf-8")
+    (tmp_path / "src" / "pages" / "TreeComp.tsx").write_text("export function TreeComp() { return null; }\n", encoding="utf-8")
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.max_backend_slice_chars = 650
+    builder.max_single_snippet_chars = 1500
+
+    s_move = _make_slice("r1", "POST", "/lib/moveFile", "LibCtrl.java", 10, [
+        _make_node(0, "method", "moveFile", "LibCtrl.java", 10, 15, "void moveFile() {}"),
+        _make_node(1, "class", "MoveFileDto", "dto/MoveFileDto.java", 1, 30, "class MoveFileDto {\n" + ("  String x;\n" * 40) + "}"),
+        _make_node(1, "method", "moveFileSvc", "LibService.java", 20, 30, "void moveFileSvc() { /* svc */ }"),
+        _make_node(3, "method", "execute", "action/MoveAction.java", 5, 25, "void execute() { /* leaf */ }"),
+    ])
+    s_tree = _make_slice("r2", "POST", "/tree/queryList", "TreeCtrl.java", 1, [
+        _make_node(0, "method", "queryList", "TreeCtrl.java", 1, 10, "void queryList() {}"),
+    ])
+
+    formatted, ranges = builder.format_backend_slices_with_ranges([s_move, s_tree])
+    assert "LibService.java" in ranges
+    assert "action/MoveAction.java" in ranges
+    assert "dto/MoveFileDto.java" not in ranges
+    chain1 = formatted.split("#### 链路 2：")[0]
+    assert "action/MoveAction.java" in chain1
+
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ctx.backend_slices = [s_move, s_tree]
+    fact_idx = builder.build_lightweight_fact_index(ctx)
+    assert "MoveAction.java:execute" in fact_idx
+    assert "class MoveFileDto" not in fact_idx
+
+    u_ctx = builder.build_unit_context(
+        ctx,
+        unit_id="U1",
+        unit_name="文件移动",
+        route_paths=["/lib/moveFile"],
+        frontend_files=["src/pages/LibPage.tsx"],
+        frontend_focus="移动弹窗",
+        shared_context="klLibId 必填",
+        sibling_units_summary="U2:目录查询",
+    )
+    assert len(u_ctx.backend_slices) == 1
+    assert u_ctx.backend_slices[0].route_path == "/lib/moveFile"
+    assert "业务动作单元 U1：文件移动" in u_ctx.user_prompt
+    assert "klLibId 必填" in u_ctx.user_prompt

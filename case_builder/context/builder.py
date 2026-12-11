@@ -476,6 +476,10 @@ class ContextBuilder:
     def _is_xml_snippet(fp: str, kind: str) -> bool:
         return fp.endswith(".xml") or kind in ("sql_mapper", "xml_mapper")
 
+    @staticmethod
+    def _is_executable_kind(kind: str) -> bool:
+        return (kind or "").strip().lower() in ("method", "function", "procedure", "handler")
+
     def _is_noise_call_item(self, item: Any) -> bool:
         if item.name in self.noise_backend_symbols:
             return True
@@ -665,6 +669,8 @@ class ContextBuilder:
             *, is_shared: bool = False,
         ) -> Optional[str]:
             nonlocal used_chars, omitted
+            if orig_keys and orig_keys.issubset(inlined_keys):
+                return None
             lang = fence_language_for_path(fp)
             trimmed, kept_end = code, el
             if len(trimmed) > self.max_single_snippet_chars:
@@ -694,7 +700,7 @@ class ContextBuilder:
 
         def _round_robin_chains(predicate) -> None:
             queues = [
-                [cand for cand in cands if predicate(cand)]
+                [cand for cand in cands if predicate(cand) and not cand[1][4].issubset(inlined_keys)]
                 for cands in chain_cands
             ]
             while any(queues):
@@ -711,29 +717,41 @@ class ContextBuilder:
 
         # Round 1: depth == 0 non-XML entry methods (floor guarantee per chain)
         _round_robin_chains(lambda c: c[1][0] == 0 and not self._is_xml_snippet(c[0][0], c[1][1]))
-        # Round 2a: shared core business methods (depth <= 1, non-XML) before read-only exclusive depth=1
-        shared_core_keys: Set[Tuple[str, int, int]] = set()
+        # Round 2a: shared core executable methods (depth <= 1, non-XML) before DTO/class dumps
+        shared_done_keys: Set[Tuple[str, int, int]] = set()
         for (fp, sl, el), (d, kind, name, code) in sorted(
             shared_pool.items(),
             key=lambda kv: (kv[1][0], kv[0][0], kv[0][1]),
         ):
-            if d <= 1 and not self._is_xml_snippet(fp, kind):
-                shared_core_keys.add((fp, sl, el))
+            if d <= 1 and not self._is_xml_snippet(fp, kind) and self._is_executable_kind(kind):
+                shared_done_keys.add((fp, sl, el))
                 if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
                     shared_blocks.append(blk)
-        # Round 2b: exclusive depth == 1 non-XML core business methods (write chains first via ordered_slices)
-        _round_robin_chains(lambda c: c[1][0] == 1 and not self._is_xml_snippet(c[0][0], c[1][1]))
-        # Round 3a: remaining shared cross-chain snippets (XML mappers & depth >= 2)
+        # Round 2b: exclusive depth == 1 non-XML executable methods (write chains first via ordered_slices)
+        _round_robin_chains(lambda c: c[1][0] == 1 and not self._is_xml_snippet(c[0][0], c[1][1]) and self._is_executable_kind(c[1][1]))
+        # Round 2c: deeper executable methods (depth >= 2, non-XML) BEFORE heavy DTO/Entity class dumps & XML mappers
+        for (fp, sl, el), (d, kind, name, code) in sorted(
+            shared_pool.items(),
+            key=lambda kv: (kv[1][0], kv[0][0], kv[0][1]),
+        ):
+            if (fp, sl, el) in shared_done_keys:
+                continue
+            if d >= 2 and not self._is_xml_snippet(fp, kind) and self._is_executable_kind(kind):
+                shared_done_keys.add((fp, sl, el))
+                if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
+                    shared_blocks.append(blk)
+        _round_robin_chains(lambda c: c[1][0] >= 2 and not self._is_xml_snippet(c[0][0], c[1][1]) and self._is_executable_kind(c[1][1]))
+        # Round 3a: remaining shared cross-chain snippets (DTO/Entity classes, constants, enums, XML mappers)
         for (fp, sl, el), (d, kind, name, code) in sorted(
             shared_pool.items(),
             key=lambda kv: (1 if self._is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[1][0], kv[0][0], kv[0][1]),
         ):
-            if (fp, sl, el) in shared_core_keys:
+            if (fp, sl, el) in shared_done_keys:
                 continue
             if blk := _try_inline(fp, sl, el, name, code, {(fp, sl, el)}, is_shared=True):
                 shared_blocks.append(blk)
-        # Round 3b: remaining exclusive XML mappers & depth >= 2 snippets
-        _round_robin_chains(lambda c: c[1][0] >= 2 or self._is_xml_snippet(c[0][0], c[1][1]))
+        # Round 3b: remaining exclusive non-method snippets & XML mappers
+        _round_robin_chains(lambda c: self._is_xml_snippet(c[0][0], c[1][1]) or not self._is_executable_kind(c[1][1]))
 
         # 4. Render grouped Markdown (global 80-line summary cap + compact overflow for unmatched external slices)
         matched_count = sum(1 for s in ordered_slices if s.matched)
@@ -774,10 +792,17 @@ class ContextBuilder:
                     it for it in items
                     if (it.file_path, it.start_line, it.end_line) in inlined_keys
                 ]
-                index_only_items = [
+                index_only_raw = [
                     it for it in items
                     if (it.file_path, it.start_line, it.end_line) not in inlined_keys
                 ]
+                exec_idx = [it for it in index_only_raw if not self._is_xml_snippet(it.file_path, it.kind) and self._is_executable_kind(it.kind)]
+                other_idx = [it for it in index_only_raw if it not in exec_idx]
+                if len(exec_idx) >= 2:
+                    deepest_exec = max(exec_idx, key=lambda it: (it.depth, len(it.code_snippet or "")))
+                    exec_idx = [deepest_exec] + [it for it in exec_idx if it is not deepest_exec]
+                other_idx.sort(key=lambda it: (1 if self._is_xml_snippet(it.file_path, it.kind) else 0, it.depth))
+                index_only_items = exec_idx + other_idx
                 shown_items = (inlined_or_shared + index_only_items)[:budget_here]
                 remaining_tree_lines -= len(shown_items)
                 parts.append("- 调用树:")
@@ -966,6 +991,194 @@ class ContextBuilder:
             source_corpus=corpus, included_backend_ranges=included_ranges, dict_context_text=dict_text,
             unresolved_dict_codes=unresolved_dicts, referenced_dict_codes=ref_dicts,
             known_roles=known_roles, menu_breadcrumb=breadcrumb, menu_code=menu_code,
+            net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
+        )
+
+    def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
+        """S0: 0-LLM lightweight fact index (~3k-6k chars) for progressive disclosure decomposition."""
+        lines: List[str] = [
+            f"## 页面骨架事实索引: {ctx.entry.entry_title} (`{ctx.entry.route_path}`)",
+            f"- 入口文件: `{ctx.entry.component_path}`",
+        ]
+        if ctx.menu_breadcrumb:
+            lines.append(f"- 菜单层级: `{ctx.menu_breadcrumb}`")
+
+        fe_files = list(dict.fromkeys(
+            r.replace("\\", "/") for r in [ctx.entry.component_path, *ctx.ui_rules.aggregated_components] if r
+        ))
+        for sb in ctx.ui_rules.source_blocks:
+            rel = (sb.rel_path or "").replace("\\", "/")
+            if rel and rel not in fe_files:
+                fe_files.append(rel)
+        if fe_files:
+            lines.append("\n### 前端文件大纲")
+            for idx, rel in enumerate(fe_files[:12]):
+                lc = self.client_index.line_count(rel)
+                sym_str = ""
+                if self.graph_store.is_indexed():
+                    syms = self.graph_store.get_file_symbols(self._to_project_rel(rel), limit=12)
+                    if syms:
+                        sym_str = " | 符号: " + ", ".join(f"{s['name']}(L{s['start_line']}-{s['end_line']})" for s in syms)
+                lines.append(f"- [{'主入口' if idx == 0 else '关联文件'}] `{rel}` ({f'{lc} 行' if lc is not None else '未知行数'}{sym_str})")
+
+        if ctx.ui_rules.permissions:
+            lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
+        if ctx.referenced_dict_codes:
+            lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
+
+        lines.append("\n### 后端路由与深层叶方法地图 (供 S1 拆分为 2~4 个互不重叠的动作单元)")
+        for idx, s in enumerate(ctx.backend_slices, 1):
+            rw = "WRITE" if self._is_write_slice(s) else "READ"
+            rpath = s.route_path or s.route_name
+            if not s.matched:
+                callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
+                cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
+                lines.append(f"- R{idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}")
+                continue
+            exec_items = [
+                it for it in s.call_tree
+                if not self._is_noise_call_item(it) and not self._is_xml_snippet(it.file_path, it.kind) and self._is_executable_kind(it.kind)
+            ]
+            deepest = max(exec_items, key=lambda it: (it.depth, len(it.code_snippet or ""))) if exec_items else None
+            leaf_txt = f" | 叶方法(d{deepest.depth}): {os.path.basename(deepest.file_path)}:{deepest.name}" if (deepest and deepest.depth > 0) else ""
+            tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))[:4]
+            tbl_txt = f" | 表: {', '.join(tables)}" if tables else ""
+            callsites = self._find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
+            cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
+            lines.append(
+                f"- R{idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {os.path.basename(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
+            )
+        return "\n".join(lines)
+
+    def build_unit_context(
+        self,
+        ctx: EntryContext,
+        *,
+        unit_id: str,
+        unit_name: str,
+        route_paths: List[str],
+        frontend_files: List[str],
+        frontend_focus: str = "",
+        shared_context: str = "",
+        sibling_units_summary: str = "",
+    ) -> EntryContext:
+        """Build a self-contained EntryContext for one Behavior Unit with a dedicated 18K backend budget."""
+        norm_targets = {p.strip().lower() for p in route_paths if p and p.strip()}
+
+        def _slice_matches(s: BackendSlice) -> bool:
+            cands = {(s.route_path or "").strip().lower(), (s.route_name or "").strip().lower()}
+            if cands & norm_targets:
+                return True
+            sp = (s.route_path or "").strip().lower()
+            return bool(sp and any(tp in sp or sp in tp for tp in norm_targets if len(tp) >= 4))
+
+        unit_slices = [s for s in ctx.backend_slices if _slice_matches(s)]
+        if not unit_slices:
+            unit_slices = list(ctx.backend_slices)
+
+        slice_paths_lower = {(s.route_path or "").strip().lower() for s in unit_slices if s.route_path}
+        unit_calls: List[NetworkCall] = []
+        for nc in ctx.network_calls:
+            np_l = (nc.path or "").strip().lower()
+            if np_l in norm_targets or np_l in slice_paths_lower:
+                unit_calls.append(nc)
+                continue
+            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(nc.path or "")}
+            if any(
+                (nc_cands & {p.lower() for p in self.normalizer.generate_candidate_paths(s.route_path or "")})
+                for s in unit_slices if s.route_path
+            ):
+                unit_calls.append(nc)
+
+        wanted_fe = {f.replace("\\", "/").strip().lower() for f in frontend_files if f and f.strip()}
+        entry_rel_l = (ctx.entry.component_path or "").replace("\\", "/").lower()
+        wanted_dirs = {os.path.dirname(f) for f in wanted_fe if "/" in f}
+
+        def _fe_selected(rel_path: str) -> bool:
+            rl = (rel_path or "").replace("\\", "/").strip().lower()
+            if not rl:
+                return False
+            if not wanted_fe:
+                return True
+            if rl in wanted_fe or any(rl.endswith("/" + w) or w.endswith("/" + rl) for w in wanted_fe):
+                return True
+            if os.path.dirname(rl) in wanted_dirs and not rl.endswith(".vue"):
+                return True
+            return False
+
+        unit_blocks = [sb for sb in ctx.ui_rules.source_blocks if _fe_selected(sb.rel_path)]
+        unit_snips: List[str] = []
+        for snip in ctx.ui_rules.raw_snippets:
+            first_line = snip.splitlines()[0] if snip else ""
+            m = re.search(r"\(([^()]+)\)", first_line)
+            if m and _fe_selected(m.group(1)):
+                unit_snips.append(snip)
+        if not unit_snips:
+            unit_blocks = [sb for sb in ctx.ui_rules.source_blocks if sb.rel_path.replace("\\", "/").lower() == entry_rel_l] or list(ctx.ui_rules.source_blocks)
+            unit_snips = [
+                snip for snip in ctx.ui_rules.raw_snippets
+                if entry_rel_l and entry_rel_l in (snip.splitlines()[0].replace("\\", "/").lower() if snip else "")
+            ] or list(ctx.ui_rules.raw_snippets)
+
+        unit_ui_rules = ctx.ui_rules.model_copy(update={
+            "raw_snippets": unit_snips,
+            "source_blocks": unit_blocks,
+        })
+
+        backend_text, included_ranges = self.format_backend_slices_with_ranges(
+            unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules
+        )
+        manifest = self.build_evidence_manifest(
+            ctx.entry, unit_ui_rules, unit_calls, unit_slices, {}, set(included_ranges.keys())
+        )
+        client_snippets = "\n\n".join(unit_snips) if unit_snips else "无额外脚本片段"
+        net_summary = "; ".join(f"{c.method} {c.path}" for c in unit_calls) or "; ".join(f"{s.route_method} {s.route_path}" for s in unit_slices) or "无显式网络调用"
+
+        unit_anomalies = detect_anomalies(
+            client_root=self.client_root, entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls,
+            backend_slices=unit_slices, registered_routes=self.registered_routes,
+            project_config=self.project_config, unresolved_api_imports={}, repo_index=self.client_index,
+        )
+
+        scope_banner_parts = [
+            f"【渐进式披露 · 业务动作单元 {unit_id}：{unit_name}】",
+            f"- 你只负责本单元归属的功能与接口：{net_summary}",
+            "- **严禁**为其他单元归属的接口或功能编写子用例、业务规则或测试用例；仅针对本单元输出完整、精确、无幻觉的局部 SRS、规则与契约。",
+        ]
+        if frontend_focus:
+            scope_banner_parts.append(f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）")
+        if shared_context:
+            scope_banner_parts.append(f"- 页面级共享状态与上下文：\n{shared_context}")
+        if sibling_units_summary:
+            scope_banner_parts.append(f"- 其他单元已负责范围（勿重复覆盖）：{sibling_units_summary}")
+
+        prompt = "\n".join(scope_banner_parts) + "\n\n" + USER_PROMPT_TEMPLATE.format(
+            feature_title=f"{ctx.entry.entry_title} — {unit_name}",
+            menu_path=ctx.entry.route_path,
+            component_path=ctx.entry.component_path,
+            network_calls_summary=net_summary,
+            evidence_manifest_text=manifest,
+            client_snippets_text=client_snippets,
+            backend_slice_text=backend_text,
+        )
+        if skel := self.format_locked_skeleton(unit_calls, unit_slices):
+            prompt += f"\n\n【本单元已锁定的确定性主键骨架 (禁止改名，仅补齐语义字段)】\n{skel}"
+        if ctx.menu_breadcrumb:
+            prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{ctx.menu_breadcrumb}`"
+        if ctx.known_roles:
+            roles_text = self.catalog.format_roles_for_prompt(ctx.entry.route_path, menu_code=ctx.menu_code, menu_name=ctx.entry.entry_title)
+            if roles_text:
+                prompt += f"\n\n【参与者角色实证约束】\n{roles_text}"
+        if ctx.dict_context_text:
+            prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{ctx.dict_context_text}"
+
+        corpus = "\n\n".join(filter(None, [client_snippets, backend_text]))
+        return EntryContext(
+            entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls, backend_slices=unit_slices,
+            anomalies=unit_anomalies, unresolved_api_imports={}, user_prompt=prompt,
+            source_corpus=corpus, included_backend_ranges=included_ranges, dict_context_text=ctx.dict_context_text,
+            unresolved_dict_codes=ctx.unresolved_dict_codes, referenced_dict_codes=ctx.referenced_dict_codes,
+            known_roles=ctx.known_roles, menu_breadcrumb=ctx.menu_breadcrumb, menu_code=ctx.menu_code,
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
         )
 

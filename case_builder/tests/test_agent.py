@@ -856,3 +856,109 @@ def test_consecutive_patches_accumulate_changed_rules_and_body_changed(tmp_path:
     rechecked_ids = {r["rule_id"] for r in sem_payloads[1].get("rules", [])}
     assert rechecked_ids == {"BR_001", "BR_002"}
     assert "srs_claims" in sem_payloads[1]
+
+
+def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_path: Path):
+    """Regular pages skip S1 decomposition; heavy pages decompose, reconcile 100% routes, and merge without BR collisions."""
+    from case_builder.context.builder import BackendSlice
+    from case_builder.frontend.models import NetworkCall
+    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+
+    # 1. Small page must NOT trigger S1 decomposition
+    inv_small = FeatureInvestigator(FakeProvider([]), max_steps=3, semantic_critic="off")
+    assert not inv_small._should_decompose(ctx, builder)
+
+    # 2. Heavy page with 10 matched slices triggers S1 decomposition
+    ctx.backend_slices = [
+        BackendSlice(
+            route_id=f"r{i}",
+            route_method="POST",
+            route_path=f"/api/{'file' if i < 5 else 'tree'}/op{i}",
+            route_name=f"POST /api/{'file' if i < 5 else 'tree'}/op{i}",
+            matched=True,
+            controller_file="FileCtrl.java" if i < 5 else "TreeCtrl.java",
+            controller_line=i + 1,
+        )
+        for i in range(10)
+    ]
+    ctx.network_calls = [NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}") for i, s in enumerate(ctx.backend_slices)]
+
+    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    class ProgressiveProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            if response_schema is PageBehaviorPlan:
+                # Deliberately omit /api/file/op4 and duplicate /api/file/op0 across units to verify _reconcile_behavior_plan
+                return TurnResponse(parsed_dict={
+                    "page_summary": "文件与目录工作台",
+                    "shared_context": "共享知识库 ID",
+                    "units": [
+                        {"unit_id": "U1", "unit_name": "文件操作", "route_paths": [f"/api/file/op{i}" for i in range(4)], "frontend_files": ["src/pages/UserPage.tsx"]},
+                        {"unit_id": "U2", "unit_name": "目录维护", "route_paths": ["/api/file/op0"] + [f"/api/tree/op{i}" for i in range(5, 10)], "frontend_files": ["src/pages/UserPage.tsx"]},
+                    ],
+                })
+            if response_schema is SrsDraftOutput:
+                user_msg = messages[-1]["content"]
+                if "业务动作单元 U1" in user_msg:
+                    # Unit 1 has BR_001 and shared BR_002
+                    d = {
+                        "feature_name": "文件操作", "menu_path": "/UserPage", "api_endpoint": "/api/file/op0",
+                        "sub_use_cases": [{"use_case_name": "文件子用例", "scene_type": "FORM", "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_001, BR_002"}], "buttons": [{"name": "提交", "logic": "op0"}]}],
+                        "business_rules": [
+                            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "U1 规则1"},
+                            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "共享规则"},
+                        ],
+                    }
+                    return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+                # Unit 2 has duplicate shared rule as BR_001 and its own BR_002 -> tests collision-free remapping (BR_001->BR_002, BR_002->BR_003 without chaining!)
+                d = {
+                    "feature_name": "目录维护", "menu_path": "/UserPage", "api_endpoint": "/api/tree/op5",
+                    "sub_use_cases": [{"use_case_name": "目录子用例", "scene_type": "FORM", "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "保存", "business_rule": "BR_001, BR_002"}], "buttons": [{"name": "保存目录", "logic": "op5"}]}],
+                    "business_rules": [
+                        {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "共享规则"},
+                        {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "U2 独有规则"},
+                    ],
+                }
+                return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+            if response_schema is Stage2TestCasesOutput:
+                full_txt = json.dumps(messages, ensure_ascii=False)
+                if "U1 规则1" in full_txt:
+                    return TurnResponse(parsed_dict={"test_cases": [
+                        {"case_id": "TC_001", "type": "POSITIVE", "title": "U1用例", "pre_condition": "已登录", "input_and_steps": "提交", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001"]},
+                    ]})
+                return TurnResponse(parsed_dict={"test_cases": [
+                    {"case_id": "TC_001", "type": "POSITIVE", "title": "U2用例", "pre_condition": "已登录", "input_and_steps": "保存", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001", "BR_002"]},
+                ]})
+            raise AssertionError(f"Unexpected schema: {response_schema}")
+
+    inv = FeatureInvestigator(ProgressiveProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    asset, report = inv.investigate(ctx, toolkit, mode="full", context_builder=builder)
+    assert report.passed
+    assert asset.agent_metadata["stage1_mode"] == "progressive_units"
+    assert asset.agent_metadata["behavior_units"] == 2
+    # Shared rule deduplicated -> 3 global BRs total
+    assert [r.rule_id for r in asset.business_rules] == ["BR_001", "BR_002", "BR_003"]
+    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003 (no cascading BR_001->BR_002->BR_003 bug!)
+    assert asset.sub_use_cases[1].flow_steps[0].business_rule == "BR_002, BR_003"
+    assert [tc.case_id for tc in asset.test_cases] == ["TC_001", "TC_002"]
+    assert asset.test_cases[1].related_rules == ["BR_002", "BR_003"]
+
+
+def test_stage2_fallback_serialization_preserves_buttons_and_contracts():
+    asset = FeatureAsset.model_validate({
+        "feature_name": "测试大页", "menu_path": "/Big", "api_endpoint": "POST /x",
+        "sub_use_cases": [{"use_case_name": "行操作", "scene_type": "LIST", "buttons": [{"name": "重推", "logic": "repush"}], "form_fields": [{"label": "编码", "widget_type": "input", "business_rule": "必填"}]}],
+        "api_contracts": [{"endpoint": "POST /repush", "purpose": "重推"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "PERMISSION", "tier": "BACKEND_SERVICE", "code_anchor": "A.java:1", "description": "校验"}],
+    })
+    raw = json.loads(FeatureInvestigator._serialize_srs_for_stage2(asset))
+    assert raw["sub_use_cases"][0]["buttons"] == [{"name": "重推", "logic": "repush"}]
+    assert raw["sub_use_cases"][0]["form_fields"][0]["label"] == "编码"
+    assert raw["api_contracts"][0]["endpoint"] == "POST /repush"

@@ -110,7 +110,7 @@ class PipelineOrchestrator:
                 ledger=ledger,
                 focus_dir=os.path.dirname(entry.component_path or ""),
             )
-            asset, critic = self.investigator.investigate(ctx, toolkit, mode=self.mode)
+            asset, critic = self.investigator.investigate(ctx, toolkit, mode=self.mode, context_builder=self.context)
 
         if critic.passed:
             ContextBuilder.enrich_deterministic_appendix(asset, ctx)
@@ -124,7 +124,7 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint:
             asset.api_endpoint = ctx.net_summary
 
-        hash_files = set(ledger.get_observed_files()) | set(ctx.ui_rules.aggregated_components)
+        hash_files = set(ledger.get_observed_files()) | set(asset.agent_metadata.get("observed_files") or []) | set(ctx.ui_rules.aggregated_components)
         asset.agent_metadata["evidence_hashes"] = self.context.repo_index.compute_hashes(
             hash_files, extra_roots=(self.client_root,)
         )

@@ -1,8 +1,10 @@
 """Minimal ReAct AgentLoop and FeatureInvestigator (Explore -> Draft -> Gate + Patch -> Stage2)."""
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Type
@@ -12,10 +14,18 @@ from pydantic import BaseModel
 from ..context.builder import EntryContext
 from ..context.rules import format_rules_prompt, load_rules, match_rules
 from ..llm.entities import (
+    AccessControlSpec,
+    ApiContractEntity,
+    BehaviorUnitPlan,
+    BusinessRuleEntity,
     FeatureAsset,
     FeaturePatchOutput,
+    PageBehaviorPlan,
     SrsDraftOutput,
     Stage2TestCasesOutput,
+    SubUseCaseSpec,
+    TableSchemaEntity,
+    TestCaseEntity,
     apply_feature_patch,
 )
 from ..llm.provider import GatewayRequestError, IModelProvider, ToolCall, llm_call_stage
@@ -73,12 +83,30 @@ SRS_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品需�
 最终输出 JSON 结构（严格遵守字段名）：
 {_SRS_TPL}"""
 
-STAGE2_FOLLOWUP_PROMPT = f"""请基于上述已核实的 SRS 需求规格与 `business_rules`，生成 **6~10 条** 覆盖 `POSITIVE | NEGATIVE | BOUNDARY | SECURITY` 四类的端到端测试用例。
+_BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
+
+
+def _build_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -> str:
+    scope_line = f"（仅覆盖本动作单元：{unit_scope}）" if unit_scope else ""
+    return f"""请基于上述已核实的 SRS 需求规格与 `business_rules`，生成 **{min_cases}~{max_cases} 条** 覆盖 `POSITIVE | NEGATIVE | BOUNDARY | SECURITY` 适用维度的端到端测试用例{scope_line}。
 要求：
-1. 每条用例必须通过 `related_rules` 关联真实 `BR_xxx`；
-2. 严禁把内部 UI/loading 状态变量当作用户输入，保持描述精炼；
-3. 严格按以下 JSON 字段名输出（禁止更改或遗漏任何字段名）：
+1. 独立操作全覆盖：每个子用例、每个独立操作按钮（`buttons`）与核心写操作均应有至少 1 条核心正向用例覆盖，不得遗漏独立按钮；
+2. 组合压缩、拒绝注水：将强相关规则（如同一表单的多项必填校验、同一弹窗的联动规则）组合进同一条端到端用例；仅在存在真实校验、状态分支或明确权限标识时补写异常/边界/安全用例，严禁为每个按钮机械凑四类或微变体重复凑数；
+3. 有对应业务规则时通过 `related_rules` 精准关联真实 `BR_xxx`（若某操作无直接对应规则则留空 `[]`，严禁硬凑无关编号）；严禁把内部 UI/loading 状态变量当作用户输入，保持描述精炼；
+4. 严格按以下 JSON 字段名输出（禁止更改或遗漏任何字段名）：
 {_STAGE2_TPL}"""
+
+
+STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
+
+_S1_DECOMPOSE_SYSTEM_PROMPT = """你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 后端路由单行地图），将该复杂页面拆分为 **2~4 个互不重叠的高内聚业务动作单元（Behavior Units）**，并提炼页面级共享上下文。
+
+【拆解规则】
+1. `route_paths` 必须原样取自输入索引中的路由路径，**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
+2. 按业务动作内聚划分（例如：列表查询与筛选 / 文件上传与判重覆盖 / 行内写操作群 / 目录树维护与复核），每单元尽量包含 2~9 条关联路由；
+3. `shared_context` 提炼跨单元共享的全局参数、模式/策略开关、树与列表联动关系、公共权限或字典；
+4. `frontend_files` 列出本单元需要阅读的前端文件相对路径（主入口文件或独立子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗或按钮；
+5. 仅输出单个符合 `PageBehaviorPlan` 结构的合法 JSON 对象。"""
 
 
 @dataclass
@@ -398,13 +426,495 @@ class FeatureInvestigator:
             else:
                 r.verification_tier = "ANCHOR"
 
+    PROGRESSIVE_MIN_MATCHED_SLICES = 10
+    PROGRESSIVE_MIN_NETWORK_CALLS = 12
+    PROGRESSIVE_ALT_MIN_SLICES = 8
+    PROGRESSIVE_ALT_MIN_D0_CHARS = 10_000
+    PROGRESSIVE_MAX_UNITS = 4
+
+    def _should_decompose(self, ctx: EntryContext, context_builder: Optional[Any]) -> bool:
+        if context_builder is None or self.max_steps <= 1:
+            return False
+        matched = [s for s in ctx.backend_slices if s.matched]
+        if len(matched) >= self.PROGRESSIVE_MIN_MATCHED_SLICES or len(ctx.network_calls) >= self.PROGRESSIVE_MIN_NETWORK_CALLS:
+            return True
+        if len(matched) >= self.PROGRESSIVE_ALT_MIN_SLICES:
+            d0_chars = sum(
+                len(it.code_snippet or "")
+                for s in matched
+                for it in s.call_tree
+                if it.depth == 0 and it.code_snippet
+            )
+            return d0_chars >= self.PROGRESSIVE_ALT_MIN_D0_CHARS
+        return False
+
+    @staticmethod
+    def _reconcile_behavior_plan(plan: PageBehaviorPlan, ctx: EntryContext) -> Optional[PageBehaviorPlan]:
+        """Deterministically guarantee 100% non-overlapping route assignment and <=4 balanced units."""
+        all_slices = list(ctx.backend_slices)
+        slice_paths = [(s.route_path or s.route_name or "").strip() for s in all_slices if (s.route_path or s.route_name or "").strip()]
+        if not slice_paths:
+            return None
+
+        # Map lowercase route path -> canonical route path
+        canon_by_lower = {p.lower(): p for p in slice_paths}
+        assigned_lower: Set[str] = set()
+        clean_units: List[BehaviorUnitPlan] = []
+        default_fe = [ctx.entry.component_path] if ctx.entry.component_path else []
+
+        for idx, u in enumerate(plan.units, 1):
+            kept_routes: List[str] = []
+            for raw_rp in u.route_paths or []:
+                rp_l = (raw_rp or "").strip().lower()
+                if not rp_l:
+                    continue
+                matched_canon = canon_by_lower.get(rp_l)
+                if matched_canon is None:
+                    matched_canon = next((cp for lp, cp in canon_by_lower.items() if rp_l in lp or lp in rp_l), None)
+                if matched_canon and matched_canon.lower() not in assigned_lower:
+                    assigned_lower.add(matched_canon.lower())
+                    kept_routes.append(matched_canon)
+            if not kept_routes:
+                continue
+            fe_files = [f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe)
+            clean_units.append(BehaviorUnitPlan(
+                unit_id=f"U{len(clean_units) + 1}",
+                unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
+                route_paths=kept_routes,
+                frontend_files=fe_files,
+                frontend_focus=(u.frontend_focus or "").strip(),
+            ))
+
+        if len(clean_units) < 2:
+            return None
+
+        # Assign any omitted routes to the best matching unit (same controller file or longest prefix)
+        ctrl_by_path = {(s.route_path or s.route_name or "").strip().lower(): (s.controller_file or "").lower() for s in all_slices}
+        for cp in slice_paths:
+            cl = cp.lower()
+            if cl in assigned_lower:
+                continue
+            c_ctrl = ctrl_by_path.get(cl, "")
+            best_u = clean_units[0]
+            best_score = -1
+            for u in clean_units:
+                score = 0
+                for ur in u.route_paths:
+                    if c_ctrl and ctrl_by_path.get(ur.lower(), "") == c_ctrl:
+                        score += 10
+                    # Shared path segments
+                    segs_a = [seg for seg in cl.split("/") if seg]
+                    segs_b = [seg for seg in ur.lower().split("/") if seg]
+                    common = 0
+                    for sa, sb in zip(segs_a, segs_b):
+                        if sa == sb:
+                            common += 1
+                        else:
+                            break
+                    score = max(score, common)
+                if score > best_score:
+                    best_score = score
+                    best_u = u
+            best_u.route_paths.append(cp)
+            assigned_lower.add(cl)
+
+        # Cap at PROGRESSIVE_MAX_UNITS by merging smallest adjacent units
+        while len(clean_units) > FeatureInvestigator.PROGRESSIVE_MAX_UNITS:
+            min_idx = min(range(len(clean_units) - 1), key=lambda i: len(clean_units[i].route_paths) + len(clean_units[i + 1].route_paths))
+            a_u = clean_units[min_idx]
+            b_u = clean_units.pop(min_idx + 1)
+            a_u.unit_name = f"{a_u.unit_name}与{b_u.unit_name}"
+            a_u.route_paths.extend(b_u.route_paths)
+            a_u.frontend_files = list(dict.fromkeys([*a_u.frontend_files, *b_u.frontend_files]))
+            a_u.frontend_focus = "；".join(filter(None, [a_u.frontend_focus, b_u.frontend_focus]))
+
+        for idx, u in enumerate(clean_units, 1):
+            u.unit_id = f"U{idx}"
+
+        return PageBehaviorPlan(
+            page_summary=(plan.page_summary or "").strip(),
+            shared_context=(plan.shared_context or "").strip(),
+            units=clean_units,
+        )
+
+    def _decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Optional[PageBehaviorPlan]:
+        fact_index = context_builder.build_lightweight_fact_index(ctx)
+        msgs = [
+            {"role": "system", "content": _S1_DECOMPOSE_SYSTEM_PROMPT},
+            {"role": "user", "content": fact_index},
+        ]
+        try:
+            with llm_call_stage("EXPLORE"):
+                turn = self.provider.chat_turn(
+                    msgs, temperature=0.1, max_tokens=4096, reasoning_effort="none", response_schema=PageBehaviorPlan,
+                )
+            if turn.truncated or not isinstance(turn.parsed_dict, dict):
+                logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", turn.truncated)
+                return None
+            raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
+            return self._reconcile_behavior_plan(raw_plan, ctx)
+        except GatewayRequestError:
+            raise
+        except Exception as exc:
+            logger.warning("[S1-Decompose] 拆解失败，回退单单元模式: %s", exc)
+            return None
+
+    @staticmethod
+    def _serialize_srs_for_stage2(asset: FeatureAsset) -> str:
+        payload = {
+            "feature_name": asset.feature_name,
+            "menu_path": asset.menu_path,
+            "api_endpoint": asset.api_endpoint,
+            "summary": asset.summary,
+            "sub_use_cases": [
+                {
+                    "use_case_name": u.use_case_name,
+                    "scene_type": u.scene_type,
+                    "case_business_rules": u.case_business_rules,
+                    "form_fields": [{"label": f.label, "widget_type": f.widget_type, "business_rule": f.business_rule} for f in u.form_fields],
+                    "list_columns": [{"label": c.label, "display_rule": c.display_rule} for c in u.list_columns],
+                    "filters": [{"label": fl.label, "widget_type": fl.widget_type, "description": fl.description} for fl in u.filters],
+                    "buttons": [{"name": b.name, "logic": b.logic} for b in u.buttons],
+                    "flow_steps": [{"step_no": s.step_no, "system_behavior": s.system_behavior, "business_rule": s.business_rule} for s in u.flow_steps],
+                }
+                for u in asset.sub_use_cases
+            ],
+            "api_contracts": [
+                {"endpoint": ac.endpoint, "purpose": ac.purpose, "request_params": ac.request_params, "error_handling": ac.error_handling}
+                for ac in asset.api_contracts
+            ],
+            "business_rules": [
+                {"rule_id": r.rule_id, "rule_type": r.rule_type, "tier": r.tier, "related_action": r.related_action, "code_anchor": r.code_anchor, "description": r.description}
+                for r in asset.business_rules
+            ],
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _rewrite_br_refs(text: str, id_map: Dict[str, str], valid_global: Set[str]) -> str:
+        if not text or not id_map:
+            return text
+        def _repl(m: re.Match[str]) -> str:
+            tok = m.group(0).upper()
+            mapped = id_map.get(tok)
+            if mapped:
+                return mapped
+            return tok if tok in valid_global else tok
+        return _BR_ID_RE.sub(_repl, text)
+
+    @classmethod
+    def merge_unit_assets(
+        cls,
+        ctx: EntryContext,
+        unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
+        plan: PageBehaviorPlan,
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
+        from .critic import CriticFinding
+
+        merged_rules: List[BusinessRuleEntity] = []
+        rule_dedup: Dict[Tuple[str, str], str] = {}
+        unit_id_maps: List[Dict[str, str]] = []
+        all_verdicts: List[Dict[str, Any]] = []
+
+        for unit_plan, u_asset, _ in unit_results:
+            u_map: Dict[str, str] = {}
+            old_verdicts = {
+                str(v.get("rule_id", "")).strip().upper(): v
+                for v in ((u_asset.agent_metadata or {}).get("semantic_verdicts") or [])
+                if isinstance(v, dict)
+            }
+            for r in u_asset.business_rules:
+                local_id = (r.rule_id or "").strip().upper()
+                norm_anchor = re.sub(r"\s+", "", (r.code_anchor or "").strip().lower())
+                norm_desc = re.sub(r"\s+", "", (r.description or "").strip().lower())
+                dkey = (norm_anchor, norm_desc)
+                if norm_desc and dkey in rule_dedup:
+                    gid = rule_dedup[dkey]
+                else:
+                    gid = f"BR_{len(merged_rules) + 1:03d}"
+                    if norm_desc:
+                        rule_dedup[dkey] = gid
+                    merged_rules.append(r.model_copy(update={"rule_id": gid}))
+                    if local_id in old_verdicts:
+                        vcopy = dict(old_verdicts[local_id])
+                        vcopy["rule_id"] = gid
+                        all_verdicts.append(vcopy)
+                if local_id:
+                    u_map[local_id] = gid
+            unit_id_maps.append(u_map)
+
+        valid_global_ids = {r.rule_id.upper() for r in merged_rules}
+        merged_ucs: List[SubUseCaseSpec] = []
+        merged_tcs: List[TestCaseEntity] = []
+        seen_tc_titles: Set[str] = set()
+        merged_apis: List[ApiContractEntity] = []
+        api_idx: Dict[str, int] = {}
+        merged_tables: List[TableSchemaEntity] = []
+        table_idx: Dict[str, int] = {}
+        perms: List[str] = []
+        data_scopes: List[str] = []
+
+        for (_, u_asset, _), u_map in zip(unit_results, unit_id_maps):
+            for uc in u_asset.sub_use_cases:
+                uc_copy = uc.model_copy(deep=True)
+                for st in uc_copy.flow_steps:
+                    if st.business_rule:
+                        st.business_rule = cls._rewrite_br_refs(st.business_rule, u_map, valid_global_ids)
+                if uc_copy.case_business_rules:
+                    uc_copy.case_business_rules = cls._rewrite_br_refs(uc_copy.case_business_rules, u_map, valid_global_ids)
+                merged_ucs.append(uc_copy)
+
+            for tc in u_asset.test_cases:
+                tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
+                if tkey and tkey in seen_tc_titles:
+                    continue
+                if tkey:
+                    seen_tc_titles.add(tkey)
+                new_refs: List[str] = []
+                for rid in tc.related_rules or []:
+                    ru = str(rid).strip().upper()
+                    mapped = u_map.get(ru) or (ru if ru in valid_global_ids else "")
+                    if mapped and mapped not in new_refs:
+                        new_refs.append(mapped)
+                merged_tcs.append(tc.model_copy(update={
+                    "case_id": f"TC_{len(merged_tcs) + 1:03d}",
+                    "related_rules": new_refs,
+                }))
+
+            for ac in u_asset.api_contracts:
+                ek = " ".join((ac.endpoint or "").split()).upper()
+                if not ek:
+                    continue
+                if ek not in api_idx:
+                    api_idx[ek] = len(merged_apis)
+                    merged_apis.append(ac.model_copy(deep=True))
+                else:
+                    cur = merged_apis[api_idx[ek]]
+                    if ac.grounding_type == "源码实证" and cur.grounding_type != "源码实证":
+                        cur.grounding_type = "源码实证"
+                    if len(ac.purpose or "") > len(cur.purpose or ""):
+                        cur.purpose = ac.purpose
+                    if len(ac.request_params or "") > len(cur.request_params or ""):
+                        cur.request_params = ac.request_params
+                    if len(ac.error_handling or "") > len(cur.error_handling or ""):
+                        cur.error_handling = ac.error_handling
+
+            for ts in u_asset.table_schemas:
+                tk = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
+                if not tk:
+                    continue
+                if tk not in table_idx:
+                    table_idx[tk] = len(merged_tables)
+                    merged_tables.append(ts.model_copy(deep=True))
+                else:
+                    cur_t = merged_tables[table_idx[tk]]
+                    cur_t.entity_name = cur_t.entity_name or ts.entity_name
+                    cur_t.primary_key = cur_t.primary_key or ts.primary_key
+                    if len(ts.key_columns or []) > len(cur_t.key_columns or []):
+                        cur_t.key_columns = list(ts.key_columns)
+                    cur_t.source_anchor = cur_t.source_anchor or ts.source_anchor
+
+            if u_asset.access_control:
+                for p in u_asset.access_control.roles_or_permissions:
+                    if p and p not in perms:
+                        perms.append(p)
+                if u_asset.access_control.data_scope and u_asset.access_control.data_scope not in data_scopes:
+                    data_scopes.append(u_asset.access_control.data_scope)
+
+        first_asset = unit_results[0][1]
+        summary = plan.page_summary or first_asset.summary
+        merged_asset = FeatureAsset(
+            feature_name=ctx.entry.entry_title or first_asset.feature_name,
+            menu_path=ctx.entry.route_path or first_asset.menu_path,
+            menu_breadcrumb=ctx.menu_breadcrumb or first_asset.menu_breadcrumb,
+            api_endpoint=ctx.net_summary or first_asset.api_endpoint,
+            summary=summary,
+            sub_use_cases=merged_ucs,
+            access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
+            table_schemas=merged_tables,
+            api_contracts=merged_apis,
+            business_rules=merged_rules,
+            test_cases=merged_tcs,
+        )
+
+        # Merge CriticReports weighted by unit rule count
+        merged_critic = CriticReport(passed=True, grounding_score=1.0)
+        total_w = 0
+        weighted_g = 0.0
+        sem_ratios: List[Tuple[float, int]] = []
+        observed_all: Set[str] = set()
+        queried_all: Set[str] = set()
+        tools_all: List[str] = []
+        applied_all: List[str] = []
+        steps_total = explore_total = critic_retries_total = patch_retries_total = 0
+        first_pass_all = True
+
+        for u_plan, u_asset, u_rep in unit_results:
+            u_meta = u_asset.agent_metadata or {}
+            w = max(1, len(u_asset.business_rules))
+            total_w += w
+            weighted_g += u_rep.grounding_score * w
+            if u_meta.get("semantic_verified_ratio") is not None:
+                sem_ratios.append((float(u_meta["semantic_verified_ratio"]), w))
+            merged_critic.merge([
+                CriticFinding(
+                    code=f.code,
+                    severity=f.severity,
+                    stage=f.stage,
+                    message=f"[{u_plan.unit_id}:{u_plan.unit_name}] {f.message}",
+                )
+                for f in u_rep.findings
+            ])
+            observed_all.update(u_meta.get("observed_files") or [])
+            queried_all.update(u_meta.get("tool_queried_files") or [])
+            tools_all.extend(f"[{u_plan.unit_id}] {tc}" for tc in (u_meta.get("tool_calls") or []))
+            for ar in u_meta.get("applied_rules") or []:
+                if ar not in applied_all:
+                    applied_all.append(ar)
+            steps_total += int(u_meta.get("steps_taken") or 0)
+            explore_total += int(u_meta.get("explore_steps") or 0)
+            critic_retries_total += int(u_meta.get("critic_retries") or 0)
+            patch_retries_total += int(u_meta.get("patch_retries") or 0)
+            first_pass_all = first_pass_all and bool(u_meta.get("critic_first_pass"))
+
+        merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
+        sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
+        covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids
+        tc_cov = round(len(covered_ids) / len(valid_global_ids), 4) if valid_global_ids else None
+
+        merged_asset.agent_metadata = {
+            "mode": unit_results[0][1].agent_metadata.get("mode", "full"),
+            "stage1_mode": "progressive_units",
+            "behavior_units": len(unit_results),
+            "behavior_unit_names": [f"{u.unit_id}:{u.unit_name}" for u, _, _ in unit_results],
+            "steps_taken": steps_total,
+            "explore_steps": explore_total,
+            "critic_retries": critic_retries_total,
+            "patch_retries": patch_retries_total,
+            "tool_calls": tools_all,
+            "tool_calls_count": len(tools_all),
+            "tool_queried_files": sorted(queried_all),
+            "observed_files": sorted(observed_all),
+            "anomalies_detected": [a.model_dump() for a in ctx.anomalies],
+            "critic_passed": merged_critic.passed,
+            "critic_gate_version": merged_critic.gate_version,
+            "critic_first_pass": first_pass_all,
+            "grounding_score": merged_critic.grounding_score,
+            "semantic_critic_mode": unit_results[0][1].agent_metadata.get("semantic_critic_mode", "strict"),
+            "semantic_verified_ratio": sem_ratio,
+            "semantic_verdicts": all_verdicts,
+            "critic_issues": list(merged_critic.issues),
+            "critic_warnings": list(merged_critic.warnings),
+            "applied_rules": applied_all,
+            "test_case_rule_coverage": tc_cov,
+        }
+        return merged_asset, merged_critic
+
+    def _investigate_progressive(
+        self,
+        ctx: EntryContext,
+        toolkit: LocalCodeGraphToolkit,
+        context_builder: Any,
+        *,
+        mode: str = "full",
+    ) -> Optional[Tuple[FeatureAsset, CriticReport]]:
+        plan = self._decompose_behavior_units(ctx, context_builder)
+        if plan is None or len(plan.units) < 2:
+            return None
+
+        logger.info(
+            "[Progressive] [%s] S1 拆解为 %d 个业务动作单元: %s",
+            ctx.entry.entry_title,
+            len(plan.units),
+            " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_paths)}路由)" for u in plan.units),
+        )
+
+        def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]:
+            u = plan.units[u_idx]
+            siblings = "; ".join(f"{s.unit_id}:{s.unit_name}" for j, s in enumerate(plan.units) if j != u_idx)
+            u_ctx = context_builder.build_unit_context(
+                ctx,
+                unit_id=u.unit_id,
+                unit_name=u.unit_name,
+                route_paths=u.route_paths,
+                frontend_files=u.frontend_files,
+                frontend_focus=u.frontend_focus,
+                shared_context=plan.shared_context,
+                sibling_units_summary=siblings,
+            )
+            u_ledger = SourceLedger(
+                context_builder.project_root,
+                context_builder.client_root,
+                repo_index=context_builder.repo_index,
+                graph_store=context_builder.graph_store,
+            )
+            sb_files = set()
+            for sb in u_ctx.ui_rules.source_blocks:
+                sb_files.add(sb.rel_path.replace("\\", "/"))
+                u_ledger.register(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
+            if u_ctx.entry.component_path and u_ctx.entry.component_path.replace("\\", "/") not in sb_files:
+                u_ledger.register(u_ctx.entry.component_path, origin="initial")
+            for call in u_ctx.network_calls:
+                if call.api_file:
+                    u_ledger.register(call.api_file, origin="initial")
+            for inc_file, inc_ranges in sorted(u_ctx.included_backend_ranges.items()):
+                if inc_ranges is None:
+                    u_ledger.register(inc_file, origin="initial")
+                else:
+                    for s_ln, e_ln in inc_ranges:
+                        u_ledger.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
+            u_ledger.record_corpus(u_ctx.source_corpus)
+            u_toolkit = LocalCodeGraphToolkit(
+                project_root=context_builder.project_root,
+                client_root=context_builder.client_root,
+                repo_index=context_builder.repo_index,
+                graph_store=context_builder.graph_store,
+                ledger=u_ledger,
+                focus_dir=toolkit.focus_dir,
+            )
+            write_cnt = sum(1 for s in u_ctx.backend_slices if context_builder._is_write_slice(s))
+            unit_max = max(4, min(12, write_cnt + 4))
+            unit_min = max(3, min(unit_max - 2, (write_cnt + 1) // 2 + 2))
+            u_asset, u_rep = self.investigate(
+                u_ctx,
+                u_toolkit,
+                mode=mode,
+                context_builder=None,
+                _allow_decompose=False,
+                _case_budget=(unit_min, unit_max),
+                _unit_scope=u.unit_name,
+            )
+            return u, u_asset, u_rep
+
+        with ThreadPoolExecutor(max_workers=min(self.PROGRESSIVE_MAX_UNITS, len(plan.units))) as pool:
+            futs = [
+                pool.submit(contextvars.copy_context().run, _run_unit, idx)
+                for idx in range(len(plan.units))
+            ]
+            unit_results = [fut.result() for fut in futs]
+
+        for _, u_asset, _ in unit_results:
+            for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
+                toolkit.ledger.register(obs, origin="tool")
+
+        return self.merge_unit_assets(ctx, unit_results, plan)
+
     def investigate(
         self,
         ctx: EntryContext,
         toolkit: LocalCodeGraphToolkit,
         *,
         mode: str = "full",
+        context_builder: Optional[Any] = None,
+        _allow_decompose: bool = True,
+        _case_budget: Optional[Tuple[int, int]] = None,
+        _unit_scope: str = "",
     ) -> Tuple[FeatureAsset, CriticReport]:
+        if _allow_decompose and self._should_decompose(ctx, context_builder):
+            prog = self._investigate_progressive(ctx, toolkit, context_builder, mode=mode)
+            if prog is not None:
+                return prog
         ledger: SourceLedger = toolkit.ledger
         loaded_rules = load_rules(ledger.project_root, include_user_rules=self.include_user_rules)
         writer_rules = match_rules(
@@ -533,29 +1043,21 @@ class FeatureInvestigator:
         asset: FeatureAsset = state["asset"] or loop_res.output.to_feature_asset()  # type: ignore[union-attr]
         critic: CriticReport = loop_res.gate_result.payload if loop_res.gate_result else CriticReport(passed=False, issues=["缺少门禁报告"])
 
-        # Clean sequential Stage 2 (KV-cache prefix reuse when <=140k chars; compact fallback otherwise)
+        # Clean sequential Stage 2 (KV-cache prefix reuse when <=140k chars; full SRS fallback preserving buttons otherwise)
         if mode == "full" and critic.passed and not asset.test_cases:
+            s2_prompt = (
+                _build_stage2_prompt(_case_budget[0], _case_budget[1], _unit_scope)
+                if _case_budget is not None
+                else STAGE2_FOLLOWUP_PROMPT
+            )
             prefix_chars = sum(len(str(m.get("content") or "")) for m in loop_res.messages)
             if prefix_chars <= 140_000:
-                s2_msgs = list(loop_res.messages) + [{"role": "user", "content": STAGE2_FOLLOWUP_PROMPT}]
+                s2_msgs = list(loop_res.messages) + [{"role": "user", "content": s2_prompt}]
             else:
-                compact_srs = json.dumps({
-                    "feature_name": asset.feature_name,
-                    "menu_path": asset.menu_path,
-                    "api_endpoint": asset.api_endpoint,
-                    "summary": asset.summary,
-                    "sub_use_cases": [
-                        {"use_case_name": u.use_case_name, "scene_type": u.scene_type, "case_business_rules": u.case_business_rules[:500]}
-                        for u in asset.sub_use_cases[:8]
-                    ],
-                    "business_rules": [
-                        {"rule_id": r.rule_id, "rule_type": r.rule_type, "tier": r.tier, "code_anchor": r.code_anchor, "description": r.description}
-                        for r in asset.business_rules
-                    ],
-                }, ensure_ascii=False)
+                full_srs = self._serialize_srs_for_stage2(asset)
                 s2_msgs = [
                     {"role": "system", "content": "你是资深 QA 测试架构师，请基于已核实的 SRS 需求规格与业务规则输出结构化测试用例 JSON。"},
-                    {"role": "user", "content": f"### [已核实 SRS 规格]\n{compact_srs}\n\n{STAGE2_FOLLOWUP_PROMPT}"},
+                    {"role": "user", "content": f"### [已核实 SRS 规格]\n{full_srs}\n\n{s2_prompt}"},
                 ]
             s2_last_err = ""
             s2_effort: Optional[str] = None
@@ -601,6 +1103,7 @@ class FeatureInvestigator:
         applied_all = list(dict.fromkeys([r.id for r in writer_rules] + (sem.applied_judge_rules if sem else [])))
         asset.agent_metadata = {
             "mode": mode,
+            "stage1_mode": "single",
             "steps_taken": loop_res.steps_taken,
             "explore_steps": loop_res.tool_turns,
             "critic_retries": loop_res.gate_retries,
