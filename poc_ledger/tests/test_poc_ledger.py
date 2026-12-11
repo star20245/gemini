@@ -21,6 +21,7 @@ from poc_ledger import (
     EndpointEntry,
     EvidenceAnchor,
     FactIndex,
+    FrontendSourceRef,
     PageRuleLedger,
     RuleAtom,
     SharedContextAtom,
@@ -456,6 +457,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert "permission_guard" in sys_content and "backend_domain" in sys_content
     assert "NEW_CTX_01" in sys_content and "语义自包含" in sys_content
     assert "排除纯框架样板" in sys_content
+    assert "前后端双端并重" in sys_content
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -472,6 +474,180 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
     assert report.passed is True
     assert ledger.rules[0].rule_id == "BR_001"
+
+
+def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_path: Path):
+    """S2 Step 0 seeds BOTH frontend handler windows (jumping from API wrapper / template binding
+    to deep script methods while ignoring giant enclosing nodes) AND backend entry, recording exact
+    observed ranges in SourceLedger for G1 verification."""
+    repo_root = tmp_path / "repo"
+    client_root = repo_root / "ui"
+    (repo_root / "src").mkdir(parents=True)
+    (client_root / "src" / "views").mkdir(parents=True)
+    (client_root / "src" / "api").mkdir(parents=True)
+
+    (repo_root / "src" / "ItemController.java").write_text(
+        "public class ItemController {\n"
+        "    public void submitItem(ItemDto dto) { svc.save(dto); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (client_root / "src" / "api" / "itemApi.js").write_text(
+        "import request from '@/utils/request';\n"
+        "export function submitItemApi(data) {\n"
+        "  return request({ url: '/api/items/submit', method: 'post', data });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (client_root / "src" / "views" / "formRules.js").write_text(
+        "export const itemFormRules = {\n"
+        "  title: [{ required: true, message: '标题不能为空', trigger: 'blur' }],\n"
+        "};\n",
+        encoding="utf-8",
+    )
+
+    vue_lines = [
+        "<template>",
+        "  <button @click='onSubmitClick'>提交</button>",
+        "</template>",
+        "<script>",
+        "import {",
+        "  submitItemApi,",
+        "} from '@/api/itemApi';",
+        "import { itemFormRules } from './formRules';",
+        "export default {",
+        "  data() { return { submitting: false }; },",
+    ]
+    vue_lines += [f"  // filler line {i}" for i in range(11, 120)]
+    vue_lines += [
+        "  methods: {",
+        "    async onSubmitClick() {",
+        "      if (this.submitting) return;",
+        "      if (!this.form.files.length) { this.$message.warning('未选择文件'); return; }",
+        "      this.submitting = true;",
+        "      await submitItemApi(this.form);",
+        "      this.submitting = false;",
+        "    },",
+        "  },",
+        "};",
+        "</script>",
+    ]
+    (client_root / "src" / "views" / "ItemPage.vue").write_text(
+        "\n".join(vue_lines) + "\n", encoding="utf-8"
+    )
+
+    # Seed a giant enclosing CodeGraph node spanning the entire Vue <script> block (L4-L130)
+    # to confirm _resolve_window_around_line never pulls the seeded window away from line 121.
+    db_dir = repo_root / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
+        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
+    )
+    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
+    conn.execute(
+        "INSERT INTO nodes VALUES ('n_vue', 'module', 'ItemPage', 'ItemPage', "
+        "'ui/src/views/ItemPage.vue', 'javascript', 4, 130)"
+    )
+    conn.commit()
+    conn.close()
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/api/items/submit",
+        is_write_op=True,
+        entry_symbol="submitItem",
+        entry_file="src/ItemController.java",
+        entry_start_line=2,
+        entry_end_line=2,
+        # Points to external API wrapper file (outside frontend_files)
+        frontend_call_sites=["`src/api/itemApi.js:2` (`submitItemApi`)"],
+    )
+    behavior = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="条目管理",
+        name="提交条目",
+        trigger_type="button",
+        ui_label="提交",
+        is_write_op=True,
+        api_endpoints=["POST /api/items/submit"],
+        # S1 only saw the <template> binding at line 2
+        anchors=[
+            EvidenceAnchor(
+                file_path="src/views/ItemPage.vue",
+                start_line=2,
+                end_line=2,
+                symbol="onSubmitClick",
+                tier="frontend",
+            )
+        ],
+    )
+    fe_files = [
+        FrontendSourceRef(file_path="src/views/ItemPage.vue", start_line=1, end_line=0, role="entry"),
+        FrontendSourceRef(file_path="src/views/formRules.js", start_line=1, end_line=3, role="source_block"),
+    ]
+
+    # Single-turn response citing the deep frontend handler at L122-126 with zero extra tool calls!
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "validation",
+                            "condition": "点击提交时未选择文件",
+                            "constraint_or_logic": "前端校验拦截提交，不调用后端接口",
+                            "outcome": "提示未选择文件",
+                            "is_negative_branch": True,
+                            "anchors": [
+                                {
+                                    "file_path": "src/views/ItemPage.vue",
+                                    "start_line": 122,
+                                    "end_line": 124,
+                                    "symbol": "onSubmitClick",
+                                    "tier": "frontend",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+
+    retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
+    result = retriever.pull_action(
+        behavior,
+        {"POST /api/items/submit": ep},
+        [],
+        provider,
+        frontend_files=fe_files,
+    )
+
+    user_msg = provider.calls[0]["messages"][1]["content"]
+    assert "页面关联前端文件清单" in user_msg
+    assert "`src/views/formRules.js` (3 行" in user_msg
+    assert "起始前端入口源码" in user_msg
+    assert "未选择文件" in user_msg
+    assert "submitItemApi(this.form)" in user_msg
+    assert result.trace.tool_turns == 0
+
+    plan = BehaviorPlan(entry_id="item_page", page_title="条目页", behaviors=[behavior])
+    ledger = assemble_ledger(plan, [result])
+    fact_index = FactIndex(
+        entry_id="item_page",
+        page_title="条目页",
+        frontend_files=fe_files,
+        endpoints=[ep],
+    )
+    report = validate_ledger(
+        ledger, fact_index, repo_root, client_root=client_root, enforce_observed=True
+    )
+    assert report.passed is True
+    assert report.metrics["valid_anchor_ratio"] == 1.0
 
 
 def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_path: Path):
@@ -1467,7 +1643,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
 
     provider = FakeProvider(
         [
-            # 1. Header call
             TurnResponse(
                 parsed_dict={
                     "page_summary": "知识文件切片与启停管理",
@@ -1483,7 +1658,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                     "common_error_handling": "入口统一捕获异常并回滚事务",
                 }
             ),
-            # 2. SRS chunk 1 attempt 1: fabricates BR_999 -> triggers provenance self-correction
             TurnResponse(
                 parsed_dict={
                     "module_summary": "文件启停控制。",
@@ -1501,7 +1675,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                     ],
                 }
             ),
-            # 3. SRS chunk 1 attempt 2: fixes fabricated BR_999 -> BR_002
             TurnResponse(
                 parsed_dict={
                     "module_summary": "文件启停控制。",
@@ -1528,7 +1701,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                     ],
                 }
             ),
-            # 4. SRS chunk 2 (ACT_02)
             TurnResponse(
                 parsed_dict={
                     "module_summary": "切片重建控制。",
@@ -1546,7 +1718,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                     ],
                 }
             ),
-            # 5. Tests chunk 1 (ACT_01)
             TurnResponse(
                 parsed_dict={
                     "design_notes": "将启用与停用拆为独立正向用例。",
@@ -1579,7 +1750,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                     ],
                 }
             ),
-            # 6. Tests chunk 2 (ACT_02)
             TurnResponse(
                 parsed_dict={
                     "design_notes": "覆盖重切主流程与异常拦截。",
@@ -1626,7 +1796,6 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
     assert len(bundle.srs.modules) == 1
     assert [r.spec_id for r in bundle.srs.modules[0].rules] == ["SPEC_001", "SPEC_002", "SPEC_003"]
     assert [c.case_id for c in bundle.tests.cases] == ["TC_001", "TC_002", "TC_003", "TC_004"]
-    # Verify unified RuleCategory prompt, paragraph-separated summary, and collapsible bullet design notes
     srs_sys_prompt = provider.calls[1]["messages"][0]["content"]
     assert "validation | permission_guard | state_transition | calculation | ui_interaction" in srs_sys_prompt
     assert "branch_type" not in srs_sys_prompt

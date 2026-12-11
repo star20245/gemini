@@ -243,7 +243,13 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
     workers = max(1, min(int(args.workers), len(target_behaviors)))
 
     def _run_one(b):
-        res = retriever.pull_action(b, ep_map, plan.shared_contexts, provider)
+        res = retriever.pull_action(
+            b,
+            ep_map,
+            plan.shared_contexts,
+            provider,
+            frontend_files=fact_index.frontend_files,
+        )
         (traces_dir / f"{b.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
         )
@@ -332,6 +338,7 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
                 ep_map,
                 ledger.shared_contexts,
                 provider,
+                frontend_files=fact_index.frontend_files,
                 reflow_findings=action_findings,
                 previous_rules=prev_rules,
             )

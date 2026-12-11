@@ -29,6 +29,7 @@ from .schema import (
     BehaviorUnit,
     EndpointEntry,
     EvidenceAnchor,
+    FrontendSourceRef,
     GateFinding,
     PageRuleLedger,
     RuleAtom,
@@ -59,6 +60,11 @@ _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "new_shared_contexts[].anchors[].file_path": "相对路径/目标文件",
 }
 
+_CALLSITE_RE = re.compile(
+    r"`?(?P<path>[^`:\s][^`:]*?):(?P<line>\d+)`?(?:\s*\(`?(?P<sym>[^`)]+)`?\))?"
+)
+_IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]{2,}$")
+
 
 def render_action_output_template() -> str:
     """Render exact ActionExtractionOutput JSON template with Literal enums from Pydantic."""
@@ -75,6 +81,66 @@ def _norm_text(text: str) -> str:
 
 def _norm_rel_path(fp: str) -> str:
     return (fp or "").replace("\\", "/").lstrip("./")
+
+
+def _parse_frontend_callsite(raw: str) -> Optional[Tuple[str, int, str]]:
+    """Parse a callsite pointer such as `` `src/views/Page.vue:120` (`onSubmit`) ``."""
+    m = _CALLSITE_RE.search((raw or "").strip())
+    if not m:
+        return None
+    fp = _norm_rel_path(m.group("path"))
+    line = int(m.group("line"))
+    sym = (m.group("sym") or "").strip()
+    if not fp or line < 1:
+        return None
+    return fp, line, sym
+
+
+def _extract_identifier_tokens(symbol_text: Optional[str]) -> List[str]:
+    """Extract clean single code identifiers from a symbol label (splitting compound 'a / b' labels)."""
+    if not symbol_text:
+        return []
+    tokens: List[str] = []
+    for part in re.split(r"[\s/,;()]+", symbol_text.strip()):
+        cleaned = part.strip("`'\"")
+        if _IDENT_RE.fullmatch(cleaned) and cleaned not in tokens:
+            tokens.append(cleaned)
+    return tokens
+
+
+def _find_symbol_reference_lines(
+    lines: List[str],
+    symbol: str,
+    *,
+    max_total_hits: int = 8,
+) -> List[int]:
+    """Locate non-import, non-comment word-boundary occurrences of a specific identifier.
+
+    Uses a pure frequency cap (`max_total_hits`) instead of a hardcoded stoplist so pervasive
+    generic variables are ignored while specific handler/API symbols are accurately pinpointed.
+    """
+    if not _IDENT_RE.fullmatch(symbol):
+        return []
+    pat = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])")
+    hits: List[int] = []
+    in_import = False
+    for ln, raw in enumerate(lines, start=1):
+        st = raw.strip()
+        if in_import:
+            if re.search(r"\bfrom\s*['\"]", st) or ";" in st or "}" in st:
+                in_import = False
+            continue
+        if not st or st.startswith(("//", "/*", "*", "<!--")):
+            continue
+        if st.startswith("import ") or re.match(r"^export\s+(?:type\s+)?\{", st):
+            if "{" in st and not re.search(r"\bfrom\s*['\"]", st) and ";" not in st:
+                in_import = True
+            continue
+        if pat.search(raw):
+            hits.append(ln)
+            if len(hits) > max_total_hits:
+                return []
+    return hits
 
 
 def _parse_action_output_resilient(
@@ -137,6 +203,9 @@ class ActionPullBudget(BaseModel):
     max_tool_output_chars: int = 6_000
     max_read_lines_output_chars: int = 24_000
     entry_preview_lines: int = 60
+    frontend_seed_max_blocks: int = 3
+    frontend_seed_window_lines: int = 60
+    frontend_seed_max_chars: int = 6_000
     max_format_retries: int = 2
     max_reflow_rounds: int = 1
 
@@ -178,23 +247,28 @@ def export_observed_ranges(
 
 def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
     depth_guidance = (
-        "当前动作是【写操作/状态变更】：请顺着真实调用链追到核心业务校验、状态流转、写库或异步任务实现，"
-        "不要停留在薄层 Controller/Facade 转发壳；优先提取异常/拦截分支（is_negative_branch=true）。"
+        "当前动作是【写操作/状态变更】：请**前后端双端并重**——"
+        "后端顺着真实调用链追到核心业务校验、状态流转、写库、锁/事务或异步任务实现（不停留在薄层入口转发壳），"
+        "前端同步核验该动作的表单校验规则（含配套规则/配置文件）、弹窗与二次确认、动态可见性/权限守卫、防重提交与失败回退交互；"
+        "优先提取异常/拦截分支（is_negative_branch=true）。"
         if is_write_op
-        else "当前动作是【只读查询】：确认筛选条件、排序分页、权限过滤与返回口径即可，证据充分后尽早停止工具调用并输出结案 JSON。"
+        else "当前动作是【只读查询】：请**前后端双端并重**——"
+        "后端确认筛选条件、排序分页、权限过滤与返回口径，前端同步核验触发/联动事件、默认选中、本地过滤、轮询或空态展示规则；"
+        "证据充分后尽早停止工具调用并输出结案 JSON。"
     )
     template = render_action_output_template()
     return (
-        "你是代码取证与规则提炼专家，正在执行【阶段 S2：围绕单个 BehaviorUnit 的按需渐进取证】。\n"
+        "你是代码取证与规则提炼专家，正在执行【阶段 S2：围绕单个 BehaviorUnit 的前后端双端按需渐进取证】。\n"
         f"{depth_guidance}\n\n"
         "可用只读工具（由本地 CodeGraph SQLite 图谱与 SourceLedger 驱动，支持单轮并行调用多个工具）：\n"
         "1. `codegraph_explore`（首选）：按类名/符号名/路径查 CodeGraph 节点，一次返回带行号源码片段及 2 跳调用与实现关系。\n"
         "2. `outline_file`：查看大文件的类字段/方法大纲与行号，避免盲读上百行无关代码。\n"
         "3. `read_code_lines`：按精确行号区间精读源码（单次最多 200 行）。\n"
-        "4. `search_code`：按关键字或正则检索字段声明/调用点（支持 `path_glob` 与 `context_lines`）。\n\n"
+        "4. `search_code`：按关键字或正则检索字段声明/调用点/前端事件处理函数（支持 `path_glob` 与 `context_lines`）。\n\n"
         f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
-        "- 遇到通用接口或委托方法（如 `handler.execute(...)` / `service.process(...)`）时，优先用 `search_code(keyword='字段名', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
-        "- 一旦核心校验/分支/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
+        "- 后端遇到通用接口或委托方法（如 `handler.execute(...)` / `service.process(...)`）时，优先用 `search_code(keyword='字段名', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
+        "- 前端入口片段若仅展示了模板绑定或接口别名，请结合【页面关联前端文件清单】使用 `search_code` / `read_code_lines` 快速定位到对应的事件处理函数及配套表单校验脚本，前端规则锚点使用 `tier=\"frontend\"`。\n"
+        "- 一旦前后端核心校验/分支/交互/副作用与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
         f"```json\n{template}\n```\n"
         "- 枚举取值必须严格使用模板中列出的值；每条 RuleAtom 必须具备非空的 condition / constraint_or_logic / outcome，且 anchors 的文件与行号必须严格落在你本轮已读到的真实源码行区间内。\n"
         "- 规则质量与口径纪律：\n"
@@ -233,25 +307,208 @@ class DemandDrivenActionRetriever:
         )
         self.budget = budget or ActionPullBudget()
 
+    def _resolve_window_around_line(
+        self,
+        rel_path: str,
+        target_line: int,
+        total_lines: int,
+        window_lines: int,
+        ledger: SourceLedger,
+    ) -> Tuple[int, int]:
+        """Expand target_line to its enclosing AST node when compact; otherwise center a bounded window."""
+        if self.graph_store.is_indexed():
+            graph_fp = _norm_rel_path(rel_path)
+            abs_p = ledger.safe_resolve(rel_path)
+            if abs_p is not None:
+                try:
+                    graph_fp = abs_p.resolve().relative_to(self.project_root).as_posix()
+                except ValueError:
+                    pass
+            try:
+                enc = self.graph_store.find_enclosing_node(graph_fp, target_line)
+            except Exception:
+                enc = None
+            if enc:
+                es = max(1, int(enc[0]))
+                ee = min(total_lines, max(es, int(enc[1])))
+                # Guard against huge enclosing blocks (e.g., whole script/class) pulling window off target_line
+                if es <= target_line <= ee and (ee - es + 1) <= window_lines:
+                    return es, ee
+
+        before = min(15, max(5, window_lines // 4))
+        s = max(1, target_line - before)
+        e = min(total_lines, s + window_lines - 1)
+        return s, e
+
+    def _seed_frontend_snippets(
+        self,
+        behavior: BehaviorUnit,
+        endpoints_by_key: Dict[str, EndpointEntry],
+        frontend_files: List[FrontendSourceRef],
+        toolkit: LocalCodeGraphToolkit,
+        ledger: SourceLedger,
+    ) -> Tuple[List[str], int, List[str]]:
+        """Step 0 (Frontend): Seed bounded frontend handler/callsite windows via toolkit so
+        SourceLedger records exact observed ranges and S2 sees real UI logic on Turn 0."""
+        # 1. Build deduplicated page frontend file inventory (with line counts)
+        fe_file_paths: List[str] = []
+        fe_file_roles: Dict[str, str] = {}
+        fe_lines_cache: Dict[str, List[str]] = {}
+        inventory_lines: List[str] = []
+
+        for ref in frontend_files:
+            fp = _norm_rel_path(ref.file_path)
+            if not fp or fp in fe_file_roles:
+                continue
+            abs_p = ledger.safe_resolve(fp)
+            if abs_p is None:
+                continue
+            lines = ledger.read_lines(abs_p)
+            if not lines:
+                continue
+            fe_file_paths.append(fp)
+            fe_file_roles[fp] = ref.role or "view"
+            fe_lines_cache[fp] = lines
+            inventory_lines.append(f"- `{fp}` ({len(lines)} 行, role={fe_file_roles[fp]})")
+
+        fe_file_set = set(fe_file_paths)
+
+        def _get_lines(fp: str) -> Optional[List[str]]:
+            norm = _norm_rel_path(fp)
+            if norm in fe_lines_cache:
+                return fe_lines_cache[norm]
+            abs_p = ledger.safe_resolve(norm)
+            if abs_p is None:
+                return None
+            lines = ledger.read_lines(abs_p)
+            if lines:
+                fe_lines_cache[norm] = lines
+            return lines or None
+
+        # 2. Gather prioritized candidate coordinates: (priority, fp, line, label)
+        # P0: direct ep.frontend_call_sites inside page frontend_files
+        # P1: exact identifier references inside page frontend_files for callsite symbols
+        # P2: exact identifier references inside page frontend_files for S1 frontend anchor symbols
+        # P3: direct S1 behavior.anchors (tier == "frontend")
+        # P4: direct ep.frontend_call_sites outside page frontend_files (e.g., API wrapper fallback)
+        candidates: List[Tuple[int, str, int, str]] = []
+        callsite_syms: List[str] = []
+        anchor_syms: List[str] = []
+
+        for ep_key in behavior.api_endpoints:
+            ep = endpoints_by_key.get(ep_key)
+            if ep is None:
+                continue
+            for raw_cs in ep.frontend_call_sites:
+                parsed = _parse_frontend_callsite(raw_cs)
+                if parsed is None:
+                    continue
+                cs_fp, cs_ln, cs_sym = parsed
+                prio = 0 if cs_fp in fe_file_set else 4
+                lbl = f"callsite `{cs_sym}` -> `{ep_key}`" if cs_sym else f"callsite -> `{ep_key}`"
+                candidates.append((prio, cs_fp, cs_ln, lbl))
+                for tok in _extract_identifier_tokens(cs_sym):
+                    if tok not in callsite_syms:
+                        callsite_syms.append(tok)
+
+        for anc in behavior.anchors:
+            if anc.tier != "frontend":
+                continue
+            afp = _norm_rel_path(anc.file_path)
+            if afp and anc.start_line >= 1:
+                lbl = f"S1 anchor `{anc.symbol}`" if anc.symbol else "S1 anchor"
+                candidates.append((3, afp, anc.start_line, lbl))
+                for tok in _extract_identifier_tokens(anc.symbol):
+                    if tok not in anchor_syms:
+                        anchor_syms.append(tok)
+
+        for sym in callsite_syms:
+            for fe_fp in fe_file_paths:
+                lines = fe_lines_cache.get(fe_fp) or []
+                for ln in _find_symbol_reference_lines(lines, sym):
+                    candidates.append((1, fe_fp, ln, f"callsite_ref `{sym}`"))
+
+        for sym in anchor_syms:
+            if sym in callsite_syms:
+                continue
+            for fe_fp in fe_file_paths:
+                lines = fe_lines_cache.get(fe_fp) or []
+                for ln in _find_symbol_reference_lines(lines, sym):
+                    candidates.append((2, fe_fp, ln, f"handler_ref `{sym}`"))
+
+        # Stable priority sort: lower prio first; within same prio & file, prefer deeper script lines
+        # over top template lines when multiple references of the same handler exist.
+        candidates.sort(key=lambda item: (item[0], -item[2] if item[0] in (1, 2) else item[2]))
+
+        # 3. Expand candidates into bounded, non-overlapping spans up to budget caps
+        window_lines = max(10, int(self.budget.frontend_seed_window_lines))
+        max_blocks = max(0, int(self.budget.frontend_seed_max_blocks))
+        max_chars = max(0, int(self.budget.frontend_seed_max_chars))
+
+        selected: List[Tuple[str, int, int, str]] = []
+        selected_ranges_by_file: Dict[str, List[Tuple[int, int]]] = {}
+
+        for _, fp, target_ln, label in candidates:
+            if len(selected) >= max_blocks:
+                break
+            lines = _get_lines(fp)
+            if not lines or target_ln > len(lines):
+                continue
+            existing_spans = selected_ranges_by_file.get(fp, [])
+            if any(es <= target_ln <= ee for es, ee in existing_spans):
+                continue
+            s, e = self._resolve_window_around_line(fp, target_ln, len(lines), window_lines, ledger)
+            # Clip overlap with already selected windows in the same file
+            for es, ee in existing_spans:
+                if s <= ee and e >= es:
+                    if target_ln > ee:
+                        s = ee + 1
+                    elif target_ln < es:
+                        e = es - 1
+            if e < s:
+                continue
+            selected.append((fp, s, e, label))
+            selected_ranges_by_file[fp] = merge_ranges([*existing_spans, (s, e)])
+
+        # 4. Read via toolkit.read_code_lines so SourceLedger records exact observed ranges
+        snippets: List[str] = []
+        chars = 0
+        for fp, s, e, label in selected:
+            if max_chars > 0 and chars >= max_chars:
+                break
+            code = toolkit.read_code_lines(fp, start=s, end=e)
+            if not code or code.startswith("[ERROR]"):
+                continue
+            chars += len(code)
+            snippets.append(
+                f"### 前端入口 `{fp}:{s}-{e}` ({label})\n"
+                f"```\n{code}\n```"
+            )
+
+        return snippets, chars, inventory_lines
+
     def _seed_entry_snippets(
         self,
         behavior: BehaviorUnit,
         endpoints_by_key: Dict[str, EndpointEntry],
         toolkit: LocalCodeGraphToolkit,
     ) -> Tuple[List[str], int]:
-        """Step 0: Read ONLY depth=0 entry method(s) via toolkit so SourceLedger records exact spans."""
+        """Step 0 (Backend): Read ONLY depth=0 entry method(s) via toolkit so SourceLedger records exact spans."""
         snippets: List[str] = []
         chars = 0
         for ep_key in behavior.api_endpoints:
             ep = endpoints_by_key.get(ep_key)
             if ep is None or not ep.entry_file:
                 continue
-            s = max(1, ep.entry_start_line)
+            target_ln = max(1, ep.entry_start_line)
+            s = target_ln
             e = ep.entry_end_line if ep.entry_end_line >= s else s + self.budget.entry_preview_lines - 1
             if self.graph_store.is_indexed():
-                if enc := self.graph_store.find_enclosing_node(ep.entry_file, s):
-                    s = max(1, enc[0])
-                    e = max(s, enc[1])
+                if enc := self.graph_store.find_enclosing_node(ep.entry_file, target_ln):
+                    es = max(1, int(enc[0]))
+                    ee = max(es, int(enc[1]))
+                    if es <= target_ln <= ee and (ee - es + 1) <= self.budget.entry_preview_lines * 2:
+                        s, e = es, ee
             e = min(e, s + self.budget.entry_preview_lines - 1)
             code = toolkit.read_code_lines(ep.entry_file, start=s, end=e)
             chars += len(code)
@@ -268,6 +525,7 @@ class DemandDrivenActionRetriever:
         shared_contexts: List[SharedContextAtom],
         provider: IModelProvider,
         *,
+        frontend_files: Optional[List[FrontendSourceRef]] = None,
         reflow_findings: Optional[List[GateFinding]] = None,
         previous_rules: Optional[List[RuleAtom]] = None,
     ) -> ActionEvidenceResult:
@@ -318,10 +576,15 @@ class DemandDrivenActionRetriever:
         if reflow_findings:
             max_tool_turns = min(max_tool_turns, 4)
 
-        entry_snippets, chars_read = self._seed_entry_snippets(
+        fe_snippets, fe_chars, fe_inventory = self._seed_frontend_snippets(
+            behavior, endpoints_by_key, list(frontend_files or []), toolkit, ledger
+        )
+        entry_snippets, be_chars = self._seed_entry_snippets(
             behavior, endpoints_by_key, toolkit
         )
+        chars_read = fe_chars + be_chars
         chars_state["read"] = chars_read
+
         ctx_summary = [
             {"context_id": c.context_id, "name": c.name, "summary": c.summary}
             for c in shared_contexts
@@ -329,13 +592,25 @@ class DemandDrivenActionRetriever:
         user_sections = [
             f"## 目标业务动作（单动作聚焦）\n{behavior.model_dump_json(indent=2)}",
             f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}",
+        ]
+        if fe_inventory:
+            user_sections.append(
+                "## 页面关联前端文件清单（可按需使用 search_code / outline_file / read_code_lines 查证前端事件处理与配套表单校验脚本）\n"
+                + "\n".join(fe_inventory)
+            )
+        if fe_snippets:
+            user_sections.append(
+                "## 起始前端入口源码（按调用点与事件符号定位，未全量预展开）\n"
+                + "\n\n".join(fe_snippets)
+            )
+        user_sections.append(
             "## 起始后端入口源码（未预展开调用树，请使用 CodeGraph 工具按需逐跳取证）\n"
             + (
                 "\n\n".join(entry_snippets)
                 if entry_snippets
                 else "（该动作暂无定位到的后端入口，请用 codegraph_explore / search_code 查证）"
-            ),
-        ]
+            )
+        )
         if reflow_findings:
             user_sections.append(
                 "## S3 门禁回流修复要求（仅修复以下缺口，保留已有有效规则）\n"
@@ -666,8 +941,6 @@ def merge_reflow_result(
     seen_ctx_ids: Set[str] = set()
     seen_ctx_sigs: Set[Tuple[str, str]] = set()
 
-    # 1. Preserve any non-S1 shared_contexts referenced by reflowed rules from the R1 ledger
-    # under their exact referenced ID so assemble_ledger remaps them cleanly even if IDs shift.
     for cid in sorted(referenced_cids):
         if cid in plan_ids:
             continue
@@ -677,7 +950,6 @@ def merge_reflow_result(
             seen_ctx_sigs.add((ctx.kind, _norm_text(ctx.name)))
             merged_ctxs.append(ctx)
 
-    # 2. Keep newly declared contexts from reflow_res, then carry forward any remaining R1 contexts.
     for src_ctxs in (reflow_res.new_shared_contexts, prev_res.new_shared_contexts if prev_res else []):
         for c in src_ctxs:
             sig = (c.kind, _norm_text(c.name))
