@@ -158,6 +158,48 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
+def _decompose_with_provider(
+    fact_index: FactIndex,
+    project_root: Path,
+    provider: IModelProvider,
+    *,
+    client_root: Optional[Path] = None,
+    repo_index: Optional[RepoIndex] = None,
+    frontend_char_budget: int = 28_000,
+) -> BehaviorPlan:
+    """Try structured JSON output first; fall back to chat_turn + JSON extraction for gateways/models
+    that reject or struggle with response_format.json_schema."""
+    sys_p, usr_p = build_decompose_prompts(
+        fact_index,
+        project_root,
+        client_root=client_root,
+        repo_index=repo_index,
+        frontend_char_budget=frontend_char_budget,
+    )
+    with llm_call_stage("POC_S1_DECOMPOSE"):
+        try:
+            return provider.generate_structured_json(
+                sys_p,
+                usr_p,
+                BehaviorPlan,
+                temperature=0.0,
+                max_tokens=8192,
+            )
+        except Exception:
+            turn = provider.chat_turn(
+                [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": usr_p},
+                ],
+                temperature=0.0,
+                max_tokens=8192,
+                response_schema=None,
+            )
+            if isinstance(turn.parsed_dict, dict):
+                return BehaviorPlan.model_validate(turn.parsed_dict)
+            raise
+
+
 def decompose_behaviors(
     fact_index: FactIndex,
     project_root: Path,
@@ -167,20 +209,13 @@ def decompose_behaviors(
     repo_index: Optional[RepoIndex] = None,
     frontend_char_budget: int = 28_000,
 ) -> BehaviorPlan:
-    """Execute S1 via IModelProvider.generate_structured_json with deterministic coverage guard."""
-    sys_p, usr_p = build_decompose_prompts(
+    """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
+    plan = _decompose_with_provider(
         fact_index,
         project_root,
+        provider,
         client_root=client_root,
         repo_index=repo_index,
         frontend_char_budget=frontend_char_budget,
     )
-    with llm_call_stage("POC_S1_DECOMPOSE"):
-        plan = provider.generate_structured_json(
-            sys_p,
-            usr_p,
-            BehaviorPlan,
-            temperature=0.0,
-            max_tokens=8192,
-        )
     return ensure_behavior_coverage(plan, fact_index)

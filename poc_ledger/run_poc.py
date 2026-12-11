@@ -117,6 +117,12 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         f"[S1] Wrote {out_file} | behaviors={len(plan.behaviors)} "
         f"shared_contexts={len(plan.shared_contexts)}"
     )
+    for b in plan.behaviors:
+        ui = f" [UI:{b.ui_label}]" if b.ui_label else ""
+        print(
+            f"  - {b.action_id} ({b.module_group}) {b.name}{ui} "
+            f"write={b.is_write_op} apis={len(b.api_endpoints)}"
+        )
     if provider is not None:
         print(f"[S1 usage] {provider.get_usage_stats()}")
 
