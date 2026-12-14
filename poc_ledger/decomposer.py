@@ -38,8 +38,8 @@ _PLAN_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "shared_contexts[].summary": "跨动作共享的状态/枚举/权限/联动说明",
     "behaviors[].action_id": "ACT_01",
     "behaviors[].module_group": "模块分组名称",
-    "behaviors[].name": "业务动作名称",
-    "behaviors[].ui_label": "界面控件文案（纯前端交互或无接口动作可填 api_endpoints=[]）",
+    "behaviors[].name": "面向业务的动作名称（不含底层框架或变量标识）",
+    "behaviors[].ui_label": "界面控件文案（纯前端独立组件或视图切换可填 api_endpoints=[]）",
     "behaviors[].is_write_op": True,
     "behaviors[].inputs": ["参数或输入要素"],
     "behaviors[].outputs": ["返回或反馈"],
@@ -49,14 +49,17 @@ _PLAN_TEMPLATE_EXAMPLES: Dict[str, Any] = {
 
 
 class FrontendRuleBatchOutput(BaseModel):
-    """Structured output schema for Step S1b (frontend rules for a bounded batch of behaviors)."""
+    """Structured output schema for Step S1b (frontend rules for a bounded batch of behaviors).
+
+    S1a owns the BehaviorPlan as the single source of truth; S1b only attaches frontend rules
+    and shared contexts to existing behaviors so concurrent batches cannot invent duplicate UI actions.
+    """
 
     rules: List[RuleAtom] = Field(default_factory=list)
     new_shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
-    extra_ui_behaviors: List[BehaviorUnit] = Field(default_factory=list)
 
 
-# NOTE: Do NOT override Literal enum fields (e.g., trigger_type, category, tier, kind) here so
+# NOTE: Do NOT override Literal enum fields (category, tier, kind) here so
 # render_pydantic_prompt_template renders all valid enum literals natively from Pydantic.
 _FE_BATCH_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "rules[].rule_id": "FE_R1",
@@ -73,11 +76,6 @@ _FE_BATCH_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "new_shared_contexts[].context_id": "NEW_CTX_01",
     "new_shared_contexts[].name": "跨多动作共享的前端上下文",
     "new_shared_contexts[].summary": "说明",
-    "extra_ui_behaviors[].action_id": "ACT_UI_01",
-    "extra_ui_behaviors[].module_group": "界面交互",
-    "extra_ui_behaviors[].name": "纯前端交互动作名称",
-    "extra_ui_behaviors[].is_write_op": False,
-    "extra_ui_behaviors[].api_endpoints": [],
 }
 
 
@@ -272,13 +270,16 @@ def build_decompose_prompts(
 
     system_prompt = (
         "你是软件架构与需求分析专家，负责【阶段 S1a：基于完整前端源码与后端接口表的业务动作拆解】。\n"
-        "请阅读全量前端页面/组件源码与轻量后端接口表，完成两件事：\n"
+        "你是页面 `BehaviorPlan` 的唯一真源，请阅读全量前端页面/组件源码与轻量后端接口表，完成两件事：\n"
         "1. 提炼页面级共享状态与上下文（shared_contexts，如全局策略变量、树联动参数、公共权限/字典）。\n"
-        "2. 将页面所有交互控件（按钮、行操作、表单提交、列表筛选、树事件、独立纯前端组件/预览/本地操作）与后端接口聚合成清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n\n"
-        "硬性约束：\n"
-        "- 每个后端接口（METHOD /path）必须且准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
-        "- 纯前端子组件或无后端接口的独立界面动作，允许单独拆出 BehaviorUnit 并置 `api_endpoints: []`。\n"
-        "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
+        "2. 将页面业务交互与后端接口聚合成清晰、无冗余的独立业务动作列表（behaviors: BehaviorUnit[]）。\n\n"
+        "硬性粒度与归属约束：\n"
+        "- **后端接口全覆盖且单主归属**：每个后端接口（METHOD /path）必须归属到至少一个 BehaviorUnit，且原则上**仅归属 1 个主 BehaviorUnit**，禁止把同一接口重复挂到多个动作上：\n"
+        "  - 共用同一查询接口的多个筛选项、快捷标签、搜索框、时间范围与分页切换，必须合并为 **1 个**列表查询动作；\n"
+        "  - 共用同一写接口的新增/编辑、单个/批量操作合并为 **1 个**写动作；\n"
+        "  - 组合型前端编排若复用已有独立后端接口，避免重复挂载已独立的原子接口（其编排规则归入对应主动作或组合动作前端规则）。\n"
+        "- **纯前端动作粗粒度收敛**：仅对真正独立的视图/组件级纯前端能力（如目录树节点联动与本地过滤、详情/子视图切换、无后端接口的独立预览组件）拆出 `api_endpoints: []` 的粗粒度动作（整页通常仅 2~5 个）；**严禁**将单个按钮显隐、角标颜色、悬浮提示、弹窗关闭重置、定时器轮询拆成独立动作（这些规则会在 S1b 挂载到对应的主列表或主操作动作下）。\n"
+        "- **面向业务命名**：`name` 与 `ui_label` 使用产品与测试可读的业务名称，不要出现底层框架映射词、内部变量名或组件绑定标识。\n"
         "- **输出保持精炼**：本阶段不需要产出 RuleAtom，且每个 BehaviorUnit 的 `anchors` 可留空或仅保留 1 个核心触发锚点（详细源码锚点留给 S1b 与 S2 阶段）。\n"
         "- 仅输出合法的 BehaviorPlan JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
@@ -302,7 +303,7 @@ def plan_frontend_rule_batches(
     plan: BehaviorPlan,
     fact_index: FactIndex,
     *,
-    max_actions_per_batch: int = 6,
+    max_actions_per_batch: int = 8,
 ) -> List[List[BehaviorUnit]]:
     """Partition plan.behaviors into compact batches (preserving module_group & action order)
     so each S1b LLM call stays well inside output token limits while reusing the identical prefix."""
@@ -401,15 +402,14 @@ def build_frontend_extraction_prompts(
 
     system_prompt = (
         "你是前端需求与交互取证专家，正在执行【阶段 S1b：基于完整前端源码的批量动作前端规则提取】。\n"
-        "你没有工具，严禁编造源码中不存在的文件路径、行号、提示文案或编号。\n\n"
-        "提取范围（仅聚焦本批目标动作与页面级纯前端交互，不提取纯后端逻辑）：\n"
+        "你没有工具，严禁编造源码中不存在的文件路径、行号、提示文案或编号；**严禁新增动作编号**，只为本批已给定的目标动作提取前端规则。\n\n"
+        "提取范围（仅聚焦本批目标动作相关的前端交互逻辑，不提取纯后端逻辑，不重复提取属于其他批次动作的规则）：\n"
         "- 表单校验规则（必填/格式/日期禁用/动态取消必填/文件名解析回填等）\n"
         "- 弹窗与二次确认、防重提交/禁用状态、控件显隐与按钮权限守卫\n"
-        "- 列表列渲染/颜色/悬浮提示、快捷标签与筛选联动、本地过滤、定时轮询或失败回退提示\n"
-        "- 若发现源码中存在未纳入目标动作的独立纯前端组件/界面功能（无后端接口），可在 `extra_ui_behaviors` 补充（`api_endpoints: []`，`trigger_type` 严格使用模板列出的枚举值）。\n\n"
+        "- 列表列渲染/颜色/悬浮提示、快捷标签与筛选联动、本地过滤、定时轮询或失败回退提示\n\n"
         "硬性防幻觉与口径纪律：\n"
-        "1. 每条 RuleAtom 必须挂在至少一个本批 `action_ids`（或你新增的 `extra_ui_behaviors[].action_id`）下，且 `anchors` 必须使用 `tier=\"frontend\"` 及本前缀中真实存在的文件与行号。\n"
-        "2. 每条规则必须**语义自包含**，禁止在文本中引用 `R1`/`FE_R1`/`BR_xxx` 等临时编号；排除纯样板与无关实现符号。\n"
+        "1. 每条 RuleAtom 的 `action_ids` 必须严格取自本批目标动作（`ACT_xx`），且 `anchors` 必须使用 `tier=\"frontend\"` 及本前缀中真实存在的文件与行号。\n"
+        "2. 每条规则必须**语义自包含**，禁止在文本中引用 `R1`/`FE_R1`/`BR_xxx` 等临时编号；排除纯样板与无关内部实现标识。\n"
         "3. 仅输出合法的 FrontendRuleBatchOutput JSON：\n"
         f"```json\n{template}\n```"
     )
@@ -807,14 +807,14 @@ def extract_frontend_rules_with_shared_prefix(
     *,
     client_root: Optional[Path] = None,
     max_frontend_chars: int = 200_000,
-    max_actions_per_batch: int = 6,
+    max_actions_per_batch: int = 8,
     max_format_retries: int = 2,
     workers: int = 4,
     concurrent: bool = True,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, List[ActionEvidenceResult], List[str]]:
     """Step S1b: Extract frontend rules over the immutable full-page frontend prefix in bounded
-    action batches; returns (updated_plan_with_ui_behaviors, per_action_frontend_results, warnings)."""
+    action batches; attaches rules strictly to existing plan.behaviors (zero invented UI actions)."""
     bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
         repo_root,
@@ -841,11 +841,11 @@ def extract_frontend_rules_with_shared_prefix(
             max_tokens=16384,
         )
         if not isinstance(raw_dict, dict):
-            return [], [], [], [*warns, f"批次 {b_idx + 1} 未返回合法 JSON"]
+            return batch, [], [], [*warns, f"批次 {b_idx + 1} 未返回合法 JSON"]
 
         try:
             out = FrontendRuleBatchOutput.model_validate(raw_dict)
-            return list(out.extra_ui_behaviors), list(out.new_shared_contexts), list(out.rules), warns
+            return batch, list(out.new_shared_contexts), list(out.rules), warns
         except Exception as exc:
             err = format_validation_error(
                 exc,
@@ -868,16 +868,8 @@ def extract_frontend_rules_with_shared_prefix(
                 field_name="new_shared_contexts",
                 max_errors=3,
             )
-            parsed_ui = parse_model_list_resilient(
-                raw_dict.get("extra_ui_behaviors")
-                if isinstance(raw_dict.get("extra_ui_behaviors"), list)
-                else [],
-                BehaviorUnit,
-                field_name="extra_ui_behaviors",
-                max_errors=3,
-            )
             return (
-                parsed_ui.valid_items,
+                batch,
                 parsed_ctxs.valid_items,
                 parsed_rules.valid_items,
                 [*warns, err, *parsed_rules.errors],
@@ -892,23 +884,13 @@ def extract_frontend_rules_with_shared_prefix(
             batch_outputs = [f.result() for f in futs]
 
     all_warnings: List[str] = []
-    extra_behaviors: List[BehaviorUnit] = []
-    existing_ids = {b.action_id for b in plan.behaviors}
     all_ctxs: List[SharedContextAtom] = []
     rules_by_action: Dict[str, List[RuleAtom]] = {b.action_id: [] for b in plan.behaviors}
 
-    for extra_ui, ctxs, rules, warns in batch_outputs:
+    for batch, ctxs, rules, warns in batch_outputs:
         all_warnings.extend(warns)
         all_ctxs.extend(ctxs)
-        for eb in extra_ui:
-            aid = eb.action_id.strip() or f"ACT_UI_{len(extra_behaviors) + 1:02d}"
-            while aid in existing_ids:
-                aid = f"{aid}_{len(extra_behaviors) + 1}"
-            existing_ids.add(aid)
-            clean_eb = eb.model_copy(update={"action_id": aid, "api_endpoints": []})
-            extra_behaviors.append(clean_eb)
-            rules_by_action[aid] = []
-
+        batch_ids = [b.action_id for b in batch]
         for r in rules:
             fe_anchors = [
                 a.model_copy(update={"tier": "frontend"}) if a.tier != "frontend" else a
@@ -916,23 +898,20 @@ def extract_frontend_rules_with_shared_prefix(
             ]
             norm_r = r.model_copy(update={"anchors": fe_anchors})
             target_aids = [a for a in norm_r.action_ids if a in rules_by_action]
-            if not target_aids:
-                target_aids = [b.action_id for b in batches[0]] if batches else []
+            if not target_aids and batch_ids:
+                target_aids = [batch_ids[0]]
             for aid in target_aids:
                 rules_by_action.setdefault(aid, []).append(
                     norm_r.model_copy(update={"action_ids": [aid]})
                 )
 
-    updated_plan = plan.model_copy(
-        update={"behaviors": [*plan.behaviors, *extra_behaviors]}
-    )
     fe_results: List[ActionEvidenceResult] = []
-    for b in updated_plan.behaviors:
+    for b in plan.behaviors:
         fe_results.append(
             ActionEvidenceResult(
                 action_id=b.action_id,
                 rules=rules_by_action.get(b.action_id, []),
-                new_shared_contexts=all_ctxs if b.action_id == updated_plan.behaviors[0].action_id else [],
+                new_shared_contexts=all_ctxs if b.action_id == plan.behaviors[0].action_id else [],
                 trace=ActionPullTrace(
                     action_id=b.action_id,
                     api_endpoints=list(b.api_endpoints),
@@ -945,4 +924,4 @@ def extract_frontend_rules_with_shared_prefix(
             )
         )
 
-    return updated_plan, fe_results, all_warnings
+    return plan, fe_results, all_warnings

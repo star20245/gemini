@@ -33,7 +33,64 @@ from .retriever import (
     merge_frontend_and_backend_results,
     merge_reflow_result,
 )
-from .schema import ActionEvidenceResult, BehaviorPlan, FactIndex, PageRuleLedger
+from .schema import ActionEvidenceResult, BehaviorPlan, BehaviorUnit, FactIndex, PageRuleLedger
+
+
+def deduplicate_backend_pull_groups(
+    behaviors: List[BehaviorUnit],
+) -> Tuple[List[BehaviorUnit], Dict[str, List[BehaviorUnit]]]:
+    """Group behaviors with identical non-empty api_endpoints sets so S2 explores each unique
+    backend endpoint set only once and reuses verified backend evidence for duplicate followers."""
+    primary_list: List[BehaviorUnit] = []
+    followers_by_primary: Dict[str, List[BehaviorUnit]] = {}
+    ep_sig_to_primary_id: Dict[Tuple[str, ...], str] = {}
+
+    for b in behaviors:
+        sig = tuple(sorted(ep.strip() for ep in b.api_endpoints if ep.strip()))
+        if not sig:
+            primary_list.append(b)
+            continue
+        if sig in ep_sig_to_primary_id:
+            primary_id = ep_sig_to_primary_id[sig]
+            followers_by_primary.setdefault(primary_id, []).append(b)
+        else:
+            ep_sig_to_primary_id[sig] = b.action_id
+            primary_list.append(b)
+
+    return primary_list, followers_by_primary
+
+
+def clone_reused_backend_result(
+    primary_res: ActionEvidenceResult,
+    follower: BehaviorUnit,
+) -> ActionEvidenceResult:
+    """Clone a primary action's backend evidence result for a follower sharing identical api_endpoints."""
+    reused_rules = [
+        r.model_copy(update={"action_ids": [follower.action_id]})
+        for r in primary_res.rules
+    ]
+    reused_trace = primary_res.trace.model_copy(
+        update={
+            "action_id": follower.action_id,
+            "api_endpoints": list(follower.api_endpoints),
+            "tool_turns": 0,
+            "total_llm_turns": 0,
+            "format_retries": 0,
+            "chars_read": 0,
+            "elapsed_ms": 0,
+            "tool_calls": [],
+            "stop_reason": f"reused_from:{primary_res.action_id}",
+        }
+    )
+    return ActionEvidenceResult(
+        action_id=follower.action_id,
+        rules=reused_rules,
+        updated_inputs=list(primary_res.updated_inputs),
+        updated_outputs=list(primary_res.updated_outputs),
+        affected_tables=list(primary_res.affected_tables),
+        new_shared_contexts=[],
+        trace=reused_trace,
+    )
 
 
 def load_matching_traces(
@@ -193,7 +250,7 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
             provider,
             client_root=client_dir,
             max_frontend_chars=max_fe_chars,
-            max_actions_per_batch=int(getattr(args, "fe_batch_size", 6)),
+            max_actions_per_batch=int(getattr(args, "fe_batch_size", 8)),
             workers=int(getattr(args, "workers", 4)),
             prefix_bundle=prefix_bundle,
         )
@@ -256,7 +313,7 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
 
 
 def _cmd_s2_pull(args: argparse.Namespace) -> None:
-    """S2: Run pure backend demand-driven progressive retrieval per BehaviorUnit,
+    """S2: Run pure backend demand-driven progressive retrieval per unique endpoint-set BehaviorUnit,
     then combine with S1b frontend results (03_fe_traces/) to assemble 04_ledger_raw.json."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
@@ -295,11 +352,12 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
     if not target_behaviors:
         raise ValueError("未匹配到任何目标 BehaviorUnit。")
 
+    primary_behaviors, followers_by_primary = deduplicate_backend_pull_groups(target_behaviors)
     traces_dir = work_dir / "03_action_traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
-    workers = max(1, min(int(args.workers), len(target_behaviors)))
+    workers = max(1, min(int(args.workers), len(primary_behaviors)))
 
-    def _run_one(b):
+    def _run_one(b: BehaviorUnit):
         res = retriever.pull_action(b, ep_map, plan.shared_contexts, provider)
         (traces_dir / f"{b.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
@@ -310,14 +368,23 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
             f"llm_turns={res.trace.total_llm_turns} chars={res.trace.chars_read} "
             f"elapsed={res.trace.elapsed_ms}ms stop={res.trace.stop_reason}"
         )
+        for follower in followers_by_primary.get(b.action_id, []):
+            reused = clone_reused_backend_result(res, follower)
+            (traces_dir / f"{follower.action_id}.json").write_text(
+                reused.model_dump_json(indent=2), encoding="utf-8"
+            )
+            print(
+                f"[S2 BE reuse] {follower.action_id} ({follower.name}) <- {b.action_id} "
+                f"| rules={len(reused.rules)} (identical endpoints, 0 LLM calls)"
+            )
         return res
 
     if workers == 1:
-        for b in target_behaviors:
+        for b in primary_behaviors:
             _run_one(b)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_run_one, b) for b in target_behaviors]
+            futs = [pool.submit(_run_one, b) for b in primary_behaviors]
             for fut in as_completed(futs):
                 fut.result()
 
@@ -531,7 +598,7 @@ def main() -> None:
     p_s1.add_argument("--repo-root", required=True)
     _add_client_args(p_s1)
     p_s1.add_argument("--max-frontend-chars", type=int, default=200_000)
-    p_s1.add_argument("--fe-batch-size", type=int, default=6, help="Max behaviors per S1b frontend extraction batch")
+    p_s1.add_argument("--fe-batch-size", type=int, default=8, help="Max behaviors per S1b frontend extraction batch")
     p_s1.add_argument("--workers", type=int, default=4, help="Concurrent workers for S1b frontend batches")
     p_s1.add_argument("--skip-frontend-rules", action="store_true", help="Only run S1a behavior decomposition")
     p_s1.add_argument("--fallback-by-endpoint", action="store_true", help="0-LLM 1-endpoint-per-action plan")

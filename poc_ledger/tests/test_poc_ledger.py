@@ -37,12 +37,17 @@ from poc_ledger import (
     validate_ledger,
 )
 from poc_ledger.decomposer import (
+    FrontendRuleBatchOutput,
     build_frontend_prefix,
     decompose_behaviors_with_diagnostics,
     extract_frontend_rules_with_shared_prefix,
 )
 from poc_ledger.retriever import merge_frontend_and_backend_results
-from poc_ledger.run_poc import load_matching_traces
+from poc_ledger.run_poc import (
+    clone_reused_backend_result,
+    deduplicate_backend_pull_groups,
+    load_matching_traces,
+)
 
 
 class FakeProvider(IModelProvider):
@@ -261,8 +266,8 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
 
 
 def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: Path):
-    """S1a + S1b share an immutable full-frontend prefix across batches with zero tool calls,
-    supporting extra pure-UI behaviors and passing G1 with S2 pure backend evidence."""
+    """S1a owns the BehaviorPlan (including coarse pure-UI behaviors); S1b shares an immutable
+    full-frontend prefix across batches without inventing duplicate UI actions; S2 runs pure backend."""
     repo_root = tmp_path / "repo"
     client_root = repo_root / "web"
     (repo_root / "src").mkdir(parents=True)
@@ -306,7 +311,9 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
         endpoints=[ep],
     )
 
-    # Call 0: S1a decompose; Call 1 & 2: S1b two batches sharing identical prefix
+    # S1b schema must not expose extra_ui_behaviors so concurrent batches cannot invent duplicate actions
+    assert "extra_ui_behaviors" not in FrontendRuleBatchOutput.model_fields
+
     provider = FakeProvider(
         [
             TurnResponse(
@@ -326,9 +333,9 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
                         },
                         {
                             "action_id": "ACT_02",
-                            "module_group": "查询",
-                            "name": "列表查询",
-                            "trigger_type": "filter_query",
+                            "module_group": "预览",
+                            "name": "文件预览展示",
+                            "trigger_type": "auto_load",
                             "is_write_op": False,
                             "api_endpoints": [],
                         },
@@ -357,16 +364,6 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
                             ],
                         }
                     ],
-                    "extra_ui_behaviors": [
-                        {
-                            "action_id": "ACT_UI_PREVIEW",
-                            "module_group": "预览",
-                            "name": "文件预览展示",
-                            "trigger_type": "auto_load",
-                            "is_write_op": False,
-                            "api_endpoints": [],
-                        }
-                    ],
                 }
             ),
             TurnResponse(
@@ -374,7 +371,7 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
                     "rules": [
                         {
                             "rule_id": "FE_R2",
-                            "action_ids": ["ACT_UI_PREVIEW"],
+                            "action_ids": ["ACT_02"],
                             "category": "ui_interaction",
                             "condition": "渲染预览面板",
                             "constraint_or_logic": "绑定预览地址",
@@ -392,7 +389,6 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
                     ]
                 }
             ),
-            # Pure backend S2 for ACT_01 (no frontend seed or frontend inventory in prompt!)
             TurnResponse(
                 parsed_dict={
                     "rules": [
@@ -424,6 +420,9 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
     plan, _ = decompose_behaviors_with_diagnostics(
         fact_index, repo_root, provider, client_root=client_root, prefix_bundle=bundle
     )
+    assert "单主归属" in provider.calls[0]["messages"][0]["content"]
+    assert "粗粒度收敛" in provider.calls[0]["messages"][0]["content"]
+
     updated_plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
         plan,
         fact_index,
@@ -435,21 +434,19 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
         prefix_bundle=bundle,
     )
     assert not fe_warns
-    assert [b.action_id for b in updated_plan.behaviors] == ["ACT_01", "ACT_02", "ACT_UI_PREVIEW"]
+    assert [b.action_id for b in updated_plan.behaviors] == ["ACT_01", "ACT_02"]
     assert all(not c["has_tools"] for c in provider.calls[:3])
 
-    # Both S1b batches share the exact same full-page frontend prefix
     b1_usr = provider.calls[1]["messages"][1]["content"]
     b2_usr = provider.calls[2]["messages"][1]["content"]
     assert bundle.prefix_text in b1_usr and bundle.prefix_text in b2_usr
 
-    # Pure backend S2: ACT_01 runs backend, ACT_02 (no api_endpoints) skips LLM with 0 calls
     be_retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
     be_r1 = be_retriever.pull_action(updated_plan.behaviors[0], {"POST /kb/file/move": ep}, [], provider)
     be_r2 = be_retriever.pull_action(updated_plan.behaviors[1], {"POST /kb/file/move": ep}, [], provider)
     assert "页面关联前端文件清单" not in provider.calls[3]["messages"][1]["content"]
     assert be_r2.trace.stop_reason == "ui_only_no_backend_endpoint"
-    assert len(provider.calls) == 4  # be_r2 made 0 LLM calls
+    assert len(provider.calls) == 4
 
     merged_all = merge_frontend_and_backend_results(fe_results, [be_r1, be_r2])
     ledger = assemble_ledger(updated_plan, merged_all)
@@ -458,6 +455,99 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
     )
     assert gate_rep.passed is True
     assert gate_rep.metrics["valid_anchor_ratio"] == 1.0
+
+
+def test_s2_deduplicates_identical_endpoint_sets_with_zero_extra_llm_calls(tmp_path: Path):
+    """Behaviors sharing the exact same api_endpoints set must be pulled once in S2 and reused
+    deterministically for followers, preserving G1 observed_ranges and deduplicating shared rules."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "QuerySvc.java").write_text(
+        "public class QuerySvc {\n"
+        "    public void query(String kbId) {\n"
+        "        if (kbId == null) throw new RuntimeException(\"知识库不能为空\");\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    ep = EndpointEntry(method="POST", path="/kb/file/queryPage", is_write_op=False)
+    b1 = BehaviorUnit(
+        action_id="ACT_01",
+        module_group="列表",
+        name="文件列表查询",
+        trigger_type="filter_query",
+        is_write_op=False,
+        api_endpoints=["POST /kb/file/queryPage"],
+    )
+    b2 = BehaviorUnit(
+        action_id="ACT_02",
+        module_group="列表",
+        name="分页切换",
+        trigger_type="filter_query",
+        is_write_op=False,
+        api_endpoints=["POST /kb/file/queryPage"],
+    )
+    b_ui = BehaviorUnit(
+        action_id="ACT_03",
+        module_group="视图",
+        name="视图切换",
+        trigger_type="button",
+        is_write_op=False,
+        api_endpoints=[],
+    )
+
+    primaries, followers = deduplicate_backend_pull_groups([b1, b2, b_ui])
+    assert [b.action_id for b in primaries] == ["ACT_01", "ACT_03"]
+    assert [b.action_id for b in followers["ACT_01"]] == ["ACT_02"]
+
+    primary_res = ActionEvidenceResult(
+        action_id="ACT_01",
+        rules=[
+            RuleAtom(
+                rule_id="R1",
+                action_ids=["ACT_01"],
+                category="validation",
+                condition="知识库标识为空",
+                constraint_or_logic="拒绝查询",
+                outcome="提示知识库不能为空",
+                is_negative_branch=True,
+                anchors=[
+                    EvidenceAnchor(
+                        file_path="src/QuerySvc.java",
+                        start_line=2,
+                        end_line=4,
+                        symbol="query",
+                        tier="backend_domain",
+                    )
+                ],
+            )
+        ],
+        trace=ActionPullTrace(
+            action_id="ACT_01",
+            api_endpoints=["POST /kb/file/queryPage"],
+            tool_turns=2,
+            total_llm_turns=3,
+            observed_ranges={"src/QuerySvc.java": [(1, 5)]},
+            stop_reason="done",
+        ),
+    )
+    reused_res = clone_reused_backend_result(primary_res, b2)
+    assert reused_res.action_id == "ACT_02"
+    assert reused_res.trace.tool_turns == 0
+    assert reused_res.trace.total_llm_turns == 0
+    assert reused_res.trace.stop_reason == "reused_from:ACT_01"
+    assert reused_res.trace.observed_ranges == {"src/QuerySvc.java": [(1, 5)]}
+
+    plan = BehaviorPlan(entry_id="kn_file", page_title="知识文件库", behaviors=[b1, b2, b_ui])
+    ledger = assemble_ledger(plan, [primary_res, reused_res])
+    # Identical rule across ACT_01 & ACT_02 collapses into 1 deduplicated rule referencing both actions
+    assert len(ledger.rules) == 1
+    assert ledger.rules[0].action_ids == ["ACT_01", "ACT_02"]
+
+    fact_index = FactIndex(entry_id="kn_file", page_title="知识文件库", endpoints=[ep])
+    report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
+    assert report.passed is True
+    assert report.metrics["valid_anchor_ratio"] == 1.0
 
 
 def test_s1_validation_error_self_correction_loop(tmp_path: Path):
