@@ -88,3 +88,38 @@ def test_graph_store_route_cte_cross_tier_and_enclosing(tmp_path: Path):
 
     enc = store.find_enclosing_node("src/backend/orders.rs", 2)
     assert enc == (1, 3)
+
+
+def test_budget_primitives_hard_cap_and_fair_conservation():
+    from case_builder.utils import allocate_fair_budget, clamp_budget
+
+    # Hard cap always dominates floor & desired
+    assert clamp_budget(3, hard_cap=1, policy_cap=4, floor=2) == 1
+    assert clamp_budget(6, hard_cap=9, policy_cap=4, floor=2) == 4
+    assert clamp_budget(1, hard_cap=9, policy_cap=4, floor=2) == 2
+    assert clamp_budget(3, hard_cap=0, policy_cap=4, floor=2) == 0
+
+    # Max-min fair water-filling never exceeds total_cap (even for >=9 components)
+    needs_10 = {f"c{i}": 2000 for i in range(10)}
+    alloc_10 = allocate_fair_budget(needs_10, 8000)
+    assert sum(alloc_10.values()) == 8000
+    assert all(v == 800 for v in alloc_10.values())
+
+    # Small consumer gets 100% of need, surplus flows to larger consumers
+    alloc_mix = allocate_fair_budget({"small": 500, "mid": 3000, "big": 5000}, 4000)
+    assert alloc_mix == {"small": 500, "mid": 1750, "big": 1750}
+    assert sum(alloc_mix.values()) <= 4000
+
+
+def test_path_normalizer_route_ssot_protocols_and_custom_suffixes():
+    norm = PathNormalizer(context_paths=["/erp"], strip_suffixes=[".act"])
+
+    assert PathNormalizer.split_route_spec("RPC OrderService.create") == ("RPC", "OrderService.create")
+    assert PathNormalizer.split_route_spec("EVENT order:paid") == ("EVENT", "order:paid")
+    assert norm.routes_match("POST /api/order/save.act", "POST /erp/order/save")
+    assert norm.routes_match("POST /order/save/", "POST /order/save")
+    assert not norm.routes_match("POST /order/save", "PUT /order/save")
+    assert not norm.routes_match("POST /orders", "POST /orders/{id}/delete")
+    assert norm.routes_match("IPC list_orders", "list_orders", method_b="IPC")
+    # Custom strip_suffixes must NOT force-inject legacy .do
+    assert "/order/save.do" not in norm.generate_candidate_paths("/order/save")

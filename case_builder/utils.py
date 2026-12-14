@@ -206,3 +206,40 @@ def render_numbered_lines(
         text += f"\n{truncation_hint}"
     actual_end_disp = base_disp + (max(s, actual_idx) - s)
     return text, actual_end_disp, truncated
+
+
+def clamp_budget(
+    desired: int,
+    *,
+    hard_cap: int,
+    policy_cap: Optional[int] = None,
+    floor: int = 0,
+) -> int:
+    """Clamp a desired integer budget inside immutable outer hard/policy caps."""
+    effective_cap = min(int(hard_cap), int(policy_cap)) if policy_cap is not None else int(hard_cap)
+    if effective_cap <= 0:
+        return 0
+    return min(effective_cap, max(max(0, int(floor)), int(desired)))
+
+
+def allocate_fair_budget(needs: Dict[str, int], total_cap: int) -> Dict[str, int]:
+    """Max-min fair (water-filling) integer budget allocation: guarantees sum(alloc) <= total_cap."""
+    if not needs:
+        return {}
+    cap = max(0, int(total_cap))
+    if cap == 0:
+        return {k: 0 for k in needs}
+    ordered = sorted(
+        enumerate(needs.items()),
+        key=lambda item: (max(0, int(item[1][1])), item[0]),
+    )
+    rem = cap
+    raw_alloc: Dict[str, int] = {}
+    total_items = len(ordered)
+    for pos, (_, (key, raw_need)) in enumerate(ordered):
+        need = max(0, int(raw_need))
+        share = rem // (total_items - pos)
+        alloc = min(need, share)
+        raw_alloc[key] = alloc
+        rem -= alloc
+    return {k: raw_alloc[k] for k in needs}
