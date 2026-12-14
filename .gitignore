@@ -9,6 +9,10 @@ build/
 .venv/
 venv/
 output_cases/
+poc_out*/
+poc_base_*/
+poc_cand_*/
+poc_bench_*/
 .codegraph/
 .DS_Store
 Thumbs.db

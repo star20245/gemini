@@ -20,6 +20,8 @@
    阐述零改源码接入 React / Next.js / Tauri / Rust / Go / Python 等多技术栈工程、`.casebuilder.yml` 四段声明式配置、`DictCatalog` 轻量字典/菜单/角色目录，以及 `.casebuilder/rules.yml` 4 字段便携规则层。
 4. **[离线体检、黄金基准与发布评测 (`docs/04-audit-and-benchmarks.md`)](docs/04-audit-and-benchmarks.md)**  
    阐述 0-Token `code2req audit` 守恒探针（`INV-00/01/02/04/05`）与根因聚类、4 套黄金基准防回归门禁、`run_summary.json` 质量/账单/慢页诊断及 `docs/benchmarks/` 基准归档索引。
+5. **[粒度瓶颈分析与 S0–S4 规则账本实验架构 (`docs/05-granularity-limits-and-evolution.md` · `poc_ledger/README.md`)](poc_ledger/README.md)**  
+   当前分支（`poc/rule-ledger-retrieval`）在 `poc_ledger/` 中隔离验证 **规则账本 + 按需渐进取证（S0–S4）** 实验引擎：将全页前端共享前缀提取与纯后端按需取证解耦，以 `PageRuleLedger` + `G1~G5` 分层定向回流 + 有界 Map-Reduce 投射解决复杂工作台页面的上下文墙与输出天花板；详见 [演进分析报告](docs/05-granularity-limits-and-evolution.md) 与 [poc_ledger 架构设计与使用指南](poc_ledger/README.md)。
 
 ---
 
