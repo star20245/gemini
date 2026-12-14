@@ -31,10 +31,7 @@ _WRITE_STEMS = frozenset(
         "disable",
         "sync",
         "push",
-        "repush",
-        "regenerate",
         "reset",
-        "review",
     }
 )
 _READ_STEMS = frozenset(
@@ -520,6 +517,30 @@ def _match_entries(entries: Iterable[Any], queries: Sequence[str]) -> List[Any]:
     return matched
 
 
+def _resolve_builder_hooks(
+    builder: Any,
+    *,
+    write_classifier: Optional[Callable[[Any], bool]] = None,
+    callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
+) -> Tuple[
+    Optional[Callable[[Any], bool]],
+    Optional[Callable[[Any, Sequence[Any], Any], List[str]]],
+]:
+    """Resolve optional endpoint classifiers from ContextBuilder via public API first,
+    falling back to legacy private hooks for backwards compatibility."""
+    resolved_write = (
+        write_classifier
+        or getattr(builder, "is_write_slice", None)
+        or getattr(builder, "_is_write_slice", None)
+    )
+    resolved_callsite = (
+        callsite_finder
+        or getattr(builder, "find_frontend_callsites", None)
+        or getattr(builder, "_find_frontend_callsites", None)
+    )
+    return resolved_write, resolved_callsite
+
+
 def export_fact_index_from_case_builder(
     project_root: Path,
     out_dir: Path,
@@ -530,6 +551,8 @@ def export_fact_index_from_case_builder(
     include_unmatched: bool = False,
     list_only: bool = False,
     limit: Optional[int] = None,
+    write_classifier: Optional[Callable[[Any], bool]] = None,
+    callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
 ) -> List[Path]:
     """S0 CLI bridge: export lightweight 01_fact_index.json per selected page."""
     from case_builder.config import PipelineConfig
@@ -566,6 +589,11 @@ def export_fact_index_from_case_builder(
 
     client_index = getattr(builder, "client_index", None)
     client_line_reader = getattr(client_index, "read_lines", None) if client_index is not None else None
+    resolved_write_fn, resolved_callsite_fn = _resolve_builder_hooks(
+        builder,
+        write_classifier=write_classifier,
+        callsite_finder=callsite_finder,
+    )
 
     written_dirs: List[Path] = []
     for entry in selected:
@@ -579,8 +607,8 @@ def export_fact_index_from_case_builder(
             network_calls,
             backend_slices,
             component_path=str(getattr(entry, "component_path", "") or ""),
-            write_classifier=getattr(builder, "_is_write_slice", None),
-            callsite_finder=getattr(builder, "_find_frontend_callsites", None),
+            write_classifier=resolved_write_fn,
+            callsite_finder=resolved_callsite_fn,
             client_line_reader=client_line_reader,
             normalizer=getattr(builder, "normalizer", None),
             include_unmatched=include_unmatched,
