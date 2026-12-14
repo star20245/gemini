@@ -9,7 +9,7 @@ import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..workspace.repo_index import RepoIndex
-from ..utils import render_numbered_lines
+from ..utils import allocate_fair_budget, render_numbered_lines
 from . import js_ast
 from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
 
@@ -552,23 +552,9 @@ class VueAdapter(IClientAdapter):
             vrel, t_lines = tpl_comps[0]
             tpl_budgets[vrel] = min(sum(len(ln) + 1 for ln in t_lines), 4000)
         elif tpl_comps:
-            # Fair two-pass allocation: guarantee every component a template floor, then distribute remainder
             total_tpl_cap = min(8000, max(4000, len(tpl_comps) * 1600))
-            floor_each = max(1000, total_tpl_cap // (len(tpl_comps) + 1))
-            rem = total_tpl_cap
-            for vrel, t_lines in tpl_comps:
-                need = sum(len(ln) + 1 for ln in t_lines)
-                alloc = min(need, floor_each)
-                tpl_budgets[vrel] = alloc
-                rem -= alloc
-            for vrel, t_lines in tpl_comps:
-                if rem <= 0:
-                    break
-                need = sum(len(ln) + 1 for ln in t_lines) - tpl_budgets[vrel]
-                if need > 0:
-                    extra = min(need, rem)
-                    tpl_budgets[vrel] += extra
-                    rem -= extra
+            needs = {vrel: sum(len(ln) + 1 for ln in t_lines) for vrel, t_lines in tpl_comps}
+            tpl_budgets = allocate_fair_budget(needs, total_tpl_cap)
 
         for vrel, vfull, comp_content, tpl_blocks in comp_items:
             vdir = os.path.dirname(vfull)
@@ -732,7 +718,9 @@ class VueAdapter(IClientAdapter):
         "data", "props", "computed", "watch", "methods", "components", "created",
         "mounted", "beforeDestroy", "destroyed", "activated", "deactivated", "setup",
     })
-    _VUE_TITLE_RE = re.compile(r"""\btitle\s*=\s*["']([^"'<>{}]{2,24})["']""")
+    _VUE_TITLE_RE = re.compile(
+        r"""(?:(?<![:\w-])title\s*=\s*["']([^"'<>{}]{2,60})["']|(?:v-bind)?:title\s*=\s*(?:"'([^"'<>{}]{2,60})'"|'"([^"'<>{}]{2,60})"'))"""
+    )
     _VUE_METHOD_RE = re.compile(
         r"""^\s*(?:(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]{2,})\s*\(|"""
         r"""(?:async\s+)?([A-Za-z_$][\w$]{2,})\s*\([^)]*\)\s*\{|"""
@@ -755,7 +743,7 @@ class VueAdapter(IClientAdapter):
                 if len(titles) >= 8:
                     break
                 for tm in self._VUE_TITLE_RE.finditer(raw):
-                    tval = tm.group(1).strip()
+                    tval = next((g for g in tm.groups() if g), "").strip()
                     if tval and tval not in seen_t and not tval.startswith(":"):
                         seen_t.add(tval)
                         titles.append(f"{tval}(L{t_start + offset})")

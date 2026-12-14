@@ -155,3 +155,72 @@ def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(
     assert "RealBody" in joined_snippets or any("RealBody.vue" in c for c in ui.aggregated_components)
     assert "custom.js" in joined_snippets or any("custom.js" in c for c in ui.aggregated_components)
     assert not any("detail.vue" in c for c in ui.aggregated_components)
+
+
+def test_vue_adapter_fair_template_budget_cap_with_ten_components(tmp_path: Path):
+    """extract_ui_rules uses allocate_fair_budget so >=9 components never exceed the 8,000-char template cap."""
+    from case_builder.frontend import VueAdapter
+
+    (tmp_path / "src" / "components").mkdir(parents=True)
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    tpl_body = "\n".join(f"  <div class='row-{i}'>{'x' * 70}</div>" for i in range(25))
+    imports = []
+    tags = []
+    for i in range(9):
+        cname = f"Child{i}"
+        (tmp_path / "src" / "components" / f"{cname}.vue").write_text(
+            f"<template>\n<div>\n{tpl_body}\n</div>\n</template>\n<script>export default {{ name: '{cname}' }}</script>\n",
+            encoding="utf-8",
+        )
+        imports.append(f"import {cname} from '@/components/{cname}.vue'")
+        tags.append(f"<{cname} />")
+    (tmp_path / "src" / "views" / "Host.vue").write_text(
+        f"<template>\n<div>\n{tpl_body}\n{''.join(tags)}\n</div>\n</template>\n"
+        f"<script>\n{'; '.join(imports)}\nexport default {{ name: 'Host' }}\n</script>\n",
+        encoding="utf-8",
+    )
+
+    ui = VueAdapter().extract_ui_rules(str(tmp_path), "src/views/Host.vue")
+    tpl_blocks = [sb for sb in ui.source_blocks if sb.title == "组件模板"]
+    assert len(tpl_blocks) == 10
+    # Reconstruct raw template chars kept per component and verify strict <= 8000 conservation
+    total_raw_tpl_chars = 0
+    for sb in tpl_blocks:
+        lines = (tmp_path / sb.rel_path).read_text(encoding="utf-8").splitlines()
+        total_raw_tpl_chars += sum(len(ln) + 1 for ln in lines[sb.start_line - 1:sb.end_line])
+    assert total_raw_tpl_chars <= 8000, f"Exceeded 8000 cap: {total_raw_tpl_chars}"
+
+
+def test_vue_adapter_component_outline_long_and_static_bound_titles(tmp_path: Path):
+    """extract_component_outline allows titles up to 60 chars and supports :title=\"'...'\" static bindings."""
+    from case_builder.frontend import VueAdapter
+
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    long_title = "企业级合规审计任务全生命周期配置与多级审批流管理弹窗说明"
+    assert 24 < len(long_title) <= 60
+    (tmp_path / "src" / "views" / "Audit.vue").write_text(
+        "<template>\n"
+        f'  <el-dialog title="{long_title}"></el-dialog>\n'
+        "  <el-dialog :title=\"'静态绑定审批规则弹窗'\"></el-dialog>\n"
+        '  <el-dialog v-bind:title=\'"双引号静态绑定标题"\'></el-dialog>\n'
+        '  <el-dialog :title="dynamicDialogTitle"></el-dialog>\n'
+        "</template>\n"
+        "<script>\n"
+        "export default {\n"
+        "  methods: {\n"
+        "    submitAudit() {\n"
+        "      return true;\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+
+    outline = VueAdapter().extract_component_outline(str(tmp_path), "src/views/Audit.vue")
+    assert long_title in outline
+    assert "静态绑定审批规则弹窗" in outline
+    assert "双引号静态绑定标题" in outline
+    assert "dynamicDialogTitle" not in outline
+    assert "submitAudit" in outline
+

@@ -152,6 +152,8 @@ class EntryContext:
     menu_code: str = ""
     net_summary: str = ""
     supplemental_context: str = ""
+    unread_index_count: int = 0
+    truncated_snippet_count: int = 0
 
 
 class ContextBuilder:
@@ -483,12 +485,19 @@ class ContextBuilder:
     def _is_noise_call_item(self, item: Any) -> bool:
         if item.name in self.noise_backend_symbols:
             return True
-        fl = (item.file_path or "").lower()
+        fl = (item.file_path or "").replace("\\", "/").lower()
+        stem = os.path.splitext(os.path.basename(fl))[0]
+        is_dto_or_vo_file = (
+            "/dto/" in fl or fl.startswith("dto/")
+            or "/vo/" in fl or fl.startswith("vo/")
+            or "/vos/" in fl or fl.startswith("vos/")
+            or "/model/" in fl or fl.startswith("model/")
+            or stem.endswith(("dto", "dtos", "vo", "vos"))
+        )
         return bool(
-            item.kind == "method"
+            item.kind in ("method", "function")
             and (
-                "/dto/" in fl or "/vo/" in fl or "/model/" in fl
-                or fl.endswith(("dto.java", "dtos.java", "vo.java", "vos.java"))
+                is_dto_or_vo_file
                 or (len(item.name) > 3 and item.name.startswith(("get", "set")) and item.name[3].isupper())
             )
         )
@@ -501,16 +510,15 @@ class ContextBuilder:
     ) -> List[str]:
         if not network_calls:
             return []
-        bs_method = (bs.route_method or "").strip().upper()
-        bs_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(bs.route_path or "")}
-        matched_calls: List[NetworkCall] = []
-        for nc in network_calls:
-            nc_method = (nc.method or "").strip().upper()
-            if bs_method and nc_method and bs_method != nc_method and bs_method != "ANY":
-                continue
-            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(nc.path or "")}
-            if bs_cands and nc_cands and (bs_cands & nc_cands):
-                matched_calls.append(nc)
+        matched_calls: List[NetworkCall] = [
+            nc for nc in network_calls
+            if self.normalizer.routes_match(
+                bs.route_path or bs.route_name or "",
+                nc.path or "",
+                method_a=bs.route_method,
+                method_b=nc.method,
+            )
+        ]
         if not matched_calls:
             return []
 
@@ -541,8 +549,13 @@ class ContextBuilder:
                 ]
                 if r
             ))
-            # Prefer view/component files over pure API definition modules when searching callsites
-            scan_rels.sort(key=lambda r: (1 if "/api/" in f"/{r.lower()}" else 0))
+            # Prefer view/component files over matched API definition modules when searching callsites
+            api_files = {
+                (nc.api_file or "").replace("\\", "/").lstrip("./").lower()
+                for nc in matched_calls
+                if nc.api_file
+            }
+            scan_rels.sort(key=lambda r: (1 if r.lstrip("./").lower() in api_files else 0))
             for callee in callees:
                 if len(pointers) >= 2:
                     break
@@ -624,8 +637,21 @@ class ContextBuilder:
         ui_rules: Optional[UIRules] = None,
         max_slice_chars: Optional[int] = None,
     ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
+        text, included_ranges, _, _ = self._format_backend_slices_detailed(
+            slices, network_calls=network_calls, ui_rules=ui_rules, max_slice_chars=max_slice_chars
+        )
+        return text, included_ranges
+
+    def _format_backend_slices_detailed(
+        self,
+        slices: List[BackendSlice],
+        *,
+        network_calls: Optional[List[NetworkCall]] = None,
+        ui_rules: Optional[UIRules] = None,
+        max_slice_chars: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]], int, int]:
         if not slices:
-            return "未关联或未检测到后端调用切片。", {}
+            return "未关联或未检测到后端调用切片。", {}, 0, 0
         effective_max_chars = int(max_slice_chars) if max_slice_chars is not None else self.max_backend_slice_chars
 
         # 1. Stable priority sort: matched write > matched read > unmatched external
@@ -680,6 +706,7 @@ class ContextBuilder:
         # 3. Three-round Round-Robin budget allocation
         used_chars = 0
         omitted = 0
+        truncated_bodies = 0
         inlined_keys: Set[Tuple[str, int, int]] = set()
         shared_inlined_keys: Set[Tuple[str, int, int]] = set()
         chain_blocks: List[List[str]] = [[] for _ in ordered_slices]
@@ -689,17 +716,19 @@ class ContextBuilder:
             fp: str, sl: int, el: int, name: str, code: str, orig_keys: Set[Tuple[str, int, int]],
             *, is_shared: bool = False,
         ) -> Optional[str]:
-            nonlocal used_chars, omitted
+            nonlocal used_chars, omitted, truncated_bodies
             if orig_keys and orig_keys.issubset(inlined_keys):
                 return None
             lang = fence_language_for_path(fp)
             trimmed, kept_end = code, el
+            body_truncated = False
             if len(trimmed) > self.max_single_snippet_chars:
                 cut = trimmed[:self.max_single_snippet_chars]
                 nl = cut.rfind("\n")
                 if nl > 0:
                     cut = cut[:nl]
                 trimmed = cut + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
+                body_truncated = True
                 if sl > 0:
                     kept_end = min(el, sl + max(1, len(cut.splitlines())) - 1) if el >= sl else sl + max(1, len(cut.splitlines())) - 1
             block = f"#### `{name}` ({fp}:{sl}-{el})\n```{lang}\n{trimmed}\n```"
@@ -707,6 +736,8 @@ class ContextBuilder:
                 omitted += 1
                 return None
             used_chars += len(block)
+            if body_truncated:
+                truncated_bodies += 1
             inlined_keys.update(orig_keys)
             if is_shared:
                 shared_inlined_keys.update(orig_keys)
@@ -860,7 +891,13 @@ class ContextBuilder:
         if omitted:
             parts.append(f"\n// ... (另有 {omitted} 个深层代码片段已截断，可按需使用 read_code_lines 补读)")
 
-        return "\n".join(parts), included_ranges
+        unread_index_keys: Set[Tuple[str, int, int]] = set()
+        for items in chain_items:
+            for it in items:
+                ikey = (it.file_path, it.start_line, it.end_line)
+                if ikey not in inlined_keys:
+                    unread_index_keys.add(ikey)
+        return "\n".join(parts), included_ranges, len(unread_index_keys), (truncated_bodies + omitted)
 
     def build_evidence_manifest(
         self,
@@ -931,22 +968,16 @@ class ContextBuilder:
         return "\n".join(lines) if lines else "暂无关联文件索引"
 
     def _is_call_matched_in_slices(self, method: str, raw_path: str, backend_slices: List[BackendSlice]) -> bool:
-        m_u = (method or "").strip().upper()
-        call_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(raw_path or "")}
-        raw_l = (raw_path or "").strip().lower()
         for s in backend_slices:
             if not s.matched:
                 continue
-            sm = (s.route_method or "").strip().upper()
-            if m_u and sm and m_u != sm and sm != "ANY":
-                continue
-            sp_l = (s.route_path or "").strip().lower()
-            if raw_l and sp_l and (raw_l == sp_l or raw_l in sp_l or sp_l in raw_l):
+            if self.normalizer.routes_match(
+                raw_path or "",
+                s.route_path or s.route_name or "",
+                method_a=method,
+                method_b=s.route_method,
+            ):
                 return True
-            if call_cands:
-                s_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(s.route_path or "")}
-                if call_cands & s_cands:
-                    return True
         return False
 
     def format_locked_skeleton(self, network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
@@ -991,7 +1022,7 @@ class ContextBuilder:
     def build_entry_context(self, entry: ClientEntry) -> EntryContext:
         ui_rules, calls, slices, anomalies, unresolved_apis = self.extract_and_slice(entry)
         client_snippets = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_text, included_ranges = self.format_backend_slices_with_ranges(
+        backend_text, included_ranges, unread_index_count, truncated_snippet_count = self._format_backend_slices_detailed(
             slices, network_calls=calls, ui_rules=ui_rules
         )
         manifest = self.build_evidence_manifest(entry, ui_rules, calls, slices, unresolved_apis, set(included_ranges.keys()))
@@ -1030,6 +1061,7 @@ class ContextBuilder:
             unresolved_dict_codes=unresolved_dicts, referenced_dict_codes=ref_dicts,
             known_roles=known_roles, menu_breadcrumb=breadcrumb, menu_code=menu_code,
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
+            unread_index_count=unread_index_count, truncated_snippet_count=truncated_snippet_count,
         )
 
     def _select_representative_leaf(self, s: BackendSlice) -> Optional[Any]:
@@ -1074,23 +1106,29 @@ class ContextBuilder:
                     stem_score = max(stem_score, 18)
                 elif st in mname or st in fname:
                     stem_score = max(stem_score, 10)
-            score = stem_score
-            if it.depth >= 2:
-                score += 16
+            score = stem_score + min(it.depth, 4) * 5
             snip_len = len((it.code_snippet or "").strip())
             if 0 < snip_len < 120:
                 score -= 10
-            elif snip_len >= 300:
-                score += 6
+            elif snip_len >= 120:
+                score += min(12, snip_len // 50)
             return (score, min(it.depth, 4), snip_len)
 
         return max(exec_items, key=_score)
+
+    @staticmethod
+    def _compact_module_label(path: str) -> str:
+        norm = (path or "").replace("\\", "/").strip().lstrip("./")
+        if not norm:
+            return ""
+        parts = [p for p in norm.split("/") if p]
+        return "/".join(parts[-2:]) if len(parts) >= 2 else parts[0]
 
     def compute_fact_clusters(
         self,
         ctx: EntryContext,
     ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
-        """Deterministically group backend slices by (frontend_callsite_file, backend_controller_file)."""
+        """Deterministically group backend slices by (frontend_callsite_file, backend_module_path)."""
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
         route_rows: List[Tuple[str, str, str, str, BackendSlice, List[str]]] = []
         for s in ctx.backend_slices:
@@ -1100,26 +1138,22 @@ class ContextBuilder:
                 if (callsites and "`" in callsites[0])
                 else (ctx.entry.component_path or "").replace("\\", "/")
             )
-            ctrl_name = os.path.basename(s.controller_file) if (s.matched and s.controller_file) else "external"
+            ctrl_path = (
+                (s.controller_file or "").replace("\\", "/").strip().lstrip("./")
+                if (s.matched and s.controller_file)
+                else "external"
+            ) or "external"
             rpath = (s.route_path or s.route_name or "").strip()
             rmethod = (s.route_method or "").strip().upper()
-            route_rows.append((first_fe, ctrl_name, rpath.lower(), rmethod, s, callsites))
+            route_rows.append((first_fe, ctrl_path, rpath.lower(), rmethod, s, callsites))
         route_rows.sort(
             key=lambda item: (0 if item[0].lower() != entry_fe_norm else 1, item[0].lower(), item[1].lower(), item[2], item[3])
         )
 
         clusters: Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]] = {}
-        for fe_f, ctrl_n, _, _, s, cs in route_rows:
-            clusters.setdefault((fe_f, ctrl_n), []).append((s, cs))
+        for fe_f, ctrl_p, _, _, s, cs in route_rows:
+            clusters.setdefault((fe_f, ctrl_p), []).append((s, cs))
         return clusters
-
-    @staticmethod
-    def _split_route_spec(raw: str) -> Tuple[str, str]:
-        txt = (raw or "").strip()
-        m = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|ALL|ANY)\s+(.+)$", txt, re.IGNORECASE)
-        if m:
-            return m.group(1).strip().upper(), m.group(2).strip()
-        return "", txt
 
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
         """S0: 0-LLM lightweight fact index (~3k-8k chars) for progressive disclosure decomposition."""
@@ -1159,22 +1193,23 @@ class ContextBuilder:
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
 
-        lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端控制器预聚簇)")
+        lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端模块预聚簇)")
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
         clusters = self.compute_fact_clusters(ctx)
 
         r_idx = 0
-        for (fe_f, ctrl_n), items in clusters.items():
+        for (fe_f, ctrl_p), items in clusters.items():
             is_sub_comp = bool(fe_f and entry_fe_norm and fe_f.lower() != entry_fe_norm)
             if is_sub_comp and len(items) >= 3:
                 tag = "独立子组件簇 · 单独成单元，不与主入口混装"
             elif len(items) > 6:
-                tag = "大控制器簇 · 请按弹窗/交互闭环拆分为多个纯净单元"
+                tag = "大模块簇 · 请按交互闭环拆分为多个纯净单元"
             elif len(items) >= 2:
-                tag = "独立控制器原子簇 · 保持完整或仅与强调用闭环路由合并"
+                tag = "独立模块原子簇 · 保持完整或仅与强调用闭环路由合并"
             else:
                 tag = "单路由 · 按调用闭环归入关联单元"
-            lines.append(f"\n#### 簇: `{fe_f or 'entry'}` × `{ctrl_n}` ({len(items)} 路由 | {tag})")
+            ctrl_label = self._compact_module_label(ctrl_p) or "external"
+            lines.append(f"\n#### 簇: `{fe_f or 'entry'}` × `{ctrl_label}` ({len(items)} 路由 | {tag})")
             for s, callsites in items:
                 r_idx += 1
                 rw = "WRITE" if self._is_write_slice(s) else "READ"
@@ -1184,11 +1219,11 @@ class ContextBuilder:
                     lines.append(f"- R{r_idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}")
                     continue
                 deepest = self._select_representative_leaf(s)
-                leaf_txt = f" | 代表方法(d{deepest.depth}): {os.path.basename(deepest.file_path)}:{deepest.name}" if deepest else ""
+                leaf_txt = f" | 代表方法(d{deepest.depth}): {self._compact_module_label(deepest.file_path)}:{deepest.name}" if deepest else ""
                 tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))[:4]
                 tbl_txt = f" | 表: {', '.join(tables)}" if tables else ""
                 lines.append(
-                    f"- R{r_idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {os.path.basename(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
+                    f"- R{r_idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {self._compact_module_label(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
                 )
         return "\n".join(lines)
 
@@ -1205,56 +1240,37 @@ class ContextBuilder:
         sibling_units_summary: str = "",
     ) -> EntryContext:
         """Build a self-contained EntryContext for one Behavior Unit with a dedicated 18K backend budget."""
-        parsed_targets: List[Tuple[str, Set[str]]] = []
-        for raw_p in route_paths:
-            if not raw_p or not raw_p.strip():
-                continue
-            tm, tp = self._split_route_spec(raw_p)
-            tcands = {p.lower() for p in self.normalizer.generate_candidate_paths(tp)}
-            if tp:
-                tcands.add(tp.strip().lower())
-            if raw_p.strip():
-                tcands.add(raw_p.strip().lower())
-            parsed_targets.append((tm, tcands))
-
-        def _methods_compatible(m1: str, m2: str) -> bool:
-            if not m1 or not m2 or m1 in ("ANY", "ALL") or m2 in ("ANY", "ALL"):
-                return True
-            return m1 == m2
+        cleaned_targets = [raw_p.strip() for raw_p in route_paths if raw_p and raw_p.strip()]
 
         def _slice_matches(s: BackendSlice) -> bool:
+            sp = (s.route_path or s.route_name or "").strip()
             sm = (s.route_method or "").strip().upper()
-            sp = (s.route_path or "").strip()
-            sn = (s.route_name or "").strip()
-            scands = {p.lower() for p in self.normalizer.generate_candidate_paths(sp)}
-            if sp:
-                scands.add(sp.lower())
-            if sn:
-                scands.add(sn.lower())
-            return any(_methods_compatible(tm, sm) and bool(scands & tcands) for tm, tcands in parsed_targets)
+            return any(
+                self.normalizer.routes_match(raw_t, sp, method_b=sm)
+                or (s.route_name and self.normalizer.routes_match(raw_t, s.route_name, method_b=sm))
+                for raw_t in cleaned_targets
+            )
 
         unit_slices = [s for s in ctx.backend_slices if _slice_matches(s)]
         if not unit_slices:
+            logger.warning(
+                "[ContextBuilder] 单元 %s (%s) 路由过滤命中 0 条切片 (targets=%s)，回退为整页 %d 条切片。",
+                unit_id, unit_name, cleaned_targets[:5], len(ctx.backend_slices),
+            )
             unit_slices = list(ctx.backend_slices)
 
-        slice_match_specs: List[Tuple[str, Set[str]]] = []
-        for s in unit_slices:
-            sm = (s.route_method or "").strip().upper()
-            sp = (s.route_path or s.route_name or "").strip()
-            sc = {p.lower() for p in self.normalizer.generate_candidate_paths(sp)}
-            if sp:
-                sc.add(sp.lower())
-            slice_match_specs.append((sm, sc))
-
-        unit_calls: List[NetworkCall] = []
-        for nc in ctx.network_calls:
-            nm = (nc.method or "").strip().upper()
-            np_raw = (nc.path or "").strip()
-            nc_cands = {p.lower() for p in self.normalizer.generate_candidate_paths(np_raw)}
-            if np_raw:
-                nc_cands.add(np_raw.lower())
-            if any(_methods_compatible(nm, sm) and bool(nc_cands & sc) for sm, sc in slice_match_specs):
-                unit_calls.append(nc)
+        unit_calls: List[NetworkCall] = [
+            nc for nc in ctx.network_calls
+            if any(
+                self.normalizer.routes_match(
+                    nc.path or "",
+                    s.route_path or s.route_name or "",
+                    method_a=nc.method,
+                    method_b=s.route_method,
+                )
+                for s in unit_slices
+            )
+        ]
 
         wanted_fe = {f.replace("\\", "/").strip().lower() for f in frontend_files if f and f.strip()}
         entry_rel_l = (ctx.entry.component_path or "").replace("\\", "/").lower()
@@ -1296,12 +1312,40 @@ class ContextBuilder:
             "source_blocks": unit_blocks,
         })
 
+        unit_unresolved: Dict[str, List[str]] = {}
+        if ctx.unresolved_api_imports:
+            unit_fe_rels = list(dict.fromkeys(
+                r.replace("\\", "/")
+                for r in [*(sb.rel_path for sb in unit_blocks if sb.rel_path), *frontend_files]
+                if r
+            ))
+            fe_chunks = [txt for rel in unit_fe_rels if (txt := self.client_index.read_text(rel))]
+            if unit_snips:
+                fe_chunks.extend(unit_snips)
+            unit_fe_corpus = "\n".join(fe_chunks)
+            unit_call_api_files = {
+                (nc.api_file or "").replace("\\", "/").lstrip("./").lower()
+                for nc in unit_calls
+                if nc.api_file
+            }
+            for af, fns in ctx.unresolved_api_imports.items():
+                af_norm = (af or "").replace("\\", "/").lstrip("./").lower()
+                matched_fns = [
+                    fn for fn in fns
+                    if fn and (
+                        (unit_fe_corpus and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(fn)}(?![A-Za-z0-9_$])", unit_fe_corpus))
+                        or (not unit_fe_corpus and af_norm in unit_call_api_files)
+                    )
+                ]
+                if matched_fns:
+                    unit_unresolved[af] = matched_fns
+
         unit_budget = self._estimate_dynamic_backend_budget(unit_slices, ceiling=32_000)
-        backend_text, included_ranges = self.format_backend_slices_with_ranges(
+        backend_text, included_ranges, unread_index_count, truncated_snippet_count = self._format_backend_slices_detailed(
             unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules, max_slice_chars=unit_budget
         )
         manifest = self.build_evidence_manifest(
-            ctx.entry, unit_ui_rules, unit_calls, unit_slices, {}, set(included_ranges.keys())
+            ctx.entry, unit_ui_rules, unit_calls, unit_slices, unit_unresolved, set(included_ranges.keys())
         )
         client_snippets = "\n\n".join(unit_snips) if unit_snips else "无额外脚本片段"
         net_summary = "; ".join(f"{c.method} {c.path}" for c in unit_calls) or "; ".join(f"{s.route_method} {s.route_path}" for s in unit_slices) or "无显式网络调用"
@@ -1309,14 +1353,14 @@ class ContextBuilder:
         unit_anomalies = detect_anomalies(
             client_root=self.client_root, entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls,
             backend_slices=unit_slices, registered_routes=self.registered_routes,
-            project_config=self.project_config, unresolved_api_imports={}, repo_index=self.client_index,
+            project_config=self.project_config, unresolved_api_imports=unit_unresolved, repo_index=self.client_index,
         )
 
         scope_banner_parts = [
             f"【渐进式披露 · 业务动作单元 {unit_id}：{unit_name}】",
             f"- 你只负责本单元归属的功能与接口：{net_summary}",
             "- **严禁**为其他单元归属的接口或功能编写子用例、业务规则或测试用例；仅针对本单元输出完整、精确、无幻觉的局部 SRS、规则与契约。",
-            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 按本单元各接口及深层 Service 的真实校验、状态流转、写库与异常分支如实提炼（不设条数压缩上限，严禁跳过任何写接口的深层业务实现），**严禁**编造仅描述“Controller 接收参数并透传委派给 Service/Action，不含额外校验”的低价值规则，遇到委派层请直读深层实现类。",
+            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 按本单元各接口及深层业务逻辑的真实校验、状态流转、写库与异常分支如实提炼（不设条数压缩上限，严禁跳过任何写接口的深层业务实现），**严禁**编造仅描述“入口层接收参数并透传委派给下游模块，不含额外校验”的低价值规则，遇到委派层请直读下游核心实现。",
         ]
         if frontend_focus:
             scope_banner_parts.append(f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）")
@@ -1348,11 +1392,12 @@ class ContextBuilder:
         corpus = "\n\n".join(filter(None, [client_snippets, backend_text]))
         return EntryContext(
             entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls, backend_slices=unit_slices,
-            anomalies=unit_anomalies, unresolved_api_imports={}, user_prompt=prompt,
+            anomalies=unit_anomalies, unresolved_api_imports=unit_unresolved, user_prompt=prompt,
             source_corpus=corpus, included_backend_ranges=included_ranges, dict_context_text=ctx.dict_context_text,
             unresolved_dict_codes=ctx.unresolved_dict_codes, referenced_dict_codes=ctx.referenced_dict_codes,
             known_roles=ctx.known_roles, menu_breadcrumb=ctx.menu_breadcrumb, menu_code=ctx.menu_code,
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
+            unread_index_count=unread_index_count, truncated_snippet_count=truncated_snippet_count,
         )
 
     def enrich_deterministic_appendix(self, asset: FeatureAsset, ctx: EntryContext) -> None:

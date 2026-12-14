@@ -538,3 +538,172 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     assert builder.max_backend_slice_chars < big_budget <= 32_000
 
 
+def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: Path):
+    """Same-basename route files (Next.js route.ts / FastAPI views.py) must not collide in compute_fact_clusters."""
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    s_orders = _make_slice("r1", "POST", "/orders/create", "app/api/orders/route.ts", 10, [
+        _make_node(0, "function", "POST", "app/api/orders/route.ts", 10, 20, "export async function POST() {}"),
+    ])
+    s_users = _make_slice("r2", "GET", "/users/list", "app/api/users/route.ts", 5, [
+        _make_node(0, "function", "GET", "app/api/users/route.ts", 5, 15, "export async function GET() {}"),
+    ])
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="工作台", route_path="/home", component_path="src/pages/Home.tsx"),
+        ui_rules=UIRules(),
+        network_calls=[],
+        backend_slices=[s_orders, s_users],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    clusters = builder.compute_fact_clusters(ctx)
+    assert len(clusters) == 2
+    assert ("src/pages/Home.tsx", "app/api/orders/route.ts") in clusters
+    assert ("src/pages/Home.tsx", "app/api/users/route.ts") in clusters
+
+    fact_idx = builder.build_lightweight_fact_index(ctx)
+    assert "`orders/route.ts`" in fact_idx
+    assert "`users/route.ts`" in fact_idx
+    assert "后端模块预聚簇" in fact_idx
+
+
+def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritization(tmp_path: Path):
+    """Linear depth + volume scoring works for 2-tier stacks; callsite scan deprioritizes matched api_file; cross-lang VO noise filtered."""
+    from case_builder.frontend.models import NetworkCall, SourceBlockSpec, UIRules
+
+    (tmp_path / "src" / "services").mkdir(parents=True)
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    # Non-/api/ directory API definition module vs real view component
+    (tmp_path / "src" / "services" / "orderClient.ts").write_text(
+        "export function submitOrder(p: any) { return fetch('/orders/create', { method: 'POST', body: p }); }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "OrderView.tsx").write_text(
+        "import { submitOrder } from '../services/orderClient';\n"
+        "export function OrderView() { return submitOrder({}); }\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+
+    # 2-tier stack: rich depth=1 service beats thin depth=2 utility helper
+    s_two_tier = _make_slice("r_py", "POST", "/orders/create", "orders/views.py", 10, [
+        _make_node(0, "function", "create_order_view", "orders/views.py", 10, 18, "def create_order_view(req): return create_order(req)"),
+        _make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, "def create_order(req):\n" + ("    # validate & persist order\n" * 18)),
+        _make_node(2, "function", "format_ts", "common/time_util.py", 1, 4, "def format_ts(dt): return dt.isoformat()"),
+    ])
+    leaf = builder._select_representative_leaf(s_two_tier)
+    assert leaf is not None and leaf.name == "create_order"
+
+    # Cross-language VO/DTO noise filtering (no .java suffix hardcoding)
+    assert builder._is_noise_call_item(_make_node(1, "method", "toDict", "src/order_vo.ts", 1, 8, ""))
+    assert builder._is_noise_call_item(_make_node(1, "function", "serialize", "src/order_dto.py", 1, 8, ""))
+    assert not builder._is_noise_call_item(_make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, ""))
+
+    # _find_frontend_callsites prefers OrderView.tsx over matched_calls api_file (src/services/orderClient.ts)
+    ui = UIRules(source_blocks=[
+        SourceBlockSpec(rel_path="src/services/orderClient.ts", start_line=1, end_line=1),
+        SourceBlockSpec(rel_path="src/views/OrderView.tsx", start_line=1, end_line=2),
+    ])
+    calls = [NetworkCall(method="POST", path="/orders/create", callee_name="submitOrder", api_file="src/services/orderClient.ts")]
+    ptrs = builder._find_frontend_callsites(s_two_tier, calls, ui)
+    assert ptrs and ptrs[0].startswith("`src/views/OrderView.tsx:2`"), ptrs
+
+
+def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Path):
+    """format_backend_slices_with_ranges stays 2-tuple; EntryContext tracks unread_index_count & truncated_snippet_count."""
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.max_backend_slice_chars = 600
+    builder.max_single_snippet_chars = 200
+
+    s_big = _make_slice("r1", "POST", "/orders/save", "OrderCtrl.java", 10, [
+        _make_node(0, "method", "save", "OrderCtrl.java", 10, 40, "void save() {\n" + ("// line\n" * 50) + "}"),
+        _make_node(1, "method", "persist", "OrderSvc.java", 1, 60, "void persist() {\n" + ("// persist\n" * 60) + "}"),
+        _make_node(2, "sql_mapper", "OrderMapper.xml", "mapper/OrderMapper.xml", 1, 100, "<select>" + ("SELECT 1;\n" * 60) + "</select>"),
+    ])
+
+    # 2-tuple signature remains 100% compatible
+    res = builder.format_backend_slices_with_ranges([s_big])
+    assert isinstance(res, tuple) and len(res) == 2
+
+    # Structured counters populated on build_unit_context
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.vue"),
+        ui_rules=UIRules(),
+        network_calls=[],
+        backend_slices=[s_big],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    # Force small budget by shrinking max_single_snippet_chars and calling _format_backend_slices_detailed directly
+    _, _, unread_cnt, trunc_cnt = builder._format_backend_slices_detailed([s_big], max_slice_chars=500)
+    assert unread_cnt >= 1
+    assert trunc_cnt >= 2
+
+    u_ctx = builder.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_paths=["POST /orders/save"], frontend_files=[])
+    assert u_ctx.truncated_snippet_count >= 1
+
+
+def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallback(tmp_path: Path, caplog):
+    """build_unit_context filters unresolved_api_imports by unit frontend usage and logs warning on empty-slice fallback."""
+    import logging
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.frontend.models import SourceBlockSpec
+
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "OrderPanel.vue").write_text(
+        "<script>import { submitOrder } from '@/api/order'; export default { methods: { go() { submitOrder(); } } }</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "ReportModal.vue").write_text(
+        "<script>import { exportReport } from '@/api/report'; export default { methods: { exp() { exportReport(); } } }</script>\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    s_order = _make_slice("r1", "POST", "/orders/submit", "OrderCtrl.java", 10, [])
+    ui = UIRules(
+        aggregated_components=["src/views/ReportModal.vue"],
+        source_blocks=[
+            SourceBlockSpec(rel_path="src/views/OrderPanel.vue", start_line=1, end_line=1),
+            SourceBlockSpec(rel_path="src/views/ReportModal.vue", start_line=1, end_line=1),
+        ],
+        raw_snippets=[
+            "### 组件脚本 (src/views/OrderPanel.vue)\n```javascript\nsubmitOrder()\n```",
+            "### 组件脚本 (src/views/ReportModal.vue)\n```javascript\nexportReport()\n```",
+        ],
+    )
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/views/OrderPanel.vue"),
+        ui_rules=ui,
+        network_calls=[],
+        backend_slices=[s_order],
+        anomalies=[],
+        unresolved_api_imports={
+            "src/api/order.ts": ["submitOrder"],
+            "src/api/report.ts": ["exportReport"],
+        },
+        user_prompt="",
+        source_corpus="",
+    )
+
+    u1 = builder.build_unit_context(
+        ctx, unit_id="U1", unit_name="订单提交",
+        route_paths=["POST /orders/submit"], frontend_files=["src/views/OrderPanel.vue"],
+    )
+    assert u1.unresolved_api_imports == {"src/api/order.ts": ["submitOrder"]}
+    assert any(a.code == "ANOMALY_PARTIAL_API_LOSS" and "submitOrder" in a.message for a in u1.anomalies)
+    assert "exportReport" not in u1.user_prompt
+
+    with caplog.at_level(logging.WARNING, logger="case_builder.context.builder"):
+        u_miss = builder.build_unit_context(
+            ctx, unit_id="U2", unit_name="空路由回退",
+            route_paths=["DELETE /nonexistent/route"], frontend_files=["src/views/OrderPanel.vue"],
+        )
+    assert len(u_miss.backend_slices) == 1
+    assert any("回退为整页" in rec.message for rec in caplog.records)
+
+
+
