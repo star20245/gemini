@@ -128,7 +128,6 @@ def _resolve_frontend_file(
             pass
         if cand.is_file():
             return cand
-        # Handle when client_root is a subdir of repo_root and rel_path has that prefix
         try:
             rel_under_proj = cand.relative_to(repo_root.resolve()).as_posix()
             if client_root is not None and client_root.resolve() != repo_root.resolve():
@@ -433,55 +432,35 @@ def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
     return {"role": "assistant", "content": txt or "[空响应]"}
 
 
-def _parse_plan_resilient(
+def _salvage_plan_items(
     raw_dict: Dict[str, Any],
     fact_index: FactIndex,
-) -> Tuple[Optional[BehaviorPlan], bool, List[str]]:
-    """Validate BehaviorPlan; if whole-plan validation fails, salvage strictly valid BehaviorUnits."""
-    try:
-        plan = BehaviorPlan.model_validate(raw_dict)
-        return (
-            plan.model_copy(
-                update={
-                    "entry_id": fact_index.entry_id,
-                    "page_title": plan.page_title or fact_index.page_title,
-                }
-            ),
-            False,
-            [],
+) -> Optional[BehaviorPlan]:
+    """Salvage strictly valid BehaviorUnits & SharedContextAtoms when retries are exhausted."""
+    raw_behaviors = raw_dict.get("behaviors")
+    if not isinstance(raw_behaviors, list) or not raw_behaviors:
+        return None
+    parsed_b = parse_model_list_resilient(
+        raw_behaviors, BehaviorUnit, field_name="behaviors", max_errors=6
+    )
+    if not parsed_b.valid_items:
+        return None
+    valid_ctxs: List[SharedContextAtom] = []
+    raw_ctxs = raw_dict.get("shared_contexts")
+    if isinstance(raw_ctxs, list) and raw_ctxs:
+        parsed_c = parse_model_list_resilient(
+            raw_ctxs,
+            SharedContextAtom,
+            field_name="shared_contexts",
+            max_errors=4,
         )
-    except Exception as exc:
-        err = format_validation_error(
-            exc,
-            raw_data=raw_dict,
-            root_model=BehaviorPlan,
-            max_groups=6,
-            max_chars=700,
-        )
-        raw_behaviors = raw_dict.get("behaviors")
-        if isinstance(raw_behaviors, list) and raw_behaviors:
-            parsed_b = parse_model_list_resilient(
-                raw_behaviors, BehaviorUnit, field_name="behaviors", max_errors=6
-            )
-            if parsed_b.valid_items:
-                valid_ctxs: List[SharedContextAtom] = []
-                raw_ctxs = raw_dict.get("shared_contexts")
-                if isinstance(raw_ctxs, list) and raw_ctxs:
-                    parsed_c = parse_model_list_resilient(
-                        raw_ctxs,
-                        SharedContextAtom,
-                        field_name="shared_contexts",
-                        max_errors=4,
-                    )
-                    valid_ctxs = parsed_c.valid_items
-                salvaged = BehaviorPlan(
-                    entry_id=fact_index.entry_id,
-                    page_title=str(raw_dict.get("page_title") or fact_index.page_title),
-                    shared_contexts=valid_ctxs,
-                    behaviors=parsed_b.valid_items,
-                )
-                return salvaged, True, [err, *parsed_b.errors]
-        return None, False, [err]
+        valid_ctxs = parsed_c.valid_items
+    return BehaviorPlan(
+        entry_id=fact_index.entry_id,
+        page_title=str(raw_dict.get("page_title") or fact_index.page_title),
+        shared_contexts=valid_ctxs,
+        behaviors=parsed_b.valid_items,
+    )
 
 
 def ensure_behavior_coverage(
@@ -646,7 +625,8 @@ def decompose_behaviors_with_diagnostics(
     max_format_retries: int = 2,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
-    """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics."""
+    """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics
+    and schema self-correction feedback loop."""
     bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
         repo_root,
@@ -663,54 +643,121 @@ def decompose_behaviors_with_diagnostics(
     template = render_pydantic_prompt_template(
         BehaviorPlan, field_examples=_PLAN_TEMPLATE_EXAMPLES, indent=2
     )
-    raw_dict, retries, warnings = _run_toolless_json_call(
-        stage_name="POC_S1A_DECOMPOSE",
-        sys_prompt=sys_p,
-        usr_prompt=usr_p,
-        provider=provider,
-        schema_cls=BehaviorPlan,
-        template_json=template,
-        max_retries=max_format_retries,
-        max_tokens=8192,
-    )
 
-    diag = DecomposeDiagnostics(
-        total_endpoints=len(fact_index.endpoints),
-        format_retries=retries,
-        warnings=list(warnings),
-    )
+    diag = DecomposeDiagnostics(total_endpoints=len(fact_index.endpoints))
     if bundle.truncated_files:
         diag.warnings.append(
             f"前端前缀达到字符上限 ({max_frontend_chars})，已截断: {bundle.truncated_files[:5]}"
         )
 
-    if raw_dict is None:
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": sys_p},
+        {"role": "user", "content": usr_p},
+    ]
+    use_schema = True
+    disable_reasoning_next = False
+    last_raw_dict: Optional[Dict[str, Any]] = None
+    parsed_plan: Optional[BehaviorPlan] = None
+
+    with llm_call_stage("POC_S1A_DECOMPOSE"):
+        for attempt in range(1, max_format_retries + 3):
+            effort = "none" if disable_reasoning_next else None
+            disable_reasoning_next = False
+            try:
+                turn = provider.chat_turn(
+                    messages,
+                    tools=None,
+                    tool_choice=None,
+                    temperature=0.0,
+                    max_tokens=8192,
+                    reasoning_effort=effort,
+                    response_schema=BehaviorPlan if use_schema else None,
+                )
+            except Exception as exc:
+                if use_schema:
+                    use_schema = False
+                    diag.warnings.append(
+                        f"POC_S1A_DECOMPOSE schema_mode_fallback: {str(exc).splitlines()[0][:160]}"
+                    )
+                    continue
+                raise
+
+            if turn.truncated:
+                diag.format_retries += 1
+                disable_reasoning_next = True
+                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: truncated")
+                if diag.format_retries > max_format_retries:
+                    break
+                messages.append(_compact_assistant_msg(turn.content, limit=1200))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "上一轮输出因触及长度上限被截断，请精简字段措辞并输出完整合法的 BehaviorPlan JSON。",
+                    }
+                )
+                continue
+
+            if not isinstance(turn.parsed_dict, dict):
+                diag.format_retries += 1
+                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: non_dict_json")
+                if diag.format_retries > max_format_retries:
+                    break
+                messages.append(_compact_assistant_msg(turn.content))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"输出不是合法 JSON 对象，请严格按以下 BehaviorPlan 模板输出：\n"
+                            f"```json\n{template}\n```"
+                        ),
+                    }
+                )
+                continue
+
+            last_raw_dict = turn.parsed_dict
+            try:
+                validated = BehaviorPlan.model_validate(turn.parsed_dict)
+                parsed_plan = validated.model_copy(
+                    update={
+                        "entry_id": fact_index.entry_id,
+                        "page_title": validated.page_title or fact_index.page_title,
+                    }
+                )
+                break
+            except Exception as exc:
+                err = format_validation_error(
+                    exc,
+                    raw_data=turn.parsed_dict,
+                    root_model=BehaviorPlan,
+                    max_groups=6,
+                    max_chars=700,
+                )
+                diag.format_retries += 1
+                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: {err}")
+                if diag.format_retries > max_format_retries:
+                    break
+                messages.append(_compact_assistant_msg(turn.content))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"### [JSON Schema 校验失败 - 请仅修正以下字段并保留全部动作]\n{err}\n\n"
+                            f"请严格对照标准字段名与枚举取值：\n```json\n{template}\n```"
+                        ),
+                    }
+                )
+
+    if parsed_plan is None and last_raw_dict is not None:
+        salvaged = _salvage_plan_items(last_raw_dict, fact_index)
+        if salvaged is not None:
+            parsed_plan = salvaged
+            diag.used_schema_fallback = True
+
+    if parsed_plan is None:
         diag.used_schema_fallback = True
         diag.warnings.append(
             "S1a 结构化输出未通过，已确定性回退为逐接口动作骨架（由后续守卫补全全部接口）"
         )
-        guarded, auto_filled = ensure_behavior_coverage(
-            build_fallback_behavior_plan(fact_index), fact_index
-        )
-        diag.auto_filled_count = auto_filled
-        return guarded, diag
-
-    parsed_plan, used_fallback, parse_errs = _parse_plan_resilient(raw_dict, fact_index)
-    diag.used_schema_fallback = used_fallback
-    diag.warnings.extend(parse_errs)
-
-    if parsed_plan is None:
-        diag.used_schema_fallback = True
-        guarded, auto_filled = ensure_behavior_coverage(
-            build_fallback_behavior_plan(fact_index), fact_index
-        )
-        diag.auto_filled_count = auto_filled
-        return guarded, diag
-
-    # Only treat as full-plan schema validation failure when the output has no salvagable
-    # BehaviorUnit items; partial item-level salvage keeps valid items and increments retries.
-    if used_fallback and not parsed_plan.behaviors:
-        diag.used_schema_fallback = True
         guarded, auto_filled = ensure_behavior_coverage(
             build_fallback_behavior_plan(fact_index), fact_index
         )
