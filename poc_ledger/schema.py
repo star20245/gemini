@@ -74,6 +74,7 @@ class BehaviorUnit(BaseModel):
         "filter_query",
         "tree_event",
         "auto_load",
+        "other_ui",
     ]
     ui_label: Optional[str] = None
     is_write_op: bool
