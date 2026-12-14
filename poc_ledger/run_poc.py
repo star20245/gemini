@@ -126,7 +126,7 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
     )
     repo_root = Path(args.repo_root)
     client_dir = _resolve_client_dir(args)
-    max_fe_chars = int(getattr(args, "max_frontend_chars", 160_000))
+    max_fe_chars = int(getattr(args, "max_frontend_chars", 200_000))
 
     prefix_bundle: FrontendPrefixBundle = build_frontend_prefix(
         fact_index,
@@ -530,7 +530,7 @@ def main() -> None:
     p_s1.add_argument("--dir", required=True)
     p_s1.add_argument("--repo-root", required=True)
     _add_client_args(p_s1)
-    p_s1.add_argument("--max-frontend-chars", type=int, default=160_000)
+    p_s1.add_argument("--max-frontend-chars", type=int, default=200_000)
     p_s1.add_argument("--fe-batch-size", type=int, default=6, help="Max behaviors per S1b frontend extraction batch")
     p_s1.add_argument("--workers", type=int, default=4, help="Concurrent workers for S1b frontend batches")
     p_s1.add_argument("--skip-frontend-rules", action="store_true", help="Only run S1a behavior decomposition")

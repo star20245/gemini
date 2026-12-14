@@ -56,6 +56,8 @@ class FrontendRuleBatchOutput(BaseModel):
     extra_ui_behaviors: List[BehaviorUnit] = Field(default_factory=list)
 
 
+# NOTE: Do NOT override Literal enum fields (e.g., trigger_type, category, tier, kind) here so
+# render_pydantic_prompt_template renders all valid enum literals natively from Pydantic.
 _FE_BATCH_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "rules[].rule_id": "FE_R1",
     "rules[].action_ids": ["ACT_01"],
@@ -74,21 +76,19 @@ _FE_BATCH_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "extra_ui_behaviors[].action_id": "ACT_UI_01",
     "extra_ui_behaviors[].module_group": "界面交互",
     "extra_ui_behaviors[].name": "纯前端交互动作名称",
-    "extra_ui_behaviors[].trigger_type": "button",
     "extra_ui_behaviors[].is_write_op": False,
     "extra_ui_behaviors[].api_endpoints": [],
 }
 
 
-@dataclass
-class DecomposeDiagnostics:
+class DecomposeDiagnostics(BaseModel):
     llm_behaviors_count: int = 0
     covered_endpoints_by_llm: int = 0
     total_endpoints: int = 0
     auto_filled_count: int = 0
     format_retries: int = 0
     used_schema_fallback: bool = False
-    warnings: List[str] = field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
 
 
 @dataclass
@@ -167,7 +167,7 @@ def build_frontend_prefix(
     repo_root: Path,
     *,
     client_root: Optional[Path] = None,
-    max_frontend_chars: int = 160_000,
+    max_frontend_chars: int = 200_000,
 ) -> FrontendPrefixBundle:
     """Assemble full-page frontend source with line numbers (no narrow line-window slicing)
     as a deterministic shared prefix and record exact observed line spans per file."""
@@ -253,7 +253,7 @@ def build_decompose_prompts(
     repo_root: Path,
     *,
     client_root: Optional[Path] = None,
-    max_frontend_chars: int = 160_000,
+    max_frontend_chars: int = 200_000,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[str, str]:
     """Step S1a: Build prompt over full-page frontend source + lightweight backend endpoint table."""
@@ -279,7 +279,7 @@ def build_decompose_prompts(
         "- 每个后端接口（METHOD /path）必须且准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
         "- 纯前端子组件或无后端接口的独立界面动作，允许单独拆出 BehaviorUnit 并置 `api_endpoints: []`。\n"
         "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
-        "- 本阶段**不需要**产出 RuleAtom（前端规则由紧随的 S1b 统一抽齐，后端规则由 S2 后端按需取证）。\n"
+        "- **输出保持精炼**：本阶段不需要产出 RuleAtom，且每个 BehaviorUnit 的 `anchors` 可留空或仅保留 1 个核心触发锚点（详细源码锚点留给 S1b 与 S2 阶段）。\n"
         "- 仅输出合法的 BehaviorPlan JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
     )
@@ -358,7 +358,7 @@ def build_frontend_extraction_prompts(
     """Step S1b: Build a tool-less extraction prompt sharing the exact immutable frontend prefix
     for a bounded batch of behaviors."""
     ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
-    all_action_目录 = [
+    all_actions_index = [
         {
             "action_id": b.action_id,
             "module_group": b.module_group,
@@ -406,7 +406,7 @@ def build_frontend_extraction_prompts(
         "- 表单校验规则（必填/格式/日期禁用/动态取消必填/文件名解析回填等）\n"
         "- 弹窗与二次确认、防重提交/禁用状态、控件显隐与按钮权限守卫\n"
         "- 列表列渲染/颜色/悬浮提示、快捷标签与筛选联动、本地过滤、定时轮询或失败回退提示\n"
-        "- 若发现源码中存在未纳入目标动作的独立纯前端组件/界面功能（无后端接口），可在 `extra_ui_behaviors` 补充（`api_endpoints: []`）。\n\n"
+        "- 若发现源码中存在未纳入目标动作的独立纯前端组件/界面功能（无后端接口），可在 `extra_ui_behaviors` 补充（`api_endpoints: []`，`trigger_type` 严格使用模板列出的枚举值）。\n\n"
         "硬性防幻觉与口径纪律：\n"
         "1. 每条 RuleAtom 必须挂在至少一个本批 `action_ids`（或你新增的 `extra_ui_behaviors[].action_id`）下，且 `anchors` 必须使用 `tier=\"frontend\"` 及本前缀中真实存在的文件与行号。\n"
         "2. 每条规则必须**语义自包含**，禁止在文本中引用 `R1`/`FE_R1`/`BR_xxx` 等临时编号；排除纯样板与无关实现符号。\n"
@@ -417,7 +417,7 @@ def build_frontend_extraction_prompts(
     user_prompt = (
         f"## 页面: {plan.page_title} (`{plan.entry_id}`)\n\n"
         f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}\n\n"
-        f"## 全页动作总览（供区分归属边界）\n{json.dumps(all_action_目录, ensure_ascii=False, indent=2)}\n\n"
+        f"## 全页动作总览（供区分归属边界）\n{json.dumps(all_actions_index, ensure_ascii=False, indent=2)}\n\n"
         f"## 本批重点提取的目标动作（共 {len(target_items)} 个）\n{json.dumps(target_items, ensure_ascii=False, indent=2)}\n\n"
         f"## 完整前端源码前缀（与同页其他 S1b 批次完全一致，便于命中 KV Prefix Cache）\n"
         + prefix_bundle.prefix_text
@@ -541,7 +541,7 @@ def _run_toolless_json_call(
     schema_cls: type[BaseModel],
     template_json: str,
     max_retries: int = 2,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
 ) -> Tuple[Optional[Dict[str, Any]], int, List[str]]:
     """Execute a tool-less JSON LLM call with schema & truncation self-correction."""
     messages: List[Dict[str, Any]] = [
@@ -621,7 +621,7 @@ def decompose_behaviors_with_diagnostics(
     provider: IModelProvider,
     *,
     client_root: Optional[Path] = None,
-    max_frontend_chars: int = 160_000,
+    max_frontend_chars: int = 200_000,
     max_format_retries: int = 2,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
@@ -669,7 +669,7 @@ def decompose_behaviors_with_diagnostics(
                     tools=None,
                     tool_choice=None,
                     temperature=0.0,
-                    max_tokens=8192,
+                    max_tokens=16384,
                     reasoning_effort=effort,
                     response_schema=BehaviorPlan if use_schema else None,
                 )
@@ -692,7 +692,7 @@ def decompose_behaviors_with_diagnostics(
                 messages.append(
                     {
                         "role": "user",
-                        "content": "上一轮输出因触及长度上限被截断，请精简字段措辞并输出完整合法的 BehaviorPlan JSON。",
+                        "content": "上一轮输出因触及长度上限被截断，请精简字段措辞（anchors 留空即可）并输出完整合法的 BehaviorPlan JSON。",
                     }
                 )
                 continue
@@ -785,7 +785,7 @@ def decompose_behaviors(
     provider: IModelProvider,
     *,
     client_root: Optional[Path] = None,
-    max_frontend_chars: int = 160_000,
+    max_frontend_chars: int = 200_000,
     max_format_retries: int = 2,
 ) -> BehaviorPlan:
     plan, _ = decompose_behaviors_with_diagnostics(
@@ -806,7 +806,7 @@ def extract_frontend_rules_with_shared_prefix(
     provider: IModelProvider,
     *,
     client_root: Optional[Path] = None,
-    max_frontend_chars: int = 160_000,
+    max_frontend_chars: int = 200_000,
     max_actions_per_batch: int = 6,
     max_format_retries: int = 2,
     workers: int = 4,
@@ -838,7 +838,7 @@ def extract_frontend_rules_with_shared_prefix(
             schema_cls=FrontendRuleBatchOutput,
             template_json=template,
             max_retries=max_format_retries,
-            max_tokens=8192,
+            max_tokens=16384,
         )
         if not isinstance(raw_dict, dict):
             return [], [], [], [*warns, f"批次 {b_idx + 1} 未返回合法 JSON"]
