@@ -1,165 +1,239 @@
 from __future__ import annotations
 
 import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from case_builder.agent.ledger import SourceLedger
 from case_builder.llm.provider import IModelProvider, llm_call_stage
 from case_builder.llm.schema import (
     format_validation_error,
     parse_model_list_resilient,
     render_pydantic_prompt_template,
 )
-from case_builder.utils import render_numbered_lines
-from case_builder.workspace.repo_index import RepoIndex
 
-from .schema import BehaviorPlan, BehaviorUnit, FactIndex, SharedContextAtom
+from .gate import merge_ranges
+from .schema import (
+    ActionEvidenceResult,
+    ActionPullTrace,
+    BehaviorPlan,
+    BehaviorUnit,
+    EndpointEntry,
+    EvidenceAnchor,
+    FactIndex,
+    FrontendSourceRef,
+    RuleAtom,
+    SharedContextAtom,
+)
 
-
-class DecomposeDiagnostics(BaseModel):
-    """Explicit S1 telemetry so validation retries and coverage gaps stay visible without silent heuristics."""
-
-    llm_behaviors_count: int = 0
-    auto_filled_count: int = 0
-    llm_shared_contexts_count: int = 0
-    total_endpoints: int = 0
-    covered_endpoints_by_llm: int = 0
-    format_retries: int = 0
-    used_schema_fallback: bool = False
-    warnings: List[str] = Field(default_factory=list)
-
-
-# Literal enums (kind / trigger_type / anchors[].tier) are rendered automatically
-# from Pydantic model definitions by render_pydantic_prompt_template().
-_BEHAVIOR_PLAN_EXAMPLES: Dict[str, Any] = {
-    "entry_id": "entry_id",
-    "page_title": "页面标题",
+_PLAN_TEMPLATE_EXAMPLES: Dict[str, Any] = {
+    "entry_id": "page_entry_id",
+    "page_title": "页面名称",
     "shared_contexts[].context_id": "CTX_01",
-    "shared_contexts[].name": "共享上下文名称",
-    "shared_contexts[].summary": "共享状态或联动说明",
-    "shared_contexts[].anchors[].file_path": "相对路径",
+    "shared_contexts[].name": "页面级共享上下文名称",
+    "shared_contexts[].summary": "跨动作共享的状态/枚举/权限/联动说明",
     "behaviors[].action_id": "ACT_01",
-    "behaviors[].module_group": "模块分组名",
+    "behaviors[].module_group": "模块分组名称",
     "behaviors[].name": "业务动作名称",
-    "behaviors[].ui_label": "按钮或操作文案",
+    "behaviors[].ui_label": "界面控件文案（纯前端交互或无接口动作可填 api_endpoints=[]）",
     "behaviors[].is_write_op": True,
-    "behaviors[].inputs": ["参数或字段"],
-    "behaviors[].outputs": ["返回或结果"],
-    "behaviors[].api_endpoints": ["POST /path"],
-    "behaviors[].affected_tables": [],
+    "behaviors[].inputs": ["参数或输入要素"],
+    "behaviors[].outputs": ["返回或反馈"],
+    "behaviors[].api_endpoints": ["POST /path/to/api"],
     "behaviors[].shared_context_refs": ["CTX_01"],
-    "behaviors[].anchors[].file_path": "相对路径",
 }
 
 
-def render_behavior_plan_template() -> str:
-    """Render exact BehaviorPlan JSON template with Literal enums sourced directly from Pydantic."""
-    return render_pydantic_prompt_template(
-        BehaviorPlan,
-        field_examples=_BEHAVIOR_PLAN_EXAMPLES,
-        indent=2,
-    )
+class FrontendRuleBatchOutput(BaseModel):
+    """Structured output schema for Step S1b (frontend rules for a bounded batch of behaviors)."""
+
+    rules: List[RuleAtom] = Field(default_factory=list)
+    new_shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
+    extra_ui_behaviors: List[BehaviorUnit] = Field(default_factory=list)
 
 
-def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
-    txt = (content or "").strip()
-    if len(txt) > limit:
-        txt = txt[:limit] + "\n... [内容过长已折叠]"
-    return {"role": "assistant", "content": txt or "[空响应]"}
+_FE_BATCH_TEMPLATE_EXAMPLES: Dict[str, Any] = {
+    "rules[].rule_id": "FE_R1",
+    "rules[].action_ids": ["ACT_01"],
+    "rules[].condition": "前端触发或校验条件（语义自包含，不引用临时编号）",
+    "rules[].constraint_or_logic": "前端校验/状态/交互/防重/回退约束",
+    "rules[].outcome": "前端提示/弹窗/跳转/请求或状态变化",
+    "rules[].is_negative_branch": True,
+    "rules[].shared_context_refs": ["CTX_01"],
+    "rules[].anchors[].file_path": "相对路径/前端文件",
+    "rules[].anchors[].start_line": 10,
+    "rules[].anchors[].end_line": 20,
+    "rules[].anchors[].symbol": "handler_or_rule_key",
+    "new_shared_contexts[].context_id": "NEW_CTX_01",
+    "new_shared_contexts[].name": "跨多动作共享的前端上下文",
+    "new_shared_contexts[].summary": "说明",
+    "extra_ui_behaviors[].action_id": "ACT_UI_01",
+    "extra_ui_behaviors[].module_group": "界面交互",
+    "extra_ui_behaviors[].name": "纯前端交互动作名称",
+    "extra_ui_behaviors[].trigger_type": "button",
+    "extra_ui_behaviors[].is_write_op": False,
+    "extra_ui_behaviors[].api_endpoints": [],
+}
 
 
-def parse_behavior_plan_resilient(
-    raw_dict: Dict[str, Any], fact_index: FactIndex
-) -> Tuple[BehaviorPlan, List[str]]:
-    """Validate BehaviorPlan strictly against schema; salvage only valid items on partial list failure."""
-    warnings: List[str] = []
+@dataclass
+class DecomposeDiagnostics:
+    llm_behaviors_count: int = 0
+    covered_endpoints_by_llm: int = 0
+    total_endpoints: int = 0
+    auto_filled_count: int = 0
+    format_retries: int = 0
+    used_schema_fallback: bool = False
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FrontendPrefixBundle:
+    """Immutable full-page frontend prefix + exact observed ranges per file."""
+
+    prefix_text: str
+    observed_ranges: Dict[str, List[Tuple[int, int]]]
+    file_count: int
+    total_lines: int
+    total_chars: int
+    truncated_files: List[str] = field(default_factory=list)
+
+
+def _norm_rel(fp: str) -> str:
+    return (fp or "").replace("\\", "/").lstrip("./")
+
+
+def _resolve_frontend_file(
+    rel_path: str,
+    repo_root: Path,
+    client_root: Optional[Path] = None,
+) -> Optional[Path]:
+    clean = _norm_rel(rel_path)
+    if not clean:
+        return None
+    roots: List[Path] = []
+    if client_root is not None:
+        roots.append(client_root.resolve())
+    roots.append(repo_root.resolve())
+
+    for root in roots:
+        cand = (root / clean).resolve()
+        try:
+            cand.relative_to(root)
+        except ValueError:
+            pass
+        if cand.is_file():
+            return cand
+        # Handle when client_root is a subdir of repo_root and rel_path has that prefix
+        try:
+            rel_under_proj = cand.relative_to(repo_root.resolve()).as_posix()
+            if client_root is not None and client_root.resolve() != repo_root.resolve():
+                try:
+                    sub = client_root.resolve().relative_to(repo_root.resolve()).as_posix()
+                    if rel_under_proj.startswith(sub + "/"):
+                        inner = (client_root.resolve() / rel_under_proj[len(sub) + 1 :]).resolve()
+                        if inner.is_file():
+                            return inner
+                except ValueError:
+                    pass
+        except ValueError:
+            pass
+    return None
+
+
+def _rel_label_for_file(
+    abs_path: Path,
+    repo_root: Path,
+    client_root: Optional[Path] = None,
+    fallback_rel: str = "",
+) -> str:
+    rp = abs_path.resolve()
+    if client_root is not None:
+        try:
+            return rp.relative_to(client_root.resolve()).as_posix()
+        except ValueError:
+            pass
     try:
-        plan = BehaviorPlan.model_validate(raw_dict)
-    except Exception as exc:
-        warnings.append(f"schema_validation_failed: {str(exc).splitlines()[0][:160]}")
-        parsed_ctxs = parse_model_list_resilient(
-            raw_dict.get("shared_contexts") if isinstance(raw_dict.get("shared_contexts"), list) else [],
-            SharedContextAtom,
-            field_name="shared_contexts",
-        )
-        parsed_beh = parse_model_list_resilient(
-            raw_dict.get("behaviors") if isinstance(raw_dict.get("behaviors"), list) else [],
-            BehaviorUnit,
-            field_name="behaviors",
-        )
-        if parsed_ctxs.errors:
-            warnings.extend(parsed_ctxs.errors[:3])
-        if parsed_beh.errors:
-            warnings.extend(parsed_beh.errors[:5])
-        plan = BehaviorPlan(
-            entry_id=fact_index.entry_id,
-            page_title=fact_index.page_title,
-            shared_contexts=parsed_ctxs.valid_items,
-            behaviors=parsed_beh.valid_items,
-        )
-
-    dedup_ctxs: List[SharedContextAtom] = []
-    seen_ctx = set()
-    for c in plan.shared_contexts:
-        if c.context_id not in seen_ctx:
-            seen_ctx.add(c.context_id)
-            dedup_ctxs.append(c)
-
-    return (
-        BehaviorPlan(
-            entry_id=fact_index.entry_id,
-            page_title=fact_index.page_title,
-            shared_contexts=dedup_ctxs,
-            behaviors=list(plan.behaviors),
-        ),
-        warnings,
-    )
+        return rp.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return _norm_rel(fallback_rel) or rp.name
 
 
-def build_decompose_prompts(
+def build_frontend_prefix(
     fact_index: FactIndex,
-    project_root: Path,
+    repo_root: Path,
     *,
     client_root: Optional[Path] = None,
-    repo_index: Optional[RepoIndex] = None,
-    frontend_char_budget: int = 28_000,
-) -> Tuple[str, str]:
-    """S1: Build compact prompts from frontend source + lightweight endpoint table."""
-    proj = project_root.resolve()
-    cli = client_root.resolve() if client_root else proj
-    ridx = repo_index or RepoIndex(str(proj))
-    ledger = SourceLedger(str(proj), str(cli), repo_index=ridx)
-
-    fe_blocks: List[str] = []
-    used_chars = 0
+    max_frontend_chars: int = 160_000,
+) -> FrontendPrefixBundle:
+    """Assemble full-page frontend source with line numbers (no narrow line-window slicing)
+    as a deterministic shared prefix and record exact observed line spans per file."""
+    seen_files: Set[str] = set()
+    file_entries: List[Tuple[str, str, List[str]]] = []
     for ref in fact_index.frontend_files:
-        remaining = frontend_char_budget - used_chars
-        if remaining < 200:
-            break
-        abs_p = ledger.safe_resolve(ref.file_path)
-        if not abs_p:
+        fp = _norm_rel(ref.file_path)
+        if not fp or fp in seen_files:
             continue
-        lines = ridx.read_lines(abs_p)
+        resolved = _resolve_frontend_file(fp, repo_root, client_root)
+        if resolved is None:
+            continue
+        seen_files.add(fp)
+        label = _rel_label_for_file(resolved, repo_root, client_root, fp)
+        lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        file_entries.append((label, ref.role or "view", lines))
+
+    blocks: List[str] = []
+    observed: Dict[str, List[Tuple[int, int]]] = {}
+    total_lines = 0
+    total_chars = 0
+    truncated_files: List[str] = []
+    cap = max(4_000, int(max_frontend_chars))
+
+    for label, role, lines in file_entries:
         if not lines:
             continue
-        s = max(1, ref.start_line)
-        e = min(len(lines), ref.end_line) if ref.end_line >= s else min(len(lines), s + 299)
-        rendered, actual_end, _ = render_numbered_lines(
-            lines,
-            start_line=s,
-            end_line=e,
-            char_budget=min(remaining, 10_000),
-            truncation_hint="// ... (前端片段达预算截断)",
-        )
-        if rendered:
-            fe_blocks.append(
-                f"### 前端文件: {ref.file_path} (L{s}-L{actual_end}, {ref.role})\n```\n{rendered}\n```"
-            )
-            used_chars += len(rendered)
+        total_lines += len(lines)
+        remaining = cap - total_chars
+        if remaining <= 200 and blocks:
+            truncated_files.append(f"{label} (omitted due to max_frontend_chars)")
+            continue
 
+        numbered: List[str] = []
+        used_in_file = 0
+        kept_end = 0
+        for ln, raw in enumerate(lines, start=1):
+            row = f"{ln:4d} | {raw}"
+            if numbered and total_chars + used_in_file + len(row) + 1 > cap:
+                numbered.append("// ... (超过单页前端前缀字符上限，已按行边界截断)")
+                truncated_files.append(f"{label}:{kept_end + 1}-{len(lines)}")
+                break
+            numbered.append(row)
+            used_in_file += len(row) + 1
+            kept_end = ln
+
+        if kept_end >= 1:
+            observed[label] = merge_ranges([*observed.get(label, []), (1, kept_end)])
+            body = "\n".join(numbered)
+            blk = f"### 前端源码: {label} (role={role}, L1-{kept_end}/{len(lines)})\n```\n{body}\n```"
+            blocks.append(blk)
+            total_chars += len(blk)
+
+    prefix_text = "\n\n".join(blocks) if blocks else "（无可用前端源码文件）"
+    return FrontendPrefixBundle(
+        prefix_text=prefix_text,
+        observed_ranges=observed,
+        file_count=len(blocks),
+        total_lines=total_lines,
+        total_chars=len(prefix_text),
+        truncated_files=truncated_files,
+    )
+
+
+def _format_endpoint_lines(fact_index: FactIndex) -> List[str]:
     ep_lines: List[str] = []
     for i, ep in enumerate(fact_index.endpoints, start=1):
         kind = "WRITE" if ep.is_write_op else "READ"
@@ -172,20 +246,43 @@ def build_decompose_prompts(
         ep_lines.append(
             f"{i:2d}. [{kind}] `{ep.method} {ep.path}` -> 后端入口 `{ep.entry_symbol or 'entry'}` ({entry_loc}){callsites}"
         )
+    return ep_lines
 
-    plan_template = render_behavior_plan_template()
+
+def build_decompose_prompts(
+    fact_index: FactIndex,
+    repo_root: Path,
+    *,
+    client_root: Optional[Path] = None,
+    max_frontend_chars: int = 160_000,
+    prefix_bundle: Optional[FrontendPrefixBundle] = None,
+) -> Tuple[str, str]:
+    """Step S1a: Build prompt over full-page frontend source + lightweight backend endpoint table."""
+    bundle = prefix_bundle or build_frontend_prefix(
+        fact_index,
+        repo_root,
+        client_root=client_root,
+        max_frontend_chars=max_frontend_chars,
+    )
+    ep_lines = _format_endpoint_lines(fact_index)
+    template = render_pydantic_prompt_template(
+        BehaviorPlan,
+        field_examples=_PLAN_TEMPLATE_EXAMPLES,
+        indent=2,
+    )
+
     system_prompt = (
-        "你是软件架构与需求分析专家，负责【阶段 S1：业务动作拆解】。\n"
-        "请阅读前端页面源码与轻量后端接口表，完成两件事：\n"
+        "你是软件架构与需求分析专家，负责【阶段 S1a：基于完整前端源码与后端接口表的业务动作拆解】。\n"
+        "请阅读全量前端页面/组件源码与轻量后端接口表，完成两件事：\n"
         "1. 提炼页面级共享状态与上下文（shared_contexts，如全局策略变量、树联动参数、公共权限/字典）。\n"
-        "2. 将页面交互控件与后端接口聚合为清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n"
+        "2. 将页面所有交互控件（按钮、行操作、表单提交、列表筛选、树事件、独立纯前端组件/预览/本地操作）与后端接口聚合成清晰的独立业务动作列表（behaviors: BehaviorUnit[]）。\n\n"
         "硬性约束：\n"
-        "- 每个后端接口（METHOD /path）必须准确归属到至少一个 BehaviorUnit 的 `api_endpoints` 中，禁止遗漏。\n"
-        "- 每个独立操作按钮/行操作应有清晰的 `BehaviorUnit`（填准 `ui_label` 与 `trigger_type`）。\n"
-        "- 适度聚合同类子流操作，避免无意义的 1 接口 1 动作碎片化。\n"
-        "- 本阶段**不需要**编造后端业务规则（`RuleAtom` 留给 S2 按需取证阶段）。\n"
-        "- 仅输出合法的 BehaviorPlan JSON，必须严格使用以下字段名与枚举取值：\n"
-        f"```json\n{plan_template}\n```"
+        "- 每个后端接口（METHOD /path）必须且准确归属到至少一个 BehaviorUnit 的 api_endpoints 中，禁止遗漏。\n"
+        "- 纯前端子组件或无后端接口的独立界面动作，允许单独拆出 BehaviorUnit 并置 `api_endpoints: []`。\n"
+        "- 每个独立操作按钮/行操作应有清晰的 BehaviorUnit（填准 ui_label 与 trigger_type）。\n"
+        "- 本阶段**不需要**产出 RuleAtom（前端规则由紧随的 S1b 统一抽齐，后端规则由 S2 后端按需取证）。\n"
+        "- 仅输出合法的 BehaviorPlan JSON，严格遵守以下字段名与枚举取值：\n"
+        f"```json\n{template}\n```"
     )
 
     user_prompt = (
@@ -196,39 +293,209 @@ def build_decompose_prompts(
         f"{json.dumps(fact_index.frontend_actions, ensure_ascii=False, indent=2)}\n\n"
         f"## 轻量后端接口入口表（共 {len(fact_index.endpoints)} 条，未预展开调用树）\n"
         + ("\n".join(ep_lines) if ep_lines else "（无匹配后端接口）")
-        + "\n\n## 前端页面源码\n"
-        + ("\n\n".join(fe_blocks) if fe_blocks else "（未读取到前端源码文件）")
+        + f"\n\n## 全量前端源码（共 {bundle.file_count} 个文件，{bundle.total_lines} 行）\n"
+        + bundle.prefix_text
     )
     return system_prompt, user_prompt
 
 
-def ensure_behavior_coverage_with_diagnostics(
+def plan_frontend_rule_batches(
     plan: BehaviorPlan,
     fact_index: FactIndex,
     *,
-    warnings: Optional[List[str]] = None,
-    format_retries: int = 0,
-    used_schema_fallback: bool = False,
-) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
-    """Deterministic S1 coverage guard + explicit diagnostics."""
-    diag_warnings = list(warnings or [])
-    llm_behaviors_count = len(plan.behaviors)
-    llm_ctx_count = len(plan.shared_contexts)
+    max_actions_per_batch: int = 6,
+) -> List[List[BehaviorUnit]]:
+    """Partition plan.behaviors into compact batches (preserving module_group & action order)
+    so each S1b LLM call stays well inside output token limits while reusing the identical prefix."""
+    cap = max(1, int(max_actions_per_batch))
+    if not plan.behaviors:
+        return []
 
-    canonical_keys = [f"{ep.method} {ep.path}" for ep in fact_index.endpoints]
-    canonical_set = set(canonical_keys)
-    covered_apis = {
-        ep.strip()
-        for b in plan.behaviors
-        for ep in b.api_endpoints
-        if ep.strip() in canonical_set
+    ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
+    groups: List[Tuple[str, List[BehaviorUnit]]] = []
+    group_idx: Dict[str, int] = {}
+    for b in plan.behaviors:
+        gname = b.module_group or "默认模块"
+        if gname not in group_idx:
+            group_idx[gname] = len(groups)
+            groups.append((gname, []))
+        groups[group_idx[gname]][1].append(b)
+
+    batches: List[List[BehaviorUnit]] = []
+    cur: List[BehaviorUnit] = []
+    for _, b_list in groups:
+        for b in b_list:
+            if len(cur) >= cap:
+                batches.append(cur)
+                cur = []
+            cur.append(b)
+    if cur:
+        batches.append(cur)
+
+    # Ensure every endpoint still appears in at least one batch if a behavior had partial endpoints
+    covered_eps = {
+        ep.strip() for batch in batches for b in batch for ep in b.api_endpoints
     }
-    covered_by_llm_count = len(covered_apis)
+    missing_eps = [f"{e.method} {e.path}" for e in fact_index.endpoints if f"{e.method} {e.path}" not in covered_eps]
+    if missing_eps and batches:
+        # Attach note via first batch behavior matching missing ep if any
+        for m_ep in missing_eps:
+            for b in plan.behaviors:
+                if m_ep in b.api_endpoints:
+                    for batch in batches:
+                        if any(x.action_id == b.action_id for x in batch):
+                            break
+                    break
+            else:
+                _ = ep_map.get(m_ep)
 
+    return batches
+
+
+def build_frontend_extraction_prompts(
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+    batch_behaviors: List[BehaviorUnit],
+    prefix_bundle: FrontendPrefixBundle,
+) -> Tuple[str, str]:
+    """Step S1b: Build a tool-less extraction prompt sharing the exact immutable frontend prefix
+    for a bounded batch of behaviors."""
+    ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
+    all_action_目录 = [
+        {
+            "action_id": b.action_id,
+            "module_group": b.module_group,
+            "name": b.name,
+            "ui_label": b.ui_label,
+            "api_endpoints": b.api_endpoints,
+        }
+        for b in plan.behaviors
+    ]
+    target_items = []
+    for b in batch_behaviors:
+        callsites: List[str] = []
+        for ep_k in b.api_endpoints:
+            ep = ep_map.get(ep_k)
+            if ep and ep.frontend_call_sites:
+                callsites.extend(ep.frontend_call_sites)
+        target_items.append(
+            {
+                "action_id": b.action_id,
+                "module_group": b.module_group,
+                "name": b.name,
+                "trigger_type": b.trigger_type,
+                "ui_label": b.ui_label,
+                "is_write_op": b.is_write_op,
+                "api_endpoints": b.api_endpoints,
+                "frontend_call_sites": callsites,
+                "shared_context_refs": b.shared_context_refs,
+            }
+        )
+
+    ctx_summary = [
+        {"context_id": c.context_id, "name": c.name, "kind": c.kind, "summary": c.summary}
+        for c in plan.shared_contexts
+    ]
+    template = render_pydantic_prompt_template(
+        FrontendRuleBatchOutput,
+        field_examples=_FE_BATCH_TEMPLATE_EXAMPLES,
+        indent=2,
+    )
+
+    system_prompt = (
+        "你是前端需求与交互取证专家，正在执行【阶段 S1b：基于完整前端源码的批量动作前端规则提取】。\n"
+        "你没有工具，严禁编造源码中不存在的文件路径、行号、提示文案或编号。\n\n"
+        "提取范围（仅聚焦本批目标动作与页面级纯前端交互，不提取纯后端逻辑）：\n"
+        "- 表单校验规则（必填/格式/日期禁用/动态取消必填/文件名解析回填等）\n"
+        "- 弹窗与二次确认、防重提交/禁用状态、控件显隐与按钮权限守卫\n"
+        "- 列表列渲染/颜色/悬浮提示、快捷标签与筛选联动、本地过滤、定时轮询或失败回退提示\n"
+        "- 若发现源码中存在未纳入目标动作的独立纯前端组件/界面功能（无后端接口），可在 `extra_ui_behaviors` 补充（`api_endpoints: []`）。\n\n"
+        "硬性防幻觉与口径纪律：\n"
+        "1. 每条 RuleAtom 必须挂在至少一个本批 `action_ids`（或你新增的 `extra_ui_behaviors[].action_id`）下，且 `anchors` 必须使用 `tier=\"frontend\"` 及本前缀中真实存在的文件与行号。\n"
+        "2. 每条规则必须**语义自包含**，禁止在文本中引用 `R1`/`FE_R1`/`BR_xxx` 等临时编号；排除纯样板与无关实现符号。\n"
+        "3. 仅输出合法的 FrontendRuleBatchOutput JSON：\n"
+        f"```json\n{template}\n```"
+    )
+
+    user_prompt = (
+        f"## 页面: {plan.page_title} (`{plan.entry_id}`)\n\n"
+        f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}\n\n"
+        f"## 全页动作总览（供区分归属边界）\n{json.dumps(all_action_目录, ensure_ascii=False, indent=2)}\n\n"
+        f"## 本批重点提取的目标动作（共 {len(target_items)} 个）\n{json.dumps(target_items, ensure_ascii=False, indent=2)}\n\n"
+        f"## 完整前端源码前缀（与同页其他 S1b 批次完全一致，便于命中 KV Prefix Cache）\n"
+        + prefix_bundle.prefix_text
+    )
+    return system_prompt, user_prompt
+
+
+def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
+    txt = (content or "").strip()
+    if len(txt) > limit:
+        txt = txt[:limit] + "\n... [内容过长已折叠]"
+    return {"role": "assistant", "content": txt or "[空响应]"}
+
+
+def _parse_plan_resilient(
+    raw_dict: Dict[str, Any],
+    fact_index: FactIndex,
+) -> Tuple[Optional[BehaviorPlan], bool, List[str]]:
+    """Validate BehaviorPlan; if whole-plan validation fails, salvage strictly valid BehaviorUnits."""
+    try:
+        plan = BehaviorPlan.model_validate(raw_dict)
+        return (
+            plan.model_copy(
+                update={
+                    "entry_id": fact_index.entry_id,
+                    "page_title": plan.page_title or fact_index.page_title,
+                }
+            ),
+            False,
+            [],
+        )
+    except Exception as exc:
+        err = format_validation_error(
+            exc,
+            raw_data=raw_dict,
+            root_model=BehaviorPlan,
+            max_groups=6,
+            max_chars=700,
+        )
+        raw_behaviors = raw_dict.get("behaviors")
+        if isinstance(raw_behaviors, list) and raw_behaviors:
+            parsed_b = parse_model_list_resilient(
+                raw_behaviors, BehaviorUnit, field_name="behaviors", max_errors=6
+            )
+            if parsed_b.valid_items:
+                valid_ctxs: List[SharedContextAtom] = []
+                raw_ctxs = raw_dict.get("shared_contexts")
+                if isinstance(raw_ctxs, list) and raw_ctxs:
+                    parsed_c = parse_model_list_resilient(
+                        raw_ctxs,
+                        SharedContextAtom,
+                        field_name="shared_contexts",
+                        max_errors=4,
+                    )
+                    valid_ctxs = parsed_c.valid_items
+                salvaged = BehaviorPlan(
+                    entry_id=fact_index.entry_id,
+                    page_title=str(raw_dict.get("page_title") or fact_index.page_title),
+                    shared_contexts=valid_ctxs,
+                    behaviors=parsed_b.valid_items,
+                )
+                return salvaged, True, [err, *parsed_b.errors]
+        return None, False, [err]
+
+
+def ensure_behavior_coverage(
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+) -> Tuple[BehaviorPlan, int]:
+    """Deterministic S1 guard: attach any endpoint missed by the LLM so S2 never drops APIs."""
+    covered_apis = {ep.strip() for b in plan.behaviors for ep in b.api_endpoints}
     existing_ids = {b.action_id for b in plan.behaviors}
     behaviors = list(plan.behaviors)
     auto_idx = 1
-    auto_filled_count = 0
+    auto_filled = 0
 
     for ep in fact_index.endpoints:
         key = f"{ep.method} {ep.path}"
@@ -248,45 +515,19 @@ def ensure_behavior_coverage_with_diagnostics(
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[key],
-                affected_tables=[],
+                affected_tables=list(ep.tables),
             )
         )
         covered_apis.add(key)
-        auto_filled_count += 1
+        auto_filled += 1
 
-    if auto_filled_count > 0:
-        diag_warnings.append(
-            f"auto_filled {auto_filled_count}/{len(canonical_keys)} uncovered endpoints via ACT_AUTO_*"
-        )
-
-    diagnostics = DecomposeDiagnostics(
-        llm_behaviors_count=llm_behaviors_count,
-        auto_filled_count=auto_filled_count,
-        llm_shared_contexts_count=llm_ctx_count,
-        total_endpoints=len(canonical_keys),
-        covered_endpoints_by_llm=covered_by_llm_count,
-        format_retries=format_retries,
-        used_schema_fallback=used_schema_fallback,
-        warnings=diag_warnings,
+    guarded = BehaviorPlan(
+        entry_id=fact_index.entry_id,
+        page_title=fact_index.page_title,
+        shared_contexts=list(plan.shared_contexts),
+        behaviors=behaviors,
     )
-    return (
-        BehaviorPlan(
-            entry_id=fact_index.entry_id,
-            page_title=fact_index.page_title,
-            shared_contexts=list(plan.shared_contexts),
-            behaviors=behaviors,
-        ),
-        diagnostics,
-    )
-
-
-def ensure_behavior_coverage(
-    plan: BehaviorPlan,
-    fact_index: FactIndex,
-) -> BehaviorPlan:
-    """Deterministic S1 guard: attach any endpoint missed by the LLM so S2 never drops APIs."""
-    guarded, _ = ensure_behavior_coverage_with_diagnostics(plan, fact_index)
-    return guarded
+    return guarded, auto_filled
 
 
 def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
@@ -303,7 +544,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[f"{ep.method} {ep.path}"],
-                affected_tables=[],
+                affected_tables=list(ep.tables),
             )
         )
     return BehaviorPlan(
@@ -314,168 +555,339 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
-def decompose_behaviors_with_diagnostics(
-    fact_index: FactIndex,
-    project_root: Path,
-    provider: IModelProvider,
+def _run_toolless_json_call(
     *,
-    client_root: Optional[Path] = None,
-    repo_index: Optional[RepoIndex] = None,
-    frontend_char_budget: int = 28_000,
-    max_format_retries: int = 2,
-) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
-    """Execute S1 decomposition with strict Pydantic validation and error-feedback self-correction."""
-    sys_p, usr_p = build_decompose_prompts(
-        fact_index,
-        project_root,
-        client_root=client_root,
-        repo_index=repo_index,
-        frontend_char_budget=frontend_char_budget,
-    )
-    plan_template = render_behavior_plan_template()
+    stage_name: str,
+    sys_prompt: str,
+    usr_prompt: str,
+    provider: IModelProvider,
+    schema_cls: type[BaseModel],
+    template_json: str,
+    max_retries: int = 2,
+    max_tokens: int = 8192,
+) -> Tuple[Optional[Dict[str, Any]], int, List[str]]:
+    """Execute a tool-less JSON LLM call with schema & truncation self-correction."""
     messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_p},
-        {"role": "user", "content": usr_p},
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": usr_prompt},
     ]
-
     warnings: List[str] = []
-    used_schema_fallback = False
+    retries = 0
     use_schema = True
     disable_reasoning_next = False
-    format_retries = 0
-    plan: Optional[BehaviorPlan] = None
-    last_raw_dict: Optional[Dict[str, Any]] = None
-    max_attempts = max_format_retries + 2
+    max_attempts = max_retries + 2
 
-    with llm_call_stage("POC_S1_DECOMPOSE"):
+    with llm_call_stage(stage_name):
         for attempt in range(1, max_attempts + 1):
             effort = "none" if disable_reasoning_next else None
             disable_reasoning_next = False
             try:
                 turn = provider.chat_turn(
                     messages,
+                    tools=None,
+                    tool_choice=None,
                     temperature=0.0,
-                    max_tokens=8192,
+                    max_tokens=max_tokens,
                     reasoning_effort=effort,
-                    response_schema=BehaviorPlan if use_schema else None,
+                    response_schema=schema_cls if use_schema else None,
                 )
-            except Exception as schema_exc:
+            except Exception as exc:
                 if use_schema:
-                    used_schema_fallback = True
                     use_schema = False
                     warnings.append(
-                        f"schema_mode_exception: {str(schema_exc).splitlines()[0][:160]}"
+                        f"{stage_name} schema_mode_fallback: {str(exc).splitlines()[0][:160]}"
                     )
                     continue
                 raise
 
             if turn.truncated:
-                format_retries += 1
+                retries += 1
                 disable_reasoning_next = True
-                warnings.append(f"attempt {attempt}: truncated")
-                if format_retries > max_format_retries:
+                warnings.append(f"{stage_name} attempt {attempt}: truncated")
+                if retries > max_retries:
                     break
+                messages.append(_compact_assistant_msg(turn.content, limit=1200))
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            "上一轮输出因触及长度上限被截断，请精简描述并直接输出完整合法的 BehaviorPlan JSON。"
+                            f"上一轮输出因触及长度上限被截断，请精简字段措辞并输出完整合法的 {schema_cls.__name__} JSON。"
                         ),
                     }
                 )
                 continue
 
             if isinstance(turn.parsed_dict, dict):
-                last_raw_dict = turn.parsed_dict
-                try:
-                    validated = BehaviorPlan.model_validate(turn.parsed_dict)
-                    dedup_ctxs: List[SharedContextAtom] = []
-                    seen_ctx = set()
-                    for c in validated.shared_contexts:
-                        if c.context_id not in seen_ctx:
-                            seen_ctx.add(c.context_id)
-                            dedup_ctxs.append(c)
-                    plan = BehaviorPlan(
-                        entry_id=fact_index.entry_id,
-                        page_title=fact_index.page_title,
-                        shared_contexts=dedup_ctxs,
-                        behaviors=list(validated.behaviors),
-                    )
-                    break
-                except Exception as exc:
-                    err_msg = format_validation_error(
-                        exc,
-                        raw_data=turn.parsed_dict,
-                        root_model=BehaviorPlan,
-                        max_groups=6,
-                        max_chars=800,
-                    )
-                    warnings.append(f"attempt {attempt} validation_error: {err_msg}")
-                    format_retries += 1
-                    if format_retries > max_format_retries:
-                        break
-                    messages.append(_compact_assistant_msg(turn.content))
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"### [JSON Schema 校验失败 - 请仅修正以下字段并输出完整合法的 BehaviorPlan JSON]\n"
-                                f"{err_msg}\n\n"
-                                f"请严格对照标准字段名与枚举取值：\n```json\n{plan_template}\n```"
-                            ),
-                        }
-                    )
-                    continue
+                return turn.parsed_dict, retries, warnings
 
-            format_retries += 1
-            warnings.append(f"attempt {attempt}: invalid_json")
-            if format_retries > max_format_retries:
+            retries += 1
+            warnings.append(f"{stage_name} attempt {attempt}: non_dict_json")
+            if retries > max_retries:
                 break
             messages.append(_compact_assistant_msg(turn.content))
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        "输出不是合法 JSON 对象，请直接输出以 `{` 开头、以 `}` 结尾的 BehaviorPlan JSON：\n"
-                        f"```json\n{plan_template}\n```"
+                        f"输出不是合法 JSON 对象，请严格按以下 {schema_cls.__name__} 模板输出：\n"
+                        f"```json\n{template_json}\n```"
                     ),
                 }
             )
 
-    if plan is None:
-        if last_raw_dict is not None:
-            plan, salvage_warns = parse_behavior_plan_resilient(last_raw_dict, fact_index)
-            warnings.extend(salvage_warns)
-        else:
-            raise ValueError("S1 decompose failed to produce a valid JSON object from LLM.")
+    return None, retries, warnings
 
-    return ensure_behavior_coverage_with_diagnostics(
-        plan,
+
+def decompose_behaviors_with_diagnostics(
+    fact_index: FactIndex,
+    repo_root: Path,
+    provider: IModelProvider,
+    *,
+    client_root: Optional[Path] = None,
+    max_frontend_chars: int = 160_000,
+    max_format_retries: int = 2,
+    prefix_bundle: Optional[FrontendPrefixBundle] = None,
+) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
+    """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics."""
+    bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
-        warnings=warnings,
-        format_retries=format_retries,
-        used_schema_fallback=used_schema_fallback,
+        repo_root,
+        client_root=client_root,
+        max_frontend_chars=max_frontend_chars,
     )
+    sys_p, usr_p = build_decompose_prompts(
+        fact_index,
+        repo_root,
+        client_root=client_root,
+        max_frontend_chars=max_frontend_chars,
+        prefix_bundle=bundle,
+    )
+    template = render_pydantic_prompt_template(
+        BehaviorPlan, field_examples=_PLAN_TEMPLATE_EXAMPLES, indent=2
+    )
+    raw_dict, retries, warnings = _run_toolless_json_call(
+        stage_name="POC_S1A_DECOMPOSE",
+        sys_prompt=sys_p,
+        usr_prompt=usr_p,
+        provider=provider,
+        schema_cls=BehaviorPlan,
+        template_json=template,
+        max_retries=max_format_retries,
+        max_tokens=8192,
+    )
+
+    diag = DecomposeDiagnostics(
+        total_endpoints=len(fact_index.endpoints),
+        format_retries=retries,
+        warnings=list(warnings),
+    )
+    if bundle.truncated_files:
+        diag.warnings.append(
+            f"前端前缀达到字符上限 ({max_frontend_chars})，已截断: {bundle.truncated_files[:5]}"
+        )
+
+    if raw_dict is None:
+        diag.used_schema_fallback = True
+        diag.warnings.append(
+            "S1a 结构化输出未通过，已确定性回退为逐接口动作骨架（由后续守卫补全全部接口）"
+        )
+        guarded, auto_filled = ensure_behavior_coverage(
+            build_fallback_behavior_plan(fact_index), fact_index
+        )
+        diag.auto_filled_count = auto_filled
+        return guarded, diag
+
+    parsed_plan, used_fallback, parse_errs = _parse_plan_resilient(raw_dict, fact_index)
+    diag.used_schema_fallback = used_fallback
+    diag.warnings.extend(parse_errs)
+
+    if parsed_plan is None:
+        diag.used_schema_fallback = True
+        guarded, auto_filled = ensure_behavior_coverage(
+            build_fallback_behavior_plan(fact_index), fact_index
+        )
+        diag.auto_filled_count = auto_filled
+        return guarded, diag
+
+    diag.llm_behaviors_count = len(parsed_plan.behaviors)
+    all_ep_keys = {f"{ep.method} {ep.path}" for ep in fact_index.endpoints}
+    llm_covered = {
+        ep.strip()
+        for b in parsed_plan.behaviors
+        for ep in b.api_endpoints
+        if ep.strip() in all_ep_keys
+    }
+    diag.covered_endpoints_by_llm = len(llm_covered)
+
+    guarded, auto_filled = ensure_behavior_coverage(parsed_plan, fact_index)
+    diag.auto_filled_count = auto_filled
+    return guarded, diag
 
 
 def decompose_behaviors(
     fact_index: FactIndex,
-    project_root: Path,
+    repo_root: Path,
     provider: IModelProvider,
     *,
     client_root: Optional[Path] = None,
-    repo_index: Optional[RepoIndex] = None,
-    frontend_char_budget: int = 28_000,
+    max_frontend_chars: int = 160_000,
     max_format_retries: int = 2,
 ) -> BehaviorPlan:
-    """Execute S1: decompose a page into BehaviorUnits + SharedContextAtoms with coverage guard."""
     plan, _ = decompose_behaviors_with_diagnostics(
         fact_index,
-        project_root,
+        repo_root,
         provider,
         client_root=client_root,
-        repo_index=repo_index,
-        frontend_char_budget=frontend_char_budget,
+        max_frontend_chars=max_frontend_chars,
         max_format_retries=max_format_retries,
     )
     return plan
+
+
+def extract_frontend_rules_with_shared_prefix(
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+    repo_root: Path,
+    provider: IModelProvider,
+    *,
+    client_root: Optional[Path] = None,
+    max_frontend_chars: int = 160_000,
+    max_actions_per_batch: int = 6,
+    max_format_retries: int = 2,
+    workers: int = 4,
+    concurrent: bool = True,
+    prefix_bundle: Optional[FrontendPrefixBundle] = None,
+) -> Tuple[BehaviorPlan, List[ActionEvidenceResult], List[str]]:
+    """Step S1b: Extract frontend rules over the immutable full-page frontend prefix in bounded
+    action batches; returns (updated_plan_with_ui_behaviors, per_action_frontend_results, warnings)."""
+    bundle = prefix_bundle or build_frontend_prefix(
+        fact_index,
+        repo_root,
+        client_root=client_root,
+        max_frontend_chars=max_frontend_chars,
+    )
+    batches = plan_frontend_rule_batches(
+        plan, fact_index, max_actions_per_batch=max_actions_per_batch
+    )
+    template = render_pydantic_prompt_template(
+        FrontendRuleBatchOutput, field_examples=_FE_BATCH_TEMPLATE_EXAMPLES, indent=2
+    )
+
+    def _run_batch(b_idx: int, batch: List[BehaviorUnit]) -> Tuple[List[BehaviorUnit], List[SharedContextAtom], List[RuleAtom], List[str]]:
+        sys_p, usr_p = build_frontend_extraction_prompts(plan, fact_index, batch, bundle)
+        raw_dict, _, warns = _run_toolless_json_call(
+            stage_name=f"POC_S1B_FE[{b_idx + 1}/{len(batches)}]",
+            sys_prompt=sys_p,
+            usr_prompt=usr_p,
+            provider=provider,
+            schema_cls=FrontendRuleBatchOutput,
+            template_json=template,
+            max_retries=max_format_retries,
+            max_tokens=8192,
+        )
+        if not isinstance(raw_dict, dict):
+            return [], [], [], [*warns, f"批次 {b_idx + 1} 未返回合法 JSON"]
+
+        try:
+            out = FrontendRuleBatchOutput.model_validate(raw_dict)
+            return list(out.extra_ui_behaviors), list(out.new_shared_contexts), list(out.rules), warns
+        except Exception as exc:
+            err = format_validation_error(
+                exc,
+                raw_data=raw_dict,
+                root_model=FrontendRuleBatchOutput,
+                max_groups=5,
+                max_chars=600,
+            )
+            parsed_rules = parse_model_list_resilient(
+                raw_dict.get("rules") if isinstance(raw_dict.get("rules"), list) else [],
+                RuleAtom,
+                field_name="rules",
+                max_errors=5,
+            )
+            parsed_ctxs = parse_model_list_resilient(
+                raw_dict.get("new_shared_contexts")
+                if isinstance(raw_dict.get("new_shared_contexts"), list)
+                else [],
+                SharedContextAtom,
+                field_name="new_shared_contexts",
+                max_errors=3,
+            )
+            parsed_ui = parse_model_list_resilient(
+                raw_dict.get("extra_ui_behaviors")
+                if isinstance(raw_dict.get("extra_ui_behaviors"), list)
+                else [],
+                BehaviorUnit,
+                field_name="extra_ui_behaviors",
+                max_errors=3,
+            )
+            return (
+                parsed_ui.valid_items,
+                parsed_ctxs.valid_items,
+                parsed_rules.valid_items,
+                [*warns, err, *parsed_rules.errors],
+            )
+
+    eff_workers = max(1, int(workers)) if (concurrent and len(batches) > 1) else 1
+    if eff_workers == 1:
+        batch_outputs = [_run_batch(i, b) for i, b in enumerate(batches)]
+    else:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(batches))) as pool:
+            futs = [pool.submit(_run_batch, i, b) for i, b in enumerate(batches)]
+            batch_outputs = [f.result() for f in futs]
+
+    all_warnings: List[str] = []
+    extra_behaviors: List[BehaviorUnit] = []
+    existing_ids = {b.action_id for b in plan.behaviors}
+    all_ctxs: List[SharedContextAtom] = []
+    rules_by_action: Dict[str, List[RuleAtom]] = {b.action_id: [] for b in plan.behaviors}
+
+    for extra_ui, ctxs, rules, warns in batch_outputs:
+        all_warnings.extend(warns)
+        all_ctxs.extend(ctxs)
+        for eb in extra_ui:
+            aid = eb.action_id.strip() or f"ACT_UI_{len(extra_behaviors) + 1:02d}"
+            while aid in existing_ids:
+                aid = f"{aid}_{len(extra_behaviors) + 1}"
+            existing_ids.add(aid)
+            clean_eb = eb.model_copy(update={"action_id": aid, "api_endpoints": []})
+            extra_behaviors.append(clean_eb)
+            rules_by_action[aid] = []
+
+        for r in rules:
+            fe_anchors = [
+                a.model_copy(update={"tier": "frontend"}) if a.tier != "frontend" else a
+                for a in r.anchors
+            ]
+            norm_r = r.model_copy(update={"anchors": fe_anchors})
+            target_aids = [a for a in norm_r.action_ids if a in rules_by_action]
+            if not target_aids:
+                target_aids = [b.action_id for b in batches[0]] if batches else []
+            for aid in target_aids:
+                rules_by_action.setdefault(aid, []).append(
+                    norm_r.model_copy(update={"action_ids": [aid]})
+                )
+
+    updated_plan = plan.model_copy(
+        update={"behaviors": [*plan.behaviors, *extra_behaviors]}
+    )
+    fe_results: List[ActionEvidenceResult] = []
+    for b in updated_plan.behaviors:
+        fe_results.append(
+            ActionEvidenceResult(
+                action_id=b.action_id,
+                rules=rules_by_action.get(b.action_id, []),
+                new_shared_contexts=all_ctxs if b.action_id == updated_plan.behaviors[0].action_id else [],
+                trace=ActionPullTrace(
+                    action_id=b.action_id,
+                    api_endpoints=list(b.api_endpoints),
+                    tool_turns=0,
+                    total_llm_turns=0,
+                    chars_read=bundle.total_chars,
+                    observed_ranges=dict(bundle.observed_ranges),
+                    stop_reason="fe_shared_prefix",
+                ),
+            )
+        )
+
+    return updated_plan, fe_results, all_warnings

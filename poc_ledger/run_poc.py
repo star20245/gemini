@@ -11,9 +11,13 @@ from case_builder.llm.provider import UniversalOpenAICompatibleProvider
 
 from .bridge import export_fact_index_from_case_builder
 from .decomposer import (
+    DecomposeDiagnostics,
+    FrontendPrefixBundle,
     build_decompose_prompts,
     build_fallback_behavior_plan,
+    build_frontend_prefix,
     decompose_behaviors_with_diagnostics,
+    extract_frontend_rules_with_shared_prefix,
 )
 from .gate import validate_ledger
 from .projector import (
@@ -26,6 +30,7 @@ from .retriever import (
     ActionPullBudget,
     DemandDrivenActionRetriever,
     assemble_ledger,
+    merge_frontend_and_backend_results,
     merge_reflow_result,
 )
 from .schema import ActionEvidenceResult, BehaviorPlan, FactIndex, PageRuleLedger
@@ -113,19 +118,30 @@ def _cmd_s0_index(args: argparse.Namespace) -> None:
 
 
 def _cmd_s1_decompose(args: argparse.Namespace) -> None:
-    """S1: Decompose frontend + endpoint table into 02_behavior_plan.json."""
+    """S1 (S1a + S1b): Decompose full frontend into 02_behavior_plan.json and extract frontend rules
+    over the shared immutable frontend prefix into 03_fe_traces/."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
     )
+    repo_root = Path(args.repo_root)
     client_dir = _resolve_client_dir(args)
+    max_fe_chars = int(getattr(args, "max_frontend_chars", 160_000))
+
+    prefix_bundle: FrontendPrefixBundle = build_frontend_prefix(
+        fact_index,
+        repo_root,
+        client_root=client_dir,
+        max_frontend_chars=max_fe_chars,
+    )
 
     if args.dry_run:
         sys_p, usr_p = build_decompose_prompts(
             fact_index,
-            Path(args.repo_root),
+            repo_root,
             client_root=client_dir,
-            frontend_char_budget=args.frontend_budget,
+            max_frontend_chars=max_fe_chars,
+            prefix_bundle=prefix_bundle,
         )
         out = work_dir / "02_s1_prompt_preview.json"
         out.write_text(
@@ -133,15 +149,21 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
                 {
                     "system_prompt_chars": len(sys_p),
                     "user_prompt_chars": len(usr_p),
+                    "frontend_prefix_chars": prefix_bundle.total_chars,
+                    "frontend_prefix_lines": prefix_bundle.total_lines,
+                    "frontend_files": prefix_bundle.file_count,
+                    "truncated_files": prefix_bundle.truncated_files,
                     "endpoints": len(fact_index.endpoints),
-                    "frontend_files": len(fact_index.frontend_files),
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
         )
-        print(f"[S1 dry-run] user_prompt_chars={len(usr_p)} -> {out}")
+        print(
+            f"[S1 dry-run] user_prompt_chars={len(usr_p)} fe_prefix_chars={prefix_bundle.total_chars} "
+            f"lines={prefix_bundle.total_lines} -> {out}"
+        )
         return
 
     provider = None
@@ -152,23 +174,57 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         provider = _build_provider(args)
         plan, diag = decompose_behaviors_with_diagnostics(
             fact_index,
-            Path(args.repo_root),
+            repo_root,
             provider,
             client_root=client_dir,
-            frontend_char_budget=args.frontend_budget,
+            max_frontend_chars=max_fe_chars,
+            prefix_bundle=prefix_bundle,
         )
         diag_payload = diag.model_dump()
+
+    fe_warns: List[str] = []
+    if not args.skip_frontend_rules:
+        if provider is None:
+            provider = _build_provider(args)
+        plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
+            plan,
+            fact_index,
+            repo_root,
+            provider,
+            client_root=client_dir,
+            max_frontend_chars=max_fe_chars,
+            max_actions_per_batch=int(getattr(args, "fe_batch_size", 6)),
+            workers=int(getattr(args, "workers", 4)),
+            prefix_bundle=prefix_bundle,
+        )
+        fe_dir = work_dir / "03_fe_traces"
+        fe_dir.mkdir(parents=True, exist_ok=True)
+        for res in fe_results:
+            (fe_dir / f"{res.action_id}.json").write_text(
+                res.model_dump_json(indent=2), encoding="utf-8"
+            )
+        fe_rule_total = sum(len(r.rules) for r in fe_results)
+        print(f"[S1b FE] Extracted {fe_rule_total} frontend rules across {len(fe_results)} behaviors -> {fe_dir}")
+        for w in fe_warns:
+            print(f"  [S1b warn] {w}")
 
     out_file = work_dir / "02_behavior_plan.json"
     out_file.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     diag_file = work_dir / "02_s1_diagnostics.json"
     diag_file.write_text(
         json.dumps(
-            diag_payload
-            or {
-                "mode": "fallback_by_endpoint",
-                "behaviors_count": len(plan.behaviors),
-                "total_endpoints": len(fact_index.endpoints),
+            {
+                **(
+                    diag_payload
+                    or {
+                        "mode": "fallback_by_endpoint",
+                        "behaviors_count": len(plan.behaviors),
+                        "total_endpoints": len(fact_index.endpoints),
+                    }
+                ),
+                "fe_prefix_chars": prefix_bundle.total_chars,
+                "fe_prefix_lines": prefix_bundle.total_lines,
+                "fe_warnings": fe_warns,
             },
             ensure_ascii=False,
             indent=2,
@@ -181,14 +237,14 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
     )
     if diag_payload is not None:
         print(
-            f"[S1 diag] llm_behaviors={diag_payload['llm_behaviors_count']} "
+            f"[S1a diag] llm_behaviors={diag_payload['llm_behaviors_count']} "
             f"llm_covered_apis={diag_payload['covered_endpoints_by_llm']}/{diag_payload['total_endpoints']} "
             f"auto_filled={diag_payload['auto_filled_count']} "
             f"retries={diag_payload['format_retries']} "
             f"fallback={diag_payload['used_schema_fallback']} -> {diag_file}"
         )
         for w in diag_payload.get("warnings") or []:
-            print(f"  [S1 warn] {w}")
+            print(f"  [S1a warn] {w}")
     for b in plan.behaviors:
         ui = f" [UI:{b.ui_label}]" if b.ui_label else ""
         print(
@@ -200,7 +256,8 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
 
 
 def _cmd_s2_pull(args: argparse.Namespace) -> None:
-    """S2: Run CodeGraph-backed demand-driven progressive retrieval per BehaviorUnit."""
+    """S2: Run pure backend demand-driven progressive retrieval per BehaviorUnit,
+    then combine with S1b frontend results (03_fe_traces/) to assemble 04_ledger_raw.json."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
@@ -243,18 +300,12 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
     workers = max(1, min(int(args.workers), len(target_behaviors)))
 
     def _run_one(b):
-        res = retriever.pull_action(
-            b,
-            ep_map,
-            plan.shared_contexts,
-            provider,
-            frontend_files=fact_index.frontend_files,
-        )
+        res = retriever.pull_action(b, ep_map, plan.shared_contexts, provider)
         (traces_dir / f"{b.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
         )
         print(
-            f"[S2] {b.action_id} ({b.name}) | cg={res.trace.codegraph_indexed} "
+            f"[S2 BE] {b.action_id} ({b.name}) | cg={res.trace.codegraph_indexed} "
             f"rules={len(res.rules)} tool_turns={res.trace.tool_turns} "
             f"llm_turns={res.trace.total_llm_turns} chars={res.trace.chars_read} "
             f"elapsed={res.trace.elapsed_ms}ms stop={res.trace.stop_reason}"
@@ -270,16 +321,24 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
             for fut in as_completed(futs):
                 fut.result()
 
-    matched_traces, skipped_traces = load_matching_traces(traces_dir, plan)
+    matched_be_traces, skipped_traces = load_matching_traces(traces_dir, plan)
     for msg in skipped_traces:
         print(f"[S2->S3 stale trace skipped] {msg}")
-    ledger = assemble_ledger(plan, list(matched_traces.values()))
+
+    fe_dir = work_dir / "03_fe_traces"
+    matched_fe_traces, _ = load_matching_traces(fe_dir, plan)
+    merged_results = merge_frontend_and_backend_results(
+        list(matched_fe_traces.values()),
+        list(matched_be_traces.values()),
+    )
+
+    ledger = assemble_ledger(plan, merged_results)
     out_ledger = work_dir / "04_ledger_raw.json"
     out_ledger.write_text(ledger.model_dump_json(indent=2), encoding="utf-8")
     print(
-        f"[S2->S3] Assembled {out_ledger} | matched_actions={len(matched_traces)}/{len(plan.behaviors)} "
-        f"rules={len(ledger.rules)} shared_contexts={len(ledger.shared_contexts)} "
-        f"observed_files={len(ledger.observed_ranges)}"
+        f"[S2->S3] Assembled {out_ledger} | matched_be={len(matched_be_traces)}/{len(plan.behaviors)} "
+        f"fe_traces={len(matched_fe_traces)} rules={len(ledger.rules)} "
+        f"shared_contexts={len(ledger.shared_contexts)} observed_files={len(ledger.observed_ranges)}"
     )
     print(f"[S2 usage] {provider.get_usage_stats()}")
 
@@ -318,6 +377,9 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
         for msg in skipped_traces:
             print(f"[S3 stale trace skipped] {msg}")
 
+        fe_dir = work_dir / "03_fe_traces"
+        fe_traces, _ = load_matching_traces(fe_dir, plan)
+
         plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
         ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
 
@@ -338,7 +400,6 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
                 ep_map,
                 ledger.shared_contexts,
                 provider,
-                frontend_files=fact_index.frontend_files,
                 reflow_findings=action_findings,
                 previous_rules=prev_rules,
             )
@@ -360,7 +421,10 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
                 f"tool_turns={merged_res.trace.tool_turns} elapsed={merged_res.trace.elapsed_ms}ms"
             )
 
-        final_ledger = assemble_ledger(plan, list(existing.values()))
+        combined_for_s3 = merge_frontend_and_backend_results(
+            list(fe_traces.values()), list(existing.values())
+        )
+        final_ledger = assemble_ledger(plan, combined_for_s3)
         r2 = validate_ledger(
             final_ledger, fact_index, repo_root, client_root=client_dir
         )
@@ -462,17 +526,20 @@ def main() -> None:
     p_s0.add_argument("--list-entries", action="store_true")
     p_s0.set_defaults(func=_cmd_s0_index)
 
-    p_s1 = sub.add_parser("s1-decompose", help="S1: Decompose into 02_behavior_plan.json")
+    p_s1 = sub.add_parser("s1-decompose", help="S1: Full-frontend S1a plan + S1b shared-prefix FE rule extraction")
     p_s1.add_argument("--dir", required=True)
     p_s1.add_argument("--repo-root", required=True)
     _add_client_args(p_s1)
-    p_s1.add_argument("--frontend-budget", type=int, default=28_000)
+    p_s1.add_argument("--max-frontend-chars", type=int, default=160_000)
+    p_s1.add_argument("--fe-batch-size", type=int, default=6, help="Max behaviors per S1b frontend extraction batch")
+    p_s1.add_argument("--workers", type=int, default=4, help="Concurrent workers for S1b frontend batches")
+    p_s1.add_argument("--skip-frontend-rules", action="store_true", help="Only run S1a behavior decomposition")
     p_s1.add_argument("--fallback-by-endpoint", action="store_true", help="0-LLM 1-endpoint-per-action plan")
     p_s1.add_argument("--dry-run", action="store_true", help="Only measure S1 prompt size")
     _add_llm_args(p_s1)
     p_s1.set_defaults(func=_cmd_s1_decompose)
 
-    p_s2 = sub.add_parser("s2-pull", help="S2: CodeGraph demand-driven progressive pull per BehaviorUnit")
+    p_s2 = sub.add_parser("s2-pull", help="S2: Pure backend progressive pull per BehaviorUnit + FE/BE ledger assembly")
     p_s2.add_argument("--dir", required=True)
     p_s2.add_argument("--repo-root", required=True)
     _add_client_args(p_s2)

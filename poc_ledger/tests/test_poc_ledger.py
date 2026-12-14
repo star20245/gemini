@@ -36,7 +36,12 @@ from poc_ledger import (
     render_tests_markdown,
     validate_ledger,
 )
-from poc_ledger.decomposer import decompose_behaviors_with_diagnostics
+from poc_ledger.decomposer import (
+    build_frontend_prefix,
+    decompose_behaviors_with_diagnostics,
+    extract_frontend_rules_with_shared_prefix,
+)
+from poc_ledger.retriever import merge_frontend_and_backend_results
 from poc_ledger.run_poc import load_matching_traces
 
 
@@ -153,7 +158,6 @@ def test_s0_bridge_scans_full_frontend_files_past_truncated_source_blocks():
     ]
     files_map = {"src/views/OrderPage.vue": vue_lines}
 
-    # source_blocks was truncated at line 400 — calls at L522 & L525 are beyond end_line!
     ui_rules = SimpleNamespace(
         source_blocks=[SimpleNamespace(rel_path="src/views/OrderPage.vue", start_line=1, end_line=400)],
         aggregated_components=["src/components/PreviewModal.vue"],
@@ -204,10 +208,8 @@ def test_s0_bridge_scans_full_frontend_files_past_truncated_source_blocks():
         client_line_reader=lambda fp: files_map.get(fp),
     )
     ep_map = {f"{e.method} {e.path}": e for e in fact_index.endpoints}
-    # Invocation line 522 prioritized ahead of bare ref line 520; import line 4 skipped
     assert ep_map["POST /api/orders/submit"].frontend_call_sites[0] == "`src/views/OrderPage.vue:522` (`submitOrderApi`)"
     assert all(":4`" not in cs for cs in ep_map["POST /api/orders/submit"].frontend_call_sites)
-    # Quoted 2-segment route suffix fallback finds line 525 even when callee_name is generic 'request'
     assert ep_map["POST /api/orders/review"].frontend_call_sites == ["`src/views/OrderPage.vue:525` (`orders/review`)"]
     assert any(f.file_path == "src/components/PreviewModal.vue" for f in fact_index.frontend_files)
 
@@ -256,6 +258,206 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     assert diag.auto_filled_count == 1
     assert diag.format_retries == 0
     assert provider.calls[0]["schema"] == "BehaviorPlan"
+
+
+def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: Path):
+    """S1a + S1b share an immutable full-frontend prefix across batches with zero tool calls,
+    supporting extra pure-UI behaviors and passing G1 with S2 pure backend evidence."""
+    repo_root = tmp_path / "repo"
+    client_root = repo_root / "web"
+    (repo_root / "src").mkdir(parents=True)
+    (client_root / "src" / "views").mkdir(parents=True)
+
+    (repo_root / "src" / "FileCtrl.java").write_text(
+        "public class FileCtrl {\n"
+        "    public void move(String id) {\n"
+        "        if (id == null) throw new RuntimeException(\"ID不能为空\");\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (client_root / "src" / "views" / "Page.vue").write_text(
+        "<template>\n"
+        "  <div>\n"
+        "    <button @click='onMove'>移动到</button>\n"
+        "    <PreviewPane :src='url' />\n"
+        "  </div>\n"
+        "</template>\n"
+        "<script>\n"
+        "export default { methods: { onMove() { /* move */ } } };\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/kb/file/move",
+        is_write_op=True,
+        entry_symbol="move",
+        entry_file="src/FileCtrl.java",
+        entry_start_line=2,
+        entry_end_line=4,
+        frontend_call_sites=["`src/views/Page.vue:8` (`onMove`)"],
+    )
+    fact_index = FactIndex(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        frontend_files=[FrontendSourceRef(file_path="src/views/Page.vue", role="entry")],
+        endpoints=[ep],
+    )
+
+    # Call 0: S1a decompose; Call 1 & 2: S1b two batches sharing identical prefix
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "文件操作",
+                            "name": "移动文件",
+                            "trigger_type": "row_action",
+                            "ui_label": "移动到",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/move"],
+                        },
+                        {
+                            "action_id": "ACT_02",
+                            "module_group": "查询",
+                            "name": "列表查询",
+                            "trigger_type": "filter_query",
+                            "is_write_op": False,
+                            "api_endpoints": [],
+                        },
+                    ],
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "ui_interaction",
+                            "condition": "点击移动到按钮",
+                            "constraint_or_logic": "触发前端移动事件",
+                            "outcome": "发起移动请求",
+                            "is_negative_branch": False,
+                            "anchors": [
+                                {
+                                    "file_path": "src/views/Page.vue",
+                                    "start_line": 3,
+                                    "end_line": 8,
+                                    "symbol": "onMove",
+                                    "tier": "frontend",
+                                }
+                            ],
+                        }
+                    ],
+                    "extra_ui_behaviors": [
+                        {
+                            "action_id": "ACT_UI_PREVIEW",
+                            "module_group": "预览",
+                            "name": "文件预览展示",
+                            "trigger_type": "auto_load",
+                            "is_write_op": False,
+                            "api_endpoints": [],
+                        }
+                    ],
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_R2",
+                            "action_ids": ["ACT_UI_PREVIEW"],
+                            "category": "ui_interaction",
+                            "condition": "渲染预览面板",
+                            "constraint_or_logic": "绑定预览地址",
+                            "outcome": "展示文件内容",
+                            "is_negative_branch": False,
+                            "anchors": [
+                                {
+                                    "file_path": "src/views/Page.vue",
+                                    "start_line": 4,
+                                    "end_line": 4,
+                                    "tier": "frontend",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+            # Pure backend S2 for ACT_01 (no frontend seed or frontend inventory in prompt!)
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "BE_R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "validation",
+                            "condition": "文件 ID 为空",
+                            "constraint_or_logic": "拒绝执行移动",
+                            "outcome": "抛出 ID不能为空",
+                            "is_negative_branch": True,
+                            "anchors": [
+                                {
+                                    "file_path": "src/FileCtrl.java",
+                                    "start_line": 2,
+                                    "end_line": 4,
+                                    "symbol": "move",
+                                    "tier": "backend_entry",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+
+    bundle = build_frontend_prefix(fact_index, repo_root, client_root=client_root)
+    plan, _ = decompose_behaviors_with_diagnostics(
+        fact_index, repo_root, provider, client_root=client_root, prefix_bundle=bundle
+    )
+    updated_plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
+        plan,
+        fact_index,
+        repo_root,
+        provider,
+        client_root=client_root,
+        max_actions_per_batch=1,
+        concurrent=False,
+        prefix_bundle=bundle,
+    )
+    assert not fe_warns
+    assert [b.action_id for b in updated_plan.behaviors] == ["ACT_01", "ACT_02", "ACT_UI_PREVIEW"]
+    assert all(not c["has_tools"] for c in provider.calls[:3])
+
+    # Both S1b batches share the exact same full-page frontend prefix
+    b1_usr = provider.calls[1]["messages"][1]["content"]
+    b2_usr = provider.calls[2]["messages"][1]["content"]
+    assert bundle.prefix_text in b1_usr and bundle.prefix_text in b2_usr
+
+    # Pure backend S2: ACT_01 runs backend, ACT_02 (no api_endpoints) skips LLM with 0 calls
+    be_retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
+    be_r1 = be_retriever.pull_action(updated_plan.behaviors[0], {"POST /kb/file/move": ep}, [], provider)
+    be_r2 = be_retriever.pull_action(updated_plan.behaviors[1], {"POST /kb/file/move": ep}, [], provider)
+    assert "页面关联前端文件清单" not in provider.calls[3]["messages"][1]["content"]
+    assert be_r2.trace.stop_reason == "ui_only_no_backend_endpoint"
+    assert len(provider.calls) == 4  # be_r2 made 0 LLM calls
+
+    merged_all = merge_frontend_and_backend_results(fe_results, [be_r1, be_r2])
+    ledger = assemble_ledger(updated_plan, merged_all)
+    gate_rep = validate_ledger(
+        ledger, fact_index, repo_root, client_root=client_root, enforce_observed=True
+    )
+    assert gate_rep.passed is True
+    assert gate_rep.metrics["valid_anchor_ratio"] == 1.0
 
 
 def test_s1_validation_error_self_correction_loop(tmp_path: Path):
@@ -476,7 +678,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
                     ToolCall(
                         id="tc1",
                         name="search_code",
-                        arguments={"keyword": "regenerateSliceService", "path_glob": "*ActionFacade.java"},
+                        arguments={"keyword": "regenerateSliceService", "scope": "backend", "path_glob": "*ActionFacade.java"},
                     ),
                     ToolCall(
                         id="tc2",
@@ -539,7 +741,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert "permission_guard" in sys_content and "backend_domain" in sys_content
     assert "NEW_CTX_01" in sys_content and "语义自包含" in sys_content
     assert "排除纯框架样板" in sys_content
-    assert "前后端双端并重" in sys_content
+    assert "无需检索或读取前端文件" in sys_content
     assert provider.calls[0]["has_tools"] is True
     assert provider.calls[2]["has_tools"] is False
     assert provider.calls[2]["schema"] == "ActionExtractionOutput"
@@ -558,302 +760,9 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     assert ledger.rules[0].rule_id == "BR_001"
 
 
-def test_s2_search_code_dual_root_glob_excludes_tests_hints_regex_and_guards_dup_read(tmp_path: Path):
-    """S2 search_code aligns client-relative path_glob, excludes test dirs by default, hints regex=true
-    on literal pipe miss without silent guessing, and read_code_lines guards exact verbatim re-reads."""
-    repo_root = tmp_path / "repo"
-    client_root = repo_root / "frontend_ui"
-    (repo_root / "src" / "main").mkdir(parents=True)
-    (repo_root / "src" / "test").mkdir(parents=True)
-    (client_root / "src" / "views").mkdir(parents=True)
-    (client_root / "tests").mkdir(parents=True)
-
-    (repo_root / "src" / "main" / "OrderCtrl.java").write_text(
-        "public class OrderCtrl {\n    void submit() { svc.save(); }\n}\n", encoding="utf-8"
-    )
-    (repo_root / "src" / "test" / "OrderCtrlTest.java").write_text(
-        "class OrderCtrlTest { void t() { submitOrderBtn(); } }\n", encoding="utf-8"
-    )
-    (client_root / "src" / "views" / "OrderPage.vue").write_text(
-        "<template><button @click='submitOrderBtn'>提交</button></template>\n"
-        "<script>\n"
-        "export default { methods: { submitOrderBtn() { return true; } } };\n"
-        "</script>\n",
-        encoding="utf-8",
-    )
-    (client_root / "tests" / "order.spec.js").write_text(
-        "test('submit', () => { submitOrderBtn(); });\n", encoding="utf-8"
-    )
-
-    ep = EndpointEntry(
-        method="POST",
-        path="/api/order/submit",
-        is_write_op=True,
-        entry_symbol="submit",
-        entry_file="src/main/OrderCtrl.java",
-        entry_start_line=1,
-        entry_end_line=3,
-    )
-    behavior = BehaviorUnit(
-        action_id="ACT_01",
-        module_group="订单",
-        name="提交订单",
-        trigger_type="button",
-        is_write_op=True,
-        api_endpoints=["POST /api/order/submit"],
-    )
-
-    provider = FakeProvider(
-        [
-            TurnResponse(
-                tool_calls=[
-                    # 1. Client-relative path_glob with scope="all" must match frontend_ui/src/views/OrderPage.vue
-                    ToolCall(
-                        id="c1",
-                        name="search_code",
-                        arguments={
-                            "keyword": "submitOrderBtn",
-                            "scope": "all",
-                            "path_glob": "src/views/OrderPage.vue",
-                            "regex": False,
-                        },
-                    ),
-                    # 2. Broad search must exclude src/test and frontend_ui/tests by default
-                    ToolCall(
-                        id="c2",
-                        name="search_code",
-                        arguments={"keyword": "submitOrderBtn", "scope": "all", "path_glob": ""},
-                    ),
-                    # 3. Literal regex=False with '|' returns actionable hint without silent flip
-                    ToolCall(
-                        id="c3",
-                        name="search_code",
-                        arguments={"keyword": "submitOrderBtn|otherFn", "scope": "all", "regex": False},
-                    ),
-                    # 4. Exact duplicate read of Step-0 seeded OrderCtrl.java:1-3 is short-circuited
-                    ToolCall(
-                        id="c4",
-                        name="read_code_lines",
-                        arguments={"file_path": "src/main/OrderCtrl.java", "start": 1, "end": 3},
-                    ),
-                ]
-            ),
-            TurnResponse(
-                parsed_dict={
-                    "rules": [
-                        {
-                            "rule_id": "R1",
-                            "action_ids": ["ACT_01"],
-                            "category": "ui_interaction",
-                            "condition": "点击提交按钮",
-                            "constraint_or_logic": "执行提交动作",
-                            "outcome": "返回 true",
-                            "is_negative_branch": False,
-                            "anchors": [
-                                {
-                                    "file_path": "frontend_ui/src/views/OrderPage.vue",
-                                    "start_line": 1,
-                                    "end_line": 3,
-                                    "tier": "frontend",
-                                }
-                            ],
-                        }
-                    ]
-                }
-            ),
-        ]
-    )
-
-    retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
-    result = retriever.pull_action(
-        behavior,
-        {"POST /api/order/submit": ep},
-        [],
-        provider,
-        frontend_files=[FrontendSourceRef(file_path="src/views/OrderPage.vue")],
-    )
-
-    t2_msgs = {m["tool_call_id"]: m["content"] for m in provider.calls[1]["messages"] if m.get("role") == "tool"}
-    assert "frontend_ui/src/views/OrderPage.vue:1" in t2_msgs["c1"]
-    assert "OrderPage.vue" in t2_msgs["c2"]
-    assert "OrderCtrlTest.java" not in t2_msgs["c2"]
-    assert "order.spec.js" not in t2_msgs["c2"]
-    assert "regex=true" in t2_msgs["c3"]
-    assert "已完整读取" in t2_msgs["c4"]
-    assert len(result.rules) == 1
-
-
-def test_s2_seeds_dual_end_frontend_handlers_and_companion_file_inventory(tmp_path: Path):
-    """S2 Step 0 seeds BOTH frontend handler windows (jumping from API wrapper / template binding
-    to deep script methods while ignoring giant enclosing nodes) AND backend entry, recording exact
-    observed ranges in SourceLedger for G1 verification."""
-    repo_root = tmp_path / "repo"
-    client_root = repo_root / "ui"
-    (repo_root / "src").mkdir(parents=True)
-    (client_root / "src" / "views").mkdir(parents=True)
-    (client_root / "src" / "api").mkdir(parents=True)
-
-    (repo_root / "src" / "ItemController.java").write_text(
-        "public class ItemController {\n"
-        "    public void submitItem(ItemDto dto) { svc.save(dto); }\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    (client_root / "src" / "api" / "itemApi.js").write_text(
-        "import request from '@/utils/request';\n"
-        "export function submitItemApi(data) {\n"
-        "  return request({ url: '/api/items/submit', method: 'post', data });\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    (client_root / "src" / "views" / "formRules.js").write_text(
-        "export const itemFormRules = {\n"
-        "  title: [{ required: true, message: '标题不能为空', trigger: 'blur' }],\n"
-        "};\n",
-        encoding="utf-8",
-    )
-
-    vue_lines = [
-        "<template>",
-        "  <button @click='onSubmitClick'>提交</button>",
-        "</template>",
-        "<script>",
-        "import {",
-        "  submitItemApi,",
-        "} from '@/api/itemApi';",
-        "import { itemFormRules } from './formRules';",
-        "export default {",
-        "  data() { return { submitting: false }; },",
-    ]
-    vue_lines += [f"  // filler line {i}" for i in range(11, 120)]
-    vue_lines += [
-        "  methods: {",
-        "    async onSubmitClick() {",
-        "      if (this.submitting) return;",
-        "      if (!this.form.files.length) { this.$message.warning('未选择文件'); return; }",
-        "      this.submitting = true;",
-        "      await submitItemApi(this.form);",
-        "      this.submitting = false;",
-        "    },",
-        "  },",
-        "};",
-        "</script>",
-    ]
-    (client_root / "src" / "views" / "ItemPage.vue").write_text(
-        "\n".join(vue_lines) + "\n", encoding="utf-8"
-    )
-
-    db_dir = repo_root / ".codegraph"
-    db_dir.mkdir()
-    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
-    conn.execute(
-        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
-        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
-    )
-    conn.execute("CREATE TABLE edges (source TEXT, target TEXT, kind TEXT)")
-    conn.execute(
-        "INSERT INTO nodes VALUES ('n_vue', 'module', 'ItemPage', 'ItemPage', "
-        "'ui/src/views/ItemPage.vue', 'javascript', 4, 130)"
-    )
-    conn.commit()
-    conn.close()
-
-    ep = EndpointEntry(
-        method="POST",
-        path="/api/items/submit",
-        is_write_op=True,
-        entry_symbol="submitItem",
-        entry_file="src/ItemController.java",
-        entry_start_line=2,
-        entry_end_line=2,
-        frontend_call_sites=["`src/api/itemApi.js:2` (`submitItemApi`)"],
-    )
-    behavior = BehaviorUnit(
-        action_id="ACT_01",
-        module_group="条目管理",
-        name="提交条目",
-        trigger_type="button",
-        ui_label="提交",
-        is_write_op=True,
-        api_endpoints=["POST /api/items/submit"],
-        anchors=[
-            EvidenceAnchor(
-                file_path="src/views/ItemPage.vue",
-                start_line=2,
-                end_line=2,
-                symbol="onSubmitClick",
-                tier="frontend",
-            )
-        ],
-    )
-    fe_files = [
-        FrontendSourceRef(file_path="src/views/ItemPage.vue", start_line=1, end_line=0, role="entry"),
-        FrontendSourceRef(file_path="src/views/formRules.js", start_line=1, end_line=3, role="source_block"),
-    ]
-
-    provider = FakeProvider(
-        [
-            TurnResponse(
-                parsed_dict={
-                    "rules": [
-                        {
-                            "rule_id": "R1",
-                            "action_ids": ["ACT_01"],
-                            "category": "validation",
-                            "condition": "点击提交时未选择文件",
-                            "constraint_or_logic": "前端校验拦截提交，不调用后端接口",
-                            "outcome": "提示未选择文件",
-                            "is_negative_branch": True,
-                            "anchors": [
-                                {
-                                    "file_path": "src/views/ItemPage.vue",
-                                    "start_line": 122,
-                                    "end_line": 124,
-                                    "symbol": "onSubmitClick",
-                                    "tier": "frontend",
-                                }
-                            ],
-                        }
-                    ]
-                }
-            )
-        ]
-    )
-
-    retriever = DemandDrivenActionRetriever(repo_root, client_root=client_root)
-    result = retriever.pull_action(
-        behavior,
-        {"POST /api/items/submit": ep},
-        [],
-        provider,
-        frontend_files=fe_files,
-    )
-
-    user_msg = provider.calls[0]["messages"][1]["content"]
-    assert "页面关联前端文件清单" in user_msg
-    assert "`src/views/formRules.js` (3 行" in user_msg
-    assert "起始前端入口源码" in user_msg
-    assert "未选择文件" in user_msg
-    assert "submitItemApi(this.form)" in user_msg
-    assert result.trace.tool_turns == 0
-
-    plan = BehaviorPlan(entry_id="item_page", page_title="条目页", behaviors=[behavior])
-    ledger = assemble_ledger(plan, [result])
-    fact_index = FactIndex(
-        entry_id="item_page",
-        page_title="条目页",
-        frontend_files=fe_files,
-        endpoints=[ep],
-    )
-    report = validate_ledger(
-        ledger, fact_index, repo_root, client_root=client_root, enforce_observed=True
-    )
-    assert report.passed is True
-    assert report.metrics["valid_anchor_ratio"] == 1.0
-
-
-def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_path: Path):
-    """read_code_lines must never be post-truncated after SourceLedger registration, even past soft budget."""
+def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed_and_dup_guarded(tmp_path: Path):
+    """read_code_lines must never be post-truncated after SourceLedger registration, even past soft budget,
+    and exact re-reads of already-delivered spans are short-circuited."""
     (tmp_path / "src").mkdir(parents=True)
     entry_f = tmp_path / "src" / "Entry.java"
     entry_f.write_text("public class Entry {\n    void run() { target.execute(); }\n}\n", encoding="utf-8")
@@ -886,6 +795,11 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
                 tool_calls=[
                     ToolCall(
                         id="tc_read",
+                        name="read_code_lines",
+                        arguments={"file_path": "src/LongAction.java", "start": 1, "end": 120},
+                    ),
+                    ToolCall(
+                        id="tc_dup",
                         name="read_code_lines",
                         arguments={"file_path": "src/LongAction.java", "start": 1, "end": 120},
                     ),
@@ -932,14 +846,11 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed(tmp_
     )
     result = retriever.pull_action(behavior, {"POST /kb/file/run": ep}, [], provider)
 
-    turn2_msgs = provider.calls[1]["messages"]
-    read_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "read_code_lines")
-    search_msg = next(m["content"] for m in turn2_msgs if m.get("role") == "tool" and m.get("name") == "search_code")
-
-    assert "END_001" in read_msg
-    assert "END_120" in read_msg
-    assert "已截断" not in read_msg
-    assert "已达字符软预算" in search_msg
+    turn2_msgs = {m["tool_call_id"]: m["content"] for m in provider.calls[1]["messages"] if m.get("role") == "tool"}
+    assert "END_001" in turn2_msgs["tc_read"] and "END_120" in turn2_msgs["tc_read"]
+    assert "已截断" not in turn2_msgs["tc_read"]
+    assert "已完整读取" in turn2_msgs["tc_dup"]
+    assert "已达字符软预算" in turn2_msgs["tc_search"]
     assert result.trace.observed_ranges["src/LongAction.java"] == [(1, 120)]
 
 
