@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from case_builder.llm.provider import UniversalOpenAICompatibleProvider
+from case_builder.workspace.graph_store import GraphStore
+from case_builder.workspace.repo_index import RepoIndex
 
 from .bridge import export_fact_index_from_case_builder
 from .decomposer import (
@@ -133,6 +136,170 @@ def load_matching_traces(
     return matched, skipped
 
 
+def is_entry_completed(entry_dir: Path, *, use_s4_llm: bool = True) -> bool:
+    """Return True if an entry_dir already has passed S3 + S4 artifacts for --resume skipping."""
+    required = [
+        entry_dir / "06_ledger_final.json",
+        entry_dir / "07_srs_view.md",
+        entry_dir / "08_tests_view.md",
+    ]
+    if not all(p.is_file() and p.stat().st_size > 0 for p in required):
+        return False
+
+    gate_file = entry_dir / "05_gate_report_r2.json"
+    if not gate_file.is_file():
+        gate_file = entry_dir / "05_gate_report_r1.json"
+    if not gate_file.is_file():
+        return False
+    try:
+        gr = json.loads(gate_file.read_text(encoding="utf-8"))
+        if not gr.get("passed"):
+            return False
+    except Exception:
+        return False
+
+    if use_s4_llm:
+        s4_rep_file = entry_dir / "09_s4_projection_report.json"
+        if not s4_rep_file.is_file():
+            return False
+        try:
+            s4r = json.loads(s4_rep_file.read_text(encoding="utf-8"))
+            if not s4r.get("passed"):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _load_existing_entry_record(entry_dir: Path) -> Dict[str, Any]:
+    """Reconstruct a lightweight summary record for a resumed (skipped) entry."""
+    fi = FactIndex.model_validate_json((entry_dir / "01_fact_index.json").read_text(encoding="utf-8"))
+    ledger = PageRuleLedger.model_validate_json(
+        (entry_dir / "06_ledger_final.json").read_text(encoding="utf-8")
+    )
+    r1_file = entry_dir / "05_gate_report_r1.json"
+    r2_file = entry_dir / "05_gate_report_r2.json"
+    r1 = json.loads(r1_file.read_text(encoding="utf-8")) if r1_file.is_file() else {}
+    r2 = json.loads(r2_file.read_text(encoding="utf-8")) if r2_file.is_file() else None
+    final_g = r2 if r2 is not None else r1
+
+    s4_file = entry_dir / "09_s4_projection_report.json"
+    s4 = json.loads(s4_file.read_text(encoding="utf-8")) if s4_file.is_file() else {}
+    s4_metrics = s4.get("metrics") or {}
+
+    return {
+        "entry_id": fi.entry_id,
+        "page_title": fi.page_title,
+        "status": "skipped_resume",
+        "elapsed_ms": 0,
+        "endpoints": len(fi.endpoints),
+        "with_callsites": sum(1 for e in fi.endpoints if e.frontend_call_sites),
+        "behaviors": len(ledger.behaviors),
+        "rules": len(ledger.rules),
+        "s3_r1_passed": bool(r1.get("passed")),
+        "s3_final_passed": bool(final_g.get("passed")),
+        "s3_reflow_used": r2 is not None,
+        "s3_warnings": len([f for f in final_g.get("findings") or [] if f.get("severity") != "ERROR"]),
+        "valid_anchor_ratio": float((final_g.get("metrics") or {}).get("valid_anchor_ratio", 1.0)),
+        "s4_passed": bool(s4.get("passed", True)),
+        "projected_srs_rules": int(s4_metrics.get("projected_srs_rule_count", 0)),
+        "projected_test_cases": int(s4_metrics.get("projected_test_case_count", 0)),
+        "srs_accountability": float(s4_metrics.get("srs_rule_accountability", 1.0)),
+        "test_accountability": float(s4_metrics.get("test_rule_accountability", 1.0)),
+        "test_action_coverage": float(s4_metrics.get("test_action_coverage", 1.0)),
+        "usage": {},
+        "error": None,
+    }
+
+
+def build_batch_run_summary(
+    per_entry: List[Dict[str, Any]],
+    *,
+    repo_root: str,
+    framework: Optional[str] = None,
+    model: Optional[str] = None,
+    total_elapsed_ms: int = 0,
+) -> Dict[str, Any]:
+    """Aggregate per-entry batch metrics into a run_summary.json payload comparable to v3 benchmarks."""
+    usage_keys = (
+        "calls",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "retries",
+        "length_truncations",
+        "json_repairs",
+    )
+    agg_usage = {k: 0 for k in usage_keys}
+    for rec in per_entry:
+        u = rec.get("usage") or {}
+        for k in usage_keys:
+            agg_usage[k] += int(u.get(k, 0) or 0)
+
+    succeeded = [r for r in per_entry if r.get("status") == "succeeded"]
+    skipped = [r for r in per_entry if r.get("status") == "skipped_resume"]
+    failed = [r for r in per_entry if r.get("status") == "failed"]
+    evaluated = [r for r in per_entry if r.get("status") in ("succeeded", "skipped_resume")]
+
+    def _avg(key: str) -> float:
+        vals = [float(r[key]) for r in evaluated if r.get(key) is not None]
+        return round(sum(vals) / len(vals), 4) if vals else 0.0
+
+    top_slow = sorted(
+        [
+            {
+                "entry_id": r["entry_id"],
+                "page_title": r["page_title"],
+                "elapsed_ms": int(r.get("elapsed_ms", 0)),
+                "endpoints": int(r.get("endpoints", 0)),
+                "rules": int(r.get("rules", 0)),
+                "s3_final_passed": bool(r.get("s3_final_passed")),
+                "total_tokens": int((r.get("usage") or {}).get("total_tokens", 0)),
+            }
+            for r in per_entry
+            if r.get("status") != "skipped_resume"
+        ],
+        key=lambda x: x["elapsed_ms"],
+        reverse=True,
+    )[:5]
+
+    return {
+        "meta": {
+            "engine": "poc_ledger_s0_s4",
+            "repo_root": repo_root,
+            "framework": framework or "auto",
+            "model": model or "",
+            "total_elapsed_ms": total_elapsed_ms,
+        },
+        "entries": {
+            "total": len(per_entry),
+            "skipped_resume": len(skipped),
+            "succeeded": len(succeeded),
+            "failed": len(failed),
+            "s3_r1_passed": sum(1 for r in evaluated if r.get("s3_r1_passed")),
+            "s3_final_passed": sum(1 for r in evaluated if r.get("s3_final_passed")),
+            "s3_reflow_used": sum(1 for r in evaluated if r.get("s3_reflow_used")),
+            "s4_passed": sum(1 for r in evaluated if r.get("s4_passed")),
+        },
+        "quality": {
+            "total_endpoints": sum(int(r.get("endpoints", 0)) for r in evaluated),
+            "total_with_callsites": sum(int(r.get("with_callsites", 0)) for r in evaluated),
+            "total_behaviors": sum(int(r.get("behaviors", 0)) for r in evaluated),
+            "total_rules": sum(int(r.get("rules", 0)) for r in evaluated),
+            "total_projected_srs_rules": sum(int(r.get("projected_srs_rules", 0)) for r in evaluated),
+            "total_projected_test_cases": sum(int(r.get("projected_test_cases", 0)) for r in evaluated),
+            "total_s3_warnings": sum(int(r.get("s3_warnings", 0)) for r in evaluated),
+            "avg_valid_anchor_ratio": _avg("valid_anchor_ratio"),
+            "avg_srs_accountability": _avg("srs_accountability"),
+            "avg_test_accountability": _avg("test_accountability"),
+            "avg_test_action_coverage": _avg("test_action_coverage"),
+        },
+        "usage": agg_usage,
+        "top_slow_entries": top_slow,
+        "per_entry": per_entry,
+    }
+
+
 def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvider:
     base_url = (
         args.base_url
@@ -168,9 +335,11 @@ def _cmd_s0_index(args: argparse.Namespace) -> None:
         project_root=Path(args.repo_root),
         out_dir=Path(args.out),
         client_dir=_resolve_client_dir(args),
+        framework=getattr(args, "framework", None),
         entry_queries=queries,
         include_unmatched=args.include_unmatched,
         list_only=args.list_entries,
+        limit=getattr(args, "limit", None),
     )
 
 
@@ -569,6 +738,364 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
         print(f"  [S4 warn] {w}")
 
 
+def _run_entry_end_to_end(
+    entry_dir: Path,
+    *,
+    repo_root: Path,
+    client_dir: Optional[Path],
+    repo_index: RepoIndex,
+    graph_store: GraphStore,
+    args: argparse.Namespace,
+) -> Dict[str, Any]:
+    """Run S1 (S1a+S1b) -> S2 -> S3 (R1 + optional R2 reflow) -> S4 for one page directory."""
+    t0 = time.monotonic()
+    fact_index = FactIndex.model_validate_json(
+        (entry_dir / "01_fact_index.json").read_text(encoding="utf-8")
+    )
+    provider = _build_provider(args)
+    max_fe_chars = int(args.max_frontend_chars)
+    workers = max(1, int(args.workers))
+
+    # --- S1 (S1a + S1b) ---
+    prefix_bundle = build_frontend_prefix(
+        fact_index,
+        repo_root,
+        client_root=client_dir,
+        max_frontend_chars=max_fe_chars,
+    )
+    plan, diag = decompose_behaviors_with_diagnostics(
+        fact_index,
+        repo_root,
+        provider,
+        client_root=client_dir,
+        max_frontend_chars=max_fe_chars,
+        prefix_bundle=prefix_bundle,
+    )
+    plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
+        plan,
+        fact_index,
+        repo_root,
+        provider,
+        client_root=client_dir,
+        max_frontend_chars=max_fe_chars,
+        max_actions_per_batch=int(args.fe_batch_size),
+        workers=workers,
+        prefix_bundle=prefix_bundle,
+    )
+    fe_dir = entry_dir / "03_fe_traces"
+    fe_dir.mkdir(parents=True, exist_ok=True)
+    for res in fe_results:
+        (fe_dir / f"{res.action_id}.json").write_text(
+            res.model_dump_json(indent=2), encoding="utf-8"
+        )
+    (entry_dir / "02_behavior_plan.json").write_text(
+        plan.model_dump_json(indent=2), encoding="utf-8"
+    )
+    (entry_dir / "02_s1_diagnostics.json").write_text(
+        json.dumps(
+            {
+                **diag.model_dump(),
+                "fe_prefix_chars": prefix_bundle.total_chars,
+                "fe_prefix_lines": prefix_bundle.total_lines,
+                "fe_warnings": fe_warns,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # --- S2 (Pure Backend + endpoint-set dedup) ---
+    budget = ActionPullBudget(
+        write_max_tool_turns=args.write_max_steps,
+        read_max_tool_turns=args.read_max_steps,
+        max_chars_per_action=args.action_char_budget,
+    )
+    retriever = DemandDrivenActionRetriever(
+        repo_root,
+        client_root=client_dir,
+        repo_index=repo_index,
+        graph_store=graph_store,
+        budget=budget,
+    )
+    ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
+    primary_behaviors, followers_by_primary = deduplicate_backend_pull_groups(plan.behaviors)
+    traces_dir = entry_dir / "03_action_traces"
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    be_results_by_id: Dict[str, ActionEvidenceResult] = {}
+
+    def _pull_one(b: BehaviorUnit) -> None:
+        res = retriever.pull_action(b, ep_map, plan.shared_contexts, provider)
+        be_results_by_id[b.action_id] = res
+        (traces_dir / f"{b.action_id}.json").write_text(
+            res.model_dump_json(indent=2), encoding="utf-8"
+        )
+        for follower in followers_by_primary.get(b.action_id, []):
+            reused = clone_reused_backend_result(res, follower)
+            be_results_by_id[follower.action_id] = reused
+            (traces_dir / f"{follower.action_id}.json").write_text(
+                reused.model_dump_json(indent=2), encoding="utf-8"
+            )
+
+    eff_workers = max(1, min(workers, len(primary_behaviors))) if primary_behaviors else 1
+    if eff_workers == 1:
+        for b in primary_behaviors:
+            _pull_one(b)
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            futs = [pool.submit(_pull_one, b) for b in primary_behaviors]
+            for fut in as_completed(futs):
+                fut.result()
+
+    merged_results = merge_frontend_and_backend_results(
+        fe_results, list(be_results_by_id.values())
+    )
+    ledger = assemble_ledger(plan, merged_results)
+    (entry_dir / "04_ledger_raw.json").write_text(
+        ledger.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    # --- S3 (Deterministic G1-G5 Gate + optional 1-round reflow) ---
+    r1 = validate_ledger(ledger, fact_index, repo_root, client_root=client_dir)
+    (entry_dir / "05_gate_report_r1.json").write_text(
+        r1.model_dump_json(indent=2), encoding="utf-8"
+    )
+    final_ledger = ledger
+    final_report = r1
+    reflow_used = False
+
+    if not r1.passed and (not args.no_reflow) and r1.reflow_action_ids:
+        reflow_used = True
+        plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
+        ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
+        for aid in r1.reflow_action_ids:
+            behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
+            if behavior is None:
+                continue
+            prev_rules = [r for r in ledger.rules if aid in r.action_ids]
+            related_rule_ids = {r.rule_id for r in prev_rules}
+            action_findings = [
+                f
+                for f in r1.findings
+                if f.severity == "ERROR"
+                and (f.target_id == aid or f.target_id in related_rule_ids)
+            ]
+            reflow_res = retriever.pull_action(
+                behavior,
+                ep_map,
+                ledger.shared_contexts,
+                provider,
+                reflow_findings=action_findings,
+                previous_rules=prev_rules,
+            )
+            merged_res = merge_reflow_result(
+                be_results_by_id.get(aid),
+                reflow_res,
+                prev_observed=ledger.observed_ranges_by_action.get(aid),
+                prev_behavior=ledger_behavior_map.get(aid),
+                fallback_shared_contexts=ledger.shared_contexts,
+                plan_ctx_ids=plan_ctx_ids,
+            )
+            be_results_by_id[aid] = merged_res
+            (traces_dir / f"{aid}.json").write_text(
+                merged_res.model_dump_json(indent=2), encoding="utf-8"
+            )
+
+        combined_s3 = merge_frontend_and_backend_results(
+            fe_results, list(be_results_by_id.values())
+        )
+        final_ledger = assemble_ledger(plan, combined_s3)
+        final_report = validate_ledger(
+            final_ledger, fact_index, repo_root, client_root=client_dir
+        )
+        (entry_dir / "05_gate_report_r2.json").write_text(
+            final_report.model_dump_json(indent=2), encoding="utf-8"
+        )
+
+    (entry_dir / "06_ledger_final.json").write_text(
+        final_ledger.model_dump_json(indent=2), encoding="utf-8"
+    )
+
+    # --- S4 (Dual-view Projection) ---
+    audit_srs = render_srs_markdown(final_ledger)
+    audit_tests = render_tests_markdown(final_ledger)
+    s4_passed = True
+    s4_metrics: Dict[str, float] = {}
+
+    if args.no_s4_llm:
+        (entry_dir / "07_srs_view.md").write_text(audit_srs, encoding="utf-8")
+        (entry_dir / "08_tests_view.md").write_text(audit_tests, encoding="utf-8")
+    else:
+        (entry_dir / "07_ledger_audit_srs.md").write_text(audit_srs, encoding="utf-8")
+        (entry_dir / "08_ledger_audit_tests.md").write_text(audit_tests, encoding="utf-8")
+        bundle = project_ledger_with_llm(
+            final_ledger,
+            provider,
+            max_retries=args.max_retries,
+            max_rules_per_chunk=args.max_rules_per_chunk,
+            workers=workers,
+            concurrent=workers > 1,
+        )
+        (entry_dir / "07_srs_projected.json").write_text(
+            bundle.srs.model_dump_json(indent=2), encoding="utf-8"
+        )
+        (entry_dir / "08_tests_projected.json").write_text(
+            bundle.tests.model_dump_json(indent=2), encoding="utf-8"
+        )
+        (entry_dir / "09_s4_projection_report.json").write_text(
+            bundle.report.model_dump_json(indent=2), encoding="utf-8"
+        )
+        (entry_dir / "07_srs_view.md").write_text(bundle.srs_markdown, encoding="utf-8")
+        (entry_dir / "08_tests_view.md").write_text(bundle.tests_markdown, encoding="utf-8")
+        s4_passed = bundle.report.passed
+        s4_metrics = dict(bundle.report.metrics)
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    usage = provider.get_usage_stats()
+    return {
+        "entry_id": fact_index.entry_id,
+        "page_title": fact_index.page_title,
+        "status": "succeeded" if (final_report.passed and s4_passed) else "failed",
+        "elapsed_ms": elapsed_ms,
+        "endpoints": len(fact_index.endpoints),
+        "with_callsites": sum(1 for e in fact_index.endpoints if e.frontend_call_sites),
+        "behaviors": len(final_ledger.behaviors),
+        "auto_filled": diag.auto_filled_count,
+        "rules": len(final_ledger.rules),
+        "s3_r1_passed": r1.passed,
+        "s3_final_passed": final_report.passed,
+        "s3_reflow_used": reflow_used,
+        "s3_warnings": sum(1 for f in final_report.findings if f.severity != "ERROR"),
+        "valid_anchor_ratio": float(final_report.metrics.get("valid_anchor_ratio", 1.0)),
+        "s4_passed": s4_passed,
+        "projected_srs_rules": int(s4_metrics.get("projected_srs_rule_count", 0)),
+        "projected_test_cases": int(s4_metrics.get("projected_test_case_count", 0)),
+        "srs_accountability": float(s4_metrics.get("srs_rule_accountability", 1.0)),
+        "test_accountability": float(s4_metrics.get("test_rule_accountability", 1.0)),
+        "test_action_coverage": float(s4_metrics.get("test_action_coverage", 1.0)),
+        "usage": usage,
+        "error": None if (final_report.passed and s4_passed) else "gate_or_projection_failed",
+    }
+
+
+def _cmd_batch_run(args: argparse.Namespace) -> None:
+    """Batch benchmark runner: S0 -> S1 -> S2 -> S3 -> S4 across multiple pages with --resume & run_summary.json."""
+    t_all = time.monotonic()
+    repo_root = Path(args.repo_root).resolve()
+    client_dir = _resolve_client_dir(args)
+    out_root = Path(args.out)
+    out_root.mkdir(parents=True, exist_ok=True)
+    queries = [q.strip() for q in (args.entry or "").split(",") if q.strip()]
+
+    if args.skip_s0:
+        entry_dirs = sorted(
+            p.parent for p in out_root.glob("*/01_fact_index.json") if p.is_file()
+        )
+        if queries:
+            needles = [q.lower() for q in queries]
+            entry_dirs = [
+                d for d in entry_dirs if any(n in d.name.lower() for n in needles)
+            ]
+        if args.limit and args.limit > 0:
+            entry_dirs = entry_dirs[: args.limit]
+    else:
+        entry_dirs = export_fact_index_from_case_builder(
+            project_root=repo_root,
+            out_dir=out_root,
+            client_dir=client_dir,
+            framework=args.framework,
+            entry_queries=queries,
+            include_unmatched=args.include_unmatched,
+            list_only=False,
+            limit=args.limit,
+        )
+
+    if not entry_dirs:
+        raise ValueError("批量运行未找到任何可处理页面目录。")
+
+    # Share RepoIndex & GraphStore across all pages in this batch
+    repo_index = RepoIndex(str(repo_root))
+    graph_store = GraphStore(str(repo_root), repo_index=repo_index)
+    use_s4_llm = not args.no_s4_llm
+    per_entry: List[Dict[str, Any]] = []
+    summary_file = out_root / "run_summary.json"
+
+    for idx, entry_dir in enumerate(entry_dirs, start=1):
+        prefix = f"[{idx}/{len(entry_dirs)}]"
+        if args.resume and is_entry_completed(entry_dir, use_s4_llm=use_s4_llm):
+            rec = _load_existing_entry_record(entry_dir)
+            per_entry.append(rec)
+            print(
+                f"{prefix} [RESUME SKIP] {rec['page_title']} ({rec['entry_id']}) "
+                f"| rules={rec['rules']} cases={rec['projected_test_cases']}"
+            )
+        else:
+            print(f"\n{prefix} === Running {entry_dir.name} ===")
+            try:
+                rec = _run_entry_end_to_end(
+                    entry_dir,
+                    repo_root=repo_root,
+                    client_dir=client_dir,
+                    repo_index=repo_index,
+                    graph_store=graph_store,
+                    args=args,
+                )
+                per_entry.append(rec)
+                print(
+                    f"{prefix} [{rec['status'].upper()}] {rec['page_title']} | "
+                    f"ep={rec['endpoints']} beh={rec['behaviors']} rules={rec['rules']} "
+                    f"s3={rec['s3_final_passed']}(r1={rec['s3_r1_passed']},warn={rec['s3_warnings']}) "
+                    f"s4={rec['s4_passed']}(srs={rec['projected_srs_rules']},tc={rec['projected_test_cases']}) "
+                    f"tokens={rec['usage'].get('total_tokens', 0)} elapsed={rec['elapsed_ms']}ms"
+                )
+            except Exception as exc:
+                fi_path = entry_dir / "01_fact_index.json"
+                eid, title = entry_dir.name, entry_dir.name
+                if fi_path.is_file():
+                    try:
+                        fi_tmp = FactIndex.model_validate_json(fi_path.read_text(encoding="utf-8"))
+                        eid, title = fi_tmp.entry_id, fi_tmp.page_title
+                    except Exception:
+                        pass
+                rec = {
+                    "entry_id": eid,
+                    "page_title": title,
+                    "status": "failed",
+                    "elapsed_ms": 0,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "usage": {},
+                }
+                per_entry.append(rec)
+                print(f"{prefix} [ERROR] {title} ({eid}): {rec['error']}")
+
+        # Flush incremental summary after every page so interrupted batches remain inspectable
+        summary = build_batch_run_summary(
+            per_entry,
+            repo_root=str(repo_root),
+            framework=args.framework,
+            model=args.model,
+            total_elapsed_ms=int((time.monotonic() - t_all) * 1000),
+        )
+        summary_file.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    final_summary = build_batch_run_summary(
+        per_entry,
+        repo_root=str(repo_root),
+        framework=args.framework,
+        model=args.model,
+        total_elapsed_ms=int((time.monotonic() - t_all) * 1000),
+    )
+    summary_file.write_text(
+        json.dumps(final_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"\n[BATCH DONE] Wrote {summary_file}")
+    print(f"  entries: {final_summary['entries']}")
+    print(f"  quality: {final_summary['quality']}")
+    print(f"  usage:   {final_summary['usage']}")
+
+
 def _add_client_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--client-dir", "--client-root", dest="client_dir", default=None, help="Frontend root directory")
 
@@ -588,8 +1115,10 @@ def main() -> None:
     p_s0 = sub.add_parser("s0-index", help="S0: Export lightweight 01_fact_index.json (no call_tree)")
     p_s0.add_argument("--repo-root", required=True)
     _add_client_args(p_s0)
+    p_s0.add_argument("--framework", default=None, help="Frontend adapter framework (vue | generic)")
     p_s0.add_argument("--entry", default="", help="Comma-separated page filters")
     p_s0.add_argument("--out", default="poc_out")
+    p_s0.add_argument("--limit", type=int, default=None, help="Optional max number of entries to export")
     p_s0.add_argument("--include-unmatched", action="store_true")
     p_s0.add_argument("--list-entries", action="store_true")
     p_s0.set_defaults(func=_cmd_s0_index)
@@ -647,6 +1176,32 @@ def main() -> None:
     p_s4.add_argument("--sequential", action="store_true", help="Run S4 chunks sequentially")
     _add_llm_args(p_s4)
     p_s4.set_defaults(func=_cmd_s4_project)
+
+    p_batch = sub.add_parser(
+        "batch-run",
+        help="Batch benchmark runner: S0 -> S1 -> S2 -> S3 -> S4 across pages with --resume and run_summary.json",
+    )
+    p_batch.add_argument("--repo-root", required=True)
+    _add_client_args(p_batch)
+    p_batch.add_argument("--framework", default=None, help="Frontend adapter framework (vue | generic)")
+    p_batch.add_argument("--entry", default="", help="Optional comma-separated page filters (empty = all pages)")
+    p_batch.add_argument("--out", required=True, help="Output root directory for batch pages and run_summary.json")
+    p_batch.add_argument("--limit", type=int, default=None, help="Optional max number of pages to run")
+    p_batch.add_argument("--include-unmatched", action="store_true")
+    p_batch.add_argument("--skip-s0", action="store_true", help="Reuse existing */01_fact_index.json under --out")
+    p_batch.add_argument("--resume", action="store_true", help="Skip pages whose S3 + S4 reports already passed")
+    p_batch.add_argument("--no-reflow", action="store_true", help="Disable 1-round S3->S2 reflow")
+    p_batch.add_argument("--no-s4-llm", action="store_true", help="Use 0-LLM S4 audit views instead of LLM projection")
+    p_batch.add_argument("--max-frontend-chars", type=int, default=200_000)
+    p_batch.add_argument("--fe-batch-size", type=int, default=8)
+    p_batch.add_argument("--write-max-steps", type=int, default=8)
+    p_batch.add_argument("--read-max-steps", type=int, default=4)
+    p_batch.add_argument("--action-char-budget", type=int, default=16_000)
+    p_batch.add_argument("--max-rules-per-chunk", type=int, default=35)
+    p_batch.add_argument("--max-retries", type=int, default=2)
+    p_batch.add_argument("--workers", type=int, default=4, help="Per-page concurrency for S1b/S2/S4")
+    _add_llm_args(p_batch)
+    p_batch.set_defaults(func=_cmd_batch_run)
 
     args = parser.parse_args()
     args.func(args)

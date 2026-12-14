@@ -44,8 +44,10 @@ from poc_ledger.decomposer import (
 )
 from poc_ledger.retriever import merge_frontend_and_backend_results
 from poc_ledger.run_poc import (
+    build_batch_run_summary,
     clone_reused_backend_result,
     deduplicate_backend_pull_groups,
+    is_entry_completed,
     load_matching_traces,
 )
 
@@ -2125,3 +2127,81 @@ def test_s4_error_surfaces_diagnostics_on_exhausted_truncation():
     assert provider.calls[1]["reasoning_effort"] == "none"
     assert provider.calls[1]["messages"][-2]["role"] == "assistant"
     assert provider.calls[1]["messages"][-1]["role"] == "user"
+
+
+def test_batch_run_summary_and_resume_skip_detection(tmp_path: Path):
+    """batch-run detects completed pages for --resume and aggregates run_summary.json metrics."""
+    done_dir = tmp_path / "page_a"
+    done_dir.mkdir()
+    assert is_entry_completed(done_dir, use_s4_llm=True) is False
+
+    (done_dir / "06_ledger_final.json").write_text("{}", encoding="utf-8")
+    (done_dir / "07_srs_view.md").write_text("# SRS", encoding="utf-8")
+    (done_dir / "08_tests_view.md").write_text("# Tests", encoding="utf-8")
+    (done_dir / "05_gate_report_r1.json").write_text('{"passed": true}', encoding="utf-8")
+    assert is_entry_completed(done_dir, use_s4_llm=False) is True
+    assert is_entry_completed(done_dir, use_s4_llm=True) is False
+
+    (done_dir / "09_s4_projection_report.json").write_text('{"passed": true}', encoding="utf-8")
+    assert is_entry_completed(done_dir, use_s4_llm=True) is True
+
+    summary = build_batch_run_summary(
+        [
+            {
+                "entry_id": "p1",
+                "page_title": "页面A",
+                "status": "succeeded",
+                "elapsed_ms": 120000,
+                "endpoints": 8,
+                "with_callsites": 8,
+                "behaviors": 9,
+                "rules": 70,
+                "s3_r1_passed": True,
+                "s3_final_passed": True,
+                "s3_reflow_used": False,
+                "s3_warnings": 1,
+                "valid_anchor_ratio": 1.0,
+                "s4_passed": True,
+                "projected_srs_rules": 65,
+                "projected_test_cases": 42,
+                "srs_accountability": 1.0,
+                "test_accountability": 1.0,
+                "test_action_coverage": 1.0,
+                "usage": {"calls": 50, "prompt_tokens": 400000, "completion_tokens": 50000, "total_tokens": 450000},
+            },
+            {
+                "entry_id": "p2",
+                "page_title": "页面B",
+                "status": "skipped_resume",
+                "elapsed_ms": 0,
+                "endpoints": 5,
+                "with_callsites": 5,
+                "behaviors": 5,
+                "rules": 30,
+                "s3_r1_passed": False,
+                "s3_final_passed": True,
+                "s3_reflow_used": True,
+                "s3_warnings": 0,
+                "valid_anchor_ratio": 1.0,
+                "s4_passed": True,
+                "projected_srs_rules": 28,
+                "projected_test_cases": 20,
+                "srs_accountability": 1.0,
+                "test_accountability": 0.95,
+                "test_action_coverage": 1.0,
+                "usage": {},
+            },
+        ],
+        repo_root="/repo",
+        framework="generic",
+        model="workbuddy-dsf-4.1",
+        total_elapsed_ms=125000,
+    )
+    assert summary["entries"]["total"] == 2
+    assert summary["entries"]["succeeded"] == 1
+    assert summary["entries"]["skipped_resume"] == 1
+    assert summary["entries"]["s3_final_passed"] == 2
+    assert summary["quality"]["total_rules"] == 100
+    assert summary["quality"]["total_projected_test_cases"] == 62
+    assert summary["usage"]["total_tokens"] == 450000
+    assert [e["entry_id"] for e in summary["top_slow_entries"]] == ["p1"]

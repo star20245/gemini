@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -325,7 +326,6 @@ def find_full_frontend_callsites(
     )
     fe_file_set = set(unique_fe_files)
 
-    # 1. Direct Channel B pointers inside page frontend files first; defer external API wrapper pointers
     external_channel_b: List[Tuple[str, int, str]] = []
     candidate_syms: List[str] = []
     for nc in matched_calls:
@@ -352,7 +352,6 @@ def find_full_frontend_callsites(
             _add(af, ln, sym)
         return pointers
 
-    # 2. Full-file scan across ALL page frontend files (no source_block end_line truncation)
     file_lines_cache: Dict[str, List[str]] = {}
 
     def _get_lines(fp: str) -> List[str]:
@@ -373,17 +372,14 @@ def find_full_frontend_callsites(
                 if not ident_pat.search(raw):
                     continue
                 is_invoke = bool(invoke_pat.search(raw))
-                # Priority 0: direct function call `sym(...)`; Priority 1: identifier reference
                 call_hits.append((0 if is_invoke else 1, fp, ln, sym))
 
-    # Prefer direct invocations first; within same priority prefer deeper script lines over top bindings
     call_hits.sort(key=lambda item: (item[0], -item[2]))
     for _, fp, ln, sym in call_hits:
         if len(pointers) >= max_pointers:
             break
         _add(fp, ln, sym)
 
-    # 3. Quoted 2-segment route suffix fallback across full page frontend files
     if not pointers:
         suffix = _route_quoted_suffix(bs_path)
         if suffix:
@@ -400,7 +396,6 @@ def find_full_frontend_callsites(
                 if len(pointers) >= max_pointers:
                     break
 
-    # 4. External API wrapper fallback if no in-page callsite was found
     if not pointers:
         for af, ln, sym in external_channel_b:
             if len(pointers) >= max_pointers:
@@ -530,19 +525,29 @@ def export_fact_index_from_case_builder(
     out_dir: Path,
     *,
     client_dir: Optional[Path] = None,
+    framework: Optional[str] = None,
     entry_queries: Sequence[str] = (),
     include_unmatched: bool = False,
     list_only: bool = False,
+    limit: Optional[int] = None,
 ) -> List[Path]:
     """S0 CLI bridge: export lightweight 01_fact_index.json per selected page."""
     from case_builder.config import PipelineConfig
     from case_builder.context.builder import ContextBuilder
 
-    cfg = PipelineConfig(
-        project_root=str(project_root.resolve()),
-        client_dir=str(client_dir.resolve()) if client_dir is not None else None,
-        auto_index=False,
-    )
+    cfg_kwargs: Dict[str, Any] = {
+        "project_root": str(project_root.resolve()),
+        "client_dir": str(client_dir.resolve()) if client_dir is not None else None,
+        "auto_index": False,
+    }
+    if framework:
+        sig_params = inspect.signature(PipelineConfig).parameters
+        if "framework" in sig_params:
+            cfg_kwargs["framework"] = framework
+        elif "client_framework" in sig_params:
+            cfg_kwargs["client_framework"] = framework
+
+    cfg = PipelineConfig(**cfg_kwargs)
     builder = ContextBuilder(cfg)
     all_entries = _discover_entries_from_builder(builder)
 
@@ -556,6 +561,8 @@ def export_fact_index_from_case_builder(
     selected = _match_entries(all_entries, entry_queries)
     if not selected:
         raise ValueError(f"未匹配到任何页面入口: {list(entry_queries)}")
+    if limit is not None and limit > 0:
+        selected = selected[:limit]
 
     client_index = getattr(builder, "client_index", None)
     client_line_reader = getattr(client_index, "read_lines", None) if client_index is not None else None
