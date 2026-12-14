@@ -255,14 +255,103 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
             )
         ]
     )
-    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
+    plan, diag = decompose_behaviors_with_diagnostics(
+        fact_index, tmp_path, provider, max_coverage_retries=0
+    )
     assert len(plan.behaviors) == 2
     assert plan.behaviors[1].api_endpoints == ["POST /kb/file/regenerateSlice"]
     assert diag.llm_behaviors_count == 1
     assert diag.covered_endpoints_by_llm == 1
     assert diag.auto_filled_count == 1
     assert diag.format_retries == 0
+    assert diag.coverage_retries == 0
     assert provider.calls[0]["schema"] == "BehaviorPlan"
+
+
+def test_s1_missing_endpoint_self_correction_loop(tmp_path: Path):
+    """When S1a misses endpoints on attempt 1, it runs 1 bounded coverage retry with the exact
+    missing endpoint list so semantic behaviors are produced instead of ACT_AUTO_* fallbacks."""
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "KnFile.vue").write_text(
+        "<template><button @click='move'>移动到</button><button @click='start'>启用</button></template>\n",
+        encoding="utf-8",
+    )
+    fact_index = FactIndex(
+        entry_id="kn_file",
+        page_title="知识文件库",
+        frontend_files=[{"file_path": "src/views/KnFile.vue", "start_line": 1, "end_line": 1}],
+        endpoints=[
+            EndpointEntry(method="POST", path="/kb/file/move", is_write_op=True, entry_symbol="moveFile"),
+            EndpointEntry(
+                method="POST",
+                path="/kb/file/startKnFile",
+                is_write_op=True,
+                entry_symbol="startKnFile",
+                frontend_call_sites=["`src/views/KnFile.vue:1` (`start`)"],
+            ),
+        ],
+    )
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "文件管理",
+                            "name": "批量移动",
+                            "trigger_type": "row_action",
+                            "ui_label": "移动到",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/move"],
+                        }
+                    ],
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "kn_file",
+                    "page_title": "知识文件库",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "文件管理",
+                            "name": "批量移动",
+                            "trigger_type": "row_action",
+                            "ui_label": "移动到",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/move"],
+                        },
+                        {
+                            "action_id": "ACT_02",
+                            "module_group": "文件管理",
+                            "name": "启用知识文件",
+                            "trigger_type": "row_action",
+                            "ui_label": "启用",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /kb/file/startKnFile"],
+                        },
+                    ],
+                }
+            ),
+        ]
+    )
+
+    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
+    assert len(provider.calls) == 2
+    assert diag.coverage_retries == 1
+    assert diag.format_retries == 0
+    assert diag.covered_endpoints_by_llm == 2
+    assert diag.auto_filled_count == 0
+    assert [b.action_id for b in plan.behaviors] == ["ACT_01", "ACT_02"]
+    assert plan.behaviors[1].name == "启用知识文件"
+    retry_prompt = provider.calls[1]["messages"][-1]["content"]
+    assert "POST /kb/file/startKnFile" in retry_prompt
+    assert "startKnFile" in retry_prompt
 
 
 def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: Path):
@@ -311,7 +400,6 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
         endpoints=[ep],
     )
 
-    # S1b schema must not expose extra_ui_behaviors so concurrent batches cannot invent duplicate actions
     assert "extra_ui_behaviors" not in FrontendRuleBatchOutput.model_fields
 
     provider = FakeProvider(
@@ -540,7 +628,6 @@ def test_s2_deduplicates_identical_endpoint_sets_with_zero_extra_llm_calls(tmp_p
 
     plan = BehaviorPlan(entry_id="kn_file", page_title="知识文件库", behaviors=[b1, b2, b_ui])
     ledger = assemble_ledger(plan, [primary_res, reused_res])
-    # Identical rule across ACT_01 & ACT_02 collapses into 1 deduplicated rule referencing both actions
     assert len(ledger.rules) == 1
     assert ledger.rules[0].action_ids == ["ACT_01", "ACT_02"]
 
@@ -671,7 +758,7 @@ def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path)
         ]
     )
     plan, diag = decompose_behaviors_with_diagnostics(
-        fact_index, tmp_path, provider, max_format_retries=0
+        fact_index, tmp_path, provider, max_format_retries=0, max_coverage_retries=0
     )
     sys_msg = provider.calls[0]["messages"][0]["content"]
     assert "action_id" in sys_msg and "module_group" in sys_msg and "row_action" in sys_msg

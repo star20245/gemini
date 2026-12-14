@@ -85,6 +85,7 @@ class DecomposeDiagnostics(BaseModel):
     total_endpoints: int = 0
     auto_filled_count: int = 0
     format_retries: int = 0
+    coverage_retries: int = 0
     used_schema_fallback: bool = False
     warnings: List[str] = Field(default_factory=list)
 
@@ -623,10 +624,11 @@ def decompose_behaviors_with_diagnostics(
     client_root: Optional[Path] = None,
     max_frontend_chars: int = 200_000,
     max_format_retries: int = 2,
+    max_coverage_retries: int = 1,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
-    """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics
-    and schema self-correction feedback loop."""
+    """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics,
+    schema self-correction, and bounded missing-endpoint coverage self-correction."""
     bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
         repo_root,
@@ -650,6 +652,10 @@ def decompose_behaviors_with_diagnostics(
             f"前端前缀达到字符上限 ({max_frontend_chars})，已截断: {bundle.truncated_files[:5]}"
         )
 
+    all_ep_keys = {f"{ep.method} {ep.path}" for ep in fact_index.endpoints}
+    ep_detail_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
+    eff_cov_retries = max(0, int(max_coverage_retries))
+
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": sys_p},
         {"role": "user", "content": usr_p},
@@ -658,9 +664,10 @@ def decompose_behaviors_with_diagnostics(
     disable_reasoning_next = False
     last_raw_dict: Optional[Dict[str, Any]] = None
     parsed_plan: Optional[BehaviorPlan] = None
+    best_covered_count = -1
 
     with llm_call_stage("POC_S1A_DECOMPOSE"):
-        for attempt in range(1, max_format_retries + 3):
+        for attempt in range(1, max_format_retries + eff_cov_retries + 3):
             effort = "none" if disable_reasoning_next else None
             disable_reasoning_next = False
             try:
@@ -717,13 +724,12 @@ def decompose_behaviors_with_diagnostics(
             last_raw_dict = turn.parsed_dict
             try:
                 validated = BehaviorPlan.model_validate(turn.parsed_dict)
-                parsed_plan = validated.model_copy(
+                candidate = validated.model_copy(
                     update={
                         "entry_id": fact_index.entry_id,
                         "page_title": validated.page_title or fact_index.page_title,
                     }
                 )
-                break
             except Exception as exc:
                 err = format_validation_error(
                     exc,
@@ -746,6 +752,55 @@ def decompose_behaviors_with_diagnostics(
                         ),
                     }
                 )
+                continue
+
+            cand_covered = {
+                ep.strip()
+                for b in candidate.behaviors
+                for ep in b.api_endpoints
+                if ep.strip() in all_ep_keys
+            }
+            if len(cand_covered) >= best_covered_count:
+                parsed_plan = candidate
+                best_covered_count = len(cand_covered)
+
+            missing_eps = [
+                f"{ep.method} {ep.path}"
+                for ep in fact_index.endpoints
+                if f"{ep.method} {ep.path}" not in cand_covered
+            ]
+            if not missing_eps or diag.coverage_retries >= eff_cov_retries:
+                break
+
+            diag.coverage_retries += 1
+            diag.warnings.append(
+                f"POC_S1A_DECOMPOSE attempt {attempt}: missing {len(missing_eps)} endpoints: {missing_eps[:8]}"
+            )
+            missing_lines: List[str] = []
+            for key in missing_eps:
+                ep = ep_detail_map[key]
+                cs = (
+                    f" | 前端调用点: {', '.join(ep.frontend_call_sites)}"
+                    if ep.frontend_call_sites
+                    else ""
+                )
+                missing_lines.append(
+                    f"- [{'WRITE' if ep.is_write_op else 'READ'}] `{key}` (后端入口: `{ep.entry_symbol or 'entry'}`){cs}"
+                )
+            assistant_text = turn.content or json.dumps(turn.parsed_dict, ensure_ascii=False)
+            messages.append(_compact_assistant_msg(assistant_text))
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"### [接口覆盖率核对 - 遗漏 {len(missing_eps)} 个后端接口]\n"
+                        "你上一轮输出的 BehaviorPlan 遗漏了以下后端接口：\n"
+                        + "\n".join(missing_lines)
+                        + "\n\n请保留已有全部有效共享上下文与业务动作，并将上述遗漏接口合理归入对应模块分组的已有动作或新增清晰业务命名的动作中，"
+                        "重新输出完整合法的 BehaviorPlan JSON（确保 100% 覆盖全部接口，保持单主归属与面向业务命名）。"
+                    ),
+                }
+            )
 
     if parsed_plan is None and last_raw_dict is not None:
         salvaged = _salvage_plan_items(last_raw_dict, fact_index)
@@ -765,7 +820,6 @@ def decompose_behaviors_with_diagnostics(
         return guarded, diag
 
     diag.llm_behaviors_count = len(parsed_plan.behaviors)
-    all_ep_keys = {f"{ep.method} {ep.path}" for ep in fact_index.endpoints}
     llm_covered = {
         ep.strip()
         for b in parsed_plan.behaviors
@@ -787,6 +841,7 @@ def decompose_behaviors(
     client_root: Optional[Path] = None,
     max_frontend_chars: int = 200_000,
     max_format_retries: int = 2,
+    max_coverage_retries: int = 1,
 ) -> BehaviorPlan:
     plan, _ = decompose_behaviors_with_diagnostics(
         fact_index,
@@ -795,6 +850,7 @@ def decompose_behaviors(
         client_root=client_root,
         max_frontend_chars=max_frontend_chars,
         max_format_retries=max_format_retries,
+        max_coverage_retries=max_coverage_retries,
     )
     return plan
 
