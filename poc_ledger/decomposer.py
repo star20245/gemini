@@ -332,13 +332,11 @@ def plan_frontend_rule_batches(
     if cur:
         batches.append(cur)
 
-    # Ensure every endpoint still appears in at least one batch if a behavior had partial endpoints
     covered_eps = {
         ep.strip() for batch in batches for b in batch for ep in b.api_endpoints
     }
     missing_eps = [f"{e.method} {e.path}" for e in fact_index.endpoints if f"{e.method} {e.path}" not in covered_eps]
     if missing_eps and batches:
-        # Attach note via first batch behavior matching missing ep if any
         for m_ep in missing_eps:
             for b in plan.behaviors:
                 if m_ep in b.api_endpoints:
@@ -702,6 +700,16 @@ def decompose_behaviors_with_diagnostics(
     diag.warnings.extend(parse_errs)
 
     if parsed_plan is None:
+        diag.used_schema_fallback = True
+        guarded, auto_filled = ensure_behavior_coverage(
+            build_fallback_behavior_plan(fact_index), fact_index
+        )
+        diag.auto_filled_count = auto_filled
+        return guarded, diag
+
+    # Only treat as full-plan schema validation failure when the output has no salvagable
+    # BehaviorUnit items; partial item-level salvage keeps valid items and increments retries.
+    if used_fallback and not parsed_plan.behaviors:
         diag.used_schema_fallback = True
         guarded, auto_filled = ensure_behavior_coverage(
             build_fallback_behavior_plan(fact_index), fact_index

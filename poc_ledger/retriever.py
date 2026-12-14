@@ -510,18 +510,27 @@ class DemandDrivenActionRetriever:
                     continue
 
                 tool_turns += 1
+                # Evaluate read_code_lines sequentially first so duplicate reads within the
+                # same parallel batch are short-circuited deterministically against earlier calls.
                 batch = turn.tool_calls[: self.budget.max_calls_per_turn]
-                exec_map = {}
-                if len(batch) >= 2:
-                    with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                exec_map: Dict[int, Any] = {}
+                seq_indices = [i for i, tc in enumerate(batch) if tc.name == "read_code_lines"]
+                par_indices = [i for i, tc in enumerate(batch) if tc.name != "read_code_lines"]
+                for i in seq_indices:
+                    tc = batch[i]
+                    exec_map[i] = registry.execute(tc.name, tc.arguments)
+                if len(par_indices) >= 2:
+                    with ThreadPoolExecutor(max_workers=min(4, len(par_indices))) as pool:
                         futs = {
-                            idx: pool.submit(registry.execute, tc.name, tc.arguments)
-                            for idx, tc in enumerate(batch)
+                            i: pool.submit(registry.execute, batch[i].name, batch[i].arguments)
+                            for i in par_indices
                         }
-                        exec_map = {idx: f.result() for idx, f in futs.items()}
+                        for i, fut in futs.items():
+                            exec_map[i] = fut.result()
                 else:
-                    for idx, tc in enumerate(batch):
-                        exec_map[idx] = registry.execute(tc.name, tc.arguments)
+                    for i in par_indices:
+                        tc = batch[i]
+                        exec_map[i] = registry.execute(tc.name, tc.arguments)
 
                 for idx, tc in enumerate(turn.tool_calls):
                     if idx >= self.budget.max_calls_per_turn:
