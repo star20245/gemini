@@ -123,3 +123,116 @@ def test_path_normalizer_route_ssot_protocols_and_custom_suffixes():
     assert norm.routes_match("IPC list_orders", "list_orders", method_b="IPC")
     # Custom strip_suffixes must NOT force-inject legacy .do
     assert "/order/save.do" not in norm.generate_candidate_paths("/order/save")
+
+
+def test_graph_store_prunes_leaf_accessors_but_preserves_delegating_wrappers(tmp_path: Path):
+    cg_dir = tmp_path / ".codegraph"
+    cg_dir.mkdir()
+    db_path = cg_dir / "codegraph.db"
+
+    src_dir = tmp_path / "src"
+    (src_dir / "vo").mkdir(parents=True)
+    (src_dir / "order_controller.ts").write_text(
+        "export class OrderController {\n"
+        "  createOrder() {\n"
+        "    const u = getCurrentUser();\n"
+        "    return orderService.createOrder(u);\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "order_model.ts").write_text(
+        "export class OrderModel {\n"
+        "  getName() { return this.name; }\n"
+        "  isDraft() { return this.status === 'draft'; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "order_vo.ts").write_text(
+        "export class OrderVO {\n"
+        "  toSummary() {\n"
+        "    return { ok: true };\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "vo" / "order_view.ts").write_text(
+        "export function renderVo() {\n"
+        "  return 'ok';\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "auth_context.ts").write_text(
+        "export function getCurrentUser() {\n"
+        "  return loadAuthenticatedUser();\n"
+        "}\n"
+        "export function loadAuthenticatedUser() {\n"
+        "  return { id: 1, role: 'admin' };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "order_service.ts").write_text("export interface OrderService { createOrder(): void; }\n", encoding="utf-8")
+    (src_dir / "order_service_impl.ts").write_text(
+        "export class OrderServiceImpl implements OrderService {\n"
+        "  createOrder() {\n"
+        "    persistOrder();\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "order_repo.ts").write_text("export function persistOrder() {\n  return true;\n}\n", encoding="utf-8")
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("route:1", "route", "POST /orders", "POST /orders", "src/order_controller.ts", "typescript", 1, 1),
+            ("ctrl:create", "method", "createOrder", "OrderController.createOrder", "src/order_controller.ts", "typescript", 2, 5),
+            ("leaf:getName", "method", "getName", "OrderModel.getName", "src/order_model.ts", "typescript", 2, 2),
+            ("leaf:isDraft", "method", "isDraft", "OrderModel.isDraft", "src/order_model.ts", "typescript", 3, 3),
+            ("vo:toSummary", "method", "toSummary", "OrderVO.toSummary", "src/order_vo.ts", "typescript", 2, 4),
+            ("vo:renderVo", "function", "renderVo", "renderVo", "src/vo/order_view.ts", "typescript", 1, 3),
+            ("wrap:getCurrentUser", "function", "getCurrentUser", "getCurrentUser", "src/auth_context.ts", "typescript", 1, 3),
+            ("auth:loadUser", "function", "loadAuthenticatedUser", "loadAuthenticatedUser", "src/auth_context.ts", "typescript", 4, 6),
+            ("iface:OrderService", "interface", "OrderService", "OrderService", "src/order_service.ts", "typescript", 1, 1),
+            ("impl:OrderServiceImpl", "class", "OrderServiceImpl", "OrderServiceImpl", "src/order_service_impl.ts", "typescript", 1, 5),
+            ("impl:createOrder", "method", "createOrder", "OrderServiceImpl.createOrder", "src/order_service_impl.ts", "typescript", 2, 4),
+            ("repo:persistOrder", "function", "persistOrder", "persistOrder", "src/order_repo.ts", "typescript", 1, 3),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("route:1", "ctrl:create", "references", None),
+            ("ctrl:create", "leaf:getName", "calls", None),
+            ("ctrl:create", "vo:toSummary", "calls", None),
+            ("ctrl:create", "wrap:getCurrentUser", "calls", None),
+            ("wrap:getCurrentUser", "auth:loadUser", "calls", None),
+            ("ctrl:create", "iface:OrderService", "references", None),
+            ("impl:OrderServiceImpl", "iface:OrderService", "implements", None),
+            ("impl:createOrder", "leaf:isDraft", "calls", None),
+            ("impl:createOrder", "vo:renderVo", "calls", None),
+            ("impl:createOrder", "repo:persistOrder", "calls", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    routes = store.get_all_routes()
+    assert len(routes) == 1
+
+    bslice = store.slice_by_route(routes[0])
+    names = {n.name for n in bslice.call_tree}
+
+    # Pure leaf accessors & cross-language VO methods/functions must be pruned (both CTE and implements expansion)
+    assert "getName" not in names
+    assert "isDraft" not in names
+    assert "toSummary" not in names
+    assert "renderVo" not in names
+
+    # 3-line delegating wrapper with outgoing calls edge & its downstream callee must be preserved
+    assert {"createOrder", "getCurrentUser", "loadAuthenticatedUser", "OrderServiceImpl", "persistOrder"} <= names
+
