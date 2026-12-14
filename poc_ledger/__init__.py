@@ -13,6 +13,7 @@ from .decomposer import (
     decompose_behaviors,
     decompose_behaviors_with_diagnostics,
     ensure_behavior_coverage,
+    reflow_frontend_rules_for_action,
 )
 from .gate import is_range_covered, merge_ranges, validate_ledger
 from .projector import (
@@ -132,6 +133,7 @@ __all__ = [
     "project_page_header_with_llm",
     "project_srs_with_llm",
     "project_tests_with_llm",
+    "reflow_frontend_rules_for_action",
     "render_projected_srs_markdown",
     "render_projected_tests_markdown",
     "render_srs_markdown",

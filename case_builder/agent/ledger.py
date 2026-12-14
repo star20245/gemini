@@ -132,6 +132,30 @@ class SourceLedger:
             spans = self.merge_spans(self._tool_ranges.get(key_path, ()))
         return any(rs <= start and end <= re_ln for rs, re_ln in spans)
 
+    def claim_tool_range(self, path: str, start: int, end: int) -> bool:
+        """Atomically check whether [start, end] was already read via tools; if not, register it and return True."""
+        raw = (path or "").strip().replace("\\", "/")
+        if not raw:
+            return False
+        s = max(1, int(start))
+        e = max(s, int(end))
+        abs_p = self.safe_resolve(raw) if self.on_disk else None
+        key_path = Path(abs_p).resolve() if abs_p else Path(raw.lstrip("./"))
+        with self._lock:
+            spans = self.merge_spans(self._tool_ranges.get(key_path, ()))
+            if any(rs <= s and e <= re_ln for rs, re_ln in spans):
+                return False
+            self.register(raw, start_line=s, end_line=e, origin="tool")
+            return True
+
+    def export_observed_spans(self) -> Dict[Path, Optional[List[Tuple[int, int]]]]:
+        """Return a thread-safe snapshot of observed line spans per resolved Path (None = whole file)."""
+        with self._lock:
+            return {
+                p: (None if spans is None else self.merge_spans(spans, gap=1))
+                for p, spans in self._observed_ranges.items()
+            }
+
     @staticmethod
     def merge_spans(spans: Sequence[Tuple[int, int]], gap: int = 1) -> List[Tuple[int, int]]:
         valid = sorted((max(1, int(s)), max(1, int(e))) for s, e in spans if e >= s)

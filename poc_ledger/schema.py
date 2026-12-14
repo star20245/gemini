@@ -51,7 +51,7 @@ class EvidenceAnchor(BaseModel):
     start_line: int
     end_line: int
     symbol: Optional[str] = None
-    tier: Literal["frontend", "backend_entry", "backend_domain", "sql"] = "backend_domain"
+    tier: Literal["frontend", "backend_entry", "backend_domain", "data_access"] = "backend_domain"
 
 
 class SharedContextAtom(BaseModel):
@@ -59,7 +59,7 @@ class SharedContextAtom(BaseModel):
     name: str
     kind: Literal["state_var", "dict_enum", "permission", "shared_guard"]
     summary: str
-    dict_code: Optional[str] = None
+    code_key: Optional[str] = None
     anchors: List[EvidenceAnchor] = Field(default_factory=list)
 
 
@@ -68,15 +68,14 @@ class BehaviorUnit(BaseModel):
     module_group: str
     name: str
     trigger_type: Literal[
-        "button",
-        "row_action",
+        "user_action",
         "form_submit",
-        "filter_query",
-        "tree_event",
+        "query_filter",
         "auto_load",
-        "other_ui",
+        "ui_event",
     ]
     ui_label: Optional[str] = None
+    covered_ui_labels: List[str] = Field(default_factory=list)
     is_write_op: bool
     inputs: List[str] = Field(default_factory=list)
     outputs: List[str] = Field(default_factory=list)

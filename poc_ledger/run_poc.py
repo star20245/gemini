@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -21,6 +23,7 @@ from .decomposer import (
     build_frontend_prefix,
     decompose_behaviors_with_diagnostics,
     extract_frontend_rules_with_shared_prefix,
+    reflow_frontend_rules_for_action,
 )
 from .gate import validate_ledger
 from .projector import (
@@ -36,7 +39,16 @@ from .retriever import (
     merge_frontend_and_backend_results,
     merge_reflow_result,
 )
-from .schema import ActionEvidenceResult, BehaviorPlan, BehaviorUnit, FactIndex, PageRuleLedger
+from .schema import (
+    ActionEvidenceResult,
+    BehaviorPlan,
+    BehaviorUnit,
+    FactIndex,
+    GateFinding,
+    GateReport,
+    PageRuleLedger,
+    RuleAtom,
+)
 
 
 def deduplicate_backend_pull_groups(
@@ -91,7 +103,7 @@ def clone_reused_backend_result(
         updated_inputs=list(primary_res.updated_inputs),
         updated_outputs=list(primary_res.updated_outputs),
         affected_tables=list(primary_res.affected_tables),
-        new_shared_contexts=[],
+        new_shared_contexts=list(primary_res.new_shared_contexts),
         trace=reused_trace,
     )
 
@@ -300,22 +312,48 @@ def build_batch_run_summary(
     }
 
 
+def _configure_logging(*, verbose: bool = False, quiet: bool = False) -> None:
+    """Attach INFO/DEBUG stderr logging for case_builder & poc_ledger so live LLM calls are visible."""
+    level = logging.DEBUG if verbose else (logging.WARNING if quiet else logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s", "%H:%M:%S")
+    for pkg_name in ("case_builder", "poc_ledger"):
+        pkg_logger = logging.getLogger(pkg_name)
+        pkg_logger.setLevel(level)
+        pkg_logger.propagate = False
+        if not any(isinstance(h, logging.StreamHandler) for h in pkg_logger.handlers):
+            handler = logging.StreamHandler(sys.stderr)
+            handler.setFormatter(fmt)
+            pkg_logger.addHandler(handler)
+        for h in pkg_logger.handlers:
+            h.setLevel(level)
+
+
 def _build_provider(args: argparse.Namespace) -> UniversalOpenAICompatibleProvider:
     base_url = (
-        args.base_url
+        getattr(args, "base_url", None)
         or os.environ.get("CODEGRAPH_LLM_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
-    )
+        or os.environ.get("OPENAI_BASE_URL")
+        or ""
+    ).strip()
     model = (
-        args.model
+        getattr(args, "model", None)
         or os.environ.get("CODEGRAPH_LLM_MODEL")
-        or os.environ.get("OPENAI_MODEL", "Qoder-dsf4.1")
-    )
+        or os.environ.get("OPENAI_MODEL")
+        or ""
+    ).strip()
     api_key = (
-        args.api_key
+        getattr(args, "api_key", None)
         or os.environ.get("CODEGRAPH_LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY", "")
     )
+    if not base_url:
+        raise ValueError(
+            "未配置 LLM Base URL：请传入 --base-url 或设置环境变量 CODEGRAPH_LLM_BASE_URL / OPENAI_BASE_URL。"
+        )
+    if not model:
+        raise ValueError(
+            "未配置 LLM 模型名：请传入 --model 或设置环境变量 CODEGRAPH_LLM_MODEL / OPENAI_MODEL。"
+        )
     return UniversalOpenAICompatibleProvider(
         base_url=base_url,
         api_key=api_key,
@@ -338,6 +376,8 @@ def _cmd_s0_index(args: argparse.Namespace) -> None:
         framework=getattr(args, "framework", None),
         entry_queries=queries,
         include_unmatched=args.include_unmatched,
+        include_standalone=getattr(args, "include_standalone", False),
+        auto_index=not getattr(args, "no_auto_index", False),
         list_only=args.list_entries,
         limit=getattr(args, "limit", None),
     )
@@ -580,8 +620,195 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
     print(f"[S2 usage] {provider.get_usage_stats()}")
 
 
+def _is_frontend_rule_atom(
+    rule: RuleAtom,
+    behavior: BehaviorUnit,
+    fe_trace: Optional[ActionEvidenceResult],
+) -> bool:
+    """Deterministically classify whether an assembled ledger rule belongs to S1b (frontend) or S2 (backend)."""
+    if rule.anchors:
+        return all(a.tier == "frontend" for a in rule.anchors)
+    if not behavior.api_endpoints:
+        return True
+    fe_sigs = {
+        (r.category, r.condition.strip().lower(), r.outcome.strip().lower())
+        for r in (fe_trace.rules if fe_trace else [])
+    }
+    return (rule.category, rule.condition.strip().lower(), rule.outcome.strip().lower()) in fe_sigs
+
+
+def partition_reflow_findings_by_tier(
+    behavior: BehaviorUnit,
+    ledger_rules_for_action: List[RuleAtom],
+    action_findings: List[GateFinding],
+    fe_trace: Optional[ActionEvidenceResult],
+) -> Tuple[List[GateFinding], List[GateFinding]]:
+    """Split S3 ERROR findings for one action into (frontend_findings, backend_findings)."""
+    rule_by_id = {r.rule_id: r for r in ledger_rules_for_action}
+    fe_findings: List[GateFinding] = []
+    be_findings: List[GateFinding] = []
+
+    for f in action_findings:
+        if f.target_id == behavior.action_id:
+            if behavior.api_endpoints:
+                be_findings.append(f)
+            else:
+                fe_findings.append(f)
+            continue
+        rule = rule_by_id.get(f.target_id)
+        if rule is not None and _is_frontend_rule_atom(rule, behavior, fe_trace):
+            fe_findings.append(f)
+        elif not behavior.api_endpoints:
+            fe_findings.append(f)
+        else:
+            be_findings.append(f)
+    return fe_findings, be_findings
+
+
+def execute_s3_reflow(
+    *,
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+    ledger: PageRuleLedger,
+    r1_report: GateReport,
+    fe_by_id: Dict[str, ActionEvidenceResult],
+    be_by_id: Dict[str, ActionEvidenceResult],
+    repo_root: Path,
+    client_dir: Optional[Path],
+    retriever: DemandDrivenActionRetriever,
+    provider: Any,
+    fe_dir: Optional[Path] = None,
+    traces_dir: Optional[Path] = None,
+    prefix_bundle: Optional[FrontendPrefixBundle] = None,
+    max_frontend_chars: int = 200_000,
+) -> Tuple[PageRuleLedger, GateReport]:
+    """Execute bounded 1-round tier-routed S3 reflow: frontend errors -> S1b, backend errors -> S2."""
+    ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
+    plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
+    ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
+    plan_with_ledger_ctxs = plan.model_copy(update={"shared_contexts": list(ledger.shared_contexts)})
+    active_bundle = prefix_bundle
+
+    if fe_dir is not None:
+        fe_dir.mkdir(parents=True, exist_ok=True)
+    if traces_dir is not None:
+        traces_dir.mkdir(parents=True, exist_ok=True)
+
+    for aid in r1_report.reflow_action_ids:
+        behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
+        if behavior is None:
+            continue
+        ledger_action_rules = [r for r in ledger.rules if aid in r.action_ids]
+        related_rule_ids = {r.rule_id for r in ledger_action_rules}
+        action_findings = [
+            f
+            for f in r1_report.findings
+            if f.severity == "ERROR"
+            and (f.target_id == aid or f.target_id in related_rule_ids)
+        ]
+        if not action_findings:
+            continue
+
+        fe_trace = fe_by_id.get(aid)
+        fe_findings, be_findings = partition_reflow_findings_by_tier(
+            behavior, ledger_action_rules, action_findings, fe_trace
+        )
+
+        # Tier-isolated prior rules with action_ids strictly scoped to [aid]
+        prev_fe_rules = [
+            r.model_copy(update={"action_ids": [aid]})
+            for r in ledger_action_rules
+            if _is_frontend_rule_atom(r, behavior, fe_trace)
+        ]
+        prev_be_rules = [
+            r.model_copy(update={"action_ids": [aid]})
+            for r in ledger_action_rules
+            if not _is_frontend_rule_atom(r, behavior, fe_trace)
+        ]
+
+        if fe_findings:
+            if active_bundle is None:
+                active_bundle = build_frontend_prefix(
+                    fact_index,
+                    repo_root,
+                    client_root=client_dir,
+                    max_frontend_chars=max_frontend_chars,
+                )
+            fe_reflow_res, _ = reflow_frontend_rules_for_action(
+                plan_with_ledger_ctxs,
+                fact_index,
+                behavior,
+                repo_root,
+                provider,
+                reflow_findings=fe_findings,
+                previous_rules=prev_fe_rules,
+                client_root=client_dir,
+                max_frontend_chars=max_frontend_chars,
+                prefix_bundle=active_bundle,
+            )
+            merged_fe = merge_reflow_result(
+                fe_trace,
+                fe_reflow_res,
+                prev_observed=fe_trace.trace.observed_ranges if fe_trace else active_bundle.observed_ranges,
+                prev_behavior=ledger_behavior_map.get(aid),
+                fallback_shared_contexts=ledger.shared_contexts,
+                plan_ctx_ids=plan_ctx_ids,
+            )
+            fe_by_id[aid] = merged_fe
+            if fe_dir is not None:
+                (fe_dir / f"{aid}.json").write_text(
+                    merged_fe.model_dump_json(indent=2), encoding="utf-8"
+                )
+            print(
+                f"[S3->S1b FE Reflow] {aid} | rules={len(merged_fe.rules)} "
+                f"llm_turns={merged_fe.trace.total_llm_turns} elapsed={merged_fe.trace.elapsed_ms}ms"
+            )
+
+        if be_findings and behavior.api_endpoints:
+            be_trace = be_by_id.get(aid)
+            be_reflow_res = retriever.pull_action(
+                behavior,
+                ep_map,
+                ledger.shared_contexts,
+                provider,
+                reflow_findings=be_findings,
+                previous_rules=prev_be_rules,
+            )
+            merged_be = merge_reflow_result(
+                be_trace,
+                be_reflow_res,
+                prev_observed=(
+                    be_trace.trace.observed_ranges
+                    if be_trace is not None
+                    else ledger.observed_ranges_by_action.get(aid)
+                ),
+                prev_behavior=ledger_behavior_map.get(aid),
+                fallback_shared_contexts=ledger.shared_contexts,
+                plan_ctx_ids=plan_ctx_ids,
+            )
+            be_by_id[aid] = merged_be
+            if traces_dir is not None:
+                (traces_dir / f"{aid}.json").write_text(
+                    merged_be.model_dump_json(indent=2), encoding="utf-8"
+                )
+            print(
+                f"[S3->S2 BE Reflow] {aid} | rules={len(merged_be.rules)} "
+                f"observed_files={len(merged_be.trace.observed_ranges)} "
+                f"tool_turns={merged_be.trace.tool_turns} elapsed={merged_be.trace.elapsed_ms}ms"
+            )
+
+    combined_for_s3 = merge_frontend_and_backend_results(
+        list(fe_by_id.values()), list(be_by_id.values())
+    )
+    final_ledger = assemble_ledger(plan, combined_for_s3)
+    r2_report = validate_ledger(
+        final_ledger, fact_index, repo_root, client_root=client_dir
+    )
+    return final_ledger, r2_report
+
+
 def _cmd_s3_gate(args: argparse.Namespace) -> None:
-    """S3: Run deterministic G1-G5 gate and optional single-action S3->S2 reflow."""
+    """S3: Run deterministic G1-G5 gate and optional single-action tier-routed reflow."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
@@ -608,7 +835,6 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
     if not r1.passed and args.reflow and r1.reflow_action_ids:
         retriever = DemandDrivenActionRetriever(repo_root, client_root=client_dir)
         provider = _build_provider(args)
-        ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
         traces_dir = work_dir / "03_action_traces"
         existing, skipped_traces = load_matching_traces(traces_dir, plan)
         for msg in skipped_traces:
@@ -617,53 +843,19 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
         fe_dir = work_dir / "03_fe_traces"
         fe_traces, _ = load_matching_traces(fe_dir, plan)
 
-        plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
-        ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
-
-        for aid in r1.reflow_action_ids:
-            behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
-            if behavior is None:
-                continue
-            prev_rules = [r for r in ledger.rules if aid in r.action_ids]
-            related_rule_ids = {r.rule_id for r in prev_rules}
-            action_findings = [
-                f
-                for f in r1.findings
-                if f.severity == "ERROR"
-                and (f.target_id == aid or f.target_id in related_rule_ids)
-            ]
-            reflow_res = retriever.pull_action(
-                behavior,
-                ep_map,
-                ledger.shared_contexts,
-                provider,
-                reflow_findings=action_findings,
-                previous_rules=prev_rules,
-            )
-            merged_res = merge_reflow_result(
-                existing.get(aid),
-                reflow_res,
-                prev_observed=ledger.observed_ranges_by_action.get(aid),
-                prev_behavior=ledger_behavior_map.get(aid),
-                fallback_shared_contexts=ledger.shared_contexts,
-                plan_ctx_ids=plan_ctx_ids,
-            )
-            existing[aid] = merged_res
-            (traces_dir / f"{aid}.json").write_text(
-                merged_res.model_dump_json(indent=2), encoding="utf-8"
-            )
-            print(
-                f"[S3->S2 Reflow] {aid} | rules={len(merged_res.rules)} "
-                f"observed_files={len(merged_res.trace.observed_ranges)} "
-                f"tool_turns={merged_res.trace.tool_turns} elapsed={merged_res.trace.elapsed_ms}ms"
-            )
-
-        combined_for_s3 = merge_frontend_and_backend_results(
-            list(fe_traces.values()), list(existing.values())
-        )
-        final_ledger = assemble_ledger(plan, combined_for_s3)
-        r2 = validate_ledger(
-            final_ledger, fact_index, repo_root, client_root=client_dir
+        final_ledger, r2 = execute_s3_reflow(
+            plan=plan,
+            fact_index=fact_index,
+            ledger=ledger,
+            r1_report=r1,
+            fe_by_id=fe_traces,
+            be_by_id=existing,
+            repo_root=repo_root,
+            client_dir=client_dir,
+            retriever=retriever,
+            provider=provider,
+            fe_dir=fe_dir,
+            traces_dir=traces_dir,
         )
         (work_dir / "05_gate_report_r2.json").write_text(
             r2.model_dump_json(indent=2), encoding="utf-8"
@@ -771,6 +963,13 @@ def _run_entry_end_to_end(
         max_frontend_chars=max_fe_chars,
         prefix_bundle=prefix_bundle,
     )
+    print(
+        f"[S1a] behaviors={len(plan.behaviors)} shared_contexts={len(plan.shared_contexts)} "
+        f"covered_apis={diag.covered_endpoints_by_llm}/{diag.total_endpoints} "
+        f"auto_filled={diag.auto_filled_count} cov_retries={diag.coverage_retries} "
+        f"fmt_retries={diag.format_retries}",
+        flush=True,
+    )
     plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
         plan,
         fact_index,
@@ -781,6 +980,12 @@ def _run_entry_end_to_end(
         max_actions_per_batch=int(args.fe_batch_size),
         workers=workers,
         prefix_bundle=prefix_bundle,
+    )
+    fe_rule_total = sum(len(r.rules) for r in fe_results)
+    print(
+        f"[S1b FE] rules={fe_rule_total} across {len(fe_results)} behaviors "
+        f"(prefix_chars={prefix_bundle.total_chars}, warnings={len(fe_warns)})",
+        flush=True,
     )
     fe_dir = entry_dir / "03_fe_traces"
     fe_dir.mkdir(parents=True, exist_ok=True)
@@ -830,11 +1035,22 @@ def _run_entry_end_to_end(
         (traces_dir / f"{b.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
         )
+        print(
+            f"[S2 BE] {b.action_id} ({b.name}) | rules={len(res.rules)} "
+            f"tool_turns={res.trace.tool_turns} llm_turns={res.trace.total_llm_turns} "
+            f"chars={res.trace.chars_read} elapsed={res.trace.elapsed_ms}ms stop={res.trace.stop_reason}",
+            flush=True,
+        )
         for follower in followers_by_primary.get(b.action_id, []):
             reused = clone_reused_backend_result(res, follower)
             be_results_by_id[follower.action_id] = reused
             (traces_dir / f"{follower.action_id}.json").write_text(
                 reused.model_dump_json(indent=2), encoding="utf-8"
+            )
+            print(
+                f"[S2 BE reuse] {follower.action_id} ({follower.name}) <- {b.action_id} "
+                f"| rules={len(reused.rules)} (0 LLM calls)",
+                flush=True,
             )
 
     eff_workers = max(1, min(workers, len(primary_behaviors))) if primary_behaviors else 1
@@ -860,56 +1076,41 @@ def _run_entry_end_to_end(
     (entry_dir / "05_gate_report_r1.json").write_text(
         r1.model_dump_json(indent=2), encoding="utf-8"
     )
+    print(
+        f"[S3 R1] passed={r1.passed} | rules={len(ledger.rules)} "
+        f"| findings={len(r1.findings)} | reflow_actions={r1.reflow_action_ids}",
+        flush=True,
+    )
     final_ledger = ledger
     final_report = r1
     reflow_used = False
 
     if not r1.passed and (not args.no_reflow) and r1.reflow_action_ids:
         reflow_used = True
-        plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
-        ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
-        for aid in r1.reflow_action_ids:
-            behavior = next((b for b in plan.behaviors if b.action_id == aid), None)
-            if behavior is None:
-                continue
-            prev_rules = [r for r in ledger.rules if aid in r.action_ids]
-            related_rule_ids = {r.rule_id for r in prev_rules}
-            action_findings = [
-                f
-                for f in r1.findings
-                if f.severity == "ERROR"
-                and (f.target_id == aid or f.target_id in related_rule_ids)
-            ]
-            reflow_res = retriever.pull_action(
-                behavior,
-                ep_map,
-                ledger.shared_contexts,
-                provider,
-                reflow_findings=action_findings,
-                previous_rules=prev_rules,
-            )
-            merged_res = merge_reflow_result(
-                be_results_by_id.get(aid),
-                reflow_res,
-                prev_observed=ledger.observed_ranges_by_action.get(aid),
-                prev_behavior=ledger_behavior_map.get(aid),
-                fallback_shared_contexts=ledger.shared_contexts,
-                plan_ctx_ids=plan_ctx_ids,
-            )
-            be_results_by_id[aid] = merged_res
-            (traces_dir / f"{aid}.json").write_text(
-                merged_res.model_dump_json(indent=2), encoding="utf-8"
-            )
-
-        combined_s3 = merge_frontend_and_backend_results(
-            fe_results, list(be_results_by_id.values())
-        )
-        final_ledger = assemble_ledger(plan, combined_s3)
-        final_report = validate_ledger(
-            final_ledger, fact_index, repo_root, client_root=client_dir
+        fe_by_id = {r.action_id: r for r in fe_results}
+        final_ledger, final_report = execute_s3_reflow(
+            plan=plan,
+            fact_index=fact_index,
+            ledger=ledger,
+            r1_report=r1,
+            fe_by_id=fe_by_id,
+            be_by_id=be_results_by_id,
+            repo_root=repo_root,
+            client_dir=client_dir,
+            retriever=retriever,
+            provider=provider,
+            fe_dir=fe_dir,
+            traces_dir=traces_dir,
+            prefix_bundle=prefix_bundle,
+            max_frontend_chars=max_fe_chars,
         )
         (entry_dir / "05_gate_report_r2.json").write_text(
             final_report.model_dump_json(indent=2), encoding="utf-8"
+        )
+        print(
+            f"[S3 R2] passed={final_report.passed} | rules={len(final_ledger.rules)} "
+            f"| findings={len(final_report.findings)} | reflow_actions={final_report.reflow_action_ids}",
+            flush=True,
         )
 
     (entry_dir / "06_ledger_final.json").write_text(
@@ -928,6 +1129,11 @@ def _run_entry_end_to_end(
     else:
         (entry_dir / "07_ledger_audit_srs.md").write_text(audit_srs, encoding="utf-8")
         (entry_dir / "08_ledger_audit_tests.md").write_text(audit_tests, encoding="utf-8")
+        s4_chunks = plan_s4_module_chunks(final_ledger, max_rules_per_chunk=args.max_rules_per_chunk)
+        print(
+            f"[S4 LLM] projecting {len(final_ledger.rules)} rules across {len(s4_chunks)} chunks (workers={workers})",
+            flush=True,
+        )
         bundle = project_ledger_with_llm(
             final_ledger,
             provider,
@@ -949,6 +1155,13 @@ def _run_entry_end_to_end(
         (entry_dir / "08_tests_view.md").write_text(bundle.tests_markdown, encoding="utf-8")
         s4_passed = bundle.report.passed
         s4_metrics = dict(bundle.report.metrics)
+        print(
+            f"[S4 LLM] passed={s4_passed} | srs={int(s4_metrics.get('projected_srs_rule_count', 0))} "
+            f"tc={int(s4_metrics.get('projected_test_case_count', 0))} "
+            f"srs_acct={s4_metrics.get('srs_rule_accountability', 0.0):.3f} "
+            f"test_acct={s4_metrics.get('test_rule_accountability', 0.0):.3f}",
+            flush=True,
+        )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     usage = provider.get_usage_stats()
@@ -1006,6 +1219,8 @@ def _cmd_batch_run(args: argparse.Namespace) -> None:
             framework=args.framework,
             entry_queries=queries,
             include_unmatched=args.include_unmatched,
+            include_standalone=getattr(args, "include_standalone", False),
+            auto_index=not getattr(args, "no_auto_index", False),
             list_only=False,
             limit=args.limit,
         )
@@ -1104,6 +1319,8 @@ def _add_llm_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--base-url", default=None, help="OpenAI-compatible base URL")
     p.add_argument("--api-key", default=None, help="API key")
     p.add_argument("--model", default=None, help="Model name")
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging")
+    p.add_argument("-q", "--quiet", action="store_true", help="Suppress INFO logs (warnings/errors only)")
 
 
 def main() -> None:
@@ -1115,12 +1332,20 @@ def main() -> None:
     p_s0 = sub.add_parser("s0-index", help="S0: Export lightweight 01_fact_index.json (no call_tree)")
     p_s0.add_argument("--repo-root", required=True)
     _add_client_args(p_s0)
-    p_s0.add_argument("--framework", default=None, help="Frontend adapter framework (vue | generic)")
+    p_s0.add_argument("--framework", default=None, help="Frontend adapter framework name (auto-detected when omitted)")
     p_s0.add_argument("--entry", default="", help="Comma-separated page filters")
     p_s0.add_argument("--out", default="poc_out")
     p_s0.add_argument("--limit", type=int, default=None, help="Optional max number of entries to export")
     p_s0.add_argument("--include-unmatched", action="store_true")
+    p_s0.add_argument(
+        "--include-standalone",
+        action="store_true",
+        help="Include standalone view components not wired in static router tables",
+    )
+    p_s0.add_argument("--no-auto-index", action="store_true", help="Do not auto-run codegraph init when .codegraph index is missing")
     p_s0.add_argument("--list-entries", action="store_true")
+    p_s0.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging")
+    p_s0.add_argument("-q", "--quiet", action="store_true", help="Suppress INFO logs")
     p_s0.set_defaults(func=_cmd_s0_index)
 
     p_s1 = sub.add_parser("s1-decompose", help="S1: Full-frontend S1a plan + S1b shared-prefix FE rule extraction")
@@ -1183,14 +1408,20 @@ def main() -> None:
     )
     p_batch.add_argument("--repo-root", required=True)
     _add_client_args(p_batch)
-    p_batch.add_argument("--framework", default=None, help="Frontend adapter framework (vue | generic)")
+    p_batch.add_argument("--framework", default=None, help="Frontend adapter framework name (auto-detected when omitted)")
     p_batch.add_argument("--entry", default="", help="Optional comma-separated page filters (empty = all pages)")
     p_batch.add_argument("--out", required=True, help="Output root directory for batch pages and run_summary.json")
     p_batch.add_argument("--limit", type=int, default=None, help="Optional max number of pages to run")
     p_batch.add_argument("--include-unmatched", action="store_true")
+    p_batch.add_argument(
+        "--include-standalone",
+        action="store_true",
+        help="Include standalone view components not wired in static router tables",
+    )
+    p_batch.add_argument("--no-auto-index", action="store_true", help="Do not auto-run codegraph init when .codegraph index is missing")
     p_batch.add_argument("--skip-s0", action="store_true", help="Reuse existing */01_fact_index.json under --out")
     p_batch.add_argument("--resume", action="store_true", help="Skip pages whose S3 + S4 reports already passed")
-    p_batch.add_argument("--no-reflow", action="store_true", help="Disable 1-round S3->S2 reflow")
+    p_batch.add_argument("--no-reflow", action="store_true", help="Disable 1-round S3->S1b/S2 reflow")
     p_batch.add_argument("--no-s4-llm", action="store_true", help="Use 0-LLM S4 audit views instead of LLM projection")
     p_batch.add_argument("--max-frontend-chars", type=int, default=200_000)
     p_batch.add_argument("--fe-batch-size", type=int, default=8)
@@ -1204,6 +1435,10 @@ def main() -> None:
     p_batch.set_defaults(func=_cmd_batch_run)
 
     args = parser.parse_args()
+    _configure_logging(
+        verbose=bool(getattr(args, "verbose", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
     args.func(args)
 
 

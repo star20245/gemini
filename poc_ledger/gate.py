@@ -46,25 +46,43 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip()).lower()
 
 
-def _resolve_file_path(roots: List[Path], rel_path: str) -> Optional[Path]:
+def _resolve_file_path(
+    roots: List[Path],
+    rel_path: str,
+    *,
+    client_root: Optional[Path] = None,
+) -> Optional[Path]:
     clean = (rel_path or "").replace("\\", "/").lstrip("./")
     if not clean:
         return None
-    for root in roots:
-        resolved_root = root.resolve()
-        full = (resolved_root / clean).resolve()
-        try:
-            full.relative_to(resolved_root)
-        except ValueError:
-            continue
-        if full.is_file():
-            return full
+    candidates = [clean]
+    if client_root is not None:
+        cname = client_root.resolve().name.strip("/\\")
+        if cname and clean.startswith(cname + "/"):
+            stripped = clean[len(cname) + 1 :]
+            if stripped:
+                candidates.append(stripped)
+    for cand_rel in candidates:
+        for root in roots:
+            resolved_root = root.resolve()
+            full = (resolved_root / cand_rel).resolve()
+            try:
+                full.relative_to(resolved_root)
+            except ValueError:
+                continue
+            if full.is_file():
+                return full
     return None
 
 
-def _canonical_path_key(roots: List[Path], rel_path: str) -> str:
+def _canonical_path_key(
+    roots: List[Path],
+    rel_path: str,
+    *,
+    client_root: Optional[Path] = None,
+) -> str:
     """Resolve rel_path against configured roots to a canonical physical file key when present on disk."""
-    full = _resolve_file_path(roots, rel_path)
+    full = _resolve_file_path(roots, rel_path, client_root=client_root)
     if full is not None:
         return os.path.normcase(str(full)).replace("\\", "/")
     return (rel_path or "").replace("\\", "/").lstrip("./")
@@ -85,9 +103,12 @@ def _anchors_overlap(
 
 
 def _read_file_lines_from_roots(
-    roots: List[Path], rel_path: str
+    roots: List[Path],
+    rel_path: str,
+    *,
+    client_root: Optional[Path] = None,
 ) -> Optional[List[str]]:
-    full = _resolve_file_path(roots, rel_path)
+    full = _resolve_file_path(roots, rel_path, client_root=client_root)
     if full is not None:
         return full.read_text(encoding="utf-8", errors="replace").splitlines()
     return None
@@ -111,6 +132,7 @@ def _anchor_matches_symbol(
     *,
     roots: List[Path],
     repo_root: Path,
+    client_root: Optional[Path] = None,
     graph_store: Optional[Any],
     file_symbols_cache: Dict[str, List[Dict[str, Any]]],
 ) -> bool:
@@ -126,7 +148,7 @@ def _anchor_matches_symbol(
         return True
 
     norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
-    resolved_file = _resolve_file_path(roots, anc.file_path)
+    resolved_file = _resolve_file_path(roots, anc.file_path, client_root=client_root)
     graph_fp = norm_fp
     if resolved_file is not None:
         try:
@@ -198,7 +220,7 @@ def validate_ledger(
 
     def get_canon_key(fp: str) -> str:
         if fp not in canon_cache:
-            canon_cache[fp] = _canonical_path_key(roots, fp)
+            canon_cache[fp] = _canonical_path_key(roots, fp, client_root=client_root)
         return canon_cache[fp]
 
     def get_lines(fp: str) -> Optional[List[str]]:
@@ -206,7 +228,7 @@ def validate_ledger(
             file_cache[fp] = (
                 line_reader(fp)
                 if line_reader
-                else _read_file_lines_from_roots(roots, fp)
+                else _read_file_lines_from_roots(roots, fp, client_root=client_root)
             )
         return file_cache[fp]
 
@@ -419,6 +441,7 @@ def validate_ledger(
                     lines,
                     roots=roots,
                     repo_root=repo_root,
+                    client_root=client_root,
                     graph_store=active_graph,
                     file_symbols_cache=file_symbols_cache,
                 ):
@@ -461,7 +484,13 @@ def validate_ledger(
                 else:
                     _mark_rule_reflow(rule)
 
-    covered_labels = {(b.ui_label or "").strip() for b in ledger.behaviors if b.ui_label}
+    covered_labels: Set[str] = set()
+    for b in ledger.behaviors:
+        if b.ui_label and b.ui_label.strip():
+            covered_labels.add(b.ui_label.strip())
+        for lbl in b.covered_ui_labels:
+            if lbl and lbl.strip():
+                covered_labels.add(lbl.strip())
     for fa in fact_index.frontend_actions:
         label = fa.get("ui_label", "").strip()
         if label and label not in covered_labels:
@@ -471,13 +500,13 @@ def validate_ledger(
                     severity="ERROR",
                     code="UNCOVERED_FRONTEND_ACTION",
                     target_id=label,
-                    message=f"前端交互动作未映射到 BehaviorUnit: {label} ({fa.get('site', '')})",
+                    message=f"前端交互动作未映射到 BehaviorUnit (ui_label/covered_ui_labels): {label} ({fa.get('site', '')})",
                 )
             )
             patch_targets.append(
                 {
                     "target_id": label,
-                    "reason": f"补充前端动作 {label} 的 BehaviorUnit 与规则",
+                    "reason": f"在 S1a 规划期将前端动作 {label} 映射到对应 BehaviorUnit.covered_ui_labels",
                 }
             )
 

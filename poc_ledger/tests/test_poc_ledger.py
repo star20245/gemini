@@ -38,6 +38,8 @@ from poc_ledger import (
 )
 from poc_ledger.decomposer import (
     FrontendRuleBatchOutput,
+    _resolve_frontend_file,
+    build_frontend_extraction_prompts,
     build_frontend_prefix,
     decompose_behaviors_with_diagnostics,
     extract_frontend_rules_with_shared_prefix,
@@ -47,6 +49,7 @@ from poc_ledger.run_poc import (
     build_batch_run_summary,
     clone_reused_backend_result,
     deduplicate_backend_pull_groups,
+    execute_s3_reflow,
     is_entry_completed,
     load_matching_traces,
 )
@@ -83,9 +86,9 @@ def test_schema_template_renders_nested_literal_enums_automatically():
     """render_pydantic_prompt_template must render Literal enums natively instead of null."""
     rendered = json.loads(render_pydantic_prompt_template(BehaviorPlan))
     assert rendered["shared_contexts"][0]["kind"] == "state_var | dict_enum | permission | shared_guard"
-    assert rendered["shared_contexts"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | sql"
-    assert rendered["behaviors"][0]["trigger_type"] == "button | row_action | form_submit | filter_query | tree_event | auto_load"
-    assert rendered["behaviors"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | sql"
+    assert rendered["shared_contexts"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | data_access"
+    assert rendered["behaviors"][0]["trigger_type"] == "user_action | form_submit | query_filter | auto_load | ui_event"
+    assert rendered["behaviors"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | data_access"
 
 
 def test_s0_bridge_drops_call_tree_and_dirty_tables():
@@ -247,7 +250,7 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
                             "action_id": "ACT_01",
                             "module_group": "文件管理",
                             "name": "批量移动",
-                            "trigger_type": "row_action",
+                            "trigger_type": "user_action",
                             "ui_label": "移动到",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/move"],
@@ -305,7 +308,7 @@ def test_s1_missing_endpoint_self_correction_loop(tmp_path: Path):
                             "action_id": "ACT_01",
                             "module_group": "文件管理",
                             "name": "批量移动",
-                            "trigger_type": "row_action",
+                            "trigger_type": "user_action",
                             "ui_label": "移动到",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/move"],
@@ -323,7 +326,7 @@ def test_s1_missing_endpoint_self_correction_loop(tmp_path: Path):
                             "action_id": "ACT_01",
                             "module_group": "文件管理",
                             "name": "批量移动",
-                            "trigger_type": "row_action",
+                            "trigger_type": "user_action",
                             "ui_label": "移动到",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/move"],
@@ -332,7 +335,7 @@ def test_s1_missing_endpoint_self_correction_loop(tmp_path: Path):
                             "action_id": "ACT_02",
                             "module_group": "文件管理",
                             "name": "启用知识文件",
-                            "trigger_type": "row_action",
+                            "trigger_type": "user_action",
                             "ui_label": "启用",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/startKnFile"],
@@ -416,7 +419,7 @@ def test_s1a_s1b_shared_immutable_prefix_and_pure_backend_s2_assembly(tmp_path: 
                             "action_id": "ACT_01",
                             "module_group": "文件操作",
                             "name": "移动文件",
-                            "trigger_type": "row_action",
+                            "trigger_type": "user_action",
                             "ui_label": "移动到",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/move"],
@@ -565,7 +568,7 @@ def test_s2_deduplicates_identical_endpoint_sets_with_zero_extra_llm_calls(tmp_p
         action_id="ACT_01",
         module_group="列表",
         name="文件列表查询",
-        trigger_type="filter_query",
+        trigger_type="query_filter",
         is_write_op=False,
         api_endpoints=["POST /kb/file/queryPage"],
     )
@@ -573,7 +576,7 @@ def test_s2_deduplicates_identical_endpoint_sets_with_zero_extra_llm_calls(tmp_p
         action_id="ACT_02",
         module_group="列表",
         name="分页切换",
-        trigger_type="filter_query",
+        trigger_type="query_filter",
         is_write_op=False,
         api_endpoints=["POST /kb/file/queryPage"],
     )
@@ -581,7 +584,7 @@ def test_s2_deduplicates_identical_endpoint_sets_with_zero_extra_llm_calls(tmp_p
         action_id="ACT_03",
         module_group="视图",
         name="视图切换",
-        trigger_type="button",
+        trigger_type="user_action",
         is_write_op=False,
         api_endpoints=[],
     )
@@ -660,7 +663,7 @@ def test_s1_validation_error_self_correction_loop(tmp_path: Path):
                             "action_id": "ACT_01",
                             "module_group": "切片管理",
                             "name": "重建切片",
-                            "trigger_type": "button",
+                            "trigger_type": "user_action",
                             "ui_label": "重建切片",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/regenerateSlice"],
@@ -686,7 +689,7 @@ def test_s1_validation_error_self_correction_loop(tmp_path: Path):
                             "action_id": "ACT_01",
                             "module_group": "切片管理",
                             "name": "重建切片",
-                            "trigger_type": "button",
+                            "trigger_type": "user_action",
                             "ui_label": "重建切片",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/regenerateSlice"],
@@ -745,7 +748,7 @@ def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path)
                             "action_id": "ACT_01",
                             "module_group": "切片管理",
                             "name": "重建切片",
-                            "trigger_type": "button",
+                            "trigger_type": "user_action",
                             "ui_label": "重建切片",
                             "is_write_op": True,
                             "api_endpoints": ["POST /kb/file/regenerateSlice"],
@@ -763,8 +766,8 @@ def test_s1_strict_schema_and_partial_salvage_without_heuristics(tmp_path: Path)
         fact_index, tmp_path, provider, max_format_retries=0, max_coverage_retries=0
     )
     sys_msg = provider.calls[0]["messages"][0]["content"]
-    assert "action_id" in sys_msg and "module_group" in sys_msg and "row_action" in sys_msg
-    assert "frontend | backend_entry | backend_domain | sql" in sys_msg
+    assert "action_id" in sys_msg and "module_group" in sys_msg and "user_action" in sys_msg
+    assert "frontend | backend_entry | backend_domain | data_access" in sys_msg
 
     assert len(plan.shared_contexts) == 1
     assert plan.shared_contexts[0].context_id == "CTX_01"
@@ -844,7 +847,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
         action_id="ACT_01",
         module_group="切片处理",
         name="重新生成切片",
-        trigger_type="row_action",
+        trigger_type="user_action",
         ui_label="重建切片",
         is_write_op=True,
         api_endpoints=["POST /kb/file/regenerateSlice"],
@@ -931,7 +934,7 @@ def test_s2_uses_real_codegraph_toolkit_and_native_tools_without_fanout(tmp_path
     fact_index = FactIndex(
         entry_id="kn_file",
         page_title="知识文件库",
-        frontend_actions=[{"ui_label": "重建切片", "trigger_type": "row_action", "site": "KnFile.vue:50"}],
+        frontend_actions=[{"ui_label": "重建切片", "trigger_type": "user_action", "site": "KnFile.vue:50"}],
         endpoints=[ep],
     )
     report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
@@ -963,7 +966,7 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed_and_
         action_id="ACT_01",
         module_group="文件操作",
         name="执行长动作",
-        trigger_type="button",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/run"],
     )
@@ -1028,7 +1031,7 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed_and_
     turn2_msgs = {m["tool_call_id"]: m["content"] for m in provider.calls[1]["messages"] if m.get("role") == "tool"}
     assert "END_001" in turn2_msgs["tc_read"] and "END_120" in turn2_msgs["tc_read"]
     assert "已截断" not in turn2_msgs["tc_read"]
-    assert "已完整读取" in turn2_msgs["tc_dup"]
+    assert "已读取过" in turn2_msgs["tc_dup"]
     assert "已达字符软预算" in turn2_msgs["tc_search"]
     assert result.trace.observed_ranges["src/LongAction.java"] == [(1, 120)]
 
@@ -1051,7 +1054,7 @@ def test_s2_resilient_list_salvages_valid_rules_and_records_draft_errors(tmp_pat
         action_id="ACT_01",
         module_group="文件操作",
         name="执行动作",
-        trigger_type="button",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/run"],
     )
@@ -1122,7 +1125,7 @@ def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_pat
                 action_id="ACT_01",
                 module_group="文件操作",
                 name="移动文件",
-                trigger_type="row_action",
+                trigger_type="user_action",
                 ui_label="移动到",
                 is_write_op=True,
                 api_endpoints=["POST /kb/file/move"],
@@ -1131,7 +1134,7 @@ def test_s3_gate_enforces_observed_ranges_and_emits_single_action_reflow(tmp_pat
                 action_id="ACT_02",
                 module_group="文件操作",
                 name="删除文件",
-                trigger_type="row_action",
+                trigger_type="user_action",
                 ui_label="删除",
                 is_write_op=True,
                 api_endpoints=["POST /kb/file/delete"],
@@ -1186,7 +1189,7 @@ def test_s3_gate_isolates_observed_ranges_by_action_and_reflows_only_missing_act
         action_id="ACT_01",
         module_group="文件操作",
         name="移动文件",
-        trigger_type="row_action",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/move"],
     )
@@ -1194,7 +1197,7 @@ def test_s3_gate_isolates_observed_ranges_by_action_and_reflows_only_missing_act
         action_id="ACT_02",
         module_group="文件操作",
         name="删除文件",
-        trigger_type="row_action",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/delete"],
     )
@@ -1250,7 +1253,7 @@ def test_s3_gate_normalizes_dual_root_paths_for_observed_ranges_and_overlap(tmp_
         action_id="ACT_01",
         module_group="文件操作",
         name="上传文件",
-        trigger_type="button",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/upload"],
     )
@@ -1340,7 +1343,7 @@ def test_s3_reflow_merge_preserves_r1_observed_ranges_metadata_and_contexts(tmp_
         action_id="ACT_02",
         module_group="列表",
         name="筛选查询",
-        trigger_type="filter_query",
+        trigger_type="query_filter",
         is_write_op=False,
         api_endpoints=["POST /kb/file/queryList"],
     )
@@ -1386,7 +1389,7 @@ def test_s3_reflow_merge_preserves_r1_observed_ranges_metadata_and_contexts(tmp_
                 constraint_or_logic="按上传时间倒序分页",
                 outcome="返回分页列表",
                 is_negative_branch=False,
-                anchors=[EvidenceAnchor(file_path="src/Query.xml", start_line=5, end_line=16, tier="sql")],
+                anchors=[EvidenceAnchor(file_path="src/Query.xml", start_line=5, end_line=16, tier="data_access")],
             ),
         ],
         trace=ActionPullTrace(
@@ -1433,7 +1436,7 @@ def test_s3_assemble_remaps_colliding_contexts_dedups_overlapping_s2_anchors_and
         action_id="ACT_01",
         module_group="切片",
         name="重切",
-        trigger_type="row_action",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/regenerateSlice"],
     )
@@ -1441,7 +1444,7 @@ def test_s3_assemble_remaps_colliding_contexts_dedups_overlapping_s2_anchors_and
         action_id="ACT_02",
         module_group="图谱",
         name="重推",
-        trigger_type="row_action",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/graph/repush"],
     )
@@ -1583,7 +1586,7 @@ def test_run_poc_skips_stale_and_legacy_traces_on_plan_change(tmp_path: Path):
                 action_id="ACT_03",
                 module_group="目录树",
                 name="目录树加载",
-                trigger_type="tree_event",
+                trigger_type="ui_event",
                 is_write_op=False,
                 api_endpoints=["POST /kb/catalogTree/queryList"],
             ),
@@ -1591,7 +1594,7 @@ def test_run_poc_skips_stale_and_legacy_traces_on_plan_change(tmp_path: Path):
                 action_id="ACT_13",
                 module_group="切片",
                 name="重新生成切片",
-                trigger_type="row_action",
+                trigger_type="user_action",
                 is_write_op=True,
                 api_endpoints=["POST /kb/libFile/regenerateSlice"],
             ),
@@ -1669,7 +1672,7 @@ def test_s3_gate_enclosing_symbol_and_disjoint_branch_dedup_no_false_warnings(tm
         action_id="ACT_03",
         module_group="切片处理",
         name="重新切片",
-        trigger_type="button",
+        trigger_type="user_action",
         is_write_op=True,
         api_endpoints=["POST /kb/file/regenerateSlice"],
     )
@@ -1751,7 +1754,7 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
         action_id="ACT_01",
         module_group="文件操作",
         name="批量移动",
-        trigger_type="row_action",
+        trigger_type="user_action",
         ui_label="移动到",
         is_write_op=True,
         api_endpoints=["POST /kb/file/move"],
@@ -1760,7 +1763,7 @@ def test_s3_assemble_deduplicates_shared_rules_and_s4_projects_views():
         action_id="ACT_02",
         module_group="文件操作",
         name="删除文件",
-        trigger_type="row_action",
+        trigger_type="user_action",
         ui_label="删除",
         is_write_op=True,
         api_endpoints=["POST /kb/file/delete"],
@@ -1841,7 +1844,7 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                 name="处理状态",
                 kind="dict_enum",
                 summary="启用/停用",
-                dict_code="StatusEnum",
+                code_key="StatusEnum",
             )
         ],
         behaviors=[
@@ -1849,7 +1852,7 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                 action_id="ACT_01",
                 module_group="切片管理",
                 name="启停文件",
-                trigger_type="row_action",
+                trigger_type="user_action",
                 ui_label="开始/停止处理",
                 is_write_op=True,
                 api_endpoints=["POST /kb/file/start", "POST /kb/file/stop"],
@@ -1858,7 +1861,7 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
                 action_id="ACT_02",
                 module_group="切片管理",
                 name="重切文件",
-                trigger_type="row_action",
+                trigger_type="user_action",
                 ui_label="重新切片",
                 is_write_op=True,
                 api_endpoints=["POST /kb/file/regenerateSlice"],
@@ -2205,3 +2208,738 @@ def test_batch_run_summary_and_resume_skip_detection(tmp_path: Path):
     assert summary["quality"]["total_projected_test_cases"] == 62
     assert summary["usage"]["total_tokens"] == 450000
     assert [e["entry_id"] for e in summary["top_slow_entries"]] == ["p1"]
+
+
+def test_write_endpoint_classifier_http_method_priority_and_word_boundaries():
+    """HTTP method takes priority over path stems, and path stems use word boundaries (no prefix collisions)."""
+    from case_builder.context.builder import ContextBuilder
+    from poc_ledger import default_is_write_endpoint
+
+    cases = [
+        ("GET", "/api/user/address", False),
+        ("GET", "/api/startPage", False),
+        ("GET", "/api/edition", False),
+        ("GET", "/api/loginInfo", False),
+        ("GET", "/api/exportHistory", False),
+        ("PUT", "/api/user/info", True),
+        ("DELETE", "/api/user/{id}", True),
+        ("PATCH", "/api/user/status", True),
+        ("POST", "/api/user/queryList", False),
+        ("POST", "/api/user/userList", False),
+        ("POST", "/api/user/getDetail", False),
+        ("POST", "/api/user/downloadTemplate", False),
+        ("POST", "/api/config/app.list", False),
+        ("POST", "/api/user/queryList.do", False),
+        ("POST", "/api/user/saveInfo", True),
+        ("POST", "/api/user/address", True),
+        ("POST", "/kb/file/regenerateSlice", True),
+        ("ANY", "/api/user/address", False),
+        ("ANY", "/api/user/edition", False),
+        ("ANY", "/api/user/startPage", False),
+        ("ANY", "/api/user/loginInfo", False),
+        ("ANY", "/api/user/addUser", True),
+        ("ANY", "/api/user/batchDelete", True),
+        ("ANY", "/api/v1/user.delete", True),
+    ]
+    for method, path, expected in cases:
+        assert default_is_write_endpoint(method, path) is expected, f"default_is_write_endpoint({method}, {path})"
+        fake_slice = SimpleNamespace(route_method=method, route_path=path, route_name=f"{method} {path}")
+        assert ContextBuilder.is_write_slice(fake_slice) is expected, f"ContextBuilder.is_write_slice({method}, {path})"
+
+
+def test_ctx_scoping_across_s1b_batches_fe_be_merge_and_s2_endpoint_dedup(tmp_path: Path):
+    """Local NEW_CTX_01 across multi-batch S1b, FE/BE merge, and S2 endpoint-dedup followers
+    must never produce DANGLING_CTX_REF or silently overwrite sibling contexts."""
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "Page.vue").write_text(
+        "\n".join(f"// vue line {i}" for i in range(1, 21)), encoding="utf-8"
+    )
+    (tmp_path / "src" / "Svc.java").write_text(
+        "\n".join(f"// java line {i}" for i in range(1, 21)), encoding="utf-8"
+    )
+
+    ep1 = EndpointEntry(method="POST", path="/api/item/save", is_write_op=True)
+    ep2 = EndpointEntry(method="POST", path="/api/item/audit", is_write_op=True)
+    fact_index = FactIndex(
+        entry_id="item_page",
+        page_title="条目页",
+        frontend_files=[FrontendSourceRef(file_path="src/views/Page.vue", role="entry")],
+        endpoints=[ep1, ep2],
+    )
+    b1 = BehaviorUnit(
+        action_id="ACT_01", module_group="基础", name="保存条目", trigger_type="user_action", is_write_op=True,
+        api_endpoints=["POST /api/item/save"],
+    )
+    b2 = BehaviorUnit(
+        action_id="ACT_02", module_group="审批", name="审批条目", trigger_type="user_action", is_write_op=True,
+        api_endpoints=["POST /api/item/audit"],
+    )
+    b3 = BehaviorUnit(
+        action_id="ACT_03", module_group="基础", name="批量保存", trigger_type="user_action", is_write_op=True,
+        api_endpoints=["POST /api/item/save"],
+    )
+    plan = BehaviorPlan(entry_id="item_page", page_title="条目页", behaviors=[b1, b2, b3])
+
+    # 3 S1b batches (max_actions_per_batch=1): Batch 1 & Batch 2 BOTH emit NEW_CTX_01 with different meanings!
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "new_shared_contexts": [
+                        {
+                            "context_id": "NEW_CTX_01",
+                            "name": "前端表单脏标记",
+                            "kind": "state_var",
+                            "summary": "标识表单是否已修改",
+                        }
+                    ],
+                    "rules": [
+                        {
+                            "rule_id": "FE_R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "ui_interaction",
+                            "condition": "点击保存时表单未改动",
+                            "constraint_or_logic": "提示无需保存",
+                            "outcome": "阻止提交",
+                            "is_negative_branch": True,
+                            "shared_context_refs": ["NEW_CTX_01"],
+                            "anchors": [{"file_path": "src/views/Page.vue", "start_line": 2, "end_line": 5, "tier": "frontend"}],
+                        }
+                    ],
+                }
+            ),
+            TurnResponse(parsed_dict={"rules": [], "new_shared_contexts": []}),
+            TurnResponse(
+                parsed_dict={
+                    "new_shared_contexts": [
+                        {
+                            "context_id": "NEW_CTX_01",
+                            "name": "前端审批确认弹窗状态",
+                            "kind": "state_var",
+                            "summary": "控制审批意见输入框可见性",
+                        }
+                    ],
+                    "rules": [
+                        {
+                            "rule_id": "FE_R2",
+                            "action_ids": ["ACT_02"],
+                            "category": "validation",
+                            "condition": "驳回时审批意见为空",
+                            "constraint_or_logic": "拦截确认",
+                            "outcome": "提示请填写驳回原因",
+                            "is_negative_branch": True,
+                            "shared_context_refs": ["NEW_CTX_01"],
+                            "anchors": [{"file_path": "src/views/Page.vue", "start_line": 8, "end_line": 12, "tier": "frontend"}],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+
+    _, fe_results, warns = extract_frontend_rules_with_shared_prefix(
+        plan, fact_index, tmp_path, provider, max_actions_per_batch=1, concurrent=False
+    )
+    assert not warns
+
+    # S2 on ACT_01 ALSO emits NEW_CTX_01 (backend meaning), and ACT_03 clones ACT_01 via endpoint dedup
+    be_r1 = ActionEvidenceResult(
+        action_id="ACT_01",
+        new_shared_contexts=[
+            SharedContextAtom(
+                context_id="NEW_CTX_01",
+                name="后端分布式写锁",
+                kind="shared_guard",
+                summary="同一条目禁止并发保存",
+                anchors=[EvidenceAnchor(file_path="src/Svc.java", start_line=1, end_line=10, tier="backend_domain")],
+            )
+        ],
+        rules=[
+            RuleAtom(
+                rule_id="BE_R1",
+                action_ids=["ACT_01"],
+                category="permission_guard",
+                condition="条目写锁已被占用",
+                constraint_or_logic="拒绝并发保存",
+                outcome="返回处理中提示",
+                is_negative_branch=True,
+                shared_context_refs=["NEW_CTX_01"],
+                anchors=[EvidenceAnchor(file_path="src/Svc.java", start_line=3, end_line=8, tier="backend_domain")],
+            )
+        ],
+        trace=ActionPullTrace(
+            action_id="ACT_01",
+            api_endpoints=["POST /api/item/save"],
+            observed_ranges={"src/Svc.java": [(1, 15)]},
+        ),
+    )
+    be_r2 = ActionEvidenceResult(
+        action_id="ACT_02",
+        rules=[],
+        trace=ActionPullTrace(
+            action_id="ACT_02",
+            api_endpoints=["POST /api/item/audit"],
+            observed_ranges={"src/Svc.java": [(1, 15)]},
+        ),
+    )
+    be_r3 = clone_reused_backend_result(be_r1, b3)
+
+    merged = merge_frontend_and_backend_results(fe_results, [be_r1, be_r2, be_r3])
+    ledger = assemble_ledger(plan, merged)
+    report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
+
+    assert report.passed is True, f"Unexpected gate findings: {report.findings}"
+    ctx_by_name = {c.name: c.context_id for c in ledger.shared_contexts}
+    assert set(ctx_by_name.keys()) == {"前端表单脏标记", "前端审批确认弹窗状态", "后端分布式写锁"}
+
+    rule_by_cond = {r.condition: r for r in ledger.rules}
+    assert rule_by_cond["点击保存时表单未改动"].shared_context_refs == [ctx_by_name["前端表单脏标记"]]
+    assert rule_by_cond["驳回时审批意见为空"].shared_context_refs == [ctx_by_name["前端审批确认弹窗状态"]]
+    assert rule_by_cond["条目写锁已被占用"].shared_context_refs == [ctx_by_name["后端分布式写锁"]]
+    assert rule_by_cond["条目写锁已被占用"].action_ids == ["ACT_01", "ACT_03"]
+
+
+def test_s1a_merged_ui_labels_and_frontend_action_coverage_align_with_s3_g2(tmp_path: Path):
+    """When S1a merges multiple buttons into one BehaviorUnit, S1a coverage retry asks for missing
+    frontend_actions to be listed in covered_ui_labels, and S3 G2 recognizes covered_ui_labels cleanly."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "Save.java").write_text("\n".join(f"// s {i}" for i in range(1, 15)), encoding="utf-8")
+
+    ep = EndpointEntry(method="POST", path="/api/item/save", is_write_op=True)
+    fact_index = FactIndex(
+        entry_id="item_page",
+        page_title="条目页",
+        frontend_actions=[
+            {"ui_label": "新增", "trigger_type": "user_action", "site": "Page.vue:5"},
+            {"ui_label": "编辑", "trigger_type": "user_action", "site": "Page.vue:12"},
+            {"ui_label": "重置", "trigger_type": "user_action", "site": "Page.vue:18"},
+        ],
+        endpoints=[ep],
+    )
+    provider = FakeProvider(
+        [
+            # Attempt 1: merged ui_label without covered_ui_labels -> triggers S1a coverage self-correction
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "item_page",
+                    "page_title": "条目页",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "条目管理",
+                            "name": "新增或编辑条目",
+                            "trigger_type": "form_submit",
+                            "ui_label": "新增/编辑",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /api/item/save"],
+                        }
+                    ],
+                }
+            ),
+            # Attempt 2: lists all absorbed static labels in covered_ui_labels
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "item_page",
+                    "page_title": "条目页",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "条目管理",
+                            "name": "新增或编辑条目",
+                            "trigger_type": "form_submit",
+                            "ui_label": "新增/编辑",
+                            "covered_ui_labels": ["新增", "编辑", "重置"],
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /api/item/save"],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+
+    plan, diag = decompose_behaviors_with_diagnostics(fact_index, tmp_path, provider)
+    assert diag.coverage_retries == 1
+    assert len(provider.calls) == 2
+    retry_msg = provider.calls[1]["messages"][-1]["content"]
+    assert "新增" in retry_msg and "编辑" in retry_msg and "重置" in retry_msg
+    assert plan.behaviors[0].covered_ui_labels == ["新增", "编辑", "重置"]
+
+    be_res = ActionEvidenceResult(
+        action_id="ACT_01",
+        rules=[
+            RuleAtom(
+                rule_id="R1",
+                action_ids=["ACT_01"],
+                category="validation",
+                condition="名称为空",
+                constraint_or_logic="拦截保存",
+                outcome="提示名称必填",
+                is_negative_branch=True,
+                anchors=[EvidenceAnchor(file_path="src/Save.java", start_line=1, end_line=5, tier="backend_domain")],
+            )
+        ],
+        trace=ActionPullTrace(action_id="ACT_01", api_endpoints=["POST /api/item/save"], observed_ranges={"src/Save.java": [(1, 10)]}),
+    )
+    ledger = assemble_ledger(plan, [be_res])
+    report = validate_ledger(ledger, fact_index, tmp_path, enforce_observed=True)
+    assert report.passed is True
+    assert not any(f.code == "UNCOVERED_FRONTEND_ACTION" for f in report.findings)
+
+    # Removing "重置" from covered_ui_labels must still trigger G2 ERROR
+    plan_missing = plan.model_copy(
+        update={"behaviors": [plan.behaviors[0].model_copy(update={"covered_ui_labels": ["新增", "编辑"]})]}
+    )
+    rep_missing = validate_ledger(assemble_ledger(plan_missing, [be_res]), fact_index, tmp_path, enforce_observed=True)
+    assert rep_missing.passed is False
+    assert [f.target_id for f in rep_missing.findings if f.code == "UNCOVERED_FRONTEND_ACTION"] == ["重置"]
+
+
+def test_s1b_kv_prefix_order_validation_retry_and_action_id_guard(tmp_path: Path):
+    """S1b places static frontend source BEFORE dynamic target_items for KV Prefix Cache,
+    and performs Pydantic schema + batch action_id self-correction instead of silent drops."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "Page.vue").write_text(
+        "<template><button>保存</button><button>导出</button></template>\n"
+        "<script>export default { methods: { save() {}, exp() {} } };</script>\n",
+        encoding="utf-8",
+    )
+    fact_index = FactIndex(
+        entry_id="demo",
+        page_title="演示页",
+        frontend_files=[FrontendSourceRef(file_path="src/Page.vue", role="entry")],
+    )
+    b1 = BehaviorUnit(action_id="ACT_01", module_group="M", name="保存", trigger_type="user_action", is_write_op=True)
+    b2 = BehaviorUnit(action_id="ACT_02", module_group="M", name="导出", trigger_type="user_action", is_write_op=False)
+    plan = BehaviorPlan(entry_id="demo", page_title="演示页", behaviors=[b1, b2])
+    bundle = build_frontend_prefix(fact_index, tmp_path)
+
+    _, usr1 = build_frontend_extraction_prompts(plan, fact_index, [b1], bundle)
+    _, usr2 = build_frontend_extraction_prompts(plan, fact_index, [b2], bundle)
+
+    # Static prefix_text MUST precede per-batch target section and match byte-for-byte across batches
+    marker = "## 本批重点提取的目标动作"
+    assert usr1.index(bundle.prefix_text) < usr1.index(marker)
+    assert usr2.index(bundle.prefix_text) < usr2.index(marker)
+    assert usr1[: usr1.index(marker)] == usr2[: usr2.index(marker)]
+
+    # S1b attempt 1: invalid category enum -> schema self-correction retry
+    # S1b attempt 2: cross-batch/fabricated action_id ACT_99 -> semantic self-correction retry
+    # S1b attempt 3: valid FrontendRuleBatchOutput
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "INVALID_CAT",
+                            "condition": "未填写名称",
+                            "constraint_or_logic": "前端校验拦截",
+                            "outcome": "提示必填",
+                            "is_negative_branch": True,
+                            "anchors": [{"file_path": "src/Page.vue", "start_line": 1, "end_line": 2, "tier": "frontend"}],
+                        }
+                    ]
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_R1",
+                            "action_ids": ["ACT_99"],
+                            "category": "validation",
+                            "condition": "未填写名称",
+                            "constraint_or_logic": "前端校验拦截",
+                            "outcome": "提示必填",
+                            "is_negative_branch": True,
+                            "anchors": [{"file_path": "src/Page.vue", "start_line": 1, "end_line": 2, "tier": "frontend"}],
+                        }
+                    ]
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "validation",
+                            "condition": "未填写名称",
+                            "constraint_or_logic": "前端校验拦截",
+                            "outcome": "提示必填",
+                            "is_negative_branch": True,
+                            "anchors": [{"file_path": "src/Page.vue", "start_line": 1, "end_line": 2, "tier": "frontend"}],
+                        }
+                    ]
+                }
+            ),
+            TurnResponse(parsed_dict={"rules": []}),
+        ]
+    )
+
+    _, fe_results, _ = extract_frontend_rules_with_shared_prefix(
+        plan, fact_index, tmp_path, provider, max_actions_per_batch=1, concurrent=False, prefix_bundle=bundle
+    )
+    assert len(fe_results[0].rules) == 1
+    assert fe_results[0].rules[0].category == "validation"
+    assert fe_results[0].trace.total_llm_turns == 3
+    assert fe_results[0].trace.format_retries == 1
+    assert "INVALID_CAT" in provider.calls[1]["messages"][-1]["content"] or "category" in provider.calls[1]["messages"][-1]["content"]
+    assert "ACT_99" in provider.calls[2]["messages"][-1]["content"]
+
+
+def test_s3_reflow_routes_frontend_to_s1b_and_backend_to_s2_without_zombie_rules(tmp_path: Path):
+    """Frontend errors (on both pure-UI and mixed actions) must reflow to S1b and overwrite fe_by_id
+    so broken FE rules never resurrect in R2; backend reflow receives ONLY backend previous_rules."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "Page.vue").write_text(
+        "<template><button>保存</button><button>切换视图</button></template>\n"
+        "<script>export default {};</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "Svc.java").write_text(
+        "public class Svc {\n    void save() {\n        // check\n    }\n}\n",
+        encoding="utf-8",
+    )
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/api/save",
+        is_write_op=True,
+        entry_symbol="save",
+        entry_file="src/Svc.java",
+        entry_start_line=2,
+        entry_end_line=4,
+    )
+    fact_index = FactIndex(
+        entry_id="demo",
+        page_title="演示页",
+        frontend_files=[FrontendSourceRef(file_path="src/Page.vue", role="entry")],
+        endpoints=[ep],
+    )
+    b_mixed = BehaviorUnit(
+        action_id="ACT_01", module_group="核心", name="保存", trigger_type="user_action", is_write_op=True,
+        api_endpoints=["POST /api/save"],
+    )
+    b_pure_fe = BehaviorUnit(
+        action_id="ACT_02", module_group="视图", name="纯前端写状态切换", trigger_type="user_action", is_write_op=True,
+        api_endpoints=[],
+    )
+    plan = BehaviorPlan(entry_id="demo", page_title="演示页", behaviors=[b_mixed, b_pure_fe])
+
+    # Guard: DemandDrivenActionRetriever must skip pure-frontend actions EVEN when reflow_findings is passed
+    retriever = DemandDrivenActionRetriever(tmp_path)
+    empty_provider = FakeProvider([])
+    skipped = retriever.pull_action(
+        b_pure_fe,
+        {"POST /api/save": ep},
+        [],
+        empty_provider,
+        reflow_findings=[SimpleNamespace(gate="G2", severity="ERROR", code="WRITE_ACTION_NO_RULE", target_id="ACT_02", message="missing")],
+    )
+    assert skipped.trace.stop_reason == "ui_only_no_backend_endpoint"
+    assert len(empty_provider.calls) == 0
+
+    # R1 state: ACT_01 has an out-of-bounds FE anchor (L999) + valid BE rule; ACT_02 (pure FE) has 0 rules
+    fe_by_id = {
+        "ACT_01": ActionEvidenceResult(
+            action_id="ACT_01",
+            rules=[
+                RuleAtom(
+                    rule_id="FE_BAD",
+                    action_ids=["ACT_01"],
+                    category="ui_interaction",
+                    condition="点击保存",
+                    constraint_or_logic="校验必填",
+                    outcome="弹出提示",
+                    is_negative_branch=True,
+                    anchors=[EvidenceAnchor(file_path="src/Page.vue", start_line=999, end_line=1000, tier="frontend")],
+                )
+            ],
+            trace=ActionPullTrace(action_id="ACT_01", api_endpoints=["POST /api/save"], observed_ranges={"src/Page.vue": [(1, 2)]}),
+        ),
+        "ACT_02": ActionEvidenceResult(
+            action_id="ACT_02",
+            rules=[],
+            trace=ActionPullTrace(action_id="ACT_02", api_endpoints=[], observed_ranges={"src/Page.vue": [(1, 2)]}),
+        ),
+    }
+    be_by_id = {
+        "ACT_01": ActionEvidenceResult(
+            action_id="ACT_01",
+            rules=[
+                RuleAtom(
+                    rule_id="BE_OK",
+                    action_ids=["ACT_01"],
+                    category="validation",
+                    condition="后端参数校验",
+                    constraint_or_logic="校验非空",
+                    outcome="保存成功",
+                    is_negative_branch=False,
+                    anchors=[EvidenceAnchor(file_path="src/Svc.java", start_line=2, end_line=4, tier="backend_entry")],
+                )
+            ],
+            trace=ActionPullTrace(action_id="ACT_01", api_endpoints=["POST /api/save"], observed_ranges={"src/Svc.java": [(1, 5)]}),
+        )
+    }
+
+    r1_ledger = assemble_ledger(plan, merge_frontend_and_backend_results(list(fe_by_id.values()), list(be_by_id.values())))
+    r1_report = validate_ledger(r1_ledger, fact_index, tmp_path, enforce_observed=True)
+    assert r1_report.passed is False
+    assert r1_report.reflow_action_ids == ["ACT_01", "ACT_02"]
+
+    reflow_provider = FakeProvider(
+        [
+            # S1b reflow for ACT_01 fixes L999 -> L1-2
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_FIXED",
+                            "action_ids": ["ACT_01"],
+                            "category": "ui_interaction",
+                            "condition": "点击保存",
+                            "constraint_or_logic": "校验必填",
+                            "outcome": "弹出提示",
+                            "is_negative_branch": True,
+                            "anchors": [{"file_path": "src/Page.vue", "start_line": 1, "end_line": 2, "tier": "frontend"}],
+                        }
+                    ]
+                }
+            ),
+            # S1b reflow for ACT_02 (pure-FE) supplies missing UI rule
+            TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "FE_UI_1",
+                            "action_ids": ["ACT_02"],
+                            "category": "ui_interaction",
+                            "condition": "点击切换视图",
+                            "constraint_or_logic": "切换前端本地视图状态",
+                            "outcome": "更新当前展示视图",
+                            "is_negative_branch": False,
+                            "anchors": [{"file_path": "src/Page.vue", "start_line": 1, "end_line": 1, "tier": "frontend"}],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+
+    fe_dir = tmp_path / "03_fe_traces"
+    traces_dir = tmp_path / "03_action_traces"
+    r2_ledger, r2_report = execute_s3_reflow(
+        plan=plan,
+        fact_index=fact_index,
+        ledger=r1_ledger,
+        r1_report=r1_report,
+        fe_by_id=fe_by_id,
+        be_by_id=be_by_id,
+        repo_root=tmp_path,
+        client_dir=None,
+        retriever=retriever,
+        provider=reflow_provider,
+        fe_dir=fe_dir,
+        traces_dir=traces_dir,
+    )
+
+    assert r2_report.passed is True, f"R2 failed: {r2_report.findings}"
+    assert len(reflow_provider.calls) == 2
+    assert all(not c["has_tools"] and c["schema"] == "FrontendRuleBatchOutput" for c in reflow_provider.calls)
+    assert all(a.start_line != 999 for r in r2_ledger.rules for a in r.anchors)
+    assert (fe_dir / "ACT_01.json").is_file() and (fe_dir / "ACT_02.json").is_file()
+
+
+def test_s2_draft_schema_mode_fallback_and_no_private_case_builder_monkey_patches(tmp_path: Path):
+    """S2 DRAFT degrades gracefully when a gateway rejects response_schema, and poc_ledger uses public
+    case_builder APIs without accessing SourceLedger._lock/_observed_ranges or private ContextBuilder hooks."""
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "Entry.java").write_text("public class Entry {\n  void go() {}\n}\n", encoding="utf-8")
+
+    class SchemaRejectOnceProvider(IModelProvider):
+        def __init__(self) -> None:
+            self.calls: List[Dict[str, Any]] = []
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.calls.append({"has_tools": bool(tools), "schema": response_schema.__name__ if response_schema else None})
+            if tools:
+                return TurnResponse(content="探索结束，准备输出")
+            if response_schema is not None:
+                raise RuntimeError("HTTP 400: response_format json_schema unsupported")
+            return TurnResponse(
+                parsed_dict={
+                    "rules": [
+                        {
+                            "rule_id": "R1",
+                            "action_ids": ["ACT_01"],
+                            "category": "state_transition",
+                            "condition": "调用入口",
+                            "constraint_or_logic": "执行动作",
+                            "outcome": "返回成功",
+                            "is_negative_branch": False,
+                            "anchors": [{"file_path": "src/Entry.java", "start_line": 1, "end_line": 3, "tier": "backend_entry"}],
+                        }
+                    ]
+                }
+            )
+
+    ep = EndpointEntry(method="POST", path="/api/go", is_write_op=True, entry_symbol="go", entry_file="src/Entry.java", entry_start_line=1, entry_end_line=3)
+    beh = BehaviorUnit(action_id="ACT_01", module_group="M", name="执行", trigger_type="user_action", is_write_op=True, api_endpoints=["POST /api/go"])
+    prov = SchemaRejectOnceProvider()
+    res = DemandDrivenActionRetriever(tmp_path).pull_action(beh, {"POST /api/go": ep}, [], prov)
+    assert len(res.rules) == 1
+    assert any("schema_mode_fallback" in e for e in res.trace.draft_errors)
+    assert [c["schema"] for c in prov.calls] == [None, "ActionExtractionOutput", None]
+
+    # Mechanical architecture guards: no private SourceLedger/ContextBuilder access or project hardcoding in poc_ledger
+    poc_root = Path(__file__).resolve().parents[1]
+    retriever_src = (poc_root / "retriever.py").read_text(encoding="utf-8")
+    bridge_src = (poc_root / "bridge.py").read_text(encoding="utf-8")
+    assert "ledger._lock" not in retriever_src
+    assert "ledger._observed_ranges" not in retriever_src
+    assert "read_spec.handler =" not in retriever_src
+    assert "cg_spec.handler =" not in retriever_src
+    assert "_is_write_slice" not in bridge_src
+    assert "_find_frontend_callsites" not in bridge_src
+
+    forbidden_tokens = ("Qoder-dsf", "RuoYi", "dict_code", "row_action", "tree_event", "filter_query", "other_ui")
+    for py_file in sorted(poc_root.glob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        for tok in forbidden_tokens:
+            assert tok not in src, f"Non-generic / obsolete token {tok!r} found in {py_file.name}"
+
+    # Provider builder must require explicit base_url & model (no hardcoded private defaults)
+    from poc_ledger.run_poc import _build_provider
+
+    with pytest.MonkeyPatch.context() as mp:
+        for k in ("CODEGRAPH_LLM_BASE_URL", "OPENAI_BASE_URL", "CODEGRAPH_LLM_MODEL", "OPENAI_MODEL"):
+            mp.delenv(k, raising=False)
+        with pytest.raises(ValueError, match="Base URL"):
+            _build_provider(SimpleNamespace(base_url=None, model=None, api_key=None))
+        with pytest.raises(ValueError, match="模型名"):
+            _build_provider(SimpleNamespace(base_url="https://example.invalid/v1", model=None, api_key=None))
+
+
+def test_s4_missing_rule_accountability_retry_gate_and_single_behavior_chunk_split():
+    """S4 splits single oversized behaviors cleanly, triggers provenance retry on omitted BR_xxx,
+    and marks passed=False when rules remain unaccounted."""
+    beh = BehaviorUnit(action_id="ACT_01", module_group="重模块", name="大表单保存", trigger_type="form_submit", is_write_op=True)
+    many_rules = [
+        RuleAtom(
+            rule_id=f"BR_{i:03d}",
+            action_ids=["ACT_01"],
+            category="validation",
+            condition=f"条件 {i}",
+            constraint_or_logic=f"约束 {i}",
+            outcome=f"提示 {i}",
+            is_negative_branch=True,
+            anchors=[EvidenceAnchor(file_path="src/Big.java", start_line=i, end_line=i)],
+        )
+        for i in range(1, 13)
+    ]
+    big_ledger = PageRuleLedger(entry_id="big", page_title="大页", behaviors=[beh], rules=many_rules)
+    chunks = plan_s4_module_chunks(big_ledger, max_rules_per_chunk=5)
+    assert [len(c.rules) for c in chunks] == [5, 5, 2]
+    assert [r.rule_id for c in chunks for r in c.rules] == [r.rule_id for r in many_rules]
+
+    # Omitted rule triggers retry; exhausting retries with omitted rule fails report.passed
+    small_ledger = PageRuleLedger(entry_id="sm", page_title="小页", behaviors=[beh], rules=many_rules[:2])
+    provider = FakeProvider(
+        [
+            # Header
+            TurnResponse(parsed_dict={"page_summary": "小页概述", "shared_contexts": [], "common_error_handling": ""}),
+            # SRS attempt 1 omits BR_002 -> triggers provenance retry
+            TurnResponse(
+                parsed_dict={
+                    "module_summary": "摘要",
+                    "folded_boilerplate_rule_ids": [],
+                    "rules": [
+                        {
+                            "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
+                            "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
+                            "source_rule_ids": ["BR_001"],
+                        }
+                    ],
+                }
+            ),
+            # SRS attempt 2 still omits BR_002 -> exhausted, returns partial model, gate MUST fail
+            TurnResponse(
+                parsed_dict={
+                    "module_summary": "摘要",
+                    "folded_boilerplate_rule_ids": [],
+                    "rules": [
+                        {
+                            "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
+                            "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
+                            "source_rule_ids": ["BR_001"],
+                        }
+                    ],
+                }
+            ),
+            # Tests covers both BR_001 and BR_002
+            TurnResponse(
+                parsed_dict={
+                    "design_notes": "全覆盖",
+                    "excluded_non_testable_rule_ids": [],
+                    "cases": [
+                        {
+                            "case_id": "TC_01", "module_group": "重模块", "title": "用例1",
+                            "case_type": "negative", "priority": "P1", "action_ids": ["ACT_01"],
+                            "precondition": "前置", "steps": ["步骤"], "expected_results": ["结果"],
+                            "source_rule_ids": ["BR_001", "BR_002"],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+    bundle = project_ledger_with_llm(small_ledger, provider, max_retries=1, concurrent=False)
+    assert bundle.report.passed is False
+    assert bundle.report.uncovered_srs_rule_ids == ["BR_002"]
+    assert "BR_002" in provider.calls[2]["messages"][-1]["content"]
+
+
+def test_dual_root_sibling_paths_and_traversal_guard(tmp_path: Path):
+    """_resolve_frontend_file blocks ../ traversal; S3 gate aligns sibling client_root prefixed paths."""
+    server_root = tmp_path / "server"
+    web_root = tmp_path / "web"
+    (server_root / "src").mkdir(parents=True)
+    (web_root / "src").mkdir(parents=True)
+    secret = tmp_path / "outside.txt"
+    secret.write_text("secret\n", encoding="utf-8")
+    (web_root / "src" / "View.vue").write_text("\n".join(f"// l{i}" for i in range(1, 10)), encoding="utf-8")
+
+    # Path traversal outside roots MUST be blocked
+    assert _resolve_frontend_file("../outside.txt", server_root, web_root) is None
+    # Sibling client_root prefix (web/src/View.vue) MUST resolve cleanly in both S1 and S3 gate
+    assert _resolve_frontend_file("web/src/View.vue", server_root, web_root) == (web_root / "src" / "View.vue").resolve()
+
+    fact_index = FactIndex(entry_id="v", page_title="视图")
+    beh = BehaviorUnit(action_id="ACT_01", module_group="M", name="操作", trigger_type="user_action", is_write_op=True)
+    ledger = PageRuleLedger(
+        entry_id="v",
+        page_title="视图",
+        behaviors=[beh],
+        rules=[
+            RuleAtom(
+                rule_id="BR_001",
+                action_ids=["ACT_01"],
+                category="ui_interaction",
+                condition="点击操作",
+                constraint_or_logic="触发视图更新",
+                outcome="展示结果",
+                is_negative_branch=False,
+                anchors=[EvidenceAnchor(file_path="web/src/View.vue", start_line=1, end_line=4, tier="frontend")],
+            )
+        ],
+        observed_ranges={"src/View.vue": [(1, 8)]},
+        observed_ranges_by_action={"ACT_01": {"src/View.vue": [(1, 8)]}},
+    )
+    report = validate_ledger(ledger, fact_index, server_root, client_root=web_root, enforce_observed=True)
+    assert report.passed is True, f"Sibling dual-root failed: {report.findings}"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,14 +10,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from case_builder.llm.provider import IModelProvider, llm_call_stage
+from case_builder.llm.provider import IModelProvider
 from case_builder.llm.schema import (
-    format_validation_error,
     parse_model_list_resilient,
     render_pydantic_prompt_template,
 )
 
 from .gate import merge_ranges
+from .llm_utils import run_toolless_structured_call
 from .schema import (
     ActionEvidenceResult,
     ActionPullTrace,
@@ -26,6 +27,7 @@ from .schema import (
     EvidenceAnchor,
     FactIndex,
     FrontendSourceRef,
+    GateFinding,
     RuleAtom,
     SharedContextAtom,
 )
@@ -36,10 +38,12 @@ _PLAN_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "shared_contexts[].context_id": "CTX_01",
     "shared_contexts[].name": "页面级共享上下文名称",
     "shared_contexts[].summary": "跨动作共享的状态/枚举/权限/联动说明",
+    "shared_contexts[].code_key": "可选标识码（枚举/字典/权限/配置键，无则填 null）",
     "behaviors[].action_id": "ACT_01",
     "behaviors[].module_group": "模块分组名称",
     "behaviors[].name": "面向业务的动作名称（不含底层框架或变量标识）",
-    "behaviors[].ui_label": "界面控件文案（纯前端独立组件或视图切换可填 api_endpoints=[]）",
+    "behaviors[].ui_label": "面向业务的展示控件文案（合并多触发控件时可填概括文案）",
+    "behaviors[].covered_ui_labels": ["被本动作覆盖或合并的静态前端动作原标签"],
     "behaviors[].is_write_op": True,
     "behaviors[].inputs": ["参数或输入要素"],
     "behaviors[].outputs": ["返回或反馈"],
@@ -124,7 +128,7 @@ def _resolve_frontend_file(
         try:
             cand.relative_to(root)
         except ValueError:
-            pass
+            continue
         if cand.is_file():
             return cand
         try:
@@ -140,6 +144,20 @@ def _resolve_frontend_file(
                     pass
         except ValueError:
             pass
+    # Also support sibling client_root prefix (e.g. client_root=/ws/web, rel_path=web/src/...)
+    if client_root is not None:
+        croot = client_root.resolve()
+        cname = croot.name.strip("/\\")
+        if cname and clean.startswith(cname + "/"):
+            stripped = clean[len(cname) + 1 :]
+            if stripped:
+                cand = (croot / stripped).resolve()
+                try:
+                    cand.relative_to(croot)
+                except ValueError:
+                    return None
+                if cand.is_file():
+                    return cand
     return None
 
 
@@ -280,7 +298,7 @@ def build_decompose_prompts(
         "  - 共用同一写接口的新增/编辑、单个/批量操作合并为 **1 个**写动作；\n"
         "  - 组合型前端编排若复用已有独立后端接口，避免重复挂载已独立的原子接口（其编排规则归入对应主动作或组合动作前端规则）。\n"
         "- **纯前端动作粗粒度收敛**：仅对真正独立的视图或组件级纯前端能力（如独立子视图切换、无后端接口的本地交互或跨区域联动能力）拆出 `api_endpoints: []` 的粗粒度动作；**严禁**将单个控件显隐、样式/文案提示、弹窗关闭重置、局部状态刷新拆成独立动作（这些规则会在 S1b 挂载到对应的主动作下）。\n"
-        "- **面向业务命名**：`name` 与 `ui_label` 使用产品与测试可读的业务名称，不要出现底层框架映射词、内部变量名或组件绑定标识。\n"
+        "- **面向业务命名与前端动作全覆盖**：`name` 与 `ui_label` 使用产品与测试可读的业务名称，不要出现底层框架映射词、内部变量名或组件绑定标识；当多个静态前端触发文案被合并到同一个 BehaviorUnit 或改写为业务名称时，必须在 `covered_ui_labels` 中原样列出所有被吸收的 `静态识别的前端动作线索` 原始 `ui_label`（确保每条静态前端线索都显式归属到至少一个动作的 `ui_label` 或 `covered_ui_labels`）。\n"
         "- **输出保持精炼**：本阶段不需要产出 RuleAtom，且每个 BehaviorUnit 的 `anchors` 可留空或仅保留 1 个核心触发锚点（详细源码锚点留给 S1b 与 S2 阶段）。\n"
         "- 仅输出合法的 BehaviorPlan JSON，严格遵守以下字段名与枚举取值：\n"
         f"```json\n{template}\n```"
@@ -312,7 +330,6 @@ def plan_frontend_rule_batches(
     if not plan.behaviors:
         return []
 
-    ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
     groups: List[Tuple[str, List[BehaviorUnit]]] = []
     group_idx: Dict[str, int] = {}
     for b in plan.behaviors:
@@ -332,22 +349,6 @@ def plan_frontend_rule_batches(
             cur.append(b)
     if cur:
         batches.append(cur)
-
-    covered_eps = {
-        ep.strip() for batch in batches for b in batch for ep in b.api_endpoints
-    }
-    missing_eps = [f"{e.method} {e.path}" for e in fact_index.endpoints if f"{e.method} {e.path}" not in covered_eps]
-    if missing_eps and batches:
-        for m_ep in missing_eps:
-            for b in plan.behaviors:
-                if m_ep in b.api_endpoints:
-                    for batch in batches:
-                        if any(x.action_id == b.action_id for x in batch):
-                            break
-                    break
-            else:
-                _ = ep_map.get(m_ep)
-
     return batches
 
 
@@ -356,9 +357,12 @@ def build_frontend_extraction_prompts(
     fact_index: FactIndex,
     batch_behaviors: List[BehaviorUnit],
     prefix_bundle: FrontendPrefixBundle,
+    *,
+    reflow_findings: Optional[List[GateFinding]] = None,
+    previous_rules: Optional[List[RuleAtom]] = None,
 ) -> Tuple[str, str]:
-    """Step S1b: Build a tool-less extraction prompt sharing the exact immutable frontend prefix
-    for a bounded batch of behaviors."""
+    """Step S1b: Build a tool-less extraction prompt placing the immutable full-page frontend
+    prefix BEFORE per-batch dynamic targets so consecutive batches hit KV Prefix Cache."""
     ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
     all_actions_index = [
         {
@@ -366,6 +370,7 @@ def build_frontend_extraction_prompts(
             "module_group": b.module_group,
             "name": b.name,
             "ui_label": b.ui_label,
+            "covered_ui_labels": b.covered_ui_labels,
             "api_endpoints": b.api_endpoints,
         }
         for b in plan.behaviors
@@ -384,6 +389,7 @@ def build_frontend_extraction_prompts(
                 "name": b.name,
                 "trigger_type": b.trigger_type,
                 "ui_label": b.ui_label,
+                "covered_ui_labels": b.covered_ui_labels,
                 "is_write_op": b.is_write_op,
                 "api_endpoints": b.api_endpoints,
                 "frontend_call_sites": callsites,
@@ -415,22 +421,28 @@ def build_frontend_extraction_prompts(
         f"```json\n{template}\n```"
     )
 
-    user_prompt = (
-        f"## 页面: {plan.page_title} (`{plan.entry_id}`)\n\n"
-        f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}\n\n"
-        f"## 全页动作总览（供区分归属边界）\n{json.dumps(all_actions_index, ensure_ascii=False, indent=2)}\n\n"
-        f"## 本批重点提取的目标动作（共 {len(target_items)} 个）\n{json.dumps(target_items, ensure_ascii=False, indent=2)}\n\n"
-        f"## 完整前端源码前缀（与同页其他 S1b 批次完全一致，便于命中 KV Prefix Cache）\n"
-        + prefix_bundle.prefix_text
-    )
-    return system_prompt, user_prompt
+    # Place ALL static page-level blocks (including the full frontend source prefix) BEFORE
+    # per-batch variable sections so consecutive S1b batches and reflow calls hit KV Prefix Cache.
+    user_sections = [
+        f"## 页面: {plan.page_title} (`{plan.entry_id}`)",
+        f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}",
+        f"## 全页动作总览（供区分归属边界）\n{json.dumps(all_actions_index, ensure_ascii=False, indent=2)}",
+        "## 完整前端源码前缀（与同页其他 S1b 批次完全一致，置于动态批次之前以命中 KV Prefix Cache）\n"
+        + prefix_bundle.prefix_text,
+        f"## 本批重点提取的目标动作（共 {len(target_items)} 个）\n{json.dumps(target_items, ensure_ascii=False, indent=2)}",
+    ]
+    if reflow_findings:
+        user_sections.append(
+            "## S3 门禁前端回流修复要求（仅修正以下缺口并输出该动作完整合法的前端规则集）\n"
+            + json.dumps([f.model_dump() for f in reflow_findings], ensure_ascii=False, indent=2)
+        )
+    if previous_rules:
+        user_sections.append(
+            "## 上轮已提取的该动作前端规则（请保留有效规则并修复上述问题）\n"
+            + json.dumps([r.model_dump() for r in previous_rules], ensure_ascii=False, indent=2)
+        )
 
-
-def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
-    txt = (content or "").strip()
-    if len(txt) > limit:
-        txt = txt[:limit] + "\n... [内容过长已折叠]"
-    return {"role": "assistant", "content": txt or "[空响应]"}
+    return system_prompt, "\n\n".join(user_sections)
 
 
 def _salvage_plan_items(
@@ -489,7 +501,7 @@ def ensure_behavior_coverage(
                 action_id=aid,
                 module_group="未分组补充动作",
                 name=f"接口动作：{tail}",
-                trigger_type="button" if ep.is_write_op else "filter_query",
+                trigger_type="user_action" if ep.is_write_op else "query_filter",
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[key],
@@ -518,7 +530,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
                 action_id=f"ACT_{idx:02d}",
                 module_group="写操作" if ep.is_write_op else "查询与展示",
                 name=tail,
-                trigger_type="button" if ep.is_write_op else "filter_query",
+                trigger_type="user_action" if ep.is_write_op else "query_filter",
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[f"{ep.method} {ep.path}"],
@@ -533,87 +545,15 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
-def _run_toolless_json_call(
-    *,
-    stage_name: str,
-    sys_prompt: str,
-    usr_prompt: str,
-    provider: IModelProvider,
-    schema_cls: type[BaseModel],
-    template_json: str,
-    max_retries: int = 2,
-    max_tokens: int = 16384,
-) -> Tuple[Optional[Dict[str, Any]], int, List[str]]:
-    """Execute a tool-less JSON LLM call with schema & truncation self-correction."""
-    messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": usr_prompt},
-    ]
-    warnings: List[str] = []
-    retries = 0
-    use_schema = True
-    disable_reasoning_next = False
-    max_attempts = max_retries + 2
-
-    with llm_call_stage(stage_name):
-        for attempt in range(1, max_attempts + 1):
-            effort = "none" if disable_reasoning_next else None
-            disable_reasoning_next = False
-            try:
-                turn = provider.chat_turn(
-                    messages,
-                    tools=None,
-                    tool_choice=None,
-                    temperature=0.0,
-                    max_tokens=max_tokens,
-                    reasoning_effort=effort,
-                    response_schema=schema_cls if use_schema else None,
-                )
-            except Exception as exc:
-                if use_schema:
-                    use_schema = False
-                    warnings.append(
-                        f"{stage_name} schema_mode_fallback: {str(exc).splitlines()[0][:160]}"
-                    )
-                    continue
-                raise
-
-            if turn.truncated:
-                retries += 1
-                disable_reasoning_next = True
-                warnings.append(f"{stage_name} attempt {attempt}: truncated")
-                if retries > max_retries:
-                    break
-                messages.append(_compact_assistant_msg(turn.content, limit=1200))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一轮输出因触及长度上限被截断，请精简字段措辞并输出完整合法的 {schema_cls.__name__} JSON。"
-                        ),
-                    }
-                )
-                continue
-
-            if isinstance(turn.parsed_dict, dict):
-                return turn.parsed_dict, retries, warnings
-
-            retries += 1
-            warnings.append(f"{stage_name} attempt {attempt}: non_dict_json")
-            if retries > max_retries:
-                break
-            messages.append(_compact_assistant_msg(turn.content))
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"输出不是合法 JSON 对象，请严格按以下 {schema_cls.__name__} 模板输出：\n"
-                        f"```json\n{template_json}\n```"
-                    ),
-                }
-            )
-
-    return None, retries, warnings
+def _collect_covered_ui_labels(plan: BehaviorPlan) -> Set[str]:
+    covered: Set[str] = set()
+    for b in plan.behaviors:
+        if b.ui_label and b.ui_label.strip():
+            covered.add(b.ui_label.strip())
+        for lbl in b.covered_ui_labels:
+            if lbl and lbl.strip():
+                covered.add(lbl.strip())
+    return covered
 
 
 def decompose_behaviors_with_diagnostics(
@@ -628,7 +568,7 @@ def decompose_behaviors_with_diagnostics(
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, DecomposeDiagnostics]:
     """Step S1a: Decompose full-page frontend + endpoint index into BehaviorPlan with diagnostics,
-    schema self-correction, and bounded missing-endpoint coverage self-correction."""
+    schema self-correction, and bounded endpoint + frontend_action coverage self-correction."""
     bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
         repo_root,
@@ -654,130 +594,46 @@ def decompose_behaviors_with_diagnostics(
 
     all_ep_keys = {f"{ep.method} {ep.path}" for ep in fact_index.endpoints}
     ep_detail_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
-    eff_cov_retries = max(0, int(max_coverage_retries))
+    expected_fe_labels = list(
+        dict.fromkeys(
+            (fa.get("ui_label") or "").strip()
+            for fa in fact_index.frontend_actions
+            if (fa.get("ui_label") or "").strip()
+        )
+    )
+    fe_label_set = set(expected_fe_labels)
 
-    messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_p},
-        {"role": "user", "content": usr_p},
-    ]
-    use_schema = True
-    disable_reasoning_next = False
-    last_raw_dict: Optional[Dict[str, Any]] = None
-    parsed_plan: Optional[BehaviorPlan] = None
-    best_covered_count = -1
+    def _missing_items(candidate: BehaviorPlan) -> Tuple[List[str], List[str]]:
+        cand_eps = {
+            ep.strip()
+            for b in candidate.behaviors
+            for ep in b.api_endpoints
+            if ep.strip() in all_ep_keys
+        }
+        miss_eps = [
+            f"{ep.method} {ep.path}"
+            for ep in fact_index.endpoints
+            if f"{ep.method} {ep.path}" not in cand_eps
+        ]
+        cand_labels = _collect_covered_ui_labels(candidate)
+        miss_labels = [lbl for lbl in expected_fe_labels if lbl not in cand_labels]
+        return miss_eps, miss_labels
 
-    with llm_call_stage("POC_S1A_DECOMPOSE"):
-        for attempt in range(1, max_format_retries + eff_cov_retries + 3):
-            effort = "none" if disable_reasoning_next else None
-            disable_reasoning_next = False
-            try:
-                turn = provider.chat_turn(
-                    messages,
-                    tools=None,
-                    tool_choice=None,
-                    temperature=0.0,
-                    max_tokens=16384,
-                    reasoning_effort=effort,
-                    response_schema=BehaviorPlan if use_schema else None,
-                )
-            except Exception as exc:
-                if use_schema:
-                    use_schema = False
-                    diag.warnings.append(
-                        f"POC_S1A_DECOMPOSE schema_mode_fallback: {str(exc).splitlines()[0][:160]}"
-                    )
-                    continue
-                raise
+    def _coverage_checker(candidate: BehaviorPlan) -> List[str]:
+        miss_eps, miss_labels = _missing_items(candidate)
+        errs: List[str] = []
+        if miss_eps:
+            errs.append(f"missing {len(miss_eps)} endpoints: {miss_eps[:8]}")
+        if miss_labels:
+            errs.append(f"missing {len(miss_labels)} frontend_actions: {miss_labels[:8]}")
+        return errs
 
-            if turn.truncated:
-                diag.format_retries += 1
-                disable_reasoning_next = True
-                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: truncated")
-                if diag.format_retries > max_format_retries:
-                    break
-                messages.append(_compact_assistant_msg(turn.content, limit=1200))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "上一轮输出因触及长度上限被截断，请精简字段措辞（anchors 留空即可）并输出完整合法的 BehaviorPlan JSON。",
-                    }
-                )
-                continue
-
-            if not isinstance(turn.parsed_dict, dict):
-                diag.format_retries += 1
-                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: non_dict_json")
-                if diag.format_retries > max_format_retries:
-                    break
-                messages.append(_compact_assistant_msg(turn.content))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"输出不是合法 JSON 对象，请严格按以下 BehaviorPlan 模板输出：\n"
-                            f"```json\n{template}\n```"
-                        ),
-                    }
-                )
-                continue
-
-            last_raw_dict = turn.parsed_dict
-            try:
-                validated = BehaviorPlan.model_validate(turn.parsed_dict)
-                candidate = validated.model_copy(
-                    update={
-                        "entry_id": fact_index.entry_id,
-                        "page_title": validated.page_title or fact_index.page_title,
-                    }
-                )
-            except Exception as exc:
-                err = format_validation_error(
-                    exc,
-                    raw_data=turn.parsed_dict,
-                    root_model=BehaviorPlan,
-                    max_groups=6,
-                    max_chars=700,
-                )
-                diag.format_retries += 1
-                diag.warnings.append(f"POC_S1A_DECOMPOSE attempt {attempt}: {err}")
-                if diag.format_retries > max_format_retries:
-                    break
-                messages.append(_compact_assistant_msg(turn.content))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"### [JSON Schema 校验失败 - 请仅修正以下字段并保留全部动作]\n{err}\n\n"
-                            f"请严格对照标准字段名与枚举取值：\n```json\n{template}\n```"
-                        ),
-                    }
-                )
-                continue
-
-            cand_covered = {
-                ep.strip()
-                for b in candidate.behaviors
-                for ep in b.api_endpoints
-                if ep.strip() in all_ep_keys
-            }
-            if len(cand_covered) >= best_covered_count:
-                parsed_plan = candidate
-                best_covered_count = len(cand_covered)
-
-            missing_eps = [
-                f"{ep.method} {ep.path}"
-                for ep in fact_index.endpoints
-                if f"{ep.method} {ep.path}" not in cand_covered
-            ]
-            if not missing_eps or diag.coverage_retries >= eff_cov_retries:
-                break
-
-            diag.coverage_retries += 1
-            diag.warnings.append(
-                f"POC_S1A_DECOMPOSE attempt {attempt}: missing {len(missing_eps)} endpoints: {missing_eps[:8]}"
-            )
+    def _coverage_feedback(candidate: BehaviorPlan, _errs: List[str]) -> str:
+        miss_eps, miss_labels = _missing_items(candidate)
+        parts: List[str] = []
+        if miss_eps:
             missing_lines: List[str] = []
-            for key in missing_eps:
+            for key in miss_eps:
                 ep = ep_detail_map[key]
                 cs = (
                     f" | 前端调用点: {', '.join(ep.frontend_call_sites)}"
@@ -787,23 +643,62 @@ def decompose_behaviors_with_diagnostics(
                 missing_lines.append(
                     f"- [{'WRITE' if ep.is_write_op else 'READ'}] `{key}` (后端入口: `{ep.entry_symbol or 'entry'}`){cs}"
                 )
-            assistant_text = turn.content or json.dumps(turn.parsed_dict, ensure_ascii=False)
-            messages.append(_compact_assistant_msg(assistant_text))
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"### [接口覆盖率核对 - 遗漏 {len(missing_eps)} 个后端接口]\n"
-                        "你上一轮输出的 BehaviorPlan 遗漏了以下后端接口：\n"
-                        + "\n".join(missing_lines)
-                        + "\n\n请保留已有全部有效共享上下文与业务动作，并将上述遗漏接口合理归入对应模块分组的已有动作或新增清晰业务命名的动作中，"
-                        "重新输出完整合法的 BehaviorPlan JSON（确保 100% 覆盖全部接口，保持单主归属与面向业务命名）。"
-                    ),
-                }
+            parts.append(
+                f"### [接口覆盖率核对 - 遗漏 {len(miss_eps)} 个后端接口]\n"
+                "你上一轮输出的 BehaviorPlan 遗漏了以下后端接口：\n" + "\n".join(missing_lines)
             )
+        if miss_labels:
+            parts.append(
+                f"### [前端动作覆盖核对 - 遗漏 {len(miss_labels)} 个静态前端触发标签]\n"
+                "以下静态识别的前端控件文案尚未出现在任何动作的 `ui_label` 或 `covered_ui_labels` 中：\n"
+                + "\n".join(f"- `{lbl}`" for lbl in miss_labels)
+                + "\n请将已合并的控件原标签写入对应主动作的 `covered_ui_labels`（或仅在确属独立纯前端能力时补充粗粒度纯前端动作）。"
+            )
+        parts.append(
+            "请保留已有全部有效共享上下文与业务动作，补齐上述遗漏归属后重新输出完整合法的 BehaviorPlan JSON（确保单主归属与面向业务命名）。"
+        )
+        return "\n\n".join(parts)
 
-    if parsed_plan is None and last_raw_dict is not None:
-        salvaged = _salvage_plan_items(last_raw_dict, fact_index)
+    def _best_key(candidate: BehaviorPlan) -> Tuple[int, int]:
+        cand_eps = {
+            ep.strip()
+            for b in candidate.behaviors
+            for ep in b.api_endpoints
+            if ep.strip() in all_ep_keys
+        }
+        cand_labels = _collect_covered_ui_labels(candidate) & fe_label_set
+        return (len(cand_eps), len(cand_labels))
+
+    call_res = run_toolless_structured_call(
+        stage_name="POC_S1A_DECOMPOSE",
+        sys_prompt=sys_p,
+        user_prompt=usr_p,
+        model_cls=BehaviorPlan,
+        provider=provider,
+        template_json=template,
+        max_format_retries=max_format_retries,
+        max_semantic_retries=max(0, int(max_coverage_retries)),
+        max_tokens=16384,
+        truncation_hint="上一轮输出因触及长度上限被截断，请精简字段措辞（anchors 留空即可）并输出完整合法的 BehaviorPlan JSON。",
+        post_validate=lambda validated: validated.model_copy(
+            update={
+                "entry_id": fact_index.entry_id,
+                "page_title": validated.page_title or fact_index.page_title,
+            }
+        ),
+        best_candidate_key=_best_key,
+        semantic_checker=_coverage_checker,
+        semantic_feedback_builder=_coverage_feedback,
+        error_max_groups=6,
+        error_max_chars=700,
+    )
+    diag.format_retries = call_res.format_retries
+    diag.coverage_retries = call_res.semantic_retries
+    diag.warnings.extend(call_res.warnings)
+
+    parsed_plan = call_res.model
+    if parsed_plan is None and call_res.last_raw_dict is not None:
+        salvaged = _salvage_plan_items(call_res.last_raw_dict, fact_index)
         if salvaged is not None:
             parsed_plan = salvaged
             diag.used_schema_fallback = True
@@ -855,6 +750,110 @@ def decompose_behaviors(
     return plan
 
 
+def _salvage_frontend_batch_output(
+    raw_dict: Dict[str, Any],
+) -> Tuple[List[SharedContextAtom], List[RuleAtom], List[str]]:
+    parsed_rules = parse_model_list_resilient(
+        raw_dict.get("rules") if isinstance(raw_dict.get("rules"), list) else [],
+        RuleAtom,
+        field_name="rules",
+        max_errors=5,
+    )
+    parsed_ctxs = parse_model_list_resilient(
+        raw_dict.get("new_shared_contexts")
+        if isinstance(raw_dict.get("new_shared_contexts"), list)
+        else [],
+        SharedContextAtom,
+        field_name="new_shared_contexts",
+        max_errors=3,
+    )
+    return parsed_ctxs.valid_items, parsed_rules.valid_items, [*parsed_rules.errors, *parsed_ctxs.errors]
+
+
+def _run_frontend_batch(
+    *,
+    stage_name: str,
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+    batch: List[BehaviorUnit],
+    bundle: FrontendPrefixBundle,
+    provider: IModelProvider,
+    template: str,
+    max_format_retries: int,
+    reflow_findings: Optional[List[GateFinding]] = None,
+    previous_rules: Optional[List[RuleAtom]] = None,
+) -> Tuple[List[BehaviorUnit], List[SharedContextAtom], List[RuleAtom], List[str], int, int, int]:
+    t0 = time.monotonic()
+    sys_p, usr_p = build_frontend_extraction_prompts(
+        plan,
+        fact_index,
+        batch,
+        bundle,
+        reflow_findings=reflow_findings,
+        previous_rules=previous_rules,
+    )
+    batch_id_set = {b.action_id for b in batch}
+
+    def _check_batch_action_ids(out: FrontendRuleBatchOutput) -> List[str]:
+        bad: List[str] = []
+        for r in out.rules:
+            invalid_aids = [a for a in r.action_ids if a not in batch_id_set]
+            if not r.action_ids or invalid_aids:
+                bad.append(
+                    f"规则 {r.rule_id} 的 action_ids={r.action_ids} 超出本批目标动作 {sorted(batch_id_set)}"
+                )
+        return bad[:6]
+
+    call_res = run_toolless_structured_call(
+        stage_name=stage_name,
+        sys_prompt=sys_p,
+        user_prompt=usr_p,
+        model_cls=FrontendRuleBatchOutput,
+        provider=provider,
+        template_json=template,
+        max_format_retries=max_format_retries,
+        max_semantic_retries=1,
+        max_tokens=16384,
+        semantic_checker=_check_batch_action_ids,
+        error_max_groups=5,
+        error_max_chars=600,
+    )
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+    if call_res.model is not None:
+        return (
+            batch,
+            list(call_res.model.new_shared_contexts),
+            list(call_res.model.rules),
+            list(call_res.warnings),
+            call_res.llm_turns,
+            call_res.format_retries,
+            elapsed_ms,
+        )
+
+    if isinstance(call_res.last_raw_dict, dict):
+        ctxs, rules, salvage_errs = _salvage_frontend_batch_output(call_res.last_raw_dict)
+        return (
+            batch,
+            ctxs,
+            rules,
+            [*call_res.warnings, *salvage_errs],
+            call_res.llm_turns,
+            call_res.format_retries,
+            elapsed_ms,
+        )
+
+    return (
+        batch,
+        [],
+        [],
+        [*call_res.warnings, f"{stage_name} 未返回合法 JSON"],
+        call_res.llm_turns,
+        call_res.format_retries,
+        elapsed_ms,
+    )
+
+
 def extract_frontend_rules_with_shared_prefix(
     plan: BehaviorPlan,
     fact_index: FactIndex,
@@ -870,7 +869,7 @@ def extract_frontend_rules_with_shared_prefix(
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
 ) -> Tuple[BehaviorPlan, List[ActionEvidenceResult], List[str]]:
     """Step S1b: Extract frontend rules over the immutable full-page frontend prefix in bounded
-    action batches; attaches rules strictly to existing plan.behaviors (zero invented UI actions)."""
+    action batches with schema + action_id self-correction (zero invented UI actions)."""
     bundle = prefix_bundle or build_frontend_prefix(
         fact_index,
         repo_root,
@@ -884,96 +883,102 @@ def extract_frontend_rules_with_shared_prefix(
         FrontendRuleBatchOutput, field_examples=_FE_BATCH_TEMPLATE_EXAMPLES, indent=2
     )
 
-    def _run_batch(b_idx: int, batch: List[BehaviorUnit]) -> Tuple[List[BehaviorUnit], List[SharedContextAtom], List[RuleAtom], List[str]]:
-        sys_p, usr_p = build_frontend_extraction_prompts(plan, fact_index, batch, bundle)
-        raw_dict, _, warns = _run_toolless_json_call(
+    def _exec(b_idx: int, batch: List[BehaviorUnit]):
+        return _run_frontend_batch(
             stage_name=f"POC_S1B_FE[{b_idx + 1}/{len(batches)}]",
-            sys_prompt=sys_p,
-            usr_prompt=usr_p,
+            plan=plan,
+            fact_index=fact_index,
+            batch=batch,
+            bundle=bundle,
             provider=provider,
-            schema_cls=FrontendRuleBatchOutput,
-            template_json=template,
-            max_retries=max_format_retries,
-            max_tokens=16384,
+            template=template,
+            max_format_retries=max_format_retries,
         )
-        if not isinstance(raw_dict, dict):
-            return batch, [], [], [*warns, f"批次 {b_idx + 1} 未返回合法 JSON"]
-
-        try:
-            out = FrontendRuleBatchOutput.model_validate(raw_dict)
-            return batch, list(out.new_shared_contexts), list(out.rules), warns
-        except Exception as exc:
-            err = format_validation_error(
-                exc,
-                raw_data=raw_dict,
-                root_model=FrontendRuleBatchOutput,
-                max_groups=5,
-                max_chars=600,
-            )
-            parsed_rules = parse_model_list_resilient(
-                raw_dict.get("rules") if isinstance(raw_dict.get("rules"), list) else [],
-                RuleAtom,
-                field_name="rules",
-                max_errors=5,
-            )
-            parsed_ctxs = parse_model_list_resilient(
-                raw_dict.get("new_shared_contexts")
-                if isinstance(raw_dict.get("new_shared_contexts"), list)
-                else [],
-                SharedContextAtom,
-                field_name="new_shared_contexts",
-                max_errors=3,
-            )
-            return (
-                batch,
-                parsed_ctxs.valid_items,
-                parsed_rules.valid_items,
-                [*warns, err, *parsed_rules.errors],
-            )
 
     eff_workers = max(1, int(workers)) if (concurrent and len(batches) > 1) else 1
     if eff_workers == 1:
-        batch_outputs = [_run_batch(i, b) for i, b in enumerate(batches)]
+        batch_outputs = [_exec(i, b) for i, b in enumerate(batches)]
     else:
         with ThreadPoolExecutor(max_workers=min(eff_workers, len(batches))) as pool:
-            futs = [pool.submit(_run_batch, i, b) for i, b in enumerate(batches)]
+            futs = [pool.submit(_exec, i, b) for i, b in enumerate(batches)]
             batch_outputs = [f.result() for f in futs]
 
     all_warnings: List[str] = []
-    all_ctxs: List[SharedContextAtom] = []
+    plan_ctx_ids: Set[str] = {c.context_id for c in plan.shared_contexts}
     rules_by_action: Dict[str, List[RuleAtom]] = {b.action_id: [] for b in plan.behaviors}
+    ctxs_by_action: Dict[str, List[SharedContextAtom]] = {b.action_id: [] for b in plan.behaviors}
+    seen_ctx_ids_by_action: Dict[str, Set[str]] = {b.action_id: set() for b in plan.behaviors}
+    meta_by_action: Dict[str, Tuple[int, int, int]] = {}
 
-    for batch, ctxs, rules, warns in batch_outputs:
+    for b_idx, (batch, ctxs, rules, warns, llm_turns, fmt_retries, elapsed_ms) in enumerate(
+        batch_outputs
+    ):
         all_warnings.extend(warns)
-        all_ctxs.extend(ctxs)
         batch_ids = [b.action_id for b in batch]
+        batch_id_set = set(batch_ids)
+        for aid in batch_ids:
+            meta_by_action[aid] = (llm_turns, fmt_retries, elapsed_ms)
+
+        # Namespace batch-local new_shared_contexts so concurrent S1b batches and S2 actions
+        # never overwrite each other's NEW_CTX_xx ids during assemble_ledger remapping.
+        batch_ctx_remap: Dict[str, str] = {}
+        scoped_ctxs: Dict[str, SharedContextAtom] = {}
+        for c in ctxs:
+            orig_id = c.context_id.strip()
+            scoped_id = orig_id if orig_id in plan_ctx_ids else f"FE_B{b_idx + 1}_{orig_id}"
+            batch_ctx_remap[orig_id] = scoped_id
+            scoped_ctxs[scoped_id] = c.model_copy(update={"context_id": scoped_id})
+
+        referenced_scoped_ids: Set[str] = set()
         for r in rules:
             fe_anchors = [
                 a.model_copy(update={"tier": "frontend"}) if a.tier != "frontend" else a
                 for a in r.anchors
             ]
-            norm_r = r.model_copy(update={"anchors": fe_anchors})
-            target_aids = [a for a in norm_r.action_ids if a in rules_by_action]
-            if not target_aids and batch_ids:
-                target_aids = [batch_ids[0]]
+            remapped_refs = [batch_ctx_remap.get(cid, cid) for cid in r.shared_context_refs]
+            norm_r = r.model_copy(
+                update={"anchors": fe_anchors, "shared_context_refs": remapped_refs}
+            )
+            target_aids = [a for a in norm_r.action_ids if a in batch_id_set]
+            if not target_aids:
+                all_warnings.append(
+                    f"S1b 批次 {b_idx + 1} 规则 {r.rule_id} 引用了非本批/不存在的 action_ids={r.action_ids}，已丢弃"
+                )
+                continue
             for aid in target_aids:
                 rules_by_action.setdefault(aid, []).append(
                     norm_r.model_copy(update={"action_ids": [aid]})
                 )
+                for cid in remapped_refs:
+                    if cid in scoped_ctxs:
+                        referenced_scoped_ids.add(cid)
+                        if cid not in seen_ctx_ids_by_action[aid]:
+                            seen_ctx_ids_by_action[aid].add(cid)
+                            ctxs_by_action[aid].append(scoped_ctxs[cid])
+
+        if batch_ids:
+            anchor_aid = batch_ids[0]
+            for cid, ctx_atom in scoped_ctxs.items():
+                if cid not in referenced_scoped_ids and cid not in seen_ctx_ids_by_action[anchor_aid]:
+                    seen_ctx_ids_by_action[anchor_aid].add(cid)
+                    ctxs_by_action[anchor_aid].append(ctx_atom)
 
     fe_results: List[ActionEvidenceResult] = []
     for b in plan.behaviors:
+        llm_turns, fmt_retries, elapsed_ms = meta_by_action.get(b.action_id, (0, 0, 0))
         fe_results.append(
             ActionEvidenceResult(
                 action_id=b.action_id,
                 rules=rules_by_action.get(b.action_id, []),
-                new_shared_contexts=all_ctxs if b.action_id == plan.behaviors[0].action_id else [],
+                new_shared_contexts=ctxs_by_action.get(b.action_id, []),
                 trace=ActionPullTrace(
                     action_id=b.action_id,
                     api_endpoints=list(b.api_endpoints),
                     tool_turns=0,
-                    total_llm_turns=0,
+                    total_llm_turns=llm_turns,
+                    format_retries=fmt_retries,
                     chars_read=bundle.total_chars,
+                    elapsed_ms=elapsed_ms,
                     observed_ranges=dict(bundle.observed_ranges),
                     stop_reason="fe_shared_prefix",
                 ),
@@ -981,3 +986,86 @@ def extract_frontend_rules_with_shared_prefix(
         )
 
     return plan, fe_results, all_warnings
+
+
+def reflow_frontend_rules_for_action(
+    plan: BehaviorPlan,
+    fact_index: FactIndex,
+    behavior: BehaviorUnit,
+    repo_root: Path,
+    provider: IModelProvider,
+    *,
+    reflow_findings: List[GateFinding],
+    previous_rules: Optional[List[RuleAtom]] = None,
+    client_root: Optional[Path] = None,
+    max_frontend_chars: int = 200_000,
+    max_format_retries: int = 2,
+    prefix_bundle: Optional[FrontendPrefixBundle] = None,
+) -> Tuple[ActionEvidenceResult, List[str]]:
+    """S3 -> S1b single-action frontend reflow over the immutable full-page frontend prefix."""
+    bundle = prefix_bundle or build_frontend_prefix(
+        fact_index,
+        repo_root,
+        client_root=client_root,
+        max_frontend_chars=max_frontend_chars,
+    )
+    template = render_pydantic_prompt_template(
+        FrontendRuleBatchOutput, field_examples=_FE_BATCH_TEMPLATE_EXAMPLES, indent=2
+    )
+    _, ctxs, rules, warns, llm_turns, fmt_retries, elapsed_ms = _run_frontend_batch(
+        stage_name=f"POC_S1B_REFLOW[{behavior.action_id}]",
+        plan=plan,
+        fact_index=fact_index,
+        batch=[behavior],
+        bundle=bundle,
+        provider=provider,
+        template=template,
+        max_format_retries=max_format_retries,
+        reflow_findings=reflow_findings,
+        previous_rules=previous_rules,
+    )
+
+    plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
+    ctx_remap: Dict[str, str] = {}
+    scoped_ctxs: List[SharedContextAtom] = []
+    for c in ctxs:
+        orig_id = c.context_id.strip()
+        scoped_id = orig_id if orig_id in plan_ctx_ids else f"FE_REFLOW_{behavior.action_id}_{orig_id}"
+        ctx_remap[orig_id] = scoped_id
+        scoped_ctxs.append(c.model_copy(update={"context_id": scoped_id}))
+
+    cleaned_rules: List[RuleAtom] = []
+    for r in rules:
+        fe_anchors = [
+            a.model_copy(update={"tier": "frontend"}) if a.tier != "frontend" else a
+            for a in r.anchors
+        ]
+        remapped_refs = [ctx_remap.get(cid, cid) for cid in r.shared_context_refs]
+        cleaned_rules.append(
+            r.model_copy(
+                update={
+                    "action_ids": [behavior.action_id],
+                    "anchors": fe_anchors,
+                    "shared_context_refs": remapped_refs,
+                }
+            )
+        )
+
+    res = ActionEvidenceResult(
+        action_id=behavior.action_id,
+        rules=cleaned_rules,
+        new_shared_contexts=scoped_ctxs,
+        trace=ActionPullTrace(
+            action_id=behavior.action_id,
+            api_endpoints=list(behavior.api_endpoints),
+            tool_turns=0,
+            total_llm_turns=llm_turns,
+            format_retries=fmt_retries,
+            draft_errors=list(warns),
+            chars_read=bundle.total_chars,
+            elapsed_ms=elapsed_ms,
+            observed_ranges=dict(bundle.observed_ranges),
+            stop_reason="fe_reflow",
+        ),
+    )
+    return res, warns

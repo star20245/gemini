@@ -20,7 +20,8 @@ from case_builder.llm.schema import (
 from case_builder.workspace.graph_store import GraphStore
 from case_builder.workspace.repo_index import RepoIndex
 
-from .gate import is_range_covered, merge_ranges
+from .gate import merge_ranges
+from .llm_utils import compact_assistant_msg
 from .schema import (
     ActionEvidenceResult,
     ActionExtractionOutput,
@@ -59,9 +60,6 @@ _ACTION_OUTPUT_FIELD_EXAMPLES: Dict[str, Any] = {
     "new_shared_contexts[].anchors[].file_path": "相对路径/目标后端文件",
 }
 
-_RENDERED_LINE_RE = re.compile(r"^\s*(\d+)\s*[:|]")
-
-
 def render_action_output_template() -> str:
     """Render exact ActionExtractionOutput JSON template with Literal enums from Pydantic."""
     return render_pydantic_prompt_template(
@@ -77,22 +75,6 @@ def _norm_text(text: str) -> str:
 
 def _norm_rel_path(fp: str) -> str:
     return (fp or "").replace("\\", "/").lstrip("./")
-
-
-def _parse_rendered_line_span(rendered: str, fallback_start: int) -> Optional[Tuple[int, int]]:
-    first_ln: Optional[int] = None
-    last_ln: Optional[int] = None
-    for row in (rendered or "").splitlines():
-        m = _RENDERED_LINE_RE.match(row)
-        if not m:
-            continue
-        ln = int(m.group(1))
-        if first_ln is None:
-            first_ln = ln
-        last_ln = ln
-    if first_ln is not None and last_ln is not None and last_ln >= first_ln:
-        return first_ln, last_ln
-    return None if not rendered or rendered.startswith("[ERROR]") else (fallback_start, fallback_start)
 
 
 def _parse_action_output_resilient(
@@ -161,16 +143,12 @@ def export_observed_ranges(
     project_root: Path,
     client_root: Optional[Path] = None,
 ) -> Dict[str, List[Tuple[int, int]]]:
-    """Serialize SourceLedger observed spans into relative-path -> [(start, end)] dict."""
+    """Serialize SourceLedger observed spans into relative-path -> [(start, end)] dict via public API."""
     proj = project_root.resolve()
     cli = client_root.resolve() if client_root else proj
     out: Dict[str, List[Tuple[int, int]]] = {}
 
-    with ledger._lock:
-        snapshot = dict(ledger._observed_ranges)
-
-    for path_key, spans in snapshot.items():
-        p_obj = Path(path_key)
+    for p_obj, spans in ledger.export_observed_spans().items():
         rel = p_obj.as_posix()
         for base in (proj, cli):
             try:
@@ -184,7 +162,7 @@ def export_observed_ranges(
             end_ln = len(lines) if lines else 100_000
             merged = [(1, max(1, end_ln))]
         else:
-            merged = SourceLedger.merge_spans(spans, gap=1)
+            merged = list(spans)
 
         if merged:
             norm_rel = _norm_rel_path(rel)
@@ -224,13 +202,6 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
     )
 
 
-def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
-    txt = (content or "").strip()
-    if len(txt) > limit:
-        txt = txt[:limit] + "\n... [内容过长已折叠]"
-    return {"role": "assistant", "content": txt or "[空响应]"}
-
-
 class DemandDrivenActionRetriever:
     """S2: Per-BehaviorUnit backend progressive retrieval loop backed by CodeGraph (GraphStore + LocalCodeGraphToolkit + SourceLedger)."""
 
@@ -256,8 +227,6 @@ class DemandDrivenActionRetriever:
         behavior: BehaviorUnit,
         endpoints_by_key: Dict[str, EndpointEntry],
         toolkit: LocalCodeGraphToolkit,
-        ledger: SourceLedger,
-        delivered_read_ranges: Dict[str, List[Tuple[int, int]]],
     ) -> Tuple[List[str], int]:
         """Step 0 (Backend): Read ONLY depth=0 entry method(s) via toolkit so SourceLedger records exact spans."""
         snippets: List[str] = []
@@ -277,12 +246,6 @@ class DemandDrivenActionRetriever:
                         s, e = es, ee
             e = min(e, s + self.budget.entry_preview_lines - 1)
             code = toolkit.read_code_lines(ep.entry_file, start=s, end=e)
-            if abs_p := ledger.safe_resolve(ep.entry_file):
-                phys_key = str(Path(abs_p).resolve())
-                if span := _parse_rendered_line_span(code, s):
-                    delivered_read_ranges[phys_key] = merge_ranges(
-                        [*delivered_read_ranges.get(phys_key, []), span]
-                    )
             chars += len(code)
             snippets.append(
                 f"### 入口 `{ep_key}` ({ep.entry_symbol or 'entry'} @ {ep.entry_file}:{s}-{e})\n"
@@ -303,12 +266,13 @@ class DemandDrivenActionRetriever:
         """Execute bounded backend EXPLORE (native CodeGraph tools) -> DRAFT (schema JSON) for ONE BehaviorUnit."""
         t0 = time.monotonic()
 
-        # Pure UI-only actions (api_endpoints=[]) require zero backend tool exploration
-        if not behavior.api_endpoints and not reflow_findings:
+        # Pure UI-only actions (api_endpoints=[]) have no backend endpoints and must NEVER
+        # enter the backend tool loop (frontend reflow is routed to S1b instead).
+        if not behavior.api_endpoints:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             return ActionEvidenceResult(
                 action_id=behavior.action_id,
-                rules=list(previous_rules or []),
+                rules=[],
                 trace=ActionPullTrace(
                     action_id=behavior.action_id,
                     api_endpoints=[],
@@ -336,52 +300,24 @@ class DemandDrivenActionRetriever:
             graph_store=self.graph_store,
             ledger=ledger,
         )
-        registry = toolkit.build_registry(max_output_chars=self.budget.max_tool_output_chars)
-        delivered_read_ranges: Dict[str, List[Tuple[int, int]]] = {}
+        chars_state = {"read": 0}
 
-        if read_spec := registry.get("read_code_lines"):
-            read_spec.max_output_chars = max(
-                read_spec.max_output_chars, self.budget.max_read_lines_output_chars
+        def _cg_max_chars() -> int:
+            over_soft = (
+                self.budget.max_chars_per_action > 0
+                and chars_state["read"] >= self.budget.max_chars_per_action
+            )
+            return (
+                min(self.budget.max_tool_output_chars, self.budget.soft_tool_output_chars)
+                if over_soft
+                else self.budget.max_tool_output_chars
             )
 
-            def _guarded_read_code_lines(args_obj: Any) -> str:
-                fp = args_obj.file_path
-                s = max(1, int(args_obj.start))
-                e = max(s, int(args_obj.end))
-                abs_p = ledger.safe_resolve(fp)
-                phys_key = str(Path(abs_p).resolve()) if abs_p else None
-                if phys_key and phys_key in delivered_read_ranges:
-                    if is_range_covered(delivered_read_ranges[phys_key], s, e, tolerance=0):
-                        return (
-                            f"[已完整读取] `{fp}:{s}-{e}` 已在前文源码中完整返回，"
-                            "请直接复用上文内容，无需重复读取。"
-                        )
-                out = toolkit.read_code_lines(fp, start=s, end=e)
-                if phys_key and out and not out.startswith("[ERROR]"):
-                    if span := _parse_rendered_line_span(out, s):
-                        delivered_read_ranges[phys_key] = merge_ranges(
-                            [*delivered_read_ranges.get(phys_key, []), span]
-                        )
-                return out
-
-            read_spec.handler = _guarded_read_code_lines
-
-        chars_state = {"read": 0}
-        if cg_spec := registry.get("codegraph_explore"):
-            def _bounded_cg_explore(args_obj: Any) -> str:
-                over_soft = (
-                    self.budget.max_chars_per_action > 0
-                    and chars_state["read"] >= self.budget.max_chars_per_action
-                )
-                cap = (
-                    min(self.budget.max_tool_output_chars, self.budget.soft_tool_output_chars)
-                    if over_soft
-                    else self.budget.max_tool_output_chars
-                )
-                return toolkit.codegraph_explore(args_obj.query, max_chars=cap)
-
-            cg_spec.handler = _bounded_cg_explore
-
+        registry = toolkit.build_registry(
+            max_output_chars=self.budget.max_tool_output_chars,
+            read_lines_max_output_chars=self.budget.max_read_lines_output_chars,
+            codegraph_max_chars_fn=_cg_max_chars,
+        )
         openai_tools = registry.to_openai_tools()
 
         max_tool_turns = (
@@ -393,7 +329,7 @@ class DemandDrivenActionRetriever:
             max_tool_turns = min(max_tool_turns, 4)
 
         entry_snippets, be_chars = self._seed_entry_snippets(
-            behavior, endpoints_by_key, toolkit, ledger, delivered_read_ranges
+            behavior, endpoints_by_key, toolkit
         )
         chars_read = be_chars
         chars_state["read"] = chars_read
@@ -438,9 +374,10 @@ class DemandDrivenActionRetriever:
         format_retries = 0
         phase = "EXPLORE"
         stop_reason = "done"
+        use_schema = True
         disable_reasoning_next = False
         extracted: Optional[ActionExtractionOutput] = None
-        max_loop_turns = max_tool_turns + self.budget.max_format_retries + 4
+        max_loop_turns = max_tool_turns + self.budget.max_format_retries + 5
         output_template = render_action_output_template()
 
         for _ in range(max_loop_turns):
@@ -463,18 +400,27 @@ class DemandDrivenActionRetriever:
             effort = "none" if disable_reasoning_next else None
             disable_reasoning_next = False
 
-            total_llm_turns += 1
             stage = "POC_S2_EXPLORE" if can_tools else "POC_S2_DRAFT"
             with llm_call_stage(stage):
-                turn = provider.chat_turn(
-                    messages,
-                    tools=openai_tools if can_tools else None,
-                    tool_choice="auto" if can_tools else None,
-                    temperature=0.0,
-                    max_tokens=8192,
-                    reasoning_effort=effort,
-                    response_schema=None if can_tools else ActionExtractionOutput,
-                )
+                try:
+                    turn = provider.chat_turn(
+                        messages,
+                        tools=openai_tools if can_tools else None,
+                        tool_choice="auto" if can_tools else None,
+                        temperature=0.0,
+                        max_tokens=8192,
+                        reasoning_effort=effort,
+                        response_schema=(ActionExtractionOutput if (not can_tools and use_schema) else None),
+                    )
+                except Exception as exc:
+                    if not can_tools and use_schema:
+                        use_schema = False
+                        draft_errors.append(
+                            f"schema_mode_fallback: {str(exc).splitlines()[0][:160]}"
+                        )
+                        continue
+                    raise
+            total_llm_turns += 1
 
             if turn.tool_calls:
                 messages.append(
@@ -510,12 +456,14 @@ class DemandDrivenActionRetriever:
                     continue
 
                 tool_turns += 1
-                # Evaluate read_code_lines sequentially first so duplicate reads within the
-                # same parallel batch are short-circuited deterministically against earlier calls.
                 batch = turn.tool_calls[: self.budget.max_calls_per_turn]
                 exec_map: Dict[int, Any] = {}
-                seq_indices = [i for i, tc in enumerate(batch) if tc.name == "read_code_lines"]
-                par_indices = [i for i, tc in enumerate(batch) if tc.name != "read_code_lines"]
+                seq_indices = [
+                    i
+                    for i, tc in enumerate(batch)
+                    if not (spec := registry.get(tc.name)) or not spec.parallel_safe
+                ]
+                par_indices = [i for i in range(len(batch)) if i not in set(seq_indices)]
                 for i in seq_indices:
                     tc = batch[i]
                     exec_map[i] = registry.execute(tc.name, tc.arguments)
@@ -577,7 +525,7 @@ class DemandDrivenActionRetriever:
                 if format_retries > self.budget.max_format_retries:
                     stop_reason = "truncated"
                     break
-                messages.append(_compact_assistant_msg(turn.content, limit=1200))
+                messages.append(compact_assistant_msg(turn.content, limit=1200))
                 messages.append(
                     {
                         "role": "user",
@@ -603,7 +551,7 @@ class DemandDrivenActionRetriever:
                 if format_retries > self.budget.max_format_retries:
                     stop_reason = f"schema_error:{err_msg[:120]}"
                     break
-                messages.append(_compact_assistant_msg(turn.content))
+                messages.append(compact_assistant_msg(turn.content))
                 messages.append(
                     {
                         "role": "user",
@@ -618,7 +566,7 @@ class DemandDrivenActionRetriever:
             if can_tools:
                 phase = "DRAFT"
                 draft_errors.append(f"turn {total_llm_turns}: non-json text during EXPLORE, transitioning to DRAFT")
-                messages.append(_compact_assistant_msg(turn.content))
+                messages.append(compact_assistant_msg(turn.content))
                 messages.append(
                     {
                         "role": "user",
@@ -635,7 +583,7 @@ class DemandDrivenActionRetriever:
             if format_retries > self.budget.max_format_retries:
                 stop_reason = "invalid_json"
                 break
-            messages.append(_compact_assistant_msg(turn.content))
+            messages.append(compact_assistant_msg(turn.content))
             messages.append(
                 {
                     "role": "user",
@@ -659,10 +607,9 @@ class DemandDrivenActionRetriever:
             new_ctxs = list(extracted.new_shared_contexts)
             for idx, r in enumerate(extracted.rules, start=1):
                 rid = r.rule_id.strip() if r.rule_id else f"{behavior.action_id}_R{idx}"
-                aids = list(r.action_ids) if r.action_ids else [behavior.action_id]
-                if behavior.action_id not in aids:
-                    aids = [behavior.action_id, *aids]
-                rules.append(r.model_copy(update={"rule_id": rid, "action_ids": aids}))
+                # Single-action S2 pull strictly owns behavior.action_id; cross-action sharing
+                # is established deterministically by assemble_ledger when sibling actions also observe the anchor.
+                rules.append(r.model_copy(update={"rule_id": rid, "action_ids": [behavior.action_id]}))
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         trace = ActionPullTrace(
@@ -836,10 +783,10 @@ def _find_matching_s2_context(
     ctx_list: List[SharedContextAtom],
     s1_ctx_ids: Set[str],
 ) -> Optional[str]:
-    """Deterministically deduplicate S2-discovered contexts by dict_code or strong source anchor overlap."""
-    inc_dict = _norm_text(incoming.dict_code or "")
+    """Deterministically deduplicate S2-discovered contexts by code_key or strong source anchor overlap."""
+    inc_key = _norm_text(incoming.code_key or "")
     for existing in ctx_list:
-        if inc_dict and existing.dict_code and inc_dict == _norm_text(existing.dict_code):
+        if inc_key and existing.code_key and inc_key == _norm_text(existing.code_key):
             return existing.context_id
         if existing.context_id in s1_ctx_ids:
             continue
@@ -878,8 +825,64 @@ def merge_frontend_and_backend_results(
                 norm_fp = _norm_rel_path(fp)
                 merged_obs[norm_fp] = merge_ranges([*merged_obs.get(norm_fp, []), *spans])
 
-        merged_rules = [*fe.rules, *be.rules]
-        merged_ctxs = [*fe.new_shared_contexts, *be.new_shared_contexts]
+        fe_rules = list(fe.rules)
+        be_rules = list(be.rules)
+        fe_ctxs = list(fe.new_shared_contexts)
+        be_ctxs = list(be.new_shared_contexts)
+
+        # Disambiguate colliding local context_ids (e.g. both FE and BE emitting NEW_CTX_01)
+        # so assemble_ledger's per-action remap never overwrites FE's context with BE's.
+        fe_sig_by_id = {c.context_id: (c.kind, _norm_text(c.name)) for c in fe_ctxs}
+        be_collide_remap: Dict[str, str] = {}
+        fe_collide_remap: Dict[str, str] = {}
+        used_local_ids = {c.context_id for c in fe_ctxs} | {c.context_id for c in be_ctxs}
+        for c in be_ctxs:
+            if c.context_id in fe_sig_by_id and fe_sig_by_id[c.context_id] != (c.kind, _norm_text(c.name)):
+                fe_new = f"FE_{c.context_id}"
+                while fe_new in used_local_ids:
+                    fe_new = f"FE_{fe_new}"
+                used_local_ids.add(fe_new)
+                fe_collide_remap[c.context_id] = fe_new
+
+                be_new = f"BE_{c.context_id}"
+                while be_new in used_local_ids:
+                    be_new = f"BE_{be_new}"
+                used_local_ids.add(be_new)
+                be_collide_remap[c.context_id] = be_new
+
+        if fe_collide_remap:
+            fe_ctxs = [
+                c.model_copy(update={"context_id": fe_collide_remap.get(c.context_id, c.context_id)})
+                for c in fe_ctxs
+            ]
+            fe_rules = [
+                r.model_copy(
+                    update={
+                        "shared_context_refs": [
+                            fe_collide_remap.get(cid, cid) for cid in r.shared_context_refs
+                        ]
+                    }
+                )
+                for r in fe_rules
+            ]
+        if be_collide_remap:
+            be_ctxs = [
+                c.model_copy(update={"context_id": be_collide_remap.get(c.context_id, c.context_id)})
+                for c in be_ctxs
+            ]
+            be_rules = [
+                r.model_copy(
+                    update={
+                        "shared_context_refs": [
+                            be_collide_remap.get(cid, cid) for cid in r.shared_context_refs
+                        ]
+                    }
+                )
+                for r in be_rules
+            ]
+
+        merged_rules = [*fe_rules, *be_rules]
+        merged_ctxs = [*fe_ctxs, *be_ctxs]
         merged_trace = ActionPullTrace(
             action_id=aid,
             api_endpoints=list(dict.fromkeys([*fe.trace.api_endpoints, *be.trace.api_endpoints])),
@@ -980,7 +983,7 @@ def assemble_ledger(
                 ctx_list[existing_idx] = existing_ctx.model_copy(
                     update={
                         "anchors": merged_anchors,
-                        "dict_code": existing_ctx.dict_code or c.dict_code,
+                        "code_key": existing_ctx.code_key or c.code_key,
                     }
                 )
             else:

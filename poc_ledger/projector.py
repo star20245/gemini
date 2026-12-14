@@ -8,9 +8,10 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Typ
 
 from pydantic import BaseModel, Field
 
-from case_builder.llm.provider import IModelProvider, llm_call_stage
-from case_builder.llm.schema import format_validation_error, render_pydantic_prompt_template
+from case_builder.llm.provider import IModelProvider
+from case_builder.llm.schema import render_pydantic_prompt_template
 
+from .llm_utils import run_toolless_structured_call
 from .schema import (
     BehaviorUnit,
     EvidenceAnchor,
@@ -51,14 +52,14 @@ def render_srs_markdown(ledger: PageRuleLedger) -> str:
             [
                 "## 1. 页面级共享上下文与联动说明",
                 "",
-                "| ID | 名称 | 类型 | 说明 | 数据字典 | 源码锚点 |",
+                "| ID | 名称 | 类型 | 说明 | 标识/编码 | 源码锚点 |",
                 "| :--- | :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for ctx in ledger.shared_contexts:
             lines.append(
                 f"| `{ctx.context_id}` | {_md_cell(ctx.name)} | `{ctx.kind}` | {_md_cell(ctx.summary)} | "
-                f"{_md_cell(ctx.dict_code or '-')} | {_format_anchors(ctx.anchors)} |"
+                f"{_md_cell(ctx.code_key or '-')} | {_format_anchors(ctx.anchors)} |"
             )
         lines.append("")
 
@@ -256,7 +257,7 @@ class ProjectedSharedContext(BaseModel):
     name: str
     kind: Literal["state_var", "dict_enum", "permission", "shared_guard"]
     summary: str
-    dict_code: Optional[str] = None
+    code_key: Optional[str] = None
     source_ctx_ids: List[str] = Field(default_factory=list)
 
 
@@ -357,7 +358,7 @@ _HEADER_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "shared_contexts[].context_id": "CTX_01",
     "shared_contexts[].name": "共享上下文名称",
     "shared_contexts[].summary": "面向业务与测试的共享口径说明",
-    "shared_contexts[].dict_code": None,
+    "shared_contexts[].code_key": None,
     "shared_contexts[].source_ctx_ids": ["CTX_01"],
     "common_error_handling": "页面级通用异常兜底、提示口径与写操作事务回滚说明",
 }
@@ -398,7 +399,7 @@ def build_s4_ledger_digest(ledger: PageRuleLedger) -> Dict[str, Any]:
                 "name": c.name,
                 "kind": c.kind,
                 "summary": c.summary,
-                **({"dict_code": c.dict_code} if c.dict_code else {}),
+                **({"code_key": c.code_key} if c.code_key else {}),
             }
             for c in ledger.shared_contexts
         ],
@@ -465,6 +466,30 @@ def plan_s4_module_chunks(
 
         for b in behaviors:
             b_rules = rules_by_primary_action.get(b.action_id, [])
+            if len(b_rules) > cap:
+                if cur_behaviors:
+                    chunks.append(
+                        S4ModuleChunk(
+                            chunk_id=f"{mod_name}#{part_idx}",
+                            module_group=mod_name,
+                            behaviors=cur_behaviors,
+                            rules=cur_rules,
+                        )
+                    )
+                    part_idx += 1
+                    cur_behaviors = []
+                    cur_rules = []
+                for off in range(0, len(b_rules), cap):
+                    chunks.append(
+                        S4ModuleChunk(
+                            chunk_id=f"{mod_name}#{part_idx}",
+                            module_group=mod_name,
+                            behaviors=[b],
+                            rules=list(b_rules[off : off + cap]),
+                        )
+                    )
+                    part_idx += 1
+                continue
             if cur_behaviors and len(cur_rules) + len(b_rules) > cap:
                 chunks.append(
                     S4ModuleChunk(
@@ -521,7 +546,7 @@ def build_s4_header_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
                 "name": c.name,
                 "kind": c.kind,
                 "summary": c.summary,
-                **({"dict_code": c.dict_code} if c.dict_code else {}),
+                **({"code_key": c.code_key} if c.code_key else {}),
             }
             for c in ledger.shared_contexts
         ],
@@ -665,7 +690,7 @@ def build_s4_tests_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
             name=c.name,
             kind=c.kind,
             summary=c.summary,
-            dict_code=c.dict_code,
+            code_key=c.code_key,
             source_ctx_ids=[c.context_id],
         )
         for c in ledger.shared_contexts
@@ -673,13 +698,6 @@ def build_s4_tests_prompts(ledger: PageRuleLedger) -> Tuple[str, str]:
     if not chunks:
         chunks = [S4ModuleChunk("默认#1", "默认功能块", [], [])]
     return build_s4_module_tests_prompts(ledger, chunks[0], ctxs)
-
-
-def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
-    txt = (content or "").strip()
-    if len(txt) > limit:
-        txt = txt[:limit] + "\n... [内容过长已折叠]"
-    return {"role": "assistant", "content": txt or "[空响应]"}
 
 
 def _check_header_provenance(ledger: PageRuleLedger, header: ProjectedPageHeader) -> List[str]:
@@ -703,10 +721,10 @@ def _check_srs_chunk_provenance(
     res: ProjectedModuleSrsChunk,
 ) -> List[str]:
     chunk_rules = {r.rule_id for r in chunk.rules}
-    fab_rules = sorted(
-        {rid for r in res.rules for rid in r.source_rule_ids if rid not in chunk_rules}
-        | {rid for rid in res.folded_boilerplate_rule_ids if rid not in chunk_rules}
-    )
+    referenced = {rid for r in res.rules for rid in r.source_rule_ids}
+    folded = set(res.folded_boilerplate_rule_ids)
+    fab_rules = sorted((referenced | folded) - chunk_rules)
+    missing_rules = sorted(chunk_rules - (referenced | folded))
     fab_actions = sorted(
         {aid for r in res.rules for aid in r.action_ids if aid not in valid_page_actions}
     )
@@ -715,6 +733,10 @@ def _check_srs_chunk_provenance(
         errors.append(f"引用了本块不存在的 BR 编号: {fab_rules[:10]}")
     if fab_actions:
         errors.append(f"引用了不存在的 ACT 编号: {fab_actions[:10]}")
+    if missing_rules:
+        errors.append(
+            f"本块以下规则既未归属到 rules[].source_rule_ids 也未登记到 folded_boilerplate_rule_ids: {missing_rules[:10]}"
+        )
     return errors
 
 
@@ -726,10 +748,10 @@ def _check_tests_chunk_provenance(
     chunk_rules = {r.rule_id for r in chunk.rules}
     chunk_actions = {b.action_id for b in chunk.behaviors}
 
-    fab_rules = sorted(
-        {rid for c in res.cases for rid in c.source_rule_ids if rid not in chunk_rules}
-        | {rid for rid in res.excluded_non_testable_rule_ids if rid not in chunk_rules}
-    )
+    referenced = {rid for c in res.cases for rid in c.source_rule_ids}
+    excluded = set(res.excluded_non_testable_rule_ids)
+    fab_rules = sorted((referenced | excluded) - chunk_rules)
+    missing_rules = sorted(chunk_rules - (referenced | excluded))
     fab_actions = sorted(
         {aid for c in res.cases for aid in c.action_ids if aid not in valid_page_actions}
     )
@@ -743,6 +765,10 @@ def _check_tests_chunk_provenance(
         errors.append(f"引用了不存在的 ACT 编号: {fab_actions[:10]}")
     if missing_actions:
         errors.append(f"本块以下业务动作缺少测试用例覆盖: {missing_actions}")
+    if missing_rules:
+        errors.append(
+            f"本块以下规则既未覆盖到 cases[].source_rule_ids 也未登记到 excluded_non_testable_rule_ids: {missing_rules[:10]}"
+        )
     return errors
 
 
@@ -759,138 +785,34 @@ def _run_toolless_structured_projection(
     max_tokens: int = 8192,
 ) -> Tuple[TModel, List[str]]:
     """Run one bounded tool-less structured JSON LLM call with schema + provenance self-correction."""
-    template = render_pydantic_prompt_template(
-        model_cls, field_examples=field_examples, indent=2
+    res = run_toolless_structured_call(
+        stage_name=stage_name,
+        sys_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        model_cls=model_cls,
+        provider=provider,
+        field_examples=field_examples,
+        max_format_retries=max_retries,
+        max_semantic_retries=max_retries,
+        shared_retry_budget=True,
+        max_tokens=max_tokens,
+        truncation_hint=(
+            f"上一轮输出因触及长度上限被截断，请大幅精简措辞并直接输出完整合法的 {model_cls.__name__} JSON。"
+        ),
+        semantic_checker=provenance_checker,
+        semantic_feedback_builder=lambda _m, errs: (
+            "### [溯源一致性门禁未通过 - 请修正以下编号/覆盖问题并输出完整 JSON]\n"
+            + "\n".join(f"- {e}" for e in errs)
+        ),
+        error_max_groups=6,
+        error_max_chars=800,
     )
-    messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
-    warnings: List[str] = []
-    use_schema = True
-    disable_reasoning_next = False
-    retries = 0
-    last_valid_model: Optional[TModel] = None
-    last_preview = ""
-    max_attempts = max_retries + 2
-
-    with llm_call_stage(stage_name):
-        for attempt in range(1, max_attempts + 1):
-            effort = "none" if disable_reasoning_next else None
-            disable_reasoning_next = False
-            try:
-                turn = provider.chat_turn(
-                    messages,
-                    tools=None,
-                    tool_choice=None,
-                    temperature=0.0,
-                    max_tokens=max_tokens,
-                    reasoning_effort=effort,
-                    response_schema=model_cls if use_schema else None,
-                )
-            except Exception as exc:
-                if use_schema:
-                    use_schema = False
-                    warnings.append(
-                        f"{stage_name} schema_mode_exception: {str(exc).splitlines()[0][:160]}"
-                    )
-                    continue
-                raise
-
-            last_preview = (turn.content or "").strip()[:240]
-
-            if turn.truncated:
-                retries += 1
-                disable_reasoning_next = True
-                warnings.append(
-                    f"{stage_name} attempt {attempt}: truncated (content_chars={len(turn.content or '')})"
-                )
-                if retries > max_retries:
-                    break
-                messages.append(_compact_assistant_msg(turn.content, limit=1200))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一轮输出因触及长度上限被截断，请大幅精简措辞并直接输出完整合法的 {model_cls.__name__} JSON。"
-                        ),
-                    }
-                )
-                continue
-
-            if isinstance(turn.parsed_dict, dict):
-                try:
-                    parsed = model_cls.model_validate(turn.parsed_dict)
-                except Exception as exc:
-                    err_msg = format_validation_error(
-                        exc,
-                        raw_data=turn.parsed_dict,
-                        root_model=model_cls,
-                        max_groups=6,
-                        max_chars=800,
-                    )
-                    warnings.append(f"{stage_name} attempt {attempt} validation_error: {err_msg}")
-                    retries += 1
-                    if retries > max_retries:
-                        break
-                    messages.append(_compact_assistant_msg(turn.content))
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"### [JSON Schema 校验失败 - 请修正并输出完整合法的 {model_cls.__name__} JSON]\n"
-                                f"{err_msg}\n\n```json\n{template}\n```"
-                            ),
-                        }
-                    )
-                    continue
-
-                last_valid_model = parsed
-                prov_errors = provenance_checker(parsed)
-                if not prov_errors:
-                    return parsed, warnings
-
-                warnings.append(
-                    f"{stage_name} attempt {attempt} provenance_error: {'; '.join(prov_errors)}"
-                )
-                retries += 1
-                if retries > max_retries:
-                    return parsed, warnings
-                messages.append(_compact_assistant_msg(turn.content))
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "### [溯源一致性门禁未通过 - 请修正以下编号/覆盖问题并输出完整 JSON]\n"
-                            + "\n".join(f"- {e}" for e in prov_errors)
-                        ),
-                    }
-                )
-                continue
-
-            retries += 1
-            warnings.append(
-                f"{stage_name} attempt {attempt}: invalid_json (content_chars={len(turn.content or '')})"
-            )
-            if retries > max_retries:
-                break
-            messages.append(_compact_assistant_msg(turn.content))
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"输出不是合法 JSON 对象，请直接输出以 `{{` 开头、以 `}}` 结尾的 {model_cls.__name__} JSON：\n"
-                        f"```json\n{template}\n```"
-                    ),
-                }
-            )
-
-    if last_valid_model is not None:
-        return last_valid_model, warnings
-    diag = "; ".join(warnings) if warnings else "no diagnostic warnings recorded"
+    if res.model is not None:
+        return res.model, res.warnings
+    diag = "; ".join(res.warnings) if res.warnings else "no diagnostic warnings recorded"
     raise ValueError(
         f"{stage_name} failed to produce a valid {model_cls.__name__} JSON. "
-        f"diagnostics=[{diag}] last_preview={last_preview!r}"
+        f"diagnostics=[{diag}] last_preview={res.last_preview!r}"
     )
 
 
@@ -945,7 +867,15 @@ def validate_s4_projection(
     total_actions = max(len(valid_actions), 1)
     srs_rule_count = sum(len(m.rules) for m in srs.modules)
 
-    passed = not (fab_srs_rules or fab_test_rules or fab_actions or fab_ctxs or uncovered_test_actions)
+    passed = not (
+        fab_srs_rules
+        or fab_test_rules
+        or fab_actions
+        or fab_ctxs
+        or uncovered_test_actions
+        or uncovered_srs_rules
+        or uncovered_test_rules
+    )
     metrics = {
         "raw_rule_count": float(len(valid_rules)),
         "projected_srs_rule_count": float(srs_rule_count),
@@ -1012,21 +942,21 @@ def render_projected_srs_markdown(
             [
                 f"## {sec_num}. 页面级共享上下文与联动口径",
                 "",
-                "| ID | 名称 | 类型 | 业务说明 | 数据字典 | 溯源上下文 |",
+                "| ID | 名称 | 类型 | 业务说明 | 标识/编码 | 溯源上下文 |",
                 "| :--- | :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for ctx in srs.shared_contexts:
-            dict_code = ctx.dict_code
-            if not dict_code:
+            code_key = ctx.code_key
+            if not code_key:
                 for scid in ctx.source_ctx_ids:
-                    if scid in ctx_by_id and ctx_by_id[scid].dict_code:
-                        dict_code = ctx_by_id[scid].dict_code
+                    if scid in ctx_by_id and ctx_by_id[scid].code_key:
+                        code_key = ctx_by_id[scid].code_key
                         break
             src_refs = ", ".join(f"`{c}`" for c in ctx.source_ctx_ids) or "-"
             lines.append(
                 f"| `{ctx.context_id}` | {_md_cell(ctx.name)} | `{ctx.kind}` | "
-                f"{_md_cell(ctx.summary)} | {_md_cell(dict_code or '-')} | {src_refs} |"
+                f"{_md_cell(ctx.summary)} | {_md_cell(code_key or '-')} | {src_refs} |"
             )
         lines.append("")
         sec_num += 1
@@ -1095,9 +1025,14 @@ def render_projected_srs_markdown(
                 act_str = ", ".join(f"`{a}`" for a in r.action_ids) or "-"
                 src_str = ", ".join(f"`{rid}`" for rid in r.source_rule_ids) or "-"
                 anchors: List[EvidenceAnchor] = []
+                seen_anc_keys: Set[Tuple[str, int, int]] = set()
                 for rid in r.source_rule_ids:
                     if raw_r := rule_by_id.get(rid):
-                        anchors.extend(raw_r.anchors)
+                        for a in raw_r.anchors:
+                            ak = (a.file_path, a.start_line, a.end_line)
+                            if ak not in seen_anc_keys:
+                                seen_anc_keys.add(ak)
+                                anchors.append(a)
                 anc_part = f" · 证据: {_format_anchors(anchors[:3])}" if anchors else ""
                 lines.append(
                     f"- **`{r.spec_id}` {r.title}** [{branch_tag} · {cat_tag}]"
@@ -1365,7 +1300,7 @@ def project_tests_with_llm(
                 name=c.name,
                 kind=c.kind,
                 summary=c.summary,
-                dict_code=c.dict_code,
+                code_key=c.code_key,
                 source_ctx_ids=[c.context_id],
             )
             for c in ledger.shared_contexts

@@ -33,11 +33,50 @@ _NETWORK_HINT_RE = re.compile(r"/api/|request\s*\(|axios\b|fetch\s*\(|invoke\s*\
 _WRITE_ENDPOINT_STEMS = frozenset({
     "save", "create", "add", "update", "edit", "delete", "remove", "submit",
     "publish", "approve", "reject", "export", "import", "upload", "login",
+    "move", "start", "stop", "enable", "disable", "sync", "push", "reset",
 })
 _READ_ENDPOINT_STEMS = frozenset({
-    "list", "page", "query", "search", "get", "detail", "info", "view",
-    "find", "count", "stat", "overview", "tree", "dict", "select", "load", "fetch",
+    "list", "page", "query", "search", "get", "detail", "details", "info", "view",
+    "find", "count", "stat", "stats", "overview", "tree", "dict", "select", "load", "fetch", "download",
 })
+_READ_NOUN_SUFFIXES = frozenset({
+    "list", "page", "info", "detail", "details", "tree", "count", "stat", "stats", "overview",
+})
+
+
+def _tokenize_endpoint_segment(segment: str) -> List[str]:
+    raw = segment or ""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", spaced)
+    return [tok.lower() for tok in re.split(r"[^A-Za-z0-9]+", spaced) if tok]
+
+
+def is_write_endpoint(method: str, path: str) -> bool:
+    """Classify endpoint as write vs read with HTTP method priority and word-boundary tokenization."""
+    m = (method or "").strip().upper()
+    if m in ("PUT", "DELETE", "PATCH"):
+        return True
+    if m in ("GET", "HEAD", "OPTIONS"):
+        return False
+
+    clean_path = (path or "").split("?", 1)[0].strip()
+    segs = [seg for seg in clean_path.split("/") if seg and not seg.startswith((":", "{", "$"))]
+    tokens = _tokenize_endpoint_segment(segs[-1]) if segs else []
+
+    if m == "POST":
+        if not tokens:
+            return True
+        if tokens[0] in _READ_ENDPOINT_STEMS:
+            return False
+        if len(tokens) >= 2 and tokens[-1] in _READ_NOUN_SUFFIXES and tokens[0] not in _WRITE_ENDPOINT_STEMS:
+            return False
+        return True
+
+    if not tokens:
+        return False
+    if tokens[0] in _WRITE_ENDPOINT_STEMS:
+        return not (len(tokens) >= 2 and tokens[-1] in _READ_NOUN_SUFFIXES)
+    return len(tokens) >= 2 and tokens[-1] in _WRITE_ENDPOINT_STEMS and tokens[0] not in _READ_ENDPOINT_STEMS
 
 USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
 
@@ -459,18 +498,17 @@ class ContextBuilder:
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
     @staticmethod
-    def _is_write_slice(s: BackendSlice) -> bool:
+    def is_write_slice(s: BackendSlice) -> bool:
         method = (s.route_method or "").strip().upper()
-        raw_path = (s.route_path or s.route_name or "").strip()
-        segs = [seg for seg in raw_path.split("/") if seg and not seg.startswith((":", "{", "$"))]
-        tail = segs[-1].split(".")[0].lower() if segs else ""
-        if tail and any(tail == st or tail.startswith(st) for st in _WRITE_ENDPOINT_STEMS):
-            return True
-        if method in ("PUT", "DELETE", "PATCH"):
-            return True
-        if method == "POST" and not (tail and any(tail == st or tail.startswith(st) for st in _READ_ENDPOINT_STEMS)):
-            return True
-        return False
+        raw_path = (s.route_path or "").strip()
+        if not raw_path and s.route_name:
+            parts = s.route_name.strip().split(None, 1)
+            if len(parts) == 2:
+                method = method or parts[0].upper()
+                raw_path = parts[1]
+            else:
+                raw_path = s.route_name.strip()
+        return is_write_endpoint(method, raw_path)
 
     @staticmethod
     def _is_xml_snippet(fp: str, kind: str) -> bool:
@@ -489,7 +527,7 @@ class ContextBuilder:
             )
         )
 
-    def _find_frontend_callsites(
+    def find_frontend_callsites(
         self,
         bs: BackendSlice,
         network_calls: Optional[List[NetworkCall]],
@@ -608,7 +646,7 @@ class ContextBuilder:
             idx, s = pair
             if not s.matched:
                 return (2, idx)
-            return (0 if self._is_write_slice(s) else 1, idx)
+            return (0 if self.is_write_slice(s) else 1, idx)
 
         ordered_slices = [s for _, s in sorted(enumerate(slices), key=_chain_prio)]
         included_ranges: Dict[str, Optional[List[Tuple[int, int]]]] = {}
@@ -749,14 +787,14 @@ class ContextBuilder:
                     continue
                 unmatched_shown += 1
                 parts.append(f"\n#### 链路 {ci}：`{s.route_name}` [契约推演]")
-                if callsites := self._find_frontend_callsites(s, network_calls, ui_rules):
+                if callsites := self.find_frontend_callsites(s, network_calls, ui_rules):
                     parts.append(f"- 前端调用点: {', '.join(callsites)}")
                 if s.markdown_context.strip():
                     parts.append(s.markdown_context.strip())
                 continue
 
             parts.append(f"\n#### 链路 {ci}：`{s.route_name}` [源码实证]")
-            if callsites := self._find_frontend_callsites(s, network_calls, ui_rules):
+            if callsites := self.find_frontend_callsites(s, network_calls, ui_rules):
                 parts.append(f"- 前端调用点: {', '.join(callsites)}")
             tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))
             entry_meta = f"- 后端入口: `{s.controller_file}:{s.controller_line}`"

@@ -38,7 +38,7 @@ class ReadCodeLinesArgs(BaseModel):
 class SearchCodeArgs(BaseModel):
     keyword: str = Field(default="", description="待搜索的关键字或正则表达式", validation_alias=AliasChoices("keyword", "query"))
     scope: str = Field(default="all", description="搜索范围: all | client | backend")
-    path_glob: str = Field(default="", description="可选文件路径通配符，如 '*.java' 或 'src/api/*'")
+    path_glob: str = Field(default="", description="可选文件路径通配符，如 'src/api/*' 或 '*Controller*'")
     regex: bool = Field(default=False, description="是否按正则表达式匹配")
     context_lines: int = Field(default=0, description="命中行前后上下文行数 (0~5)")
 
@@ -140,9 +140,8 @@ class LocalCodeGraphToolkit:
         total = len(lines)
         s = max(1, int(start))
         e = min(total, max(s, int(end)), s + 199)
-        if self.ledger.is_tool_range_covered(rel, s, e):
+        if not self.ledger.claim_tool_range(file_path, s, e):
             return f"[read_code_lines] {rel} L{s}-L{e} 已读取过，请直接复用前文源码或读取其他行区间。"
-        self.ledger.register(rel, start_line=s, end_line=e, origin="tool")
         block = f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(f"{i}: {lines[i - 1].rstrip()}" for i in range(s, e + 1))
         self.ledger.record_corpus(block)
         return block
@@ -258,10 +257,22 @@ class LocalCodeGraphToolkit:
         self.ledger.record_corpus(out)
         return out
 
-    def build_registry(self, max_output_chars: int = 6000) -> ToolRegistry:
+    def build_registry(
+        self,
+        max_output_chars: int = 6000,
+        *,
+        read_lines_max_output_chars: Optional[int] = None,
+        codegraph_max_chars_fn: Optional[Callable[[], int]] = None,
+    ) -> ToolRegistry:
+        read_cap = max(max_output_chars, int(read_lines_max_output_chars or 0))
+        cg_handler = (
+            (lambda a: self.codegraph_explore(a.query, max_chars=codegraph_max_chars_fn()))
+            if codegraph_max_chars_fn is not None
+            else (lambda a: self.codegraph_explore(a.query, max_chars=max_output_chars))
+        )
         return ToolRegistry([
-            ToolSpec("codegraph_explore", "【首选】在 CodeGraph 图谱中按符号/路径检索定义体与 2 跳调用链", CodeGraphExploreArgs, lambda a: self.codegraph_explore(a.query, max_chars=max_output_chars), max_output_chars),
-            ToolSpec("read_code_lines", "按行号范围精读指定源码文件（单次最多 200 行）", ReadCodeLinesArgs, lambda a: self.read_code_lines(a.file_path, a.start, a.end), max_output_chars),
+            ToolSpec("codegraph_explore", "【首选】在 CodeGraph 图谱中按符号/路径检索定义体与 2 跳调用链", CodeGraphExploreArgs, cg_handler, max_output_chars),
+            ToolSpec("read_code_lines", "按行号范围精读指定源码文件（单次最多 200 行）", ReadCodeLinesArgs, lambda a: self.read_code_lines(a.file_path, a.start, a.end), read_cap, parallel_safe=False),
             ToolSpec("search_code", "在源码中按关键字/正则检索匹配行（支持 path_glob 与 context_lines）", SearchCodeArgs, lambda a: self.search_code(a.keyword, a.scope, a.path_glob, a.regex, a.context_lines), max_output_chars),
             ToolSpec("outline_file", "查看文件符号与行号大纲，便于精准调用 read_code_lines", OutlineFileArgs, lambda a: self.outline_file(a.file_path), max_output_chars),
         ])

@@ -1,80 +1,14 @@
 from __future__ import annotations
 
-import inspect
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from case_builder.context.builder import is_write_endpoint as default_is_write_endpoint
+
 from .schema import EndpointEntry, FactIndex, FrontendSourceRef
 
-_WRITE_STEMS = frozenset(
-    {
-        "save",
-        "create",
-        "add",
-        "update",
-        "edit",
-        "delete",
-        "remove",
-        "submit",
-        "publish",
-        "approve",
-        "reject",
-        "export",
-        "import",
-        "upload",
-        "login",
-        "move",
-        "start",
-        "stop",
-        "enable",
-        "disable",
-        "sync",
-        "push",
-        "reset",
-    }
-)
-_READ_STEMS = frozenset(
-    {
-        "list",
-        "page",
-        "query",
-        "search",
-        "get",
-        "detail",
-        "info",
-        "view",
-        "find",
-        "count",
-        "stat",
-        "overview",
-        "tree",
-        "dict",
-        "select",
-        "load",
-        "fetch",
-    }
-)
 _GENERIC_CALLEE_NAMES = frozenset({"cross_tier", "request", "axios", "fetch", "post", "get"})
-
-
-def default_is_write_endpoint(method: str, path: str) -> bool:
-    m = (method or "").strip().upper()
-    segs = [
-        seg
-        for seg in (path or "").strip().split("/")
-        if seg and not seg.startswith((":", "{", "$"))
-    ]
-    tail = segs[-1].split(".")[0].lower() if segs else ""
-    if tail and any(tail == st or tail.startswith(st) for st in _WRITE_STEMS):
-        return True
-    if m in ("PUT", "DELETE", "PATCH"):
-        return True
-    if m == "POST" and not (
-        tail and any(tail == st or tail.startswith(st) for st in _READ_STEMS)
-    ):
-        return True
-    return False
 
 
 def _extract_entry_meta(entry: Any) -> Tuple[str, str]:
@@ -149,11 +83,9 @@ def _extract_frontend_actions(ui_rules: Any) -> List[Dict[str, str]]:
             )
 
     for attr, ttype in (
-        ("buttons", "button"),
-        ("row_actions", "row_action"),
-        ("actions", "button"),
-        ("toolbar_actions", "button"),
-        ("events", "button"),
+        ("actions", "user_action"),
+        ("buttons", "user_action"),
+        ("events", "ui_event"),
     ):
         items = getattr(ui_rules, attr, None)
         if not items:
@@ -517,30 +449,6 @@ def _match_entries(entries: Iterable[Any], queries: Sequence[str]) -> List[Any]:
     return matched
 
 
-def _resolve_builder_hooks(
-    builder: Any,
-    *,
-    write_classifier: Optional[Callable[[Any], bool]] = None,
-    callsite_finder: Optional[Callable[[Any, Sequence[Any], Any], List[str]]] = None,
-) -> Tuple[
-    Optional[Callable[[Any], bool]],
-    Optional[Callable[[Any, Sequence[Any], Any], List[str]]],
-]:
-    """Resolve optional endpoint classifiers from ContextBuilder via public API first,
-    falling back to legacy private hooks for backwards compatibility."""
-    resolved_write = (
-        write_classifier
-        or getattr(builder, "is_write_slice", None)
-        or getattr(builder, "_is_write_slice", None)
-    )
-    resolved_callsite = (
-        callsite_finder
-        or getattr(builder, "find_frontend_callsites", None)
-        or getattr(builder, "_find_frontend_callsites", None)
-    )
-    return resolved_write, resolved_callsite
-
-
 def export_fact_index_from_case_builder(
     project_root: Path,
     out_dir: Path,
@@ -549,6 +457,8 @@ def export_fact_index_from_case_builder(
     framework: Optional[str] = None,
     entry_queries: Sequence[str] = (),
     include_unmatched: bool = False,
+    include_standalone: bool = False,
+    auto_index: bool = True,
     list_only: bool = False,
     limit: Optional[int] = None,
     write_classifier: Optional[Callable[[Any], bool]] = None,
@@ -558,20 +468,15 @@ def export_fact_index_from_case_builder(
     from case_builder.config import PipelineConfig
     from case_builder.context.builder import ContextBuilder
 
-    cfg_kwargs: Dict[str, Any] = {
-        "project_root": str(project_root.resolve()),
-        "client_dir": str(client_dir.resolve()) if client_dir is not None else None,
-        "auto_index": False,
-    }
-    if framework:
-        sig_params = inspect.signature(PipelineConfig).parameters
-        if "framework" in sig_params:
-            cfg_kwargs["framework"] = framework
-        elif "client_framework" in sig_params:
-            cfg_kwargs["client_framework"] = framework
-
-    cfg = PipelineConfig(**cfg_kwargs)
+    cfg = PipelineConfig(
+        project_root=str(project_root.resolve()),
+        client_dir=str(client_dir.resolve()) if client_dir is not None else None,
+        framework=framework,
+        auto_index=auto_index,
+        include_standalone=include_standalone,
+    )
     builder = ContextBuilder(cfg)
+    cg_indexed = bool(getattr(builder, "graph_store", None) and builder.graph_store.is_indexed())
     all_entries = _discover_entries_from_builder(builder)
 
     if list_only:
@@ -589,11 +494,8 @@ def export_fact_index_from_case_builder(
 
     client_index = getattr(builder, "client_index", None)
     client_line_reader = getattr(client_index, "read_lines", None) if client_index is not None else None
-    resolved_write_fn, resolved_callsite_fn = _resolve_builder_hooks(
-        builder,
-        write_classifier=write_classifier,
-        callsite_finder=callsite_finder,
-    )
+    resolved_write_fn = write_classifier or builder.is_write_slice
+    resolved_callsite_fn = callsite_finder or builder.find_frontend_callsites
 
     written_dirs: List[Path] = []
     for entry in selected:
@@ -626,5 +528,10 @@ def export_fact_index_from_case_builder(
             f"(endpoints={len(fact_index.endpoints)}, with_callsites={with_cs}, "
             f"frontend_files={len(fact_index.frontend_files)}, json_chars={len(payload)})"
         )
+        if not cg_indexed and network_calls and not fact_index.endpoints:
+            print(
+                f"[S0 warn] 仓库 {project_root} 尚未生成 .codegraph/codegraph.db 索引，"
+                f"检测到 {len(network_calls)} 条前端网络调用但无法匹配后端路由；请先执行 `codegraph init` 或移除 --no-auto-index。"
+            )
 
     return written_dirs
