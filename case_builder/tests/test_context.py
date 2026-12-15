@@ -697,13 +697,66 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
     assert any(a.code == "ANOMALY_PARTIAL_API_LOSS" and "submitOrder" in a.message for a in u1.anomalies)
     assert "exportReport" not in u1.user_prompt
 
-    with caplog.at_level(logging.WARNING, logger="case_builder.context.builder"):
+    with caplog.at_level(logging.WARNING, logger="case_builder.context"):
         u_miss = builder.build_unit_context(
-            ctx, unit_id="U2", unit_name="空路由回退",
+            ctx, unit_id="U2", unit_name="空路由禁用回退",
             route_paths=["DELETE /nonexistent/route"], frontend_files=["src/views/OrderPanel.vue"],
         )
-    assert len(u_miss.backend_slices) == 1
+    assert len(u_miss.backend_slices) == 0
+    assert any("已禁用整页回退" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="case_builder.context"):
+        u_miss_fb = builder.build_unit_context(
+            ctx, unit_id="U3", unit_name="空路由显式回退",
+            route_paths=["DELETE /nonexistent/route"], frontend_files=["src/views/OrderPanel.vue"],
+            allow_full_fallback=True,
+        )
+    assert len(u_miss_fb.backend_slices) == 1
     assert any("回退为整页" in rec.message for rec in caplog.records)
+
+
+def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):
+    """Verify EntryContext identity, public exports, Facade property sync to formatter, and ProgressivePolicy ceiling."""
+    from case_builder.config import ProgressivePolicy
+    from case_builder.context import ProgressiveProjector, SliceFormatter, is_write_slice
+    from case_builder.context.builder import EntryContext as BuilderEntryContext
+    from case_builder.context.formatter import is_write_slice as formatter_is_write_slice
+    from case_builder.context.models import EntryContext as ModelsEntryContext
+
+    assert ModelsEntryContext is BuilderEntryContext
+    assert is_write_slice is formatter_is_write_slice
+
+    s_post = _make_slice("r1", "POST", "/orders/create", "OrderCtrl.java", 10, [])
+    s_get = _make_slice("r2", "GET", "/orders/list", "OrderCtrl.java", 20, [])
+    assert is_write_slice(s_post) is True
+    assert is_write_slice(s_get) is False
+
+    cfg = PipelineConfig(
+        project_root=str(tmp_path),
+        auto_index=False,
+        progressive=ProgressivePolicy(unit_backend_budget_ceiling=24_000),
+    )
+    builder = ContextBuilder(cfg)
+    assert isinstance(builder.formatter, SliceFormatter)
+    assert isinstance(builder.progressive, ProgressiveProjector)
+
+    # Facade property setters must stay in sync with builder.formatter
+    builder.max_backend_slice_chars = 6_000
+    builder.max_single_snippet_chars = 2_500
+    assert builder.formatter.max_backend_slice_chars == 6_000
+    assert builder.formatter.max_single_snippet_chars == 2_500
+
+    # ProgressivePolicy.unit_backend_budget_ceiling is respected by estimate_dynamic_backend_budget
+    huge_slices = [
+        _make_slice(f"h{i}", "POST", f"/huge/op{i}", "HugeCtrl.java", 10, [
+            _make_node(1, "method", f"exec{i}", f"HugeSvc{i}.java", 1, 150, "x" * 2_400),
+        ])
+        for i in range(12)
+    ]
+    assert builder.progressive.estimate_dynamic_backend_budget(huge_slices) == 24_000
+    assert builder._estimate_dynamic_backend_budget(huge_slices) == 24_000
+
 
 
 

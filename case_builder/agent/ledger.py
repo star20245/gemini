@@ -15,7 +15,7 @@ from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
 
 if TYPE_CHECKING:
-    from ..context.builder import EntryContext
+    from ..context.models import EntryContext
 
 
 class SourceLedger:
