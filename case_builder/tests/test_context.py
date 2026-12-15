@@ -758,5 +758,30 @@ def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):
     assert builder._estimate_dynamic_backend_budget(huge_slices) == 24_000
 
 
+def test_slice_formatter_snake_and_camel_accessor_noise_guard(tmp_path: Path):
+    """SliceFormatter prunes DTO/VO and short leaf accessors (snake_case & camelCase) without dropping wrappers or business queries."""
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    fmt = builder.formatter
+
+    # 1. DTO/VO files in Python & Rust are always pruned as noise
+    assert fmt.is_noise_call_item(_make_node(1, "function", "to_dict", "app/order_vo.py", 1, 10, "def to_dict():\n    return {}")) is True
+    assert fmt.is_noise_call_item(_make_node(1, "function", "from_req", "src/order_dto.rs", 1, 12, "fn from_req() {}")) is True
+
+    # 2. Short leaf accessors (<= 4 lines, no delegating call) in non-DTO files are pruned
+    assert fmt.is_noise_call_item(_make_node(1, "method", "get_name", "app/order.py", 1, 2, "def get_name(self):\n    return self.name")) is True
+    assert fmt.is_noise_call_item(_make_node(1, "method", "is_active", "app/order.py", 1, 2, "def is_active(self):\n    return self.active")) is True
+    assert fmt.is_noise_call_item(_make_node(1, "method", "getName", "src/Order.java", 1, 2, "String getName() {\n    return this.name;\n}")) is True
+
+    # 3. Short delegating wrapper MUST be preserved (not secondarily killed after GraphStore keeps it)
+    assert fmt.is_noise_call_item(
+        _make_node(1, "function", "get_current_user", "app/auth.py", 1, 3, "def get_current_user():\n    return load_user()")
+    ) is False
+
+    # 4. Longer business query functions (> 4 lines) MUST be preserved for both snake_case and camelCase
+    assert fmt.is_noise_call_item(_make_node(1, "function", "get_order_detail", "app/order_service.py", 1, 15, "def get_order_detail(oid):\n    return {}")) is False
+    assert fmt.is_noise_call_item(_make_node(1, "method", "getOrderDetail", "src/OrderService.java", 1, 15, "Order getOrderDetail(long id) {\n    return null;\n}")) is False
+
+
+
 
 
