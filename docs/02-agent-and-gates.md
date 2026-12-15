@@ -29,7 +29,7 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 ### 2. 自适应探索预算与分离重试配额
 * **三档探索预算**（`max_steps` 默认 `5`，设 `1` 时为单轮直出）：
   * 存在 `HIGH` 级静态盲区（`ANOMALY_SHELL_COMPONENT` / `ANOMALY_ZERO_API` / `ANOMALY_PARTIAL_API_LOSS`）：分配 `max_steps - 1` 轮工具预算，并强制首轮调用只读工具（`require_initial_tool=True`）；
-  * 存在 `>= 2` 处未内联深层缺口（优先读取结构化 `EntryContext.unread_index_count`，向后兼容旧文本计数）：通过 `clamp_budget(..., hard_cap=max_steps - 1, policy_cap=4, floor=2)` 动态分配探索预算，严格受 `min(max_steps - 1, 4)` 硬顶约束；
+  * 存在 `>= 2` 处未内联深层缺口（以结构化字段 `EntryContext.unread_index_count` 与 `EntryContext.truncated_snippet_count` 作为唯一真源，彻底去除对 `source_corpus` 做中文字符串计数回退以防源码注释误触发）：通过 `clamp_budget(..., hard_cap=max_steps - 1, policy_cap=4, floor=2)` 动态分配探索预算，严格受 `min(max_steps - 1, 4)` 硬顶约束；
   * 存在 `MEDIUM` 级未命中后端或明显源码截断：分配 `min(max_steps - 1, 2)` 轮探索预算；
   * 静态切片完整（无上述异常）：跳过工具轮直接进入 `DRAFT` 模式输出终稿，仍保留 `min(max_steps - 1, 1)` 轮预算供驳回后按需补查。
 * **增量补丁（`FeaturePatchOutput`）与分离重试配额**：
@@ -45,13 +45,18 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 * 网关层（`UniversalOpenAICompatibleProvider`）同时识别显式 `finish_reason == "length"` 与“网关返回 `stop` 但 `completion_tokens >= max_tokens` 且 JSON 残缺”的伪正常结束。
 * `AgentLoop`、Stage 2 与 `SemanticEvidenceVerifier` 在遭遇输出截断时，自动丢弃残缺内容并在重试轮注入 `reasoning_effort = "none"`（亦可通过环境变量 `CODEGRAPH_LLM_REASONING_EFFORT` 全局指定）。
 
+### 5. 渐进式披露拆解与 S4 确定性合并（`planner.py` / `merger.py`）
+* **S1 规划与显式回调（`ProgressivePlanner`）**：复杂页面满足 `ProgressivePolicy` 触发条件时，由 `agent/planner.py` 执行 S1 动作单元拆解（受 `max_units` 约束），并通过 `on_progressive_plan(fact_index, plan)` 回调交由 `PipelineOrchestrator` 落盘至 `progressive_index/`（严禁在 `agent_metadata` 中塞入 `progressive_debug` 侧信道）。
+* **S2 单元隔离（`ProgressiveProjector.build_unit_context`）**：各单元并行数由 `ProgressivePolicy.max_unit_workers` 控制，默认 `allow_full_fallback=False`（禁用空切片静默回退全页上下文）。
+* **S4 确定性合并（`AssetMerger`）**：`agent/merger.py` 对并行单元产物执行全字段递归 `BR_xxx` / `TC_xxx` 无冲突重编号（禁止跨单元回退）；物理表去重采用**连通分量 / 并查集（Union-Find）无序归并**（同时满足交换律与传递律，结果不依赖单元完成顺序），并结合通用默认表前缀白名单与可配置 `ProgressivePolicy.extra_table_prefixes`（CLI `--table-prefixes`）识别规范表名。
+
 ---
 
 ## 二、统一源码账本（`SourceLedger`）与只读工具集
 
 `case_builder/agent/ledger.py` 是单页调查期间唯一的源码可见性真源：
 
-1. **精确行区间登记**：初始化时仅登记 `ui_rules.source_blocks`、已内联后端切片 `[start_line, end_line]` 与已知前端入口/API 文件；工具调用期间由 `LocalCodeGraphToolkit` 实时登记读取区间。
+1. **精确行区间登记（`SourceLedger.from_entry_context`）**：通过 `SourceLedger.from_entry_context()` 工厂方法初始化，仅登记 `ui_rules.source_blocks`、已内联后端切片 `[start_line, end_line]` 与已知前端入口/API 文件；工具调用期间由 `LocalCodeGraphToolkit` 实时登记读取区间。
 2. **安全路径解析与内部归一化**：`safe_resolve()` 将所有路径限制在 `(client_root, project_root)` 沙箱内，阻断 `../` 越仓逃逸；同时对路径内部冗余的 `sub/../File.ts` 段做规范化对齐。
 3. **注解上溯与空白/注释行桥接**：
    * `extract_excerpt()` 在启用 `expand_enclosing=True` 时通过 `GraphStore.find_enclosing_node()` 定位闭合函数/方法，向上回溯最多 6 行吸收紧邻的 `@` / `#[` 注解行；若方法体超出 `max_lines`，保留方法头部注解/签名 + `... (方法体中间省略)` + 锚点窗口。

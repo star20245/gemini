@@ -17,18 +17,16 @@ def test_no_async_or_httpx_mirrors_in_production():
         assert "async def " not in text, f"Forbidden async def in {py}"
 
 
+_DOMAIN_PREFIX_LITERAL_RE = re.compile(r"""["'](?:kb|kl)["']""", re.IGNORECASE)
+
+
 def test_no_vue_or_project_leakage_in_core_modules():
     core_files = [
         ROOT / "config.py",
         ROOT / "pipeline.py",
         ROOT / "audit.py",
-        ROOT / "context" / "builder.py",
-        ROOT / "context" / "catalog.py",
-        ROOT / "context" / "rules.py",
-        ROOT / "agent" / "critic.py",
-        ROOT / "agent" / "ledger.py",
-        ROOT / "agent" / "runner.py",
-        ROOT / "agent" / "verifier.py",
+        *(p for p in sorted((ROOT / "context").glob("*.py")) if p.is_file()),
+        *(p for p in sorted((ROOT / "agent").glob("*.py")) if p.is_file()),
     ]
     forbidden = (
         "x-page", "custom.js", "bw_", "vue_adapter", ".vue", "beforeDestroy", "templateDir",
@@ -38,12 +36,15 @@ def test_no_vue_or_project_leakage_in_core_modules():
         text = fp.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"Core purity violation: {token!r} found in {fp}"
+        assert _DOMAIN_PREFIX_LITERAL_RE.search(text) is None, (
+            f"Forbidden business domain prefix literal ('kb'/'kl') found in {fp}"
+        )
 
 
 def test_no_protocol_or_language_suffix_hardcoding_in_core():
     """Prevent .do/.action and Java-only VO/DTO suffix hardcoding from regressing into core orchestration or GraphStore."""
     orchestration_files = [
-        ROOT / "context" / "builder.py",
+        *(p for p in sorted((ROOT / "context").glob("*.py")) if p.is_file()),
         *(p for p in sorted((ROOT / "agent").glob("*.py")) if p.is_file()),
     ]
     proto_re = re.compile(r"\.(?:do|action)(?![a-z0-9_])", re.IGNORECASE)
@@ -60,6 +61,53 @@ def test_no_protocol_or_language_suffix_hardcoding_in_core():
     gs_low = graph_store.read_text(encoding="utf-8").lower()
     for tok in java_suffixes:
         assert tok not in gs_low, f"Forbidden Java-only suffix {tok!r} found in {graph_store}"
+
+
+def test_core_orchestration_module_size_caps():
+    """Prevent core orchestration and progressive-disclosure modules from regrowing into monoliths."""
+    line_caps = {
+        ROOT / "context" / "builder.py": 700,
+        ROOT / "agent" / "runner.py": 700,
+        ROOT / "context" / "models.py": 200,
+        ROOT / "context" / "formatter.py": 650,
+        ROOT / "context" / "progressive.py": 650,
+        ROOT / "agent" / "prompts.py": 300,
+        ROOT / "agent" / "planner.py": 650,
+        ROOT / "agent" / "merger.py": 650,
+    }
+    for fp, max_lines in line_caps.items():
+        assert fp.is_file(), f"Expected refactored module missing: {fp}"
+        actual = len(fp.read_text(encoding="utf-8").splitlines())
+        assert actual <= max_lines, f"Module bloat guard failed: {fp} has {actual} lines (cap={max_lines})"
+
+
+def test_no_cross_layer_private_calls_or_text_gap_fallback():
+    """Prevent cross-layer private calls, Chinese text-count gap fallbacks, and metadata debug sidechannels."""
+    agent_files = [p for p in sorted((ROOT / "agent").glob("*.py")) if p.is_file()]
+    for fp in agent_files:
+        text = fp.read_text(encoding="utf-8")
+        assert "._is_write_slice" not in text, f"Cross-layer private call ._is_write_slice in {fp}"
+        assert "from ..context.builder import EntryContext" not in text, (
+            f"Agent module {fp} must import EntryContext from context.models, not context.builder"
+        )
+        assert '"progressive_debug"' not in text and "'progressive_debug'" not in text, (
+            f"Forbidden metadata sidechannel progressive_debug in {fp}"
+        )
+
+    runner_text = (ROOT / "agent" / "runner.py").read_text(encoding="utf-8")
+    for forbidden_count in (
+        'source_corpus.count("已截断")',
+        'source_corpus.count("已省略")',
+        'source_corpus.count("仅索引·未内联源码")',
+    ):
+        assert forbidden_count not in runner_text, (
+            f"Forbidden text-count gap fallback {forbidden_count!r} in runner.py"
+        )
+
+    pipeline_text = (ROOT / "pipeline.py").read_text(encoding="utf-8")
+    assert "progressive_debug" not in pipeline_text, (
+        "Forbidden metadata sidechannel progressive_debug in pipeline.py"
+    )
 
 
 def test_no_obsolete_v2_directories_exist():

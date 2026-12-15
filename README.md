@@ -15,7 +15,7 @@
 ![v3.0 智能体实证与双层门禁流转图](docs/assets/verification-flow.svg)
 
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
-   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（33 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
+   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（39 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
 2. **[单轨实证智能体与双层门禁 (`docs/02-agent-and-gates.md`)](docs/02-agent-and-gates.md)**  
    阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
 3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
@@ -31,9 +31,9 @@
 
 ```text
 case_builder/
-├── config.py          # Layer 0: PipelineConfig 运行配置 + ProjectConfig (.casebuilder.yml)
+├── config.py          # Layer 0: PipelineConfig 运行配置 + ProjectConfig (.casebuilder.yml) + ProgressivePolicy 渐进式策略
 ├── languages.py       # Layer 0: 多语言扩展名、代码围栏语言与行锚点正则单一真源
-├── utils.py           # Layer 0: LLMBaseModel 容错基座、原子写盘、路径沙箱与编号行渲染
+├── utils.py           # Layer 0: LLMBaseModel 容错基座、预算裁剪、原子写盘、路径沙箱与编号行渲染
 ├── workspace/         # Layer 1: 代码仓基础设施
 │   ├── repo_index.py  #   单次遍历线程安全文件、行列表与 SHA256[:12] 内容哈希缓存
 │   ├── normalizer.py  #   网关前缀、ContextPath、.do/.action 后缀与路径参数归一化
@@ -44,15 +44,21 @@ case_builder/
 │   ├── generic.py     #   通用跨栈适配器 (React/Next/Tauri/TS/JS，支持 tsconfig paths)
 │   └── vue.py         #   Vue 2/3 存量加速适配器 (路由边界隔离、双 script、薄壳穿透)
 ├── context/           # Layer 2b: 轻量先验目录与静态上下文装配
+│   ├── models.py      #   EntryContext 与 AnomalySignal 结构化上下文契约
+│   ├── formatter.py   #   SliceFormatter 切片排序/共享去重/三轮预算渲染与 is_write_slice
+│   ├── progressive.py #   ProgressiveProjector S0 轻量事实索引与 S2 单元隔离上下文投影
 │   ├── rules.py       #   4 字段便携规则层 (.casebuilder/rules.yml: id/role/when/text)
 │   ├── catalog.py     #   轻量字典/菜单/角色目录 (仓库静态枚举 + --dict-file/--context-file)
-│   └── builder.py     #   双通道切片融合、S0 事实索引预聚簇、单元隔离上下文与 Prompt 装配
+│   └── builder.py     #   ContextBuilder 双通道切片提取编排与兼容 Facade
 ├── llm/               # Layer 3a: 模型网关与强类型领域契约
 │   ├── entities.py    #   FeatureAsset / SubUseCaseSpec / BusinessRuleEntity / TestCaseEntity / PageBehaviorPlan / Patch
 │   ├── schema.py      #   Pydantic Prompt 示例模板生成、紧凑校验错误压缩与弹性列表解析
 │   └── provider.py    #   OpenAI 兼容同步连接池网关 (tools XOR json_schema + RunTelemetry)
 ├── agent/             # Layer 3b: 单轨实证智能体内核
-│   ├── ledger.py      #   SourceLedger (观察文件/行区间账本、注解上溯与未观察区间诚实报告)
+│   ├── prompts.py     #   系统提示词与 Stage 1/2/S1 阶段提示词模板
+│   ├── planner.py     #   ProgressivePlanner S1 动作单元拆解与分配校验
+│   ├── merger.py      #   AssetMerger S4 确定性合并、BR/TC 重编号与并查集表去重
+│   ├── ledger.py      #   SourceLedger (from_entry_context 工厂、观察文件/行区间账本、注解上溯与未观察区间诚实报告)
 │   ├── tools.py       #   4 个只读工具 (codegraph_explore / read_code_lines / search_code / outline_file)
 │   ├── critic.py      #   Tier-1 确定性门禁 (v5) + 3 条语言无关 rule_lint
 │   ├── verifier.py    #   Tier-2 零历史预算装箱语义盲审器 (strict / warn / off)
