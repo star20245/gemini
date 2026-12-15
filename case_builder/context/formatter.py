@@ -1,7 +1,6 @@
 """Backend slice budget formatting, evidence manifest rendering, and locked skeleton extraction."""
 from __future__ import annotations
 
-import os
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -17,31 +16,6 @@ _READ_ENDPOINT_STEMS = frozenset({
     "list", "page", "query", "search", "get", "detail", "info", "view",
     "find", "count", "stat", "overview", "tree", "dict", "select", "load", "fetch",
 })
-_ACCESSOR_NAME_RE = re.compile(
-    r"^(?:(?:get|set)[A-Z]|is[A-Z]|(?:get|set|is)_[A-Za-z0-9])"
-)
-_BODY_CALL_RE = re.compile(
-    r"\b(?!(?:if|for|while|switch|return|catch|typeof|sizeof|not|and|or|new|throw|await|yield)\b)[A-Za-z_]\w*\s*\("
-)
-
-
-def _has_delegating_call(code_snippet: str) -> bool:
-    """Return True if a short accessor snippet contains an explicit call expression in its body."""
-    raw = (code_snippet or "").strip()
-    if not raw:
-        return False
-    lines = raw.splitlines()
-    if len(lines) > 1:
-        body = "\n".join(lines[1:])
-    else:
-        body = ""
-        if "{" in raw:
-            body = raw.split("{", 1)[1]
-        elif "):" in raw:
-            body = raw.split("):", 1)[1]
-        elif "=>" in raw:
-            body = raw.split("=>", 1)[1]
-    return bool(body and _BODY_CALL_RE.search(body))
 
 
 def is_write_slice(s: BackendSlice) -> bool:
@@ -94,27 +68,7 @@ class SliceFormatter:
         self._to_project_rel = to_project_rel
 
     def is_noise_call_item(self, item: Any) -> bool:
-        if item.name in self.noise_backend_symbols:
-            return True
-        if item.kind not in ("method", "function"):
-            return False
-        fl = (item.file_path or "").replace("\\", "/").lower()
-        stem = os.path.splitext(os.path.basename(fl))[0]
-        is_dto_or_vo_file = (
-            "/dto/" in fl or fl.startswith("dto/")
-            or "/vo/" in fl or fl.startswith("vo/")
-            or "/vos/" in fl or fl.startswith("vos/")
-            or "/model/" in fl or fl.startswith("model/")
-            or stem.endswith(("dto", "dtos", "vo", "vos"))
-        )
-        if is_dto_or_vo_file:
-            return True
-        if _ACCESSOR_NAME_RE.match(item.name or ""):
-            s_ln = int(getattr(item, "start_line", 0) or 0)
-            e_ln = int(getattr(item, "end_line", 0) or 0)
-            if s_ln > 0 and e_ln >= s_ln and (e_ln - s_ln) <= 3:
-                return not _has_delegating_call(getattr(item, "code_snippet", ""))
-        return False
+        return item.name in self.noise_backend_symbols
 
     def find_frontend_callsites(
         self,

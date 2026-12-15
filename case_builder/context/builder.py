@@ -22,12 +22,7 @@ from ..frontend import (
 from ..llm.entities import AccessControlSpec, ApiContractEntity, FeatureAsset
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 from .catalog import DictCatalog, load_catalog
-from .formatter import (
-    SliceFormatter,
-    is_executable_kind,
-    is_write_slice,
-    is_xml_snippet,
-)
+from .formatter import SliceFormatter
 from .models import AnomalySignal, EntryContext, USER_PROMPT_TEMPLATE
 from .progressive import ProgressiveProjector
 
@@ -176,6 +171,17 @@ class ContextBuilder:
             repo_index=self.repo_index,
         )
 
+        base_progressive = self.project_config.progressive
+        prog_overrides = {
+            k: getattr(config.progressive, k)
+            for k in config.progressive.model_fields_set
+        }
+        self.progressive_policy = (
+            base_progressive.model_copy(update=prog_overrides)
+            if prog_overrides
+            else base_progressive
+        )
+
         self.formatter = SliceFormatter(
             normalizer=self.normalizer,
             repo_index=self.repo_index,
@@ -196,26 +202,10 @@ class ContextBuilder:
             catalog=self.catalog,
             registered_routes=self.registered_routes,
             project_config=self.project_config,
-            policy=config.progressive,
+            policy=self.progressive_policy,
             to_project_rel=self._to_project_rel,
             detect_anomalies_fn=detect_anomalies,
         )
-
-    @property
-    def max_backend_slice_chars(self) -> int:
-        return self.formatter.max_backend_slice_chars
-
-    @max_backend_slice_chars.setter
-    def max_backend_slice_chars(self, value: int) -> None:
-        self.formatter.max_backend_slice_chars = int(value)
-
-    @property
-    def max_single_snippet_chars(self) -> int:
-        return self.formatter.max_single_snippet_chars
-
-    @max_single_snippet_chars.setter
-    def max_single_snippet_chars(self, value: int) -> None:
-        self.formatter.max_single_snippet_chars = int(value)
 
     def _to_project_rel(self, client_rel: str) -> str:
         raw = (client_rel or "").replace("\\", "/").lstrip("./")
@@ -448,35 +438,7 @@ class ContextBuilder:
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
-    # --- Thin Facade delegations to SliceFormatter & ProgressiveProjector ---
-    @staticmethod
-    def _is_write_slice(s: BackendSlice) -> bool:
-        return is_write_slice(s)
-
-    @staticmethod
-    def _is_xml_snippet(fp: str, kind: str) -> bool:
-        return is_xml_snippet(fp, kind)
-
-    @staticmethod
-    def _is_executable_kind(kind: str) -> bool:
-        return is_executable_kind(kind)
-
-    def _is_noise_call_item(self, item: Any) -> bool:
-        return self.formatter.is_noise_call_item(item)
-
-    def _find_frontend_callsites(
-        self, bs: BackendSlice, network_calls: Optional[List[NetworkCall]], ui_rules: Optional[UIRules],
-    ) -> List[str]:
-        return self.formatter.find_frontend_callsites(bs, network_calls, ui_rules)
-
-    def _format_backend_slices_detailed(
-        self, slices: List[BackendSlice], *, network_calls: Optional[List[NetworkCall]] = None,
-        ui_rules: Optional[UIRules] = None, max_slice_chars: Optional[int] = None,
-    ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]], int, int]:
-        return self.formatter.format_backend_slices_detailed(
-            slices, network_calls=network_calls, ui_rules=ui_rules, max_slice_chars=max_slice_chars,
-        )
-
+    # --- Public Facade delegations to SliceFormatter & ProgressiveProjector ---
     def format_backend_slices_with_ranges(
         self, slices: List[BackendSlice], *, network_calls: Optional[List[NetworkCall]] = None,
         ui_rules: Optional[UIRules] = None, max_slice_chars: Optional[int] = None,
@@ -494,18 +456,8 @@ class ContextBuilder:
             entry, ui_rules, network_calls, backend_slices, unresolved_api_imports, observed_backend_files,
         )
 
-    def _is_call_matched_in_slices(self, method: str, raw_path: str, backend_slices: List[BackendSlice]) -> bool:
-        return self.formatter.is_call_matched_in_slices(method, raw_path, backend_slices)
-
     def format_locked_skeleton(self, network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
         return self.formatter.format_locked_skeleton(network_calls, backend_slices)
-
-    def _select_representative_leaf(self, s: BackendSlice) -> Optional[Any]:
-        return self.progressive.select_representative_leaf(s)
-
-    @staticmethod
-    def _compact_module_label(path: str) -> str:
-        return ProgressiveProjector.compact_module_label(path)
 
     def compute_fact_clusters(
         self, ctx: EntryContext,
@@ -514,9 +466,6 @@ class ContextBuilder:
 
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
         return self.progressive.build_lightweight_fact_index(ctx)
-
-    def _estimate_dynamic_backend_budget(self, slices: List[BackendSlice], *, ceiling: Optional[int] = None) -> int:
-        return self.progressive.estimate_dynamic_backend_budget(slices, ceiling=ceiling)
 
     def build_unit_context(
         self, ctx: EntryContext, *, unit_id: str, unit_name: str, route_paths: List[str],

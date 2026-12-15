@@ -4,10 +4,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import ClassVar, List, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .utils import LLMBaseModel
 
@@ -47,6 +47,23 @@ class BackendSlicingSection(LLMBaseModel):
     explore_backend: Optional[str] = None
 
 
+class ProgressivePolicy(LLMBaseModel):
+    """Single source of truth for progressive disclosure budgets, concurrency, and trigger gates."""
+
+    # Internal trigger gate constants (not exposed as user configuration fields)
+    MIN_MATCHED_SLICES: ClassVar[int] = 6
+    LARGE_CLUSTER_MIN: ClassVar[int] = 7
+    MIN_NETWORK_CALLS: ClassVar[int] = 12
+    ALT_MIN_SLICES: ClassVar[int] = 6
+    ALT_MIN_D0_CHARS: ClassVar[int] = 10_000
+
+    enabled: bool = True
+    max_units: int = Field(default=8, ge=2)
+    max_routes_per_unit: int = Field(default=6, ge=1)
+    max_unit_workers: int = Field(default=4, ge=1)
+    unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
+
+
 class ProjectConfig(LLMBaseModel):
     """Declarative project dialect configuration loaded from `.casebuilder.yml`."""
 
@@ -55,6 +72,7 @@ class ProjectConfig(LLMBaseModel):
     routing: RoutingSection = Field(default_factory=RoutingSection)
     ui_extraction: UIExtractionSection = Field(default_factory=UIExtractionSection)
     backend_slicing: BackendSlicingSection = Field(default_factory=BackendSlicingSection)
+    progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)
 
     def is_empty(self) -> bool:
         return self.model_dump(exclude={"version"}) == type(self)().model_dump(exclude={"version"})
@@ -105,35 +123,6 @@ def load_project_config(
     except Exception as exc:
         logger.warning("[Config] 加载项目配置 %s 失败，将使用默认配置: %s", path, exc)
         return ProjectConfig(), None
-
-
-class ProgressivePolicy(LLMBaseModel):
-    """Single source of truth for progressive disclosure thresholds, budgets, and concurrency."""
-
-    enabled: bool = True
-    min_matched_slices: int = Field(default=6, ge=1)
-    large_cluster_min: int = Field(default=7, ge=2)
-    min_network_calls: int = Field(default=12, ge=1)
-    alt_min_slices: int = Field(default=6, ge=1)
-    alt_min_d0_chars: int = Field(default=10_000, ge=0)
-    max_units: int = Field(default=8, ge=2)
-    max_routes_per_unit: int = Field(default=6, ge=1)
-    max_unit_workers: int = Field(default=4, ge=1)
-    unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
-    extra_table_prefixes: Tuple[str, ...] = ()
-
-    @field_validator("extra_table_prefixes", mode="before")
-    @classmethod
-    def _normalize_prefixes(cls, value: Any) -> Tuple[str, ...]:
-        if value is None:
-            return ()
-        items = value.split(",") if isinstance(value, str) else value
-        cleaned = [
-            str(x).strip().lower().rstrip("_")
-            for x in items
-            if str(x).strip().rstrip("_")
-        ]
-        return tuple(dict.fromkeys(cleaned))
 
 
 class PipelineConfig(BaseModel):

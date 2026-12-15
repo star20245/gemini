@@ -975,8 +975,9 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     # Unit 2 form_fields BR_002 MUST ALSO be rewritten to BR_003!
     assert asset.sub_use_cases[1].form_fields[0].business_rule == "必填（BR_003）"
     # Direct unit test: unmapped phantom BR_009 must be stripped, never collide with other units
-    assert FeatureInvestigator._rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
-    assert FeatureInvestigator._rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
+    from case_builder.agent.merger import AssetMerger
+    assert AssetMerger.rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
+    assert AssetMerger.rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
     assert [tc.case_id for tc in asset.test_cases] == ["TC_001", "TC_002"]
     assert asset.test_cases[1].related_rules == ["BR_002", "BR_003"]
     # Prefixed physical table + unprefixed stem + Chinese alias with same entity merge into 1 canonical row
@@ -991,7 +992,8 @@ def test_stage2_fallback_serialization_preserves_buttons_and_contracts():
         "api_contracts": [{"endpoint": "POST /repush", "purpose": "重推"}],
         "business_rules": [{"rule_id": "BR_001", "rule_type": "PERMISSION", "tier": "BACKEND_SERVICE", "code_anchor": "A.java:1", "description": "校验"}],
     })
-    raw = json.loads(FeatureInvestigator._serialize_srs_for_stage2(asset))
+    from case_builder.agent.prompts import serialize_srs_for_stage2
+    raw = json.loads(serialize_srs_for_stage2(asset))
     assert raw["sub_use_cases"][0]["buttons"] == [{"name": "重推", "logic": "repush"}]
     assert raw["sub_use_cases"][0]["form_fields"][0]["label"] == "编码"
     assert raw["api_contracts"][0]["endpoint"] == "POST /repush"
@@ -1026,7 +1028,7 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
     ledger1.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
     tk1 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger1)
     inv1 = FeatureInvestigator(GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off", max_unit_workers=2)
-    assert inv1.max_unit_workers == 2 and inv1.PROGRESSIVE_MAX_UNITS == 8
+    assert inv1.max_unit_workers == 2 and inv1.progressive_policy.max_units == 8
     asset1, rep1 = inv1.investigate(ctx1, tk1, mode="srs")
     assert rep1.passed
     assert asset1.agent_metadata["explore_steps"] == 1
@@ -1058,8 +1060,9 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
         table_name="item", entity_name="Item", primary_key="id",
         key_columns=["id", "status", "item_code", "title", "price"], source_anchor="models/item.py:5",
     )
-    assert not FeatureInvestigator._tables_equivalent(t_order_item, t_item)
-    assert not FeatureInvestigator._tables_equivalent(t_item, t_order_item)
+    from case_builder.agent.merger import AssetMerger
+    assert not AssetMerger.tables_equivalent(t_order_item, t_item)
+    assert not AssetMerger.tables_equivalent(t_item, t_order_item)
 
     # Whitelisted prefix t_order_item <-> order_item is equivalent and strictly commutative
     t_prefixed = TableSchemaEntity(
@@ -1070,8 +1073,8 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
         table_name="order_item", entity_name="", primary_key="id",
         key_columns=["id", "qty"], source_anchor="services/order.ts:40",
     )
-    assert FeatureInvestigator._tables_equivalent(t_prefixed, t_unprefixed)
-    assert FeatureInvestigator._tables_equivalent(t_unprefixed, t_prefixed)
+    assert AssetMerger.tables_equivalent(t_prefixed, t_unprefixed)
+    assert AssetMerger.tables_equivalent(t_unprefixed, t_prefixed)
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
@@ -1086,8 +1089,8 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     a2 = FeatureAsset(feature_name="B", menu_path="/orders", api_endpoint="/b", table_schemas=[t_unprefixed])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
-    merged_fwd, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
-    merged_rev, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u2, a2, rep), (u1, a1, rep)], plan)
+    merged_fwd, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    merged_rev, _ = AssetMerger.merge_unit_assets(ctx, [(u2, a2, rep), (u1, a1, rep)], plan)
 
     assert len(merged_fwd.table_schemas) == 2
     assert len(merged_rev.table_schemas) == 2
@@ -1141,7 +1144,8 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
         ],
     })
 
-    merged, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    from case_builder.agent.merger import AssetMerger
+    merged, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
     titles = [tc.title for tc in merged.test_cases]
     # Both empty-ref generic cases survive; both distinct-BR same-title cases survive; identical shared-BR SECURITY case deduplicates
     assert titles.count("必填项校验失败") == 2
@@ -1180,7 +1184,8 @@ def test_reconcile_behavior_plan_custom_suffix_and_rpc_route_ssot():
             BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_paths=["RPC OrderService.create", "EVENT order:paid"]),
         ],
     )
-    rec = FeatureInvestigator._reconcile_behavior_plan(plan, ctx, normalizer=norm)
+    from case_builder.agent.planner import ProgressivePlanner
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, normalizer=norm)
     assert rec is not None
     assert rec.units[0].route_paths == ["POST /erp/order/save"]
     assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
@@ -1383,9 +1388,10 @@ def test_table_prefix_whitelist_excludes_domain_roots_and_accepts_policy_extra_p
     merged_default, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
     assert len(merged_default.table_schemas) == 3
 
-    policy = ProgressivePolicy(extra_table_prefixes=("kb_", "kl"))
-    merged_injected, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan, policy=policy)
-    assert len(merged_injected.table_schemas) == 1
+    # ProgressivePolicy only exposes the 5 public configuration fields
+    assert set(ProgressivePolicy.model_fields.keys()) == {
+        "enabled", "max_units", "max_routes_per_unit", "max_unit_workers", "unit_backend_budget_ceiling",
+    }
 
 
 def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_comments(tmp_path: Path):

@@ -192,8 +192,8 @@ def test_shared_snippets_extracted_once_and_recorded_in_ranges(tmp_path: Path):
 def test_round_robin_budget_prevents_write_starvation_by_huge_query(tmp_path: Path):
     """Issue #7 (3): Huge read query (>18K) cannot starve write endpoint depth=0/depth=1 core code."""
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    builder.max_backend_slice_chars = 6000
-    builder.max_single_snippet_chars = 2500
+    builder.formatter.max_backend_slice_chars = 6000
+    builder.formatter.max_single_snippet_chars = 2500
 
     # Huge read-only query slice with big depth=0, depth=1, and multiple depth=2/XML snippets (>10K total)
     huge_query = _make_slice("r_q", "GET", "/orders/queryList", "OrderController.java", 10, [
@@ -246,8 +246,8 @@ def test_intra_chain_merge_isolation_and_audit_single_arg_compat(tmp_path: Path)
 def test_shared_write_validator_prioritized_over_read_depth1(tmp_path: Path):
     """Shared depth<=1 non-XML validator used by write endpoints must not be starved by huge read depth=1."""
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    builder.max_backend_slice_chars = 1800
-    builder.max_single_snippet_chars = 1600
+    builder.formatter.max_backend_slice_chars = 1800
+    builder.formatter.max_single_snippet_chars = 1600
 
     shared_val = _make_node(
         1, "method", "validateAndSave", "DeptService.java", 40, 65,
@@ -319,8 +319,8 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
     (tmp_path / "src" / "pages" / "TreeComp.tsx").write_text("export function TreeComp() { return null; }\n", encoding="utf-8")
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    builder.max_backend_slice_chars = 650
-    builder.max_single_snippet_chars = 1500
+    builder.formatter.max_backend_slice_chars = 650
+    builder.formatter.max_single_snippet_chars = 1500
 
     s_move = _make_slice("r1", "POST", "/lib/moveFile", "LibCtrl.java", 10, [
         _make_node(0, "method", "moveFile", "LibCtrl.java", 10, 15, "void moveFile() {}"),
@@ -392,7 +392,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
         _make_node(2, "method", "queryPage", "ExpireService.java", 40, 70, "void queryPage() { " + ("/* core business logic */ " * 15) + "}"),
         _make_node(3, "method", "firstString", "ExpireService.java", 90, 95, "String firstString() { return \"\"; }"),
     ])
-    leaf = builder._select_representative_leaf(s_expire)
+    leaf = builder.progressive.select_representative_leaf(s_expire)
     assert leaf is not None and leaf.name == "queryPage"
 
     # Simulate truncated source_block ending at line 30 while callsite is at line 227
@@ -403,7 +403,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
         source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/BigExpire.vue", start_line=1, end_line=30, content="")],
     )
     calls = [NetworkCall(method="POST", path="/libFile/expire/queryPage.do", callee_name="handleExpireSubmit")]
-    ptrs = builder._find_frontend_callsites(s_expire, calls, ui)
+    ptrs = builder.formatter.find_frontend_callsites(s_expire, calls, ui)
     assert any("BigExpire.vue:22" in p for p in ptrs), ptrs
 
     # PathNormalizer strips .do suffix so locked skeleton marks it as 源码实证 (not 契约推演)
@@ -431,7 +431,8 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
             BehaviorUnitPlan(unit_id="U2", unit_name="轻单元", route_paths=["/api/op10", "/api/op11"]),
         ],
     )
-    reconciled = FeatureInvestigator._reconcile_behavior_plan(heavy_plan, ctx)
+    from case_builder.agent.planner import ProgressivePlanner
+    reconciled = ProgressivePlanner.reconcile_behavior_plan(heavy_plan, ctx)
     assert reconciled is not None
     assert len(reconciled.units) == 3
     assert all(len(u.route_paths) <= 7 for u in reconciled.units)
@@ -471,7 +472,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     ]
 
     # 1. _find_frontend_callsites must NOT leak apiCreatePlan (/kbHealth/plans) onto /kbHealth/plans/{id}/delete
-    del_ptrs = builder._find_frontend_callsites(s_delete, calls, ui)
+    del_ptrs = builder.formatter.find_frontend_callsites(s_delete, calls, ui)
     assert any("apiDeletePlan" in p for p in del_ptrs), del_ptrs
     assert not any("apiCreatePlan" in p for p in del_ptrs), del_ptrs
 
@@ -491,7 +492,8 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
             BehaviorUnitPlan(unit_id="U2", unit_name="列表与删除", route_paths=["GET /kbHealth/plans/list", "POST /kbHealth/plans/{id}/delete"]),
         ],
     )
-    rec = FeatureInvestigator._reconcile_behavior_plan(plan, ctx)
+    from case_builder.agent.planner import ProgressivePlanner
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
     assert rec is not None
     all_assigned = [r for u in rec.units for r in u.route_paths]
     assert "POST /kbHealth/plans" in all_assigned
@@ -526,16 +528,16 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     assert inv._should_decompose(ctx_dual_6, builder)
 
     # 5. Range-based dynamic backend budget scales smoothly with executable snippet volume and respects floor/ceiling
-    small_budget = builder._estimate_dynamic_backend_budget([s_create], ceiling=32_000)
-    assert small_budget == builder.max_backend_slice_chars
+    small_budget = builder.progressive.estimate_dynamic_backend_budget([s_create], ceiling=32_000)
+    assert small_budget == builder.formatter.max_backend_slice_chars
     big_slices = [
         _make_slice(f"big{i}", "POST", f"/big/op{i}", "BigCtrl.java", 10, [
             _make_node(2, "method", f"exec{i}", f"BigSvc{i}.java", 10, 120, "x" * 3500),
         ])
         for i in range(6)
     ]
-    big_budget = builder._estimate_dynamic_backend_budget(big_slices, ceiling=32_000)
-    assert builder.max_backend_slice_chars < big_budget <= 32_000
+    big_budget = builder.progressive.estimate_dynamic_backend_budget(big_slices, ceiling=32_000)
+    assert builder.formatter.max_backend_slice_chars < big_budget <= 32_000
 
 
 def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: Path):
@@ -592,21 +594,21 @@ def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritizatio
         _make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, "def create_order(req):\n" + ("    # validate & persist order\n" * 18)),
         _make_node(2, "function", "format_ts", "common/time_util.py", 1, 4, "def format_ts(dt): return dt.isoformat()"),
     ])
-    leaf = builder._select_representative_leaf(s_two_tier)
+    leaf = builder.progressive.select_representative_leaf(s_two_tier)
     assert leaf is not None and leaf.name == "create_order"
 
-    # Cross-language VO/DTO noise filtering (no .java suffix hardcoding)
-    assert builder._is_noise_call_item(_make_node(1, "method", "toDict", "src/order_vo.ts", 1, 8, ""))
-    assert builder._is_noise_call_item(_make_node(1, "function", "serialize", "src/order_dto.py", 1, 8, ""))
-    assert not builder._is_noise_call_item(_make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, ""))
+    # SliceFormatter.is_noise_call_item only filters explicit noise_backend_symbols (no /model/ or DTO/VO mis-filtering)
+    assert builder.formatter.is_noise_call_item(_make_node(1, "method", "success", "src/order_vo.ts", 1, 8, ""))
+    assert not builder.formatter.is_noise_call_item(_make_node(1, "method", "calculate_total", "model/order.py", 1, 20, ""))
+    assert not builder.formatter.is_noise_call_item(_make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, ""))
 
-    # _find_frontend_callsites prefers OrderView.tsx over matched_calls api_file (src/services/orderClient.ts)
+    # find_frontend_callsites prefers OrderView.tsx over matched_calls api_file (src/services/orderClient.ts)
     ui = UIRules(source_blocks=[
         SourceBlockSpec(rel_path="src/services/orderClient.ts", start_line=1, end_line=1),
         SourceBlockSpec(rel_path="src/views/OrderView.tsx", start_line=1, end_line=2),
     ])
     calls = [NetworkCall(method="POST", path="/orders/create", callee_name="submitOrder", api_file="src/services/orderClient.ts")]
-    ptrs = builder._find_frontend_callsites(s_two_tier, calls, ui)
+    ptrs = builder.formatter.find_frontend_callsites(s_two_tier, calls, ui)
     assert ptrs and ptrs[0].startswith("`src/views/OrderView.tsx:2`"), ptrs
 
 
@@ -616,8 +618,8 @@ def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Pa
     from case_builder.frontend import ClientEntry, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    builder.max_backend_slice_chars = 600
-    builder.max_single_snippet_chars = 200
+    builder.formatter.max_backend_slice_chars = 600
+    builder.formatter.max_single_snippet_chars = 200
 
     s_big = _make_slice("r1", "POST", "/orders/save", "OrderCtrl.java", 10, [
         _make_node(0, "method", "save", "OrderCtrl.java", 10, 40, "void save() {\n" + ("// line\n" * 50) + "}"),
@@ -637,8 +639,8 @@ def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Pa
         backend_slices=[s_big],
         anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    # Force small budget by shrinking max_single_snippet_chars and calling _format_backend_slices_detailed directly
-    _, _, unread_cnt, trunc_cnt = builder._format_backend_slices_detailed([s_big], max_slice_chars=500)
+    # Force small budget by shrinking max_single_snippet_chars and calling format_backend_slices_detailed directly
+    _, _, unread_cnt, trunc_cnt = builder.formatter.format_backend_slices_detailed([s_big], max_slice_chars=500)
     assert unread_cnt >= 1
     assert trunc_cnt >= 2
 
@@ -741,11 +743,13 @@ def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):
     assert isinstance(builder.formatter, SliceFormatter)
     assert isinstance(builder.progressive, ProgressiveProjector)
 
-    # Facade property setters must stay in sync with builder.formatter
-    builder.max_backend_slice_chars = 6_000
-    builder.max_single_snippet_chars = 2_500
+    # Direct formatter config mutation without ContextBuilder property proxy
+    builder.formatter.max_backend_slice_chars = 6_000
+    builder.formatter.max_single_snippet_chars = 2_500
     assert builder.formatter.max_backend_slice_chars == 6_000
     assert builder.formatter.max_single_snippet_chars == 2_500
+    assert not hasattr(builder, "max_backend_slice_chars")
+    assert not hasattr(builder, "max_single_snippet_chars")
 
     # ProgressivePolicy.unit_backend_budget_ceiling is respected by estimate_dynamic_backend_budget
     huge_slices = [
@@ -755,31 +759,27 @@ def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):
         for i in range(12)
     ]
     assert builder.progressive.estimate_dynamic_backend_budget(huge_slices) == 24_000
-    assert builder._estimate_dynamic_backend_budget(huge_slices) == 24_000
 
 
-def test_slice_formatter_snake_and_camel_accessor_noise_guard(tmp_path: Path):
-    """SliceFormatter prunes DTO/VO and short leaf accessors (snake_case & camelCase) without dropping wrappers or business queries."""
+def test_slice_formatter_noise_only_uses_explicit_symbol_set_and_preserves_domain_models(tmp_path: Path):
+    """SliceFormatter.is_noise_call_item only filters noise_backend_symbols and never kills model/ domain methods."""
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     fmt = builder.formatter
 
-    # 1. DTO/VO files in Python & Rust are always pruned as noise
-    assert fmt.is_noise_call_item(_make_node(1, "function", "to_dict", "app/order_vo.py", 1, 10, "def to_dict():\n    return {}")) is True
-    assert fmt.is_noise_call_item(_make_node(1, "function", "from_req", "src/order_dto.rs", 1, 12, "fn from_req() {}")) is True
+    # Explicit noise symbols are filtered
+    assert fmt.is_noise_call_item(_make_node(1, "method", "success", "app/resp.py", 1, 5, "def success(): pass")) is True
+    assert fmt.is_noise_call_item(_make_node(1, "method", "fail", "app/resp.py", 1, 5, "def fail(): pass")) is True
 
-    # 2. Short leaf accessors (<= 4 lines, no delegating call) in non-DTO files are pruned
-    assert fmt.is_noise_call_item(_make_node(1, "method", "get_name", "app/order.py", 1, 2, "def get_name(self):\n    return self.name")) is True
-    assert fmt.is_noise_call_item(_make_node(1, "method", "is_active", "app/order.py", 1, 2, "def is_active(self):\n    return self.active")) is True
-    assert fmt.is_noise_call_item(_make_node(1, "method", "getName", "src/Order.java", 1, 2, "String getName() {\n    return this.name;\n}")) is True
-
-    # 3. Short delegating wrapper MUST be preserved (not secondarily killed after GraphStore keeps it)
+    # Rich domain models under model/ are NOT mis-filtered
+    assert fmt.is_noise_call_item(
+        _make_node(1, "method", "calculate_total", "model/order.py", 1, 25, "def calculate_total(self):\n    return sum(i.price for i in self.items)")
+    ) is False
+    assert fmt.is_noise_call_item(
+        _make_node(1, "method", "approve", "app/model/order.py", 10, 30, "def approve(self):\n    self.status = 'APPROVED'")
+    ) is False
     assert fmt.is_noise_call_item(
         _make_node(1, "function", "get_current_user", "app/auth.py", 1, 3, "def get_current_user():\n    return load_user()")
     ) is False
-
-    # 4. Longer business query functions (> 4 lines) MUST be preserved for both snake_case and camelCase
-    assert fmt.is_noise_call_item(_make_node(1, "function", "get_order_detail", "app/order_service.py", 1, 15, "def get_order_detail(oid):\n    return {}")) is False
-    assert fmt.is_noise_call_item(_make_node(1, "method", "getOrderDetail", "src/OrderService.java", 1, 15, "Order getOrderDetail(long id) {\n    return null;\n}")) is False
 
 
 

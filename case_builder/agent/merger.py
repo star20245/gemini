@@ -237,13 +237,11 @@ class AssetMerger:
         ctx: EntryContext,
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
         plan: PageBehaviorPlan,
-        fact_index: str = "",
         *,
         policy: Optional[ProgressivePolicy] = None,
     ) -> Tuple[FeatureAsset, CriticReport]:
         """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
-        _ = fact_index  # Kept for backward signature compatibility; progressive index is persisted via callback.
-        extra_prefixes = policy.extra_table_prefixes if policy is not None else ()
+        extra_prefixes = getattr(policy, "extra_table_prefixes", ()) if policy is not None else ()
 
         merged_rules: List[BusinessRuleEntity] = []
         rule_dedup: Dict[Tuple[str, str], str] = {}

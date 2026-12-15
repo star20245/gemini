@@ -46,9 +46,9 @@ class ProgressivePlanner:
         if not policy.enabled or context_builder is None or max_steps <= 1:
             return False
         matched = [s for s in ctx.backend_slices if s.matched]
-        if len(ctx.network_calls) >= policy.min_network_calls:
+        if len(ctx.network_calls) >= policy.MIN_NETWORK_CALLS:
             return True
-        if len(matched) < policy.min_matched_slices:
+        if len(matched) < policy.MIN_MATCHED_SLICES:
             return False
         if hasattr(context_builder, "compute_fact_clusters"):
             clusters = context_builder.compute_fact_clusters(ctx)
@@ -58,20 +58,20 @@ class ProgressivePlanner:
             ]
             matched_clusters = [c for c in matched_clusters if c]
             max_cluster_size = max((len(c) for c in matched_clusters), default=0)
-            if max_cluster_size >= policy.large_cluster_min:
+            if max_cluster_size >= policy.LARGE_CLUSTER_MIN:
                 return True
             if len(matched_clusters) >= 2:
                 return True
-        elif len(matched) >= policy.large_cluster_min:
+        elif len(matched) >= policy.LARGE_CLUSTER_MIN:
             return True
-        if len(matched) >= policy.alt_min_slices:
+        if len(matched) >= policy.ALT_MIN_SLICES:
             d0_chars = sum(
                 len(it.code_snippet or "")
                 for s in matched
                 for it in s.call_tree
                 if it.depth == 0 and it.code_snippet
             )
-            return d0_chars >= policy.alt_min_d0_chars
+            return d0_chars >= policy.ALT_MIN_D0_CHARS
         return False
 
     @staticmethod
