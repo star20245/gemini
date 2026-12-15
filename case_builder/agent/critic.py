@@ -5,7 +5,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
-from ..context.builder import EntryContext
+from ..context.models import EntryContext
 from ..languages import BACKEND_LINE_REF_PATTERN
 from ..llm.entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from .ledger import SourceLedger

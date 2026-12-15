@@ -1278,3 +1278,203 @@ def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: 
                 assert factory.is_range_observed(f_src, probe[0], probe[1]) == manual.is_range_observed(m_src, probe[0], probe[1])
 
 
+def test_table_dedup_union_find_transitivity_across_all_permutations():
+    """Union-Find table deduplication satisfies both commutativity and transitivity across all 6 permutations of A ~ B ~ C."""
+    import itertools
+    from case_builder.agent import AssetMerger
+    from case_builder.agent.critic import CriticReport
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+
+    # A ~ B via whitelisted prefix 't', B ~ C via >= 50% shared non-audit columns, A !~ C directly
+    t_a = TableSchemaEntity(
+        table_name="t_order_meta",
+        entity_name="AlphaMeta",
+        primary_key="id",
+        key_columns=["id", "alpha_only"],
+        source_anchor="migrations/001_meta.sql:10",
+    )
+    t_b = TableSchemaEntity(
+        table_name="order_meta",
+        entity_name="BetaMeta",
+        primary_key="id",
+        key_columns=["id", "meta_key", "meta_val"],
+        source_anchor="models/order_meta.py:5",
+    )
+    t_c = TableSchemaEntity(
+        table_name="custom_order_meta",
+        entity_name="GammaMeta",
+        primary_key="id",
+        key_columns=["id", "meta_key", "meta_val"],
+        source_anchor="services/meta.py:20",
+    )
+
+    assert AssetMerger.tables_equivalent(t_a, t_b)
+    assert AssetMerger.tables_equivalent(t_b, t_c)
+    assert not AssetMerger.tables_equivalent(t_a, t_c)
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="元数据", route_path="/meta", component_path="src/Meta.tsx"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    rep = CriticReport(passed=True, grounding_score=1.0)
+    plan = PageBehaviorPlan(
+        page_summary="meta",
+        shared_context="",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"]),
+            BehaviorUnitPlan(unit_id="U3", unit_name="C", route_paths=["/c"]),
+        ],
+    )
+
+    baseline_dump = None
+    for perm in itertools.permutations([t_a, t_b, t_c]):
+        unit_results = [
+            (plan.units[i], FeatureAsset(feature_name=f"U{i+1}", menu_path="/meta", api_endpoint=f"/{i}", table_schemas=[tbl]), rep)
+            for i, tbl in enumerate(perm)
+        ]
+        merged_asset, _ = AssetMerger.merge_unit_assets(ctx, unit_results, plan)
+        assert len(merged_asset.table_schemas) == 1
+        cur_dump = merged_asset.table_schemas[0].model_dump()
+        if baseline_dump is None:
+            baseline_dump = cur_dump
+        else:
+            assert cur_dump == baseline_dump
+    assert baseline_dump is not None
+    assert set(baseline_dump["key_columns"]) == {"id", "alpha_only", "meta_key", "meta_val"}
+
+
+def test_table_prefix_whitelist_excludes_domain_roots_and_accepts_policy_extra_prefixes():
+    """Domain roots 'kb'/'kl' are not in default whitelist; injecting them via ProgressivePolicy enables merging."""
+    from case_builder.agent import AssetMerger
+    from case_builder.agent.critic import CriticReport
+    from case_builder.config import ProgressivePolicy
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+
+    assert "kb" not in AssetMerger.DEFAULT_TABLE_PREFIX_WHITELIST
+    assert "kl" not in AssetMerger.DEFAULT_TABLE_PREFIX_WHITELIST
+
+    t_kb = TableSchemaEntity(table_name="kb_doc", entity_name="KbDoc", primary_key="id", key_columns=["id", "kb_col"])
+    t_kl = TableSchemaEntity(table_name="kl_doc", entity_name="KlDoc", primary_key="id", key_columns=["id", "kl_col"])
+    t_doc = TableSchemaEntity(table_name="doc", entity_name="PlainDoc", primary_key="id", key_columns=["id", "doc_col"])
+
+    assert not AssetMerger.tables_equivalent(t_kb, t_doc)
+    assert not AssetMerger.tables_equivalent(t_kl, t_doc)
+    assert AssetMerger.tables_equivalent(t_kb, t_doc, extra_prefixes=("kb_",))
+    assert AssetMerger.tables_equivalent(t_kl, t_doc, extra_prefixes=("KL",))
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="文档", route_path="/docs", component_path="src/Docs.tsx"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"])
+    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    rep = CriticReport(passed=True, grounding_score=1.0)
+    a1 = FeatureAsset(feature_name="A", menu_path="/docs", api_endpoint="/a", table_schemas=[t_kb, t_kl])
+    a2 = FeatureAsset(feature_name="B", menu_path="/docs", api_endpoint="/b", table_schemas=[t_doc])
+
+    merged_default, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    assert len(merged_default.table_schemas) == 3
+
+    policy = ProgressivePolicy(extra_table_prefixes=("kb_", "kl"))
+    merged_injected, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan, policy=policy)
+    assert len(merged_injected.table_schemas) == 1
+
+
+def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_comments(tmp_path: Path):
+    """When unread_index_count=0 and truncated_snippet_count=0, Chinese truncation tokens in source_corpus must NOT trigger tool exploration."""
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ctx.anomalies = []
+    ctx.unread_index_count = 0
+    ctx.truncated_snippet_count = 0
+    ctx.source_corpus += "\n// 已截断 已省略 仅索引·未内联源码 仅索引·未内联源码 仅索引·未内联源码"
+
+    ledger = SourceLedger.from_entry_context(
+        ctx, project_root=str(repo), client_root=str(repo),
+        repo_index=builder.repo_index, graph_store=builder.graph_store,
+    )
+    tk = LocalCodeGraphToolkit(
+        project_root=str(repo), client_root=str(repo),
+        repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger,
+    )
+
+    draft_ok = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "校验",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
+    }
+
+    class ToolSpyProvider(IModelProvider):
+        def __init__(self):
+            self.saw_tools = False
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            if tools:
+                self.saw_tools = True
+                return TurnResponse(tool_calls=[ToolCall(id="c1", name="read_code_lines", arguments={"file_path": "src/pages/UserPage.tsx", "start_line": 1, "end_line": 2})])
+            return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok, ensure_ascii=False)})
+
+    prov = ToolSpyProvider()
+    inv = FeatureInvestigator(prov, max_steps=5, max_critic_retries=0, semantic_critic="off")
+    asset, rep = inv.investigate(ctx, tk, mode="srs")
+    assert rep.passed
+    assert not prov.saw_tools
+    assert asset.agent_metadata["explore_steps"] == 0
+
+
+def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
+    """ProgressivePlanner.reconcile_behavior_plan drops unmapped/empty units and falls back to None when < 2 valid units remain."""
+    from case_builder.agent import ProgressivePlanner
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.workspace import BackendSlice
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        backend_slices=[
+            BackendSlice(route_id="r1", route_method="POST", route_path="/orders/create", route_name="POST /orders/create", matched=True, controller_file="OrderCtrl.java", controller_line=10),
+            BackendSlice(route_id="r2", route_method="DELETE", route_path="/orders/remove", route_name="DELETE /orders/remove", matched=True, controller_file="OrderCtrl.java", controller_line=20),
+        ],
+    )
+
+    # Case 1: Only 1 unit maps to real slices, other unit has only fabricated routes -> returns None (single-pass fallback)
+    plan_one_valid = PageBehaviorPlan(
+        page_summary="订单",
+        shared_context="",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_paths=["POST /orders/create"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉路由", route_paths=["POST /phantom/does-not-exist"]),
+        ],
+    )
+    assert ProgressivePlanner.reconcile_behavior_plan(plan_one_valid, ctx) is None
+
+    # Case 2: 2 valid units + 1 phantom unit -> phantom unit dropped, 2 surviving units renumbered U1..U2 and match real slices
+    plan_two_valid = PageBehaviorPlan(
+        page_summary="订单",
+        shared_context="",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_paths=["POST /orders/create", "GET /phantom/skip"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉空单元", route_paths=["DELETE /phantom/only"]),
+            BehaviorUnitPlan(unit_id="U3", unit_name="删除", route_paths=["DELETE /orders/remove"]),
+        ],
+    )
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan_two_valid, ctx)
+    assert rec is not None
+    assert [u.unit_id for u in rec.units] == ["U1", "U2"]
+    assert rec.units[0].route_paths == ["POST /orders/create"]
+    assert rec.units[1].route_paths == ["DELETE /orders/remove"]
+
+
+
