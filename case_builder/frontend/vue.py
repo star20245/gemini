@@ -573,12 +573,18 @@ class VueAdapter(IClientAdapter):
                 t_budget = tpl_budgets[vrel]
                 t_ex, t_end, t_trunc = render_numbered_lines(t_lines, start_line=1, display_start_line=t_start, char_budget=t_budget)
                 if t_ex:
-                    rules.raw_snippets.append(f"### 组件模板 ({vrel})\n```html\n{t_ex}\n```")
-                    rules.source_blocks.append(SourceBlockSpec(rel_path=norm_vrel, title="组件模板", lang="html", start_line=t_start, end_line=t_end, truncated=t_trunc))
+                    tpl_snippet = f"### 组件模板 ({vrel})\n```html\n{t_ex}\n```"
+                    rules.raw_snippets.append(tpl_snippet)
+                    rules.source_blocks.append(SourceBlockSpec(
+                        rel_path=norm_vrel, title="组件模板", lang="html",
+                        start_line=t_start, end_line=t_end, truncated=t_trunc,
+                        rendered_snippet=tpl_snippet,
+                    ))
 
             scr_blocks = self._extract_tag_blocks_with_lines(comp_content, "script")
             if scr_blocks:
                 rem_scr, scr_ex, any_trunc = limit, [], False
+                scr_specs: List[SourceBlockSpec] = []
                 for s_start, s_lines in scr_blocks:
                     if rem_scr <= 0:
                         any_trunc = True
@@ -586,14 +592,22 @@ class VueAdapter(IClientAdapter):
                     ex, a_end, trunc = render_numbered_lines(s_lines, start_line=1, display_start_line=s_start, char_budget=rem_scr)
                     if ex:
                         scr_ex.append(ex)
-                        rules.source_blocks.append(SourceBlockSpec(rel_path=norm_vrel, title="组件脚本", lang="javascript", start_line=s_start, end_line=a_end, truncated=trunc))
+                        spec = SourceBlockSpec(
+                            rel_path=norm_vrel, title="组件脚本", lang="javascript",
+                            start_line=s_start, end_line=a_end, truncated=trunc,
+                        )
+                        scr_specs.append(spec)
+                        rules.source_blocks.append(spec)
                         rem_scr = max(0, rem_scr - sum(len(s_lines[i]) + 1 for i in range(min(len(s_lines), max(0, a_end - s_start + 1)))))
                         any_trunc = any_trunc or trunc
                 if scr_ex:
                     joined = "\n".join(scr_ex)
                     if any_trunc and "... (源码已截断" not in joined:
                         joined += "\n... (源码已截断，可按文件补查)"
-                    rules.raw_snippets.append(f"### 组件脚本 ({vrel})\n```javascript\n{joined}\n```")
+                    scr_snippet = f"### 组件脚本 ({vrel})\n```javascript\n{joined}\n```"
+                    rules.raw_snippets.append(scr_snippet)
+                    if scr_specs:
+                        scr_specs[0].rendered_snippet = scr_snippet
 
             for ename in ("custom.js", "custom.ts"):
                 ep = os.path.join(vdir, ename)
@@ -609,8 +623,13 @@ class VueAdapter(IClientAdapter):
                         clines.pop()
                     if clines:
                         cex, cend, ctrunc = render_numbered_lines(clines, start_line=1, char_budget=5000, truncation_hint="// ... (custom.js 已截断)")
-                        rules.raw_snippets.append(f"{tag}\n```javascript\n{cex}\n```")
-                        rules.source_blocks.append(SourceBlockSpec(rel_path=erel, title="配置文件", lang="javascript", start_line=1, end_line=cend, truncated=ctrunc))
+                        cfg_snippet = f"{tag}\n```javascript\n{cex}\n```"
+                        rules.raw_snippets.append(cfg_snippet)
+                        rules.source_blocks.append(SourceBlockSpec(
+                            rel_path=erel, title="配置文件", lang="javascript",
+                            start_line=1, end_line=cend, truncated=ctrunc,
+                            rendered_snippet=cfg_snippet,
+                        ))
         return rules
 
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:

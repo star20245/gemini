@@ -384,14 +384,14 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
                         {
                             "unit_id": "U1",
                             "unit_name": "订单查询",
-                            "route_paths": [f"POST /api/order/op{i}" for i in range(5)],
+                            "route_ids": ["R01", "R02", "R03", "R04", "R05"],
                             "frontend_files": ["src/pages/Orders.tsx"],
                             "frontend_focus": "列表筛选区",
                         },
                         {
                             "unit_id": "U2",
                             "unit_name": "订单审批",
-                            "route_paths": [f"POST /api/audit/op{i}" for i in range(5, 10)],
+                            "route_ids": ["R06", "R07", "R08", "R09", "R10"],
                             "frontend_files": ["src/pages/Orders.tsx"],
                             "frontend_focus": "审批弹窗",
                         },

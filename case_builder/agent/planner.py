@@ -2,20 +2,59 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
 from ..context.models import EntryContext
 from ..llm.entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
-from ..workspace.normalizer import PathNormalizer
-from .prompts import _S1_DECOMPOSE_SYSTEM_PROMPT
+from ..workspace import BackendSlice
+from .prompts import build_s1_decompose_prompt
 
 logger = logging.getLogger(__name__)
+_ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
+
+
+def _format_display_route(s: BackendSlice) -> str:
+    rp = (s.route_path or s.route_name or "").strip()
+    rm = (s.route_method or "").strip().upper()
+    if rm and rp and not rp.upper().startswith(f"{rm} "):
+        return f"{rm} {rp}"
+    return rp or rm
+
+
+def _normalize_route_id(raw_id: str, valid_ids: Dict[str, BackendSlice]) -> Optional[str]:
+    tok = (raw_id or "").strip().upper()
+    if not tok:
+        return None
+    if tok in valid_ids:
+        return tok
+    m = _ROUTE_ID_RE.match(tok)
+    if m:
+        padded = f"R{int(m.group(1)):02d}"
+        if padded in valid_ids:
+            return padded
+    return None
+
+
+def _path_segments(s: BackendSlice) -> List[str]:
+    rp = (s.route_path or s.route_name or "").strip().lower()
+    return [seg for seg in rp.split("/") if seg]
+
+
+def _common_prefix_len(a: List[str], b: List[str]) -> int:
+    common = 0
+    for sa, sb in zip(a, b):
+        if sa == sb:
+            common += 1
+        else:
+            break
+    return common
 
 
 class ProgressivePlanner:
-    """Decides when to decompose a heavy entry, invokes S1 LLM planning, and reconciles route assignments."""
+    """Decides when to decompose a heavy entry, invokes S1 LLM planning, and reconciles route ID assignments."""
 
     DEFAULT_MAX_UNITS = 8
     DEFAULT_MAX_ROUTES_PER_UNIT = 6
@@ -79,62 +118,45 @@ class ProgressivePlanner:
         plan: PageBehaviorPlan,
         ctx: EntryContext,
         *,
-        normalizer: Optional[PathNormalizer] = None,
+        route_index: Optional[Dict[str, BackendSlice]] = None,
         policy: Optional[ProgressivePolicy] = None,
     ) -> Optional[PageBehaviorPlan]:
-        """Deterministically guarantee 100% non-overlapping (method, path) route assignment and balanced non-empty units."""
-        eff_norm = normalizer or PathNormalizer()
-        all_slices = list(ctx.backend_slices)
-        canon_specs: List[Tuple[str, str, str, str]] = []
-        seen_canon: Set[str] = set()
-        for s in all_slices:
-            rp = (s.route_path or s.route_name or "").strip()
-            if not rp:
-                continue
-            rm = (s.route_method or "").strip().upper()
-            canon = f"{rm} {rp}" if rm and not rp.upper().startswith(f"{rm} ") else rp
-            ck = canon.lower()
-            if ck in seen_canon:
-                continue
-            seen_canon.add(ck)
-            canon_specs.append((canon, rm, rp.lower(), (s.controller_file or "").lower()))
-        if not canon_specs:
+        """Deterministically guarantee 100% non-overlapping S0 route_id assignment and balanced non-empty units."""
+        effective_index: Dict[str, BackendSlice] = (
+            dict(route_index)
+            if route_index is not None
+            else {f"R{idx:02d}": s for idx, s in enumerate(ctx.backend_slices, 1)}
+        )
+        if not effective_index:
             return None
 
-        canon_by_exact = {canon.lower(): canon for canon, _, _, _ in canon_specs}
-        ctrl_by_canon = {canon.lower(): ctrl for canon, _, _, ctrl in canon_specs}
-        assigned_lower: Set[str] = set()
+        ctrl_by_id = {
+            rid: (s.controller_file or "").strip().lower()
+            for rid, s in effective_index.items()
+        }
+        segs_by_id = {
+            rid: _path_segments(s)
+            for rid, s in effective_index.items()
+        }
+
+        assigned: Set[str] = set()
         clean_units: List[BehaviorUnitPlan] = []
         default_fe = [ctx.entry.component_path] if ctx.entry.component_path else []
 
-        def _match_unassigned(raw_rp: str) -> Optional[str]:
-            txt = (raw_rp or "").strip()
-            if not txt:
-                return None
-            tl = txt.lower()
-            if tl in canon_by_exact and tl not in assigned_lower:
-                return canon_by_exact[tl]
-            for canon, sm, sp_l, _ in canon_specs:
-                if canon.lower() in assigned_lower:
-                    continue
-                if eff_norm.routes_match(txt, sp_l, method_b=sm) or eff_norm.routes_match(txt, canon):
-                    return canon
-            return None
-
         for u in plan.units:
-            kept_routes: List[str] = []
-            for raw_rp in u.route_paths or []:
-                matched_canon = _match_unassigned(raw_rp)
-                if matched_canon and matched_canon.lower() not in assigned_lower:
-                    assigned_lower.add(matched_canon.lower())
-                    kept_routes.append(matched_canon)
-            if not kept_routes:
+            kept_ids: List[str] = []
+            for raw_rid in u.route_ids or []:
+                norm_rid = _normalize_route_id(raw_rid, effective_index)
+                if norm_rid and norm_rid not in assigned:
+                    assigned.add(norm_rid)
+                    kept_ids.append(norm_rid)
+            if not kept_ids:
                 continue
             fe_files = [f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe)
             clean_units.append(BehaviorUnitPlan(
                 unit_id=f"U{len(clean_units) + 1}",
                 unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
-                route_paths=kept_routes,
+                route_ids=kept_ids,
                 frontend_files=fe_files,
                 frontend_focus=(u.frontend_focus or "").strip(),
             ))
@@ -142,111 +164,87 @@ class ProgressivePlanner:
         if len(clean_units) < 2:
             return None
 
-        # Assign any omitted routes to the best matching unit (same controller file or longest shared path prefix)
-        for canon, _, sp_l, c_ctrl in canon_specs:
-            cl = canon.lower()
-            if cl in assigned_lower:
+        # Assign omitted route_ids by (has_same_ctrl, max_common_prefix, -len(unit.route_ids))
+        for rid in effective_index:
+            if rid in assigned:
                 continue
-            best_u = clean_units[0]
-            best_score = -1
-            for u in clean_units:
-                score = 0
-                for ur in u.route_paths:
-                    if c_ctrl and ctrl_by_canon.get(ur.lower(), "") == c_ctrl:
-                        score += 10
-                    _, ur_p = PathNormalizer.split_route_spec(ur)
-                    segs_a = [seg for seg in sp_l.split("/") if seg]
-                    segs_b = [seg for seg in ur_p.lower().split("/") if seg]
-                    common = 0
-                    for sa, sb in zip(segs_a, segs_b):
-                        if sa == sb:
-                            common += 1
-                        else:
-                            break
-                    score = max(score, common)
-                if score > best_score:
-                    best_score = score
-                    best_u = u
-            best_u.route_paths.append(canon)
-            assigned_lower.add(cl)
+            c_ctrl = ctrl_by_id.get(rid, "")
+            segs_a = segs_by_id.get(rid, [])
 
-        max_units, max_per_unit = ProgressivePlanner.unit_capacity_bounds(len(canon_specs), policy=policy)
+            def _omitted_score(unit: BehaviorUnitPlan) -> Tuple[int, int, int]:
+                has_same_ctrl = int(
+                    bool(c_ctrl)
+                    and any(ctrl_by_id.get(ur, "") == c_ctrl for ur in unit.route_ids)
+                )
+                max_prefix = max(
+                    (_common_prefix_len(segs_a, segs_by_id.get(ur, [])) for ur in unit.route_ids),
+                    default=0,
+                )
+                return (has_same_ctrl, max_prefix, -len(unit.route_ids))
+
+            best_u = max(clean_units, key=_omitted_score)
+            best_u.route_ids.append(rid)
+            assigned.add(rid)
+
+        max_units, max_per_unit = ProgressivePlanner.unit_capacity_bounds(len(effective_index), policy=policy)
 
         # Cap at max_units by preferring same-controller adjacent pairs first, then smallest adjacent pair
         while len(clean_units) > max_units:
             def _merge_cost(i: int) -> Tuple[int, int]:
-                c_a = {ctrl_by_canon.get(r.lower(), "") for r in clean_units[i].route_paths} - {""}
-                c_b = {ctrl_by_canon.get(r.lower(), "") for r in clean_units[i + 1].route_paths} - {""}
+                c_a = {ctrl_by_id.get(r, "") for r in clean_units[i].route_ids} - {""}
+                c_b = {ctrl_by_id.get(r, "") for r in clean_units[i + 1].route_ids} - {""}
                 diff_ctrl_penalty = 0 if (c_a & c_b) else 1
-                return (diff_ctrl_penalty, len(clean_units[i].route_paths) + len(clean_units[i + 1].route_paths))
+                return (diff_ctrl_penalty, len(clean_units[i].route_ids) + len(clean_units[i + 1].route_ids))
 
             min_idx = min(range(len(clean_units) - 1), key=_merge_cost)
             a_u = clean_units[min_idx]
             b_u = clean_units.pop(min_idx + 1)
             a_u.unit_name = f"{a_u.unit_name}与{b_u.unit_name}"
-            a_u.route_paths.extend(b_u.route_paths)
+            a_u.route_ids.extend(b_u.route_ids)
             a_u.frontend_files = list(dict.fromkeys([*a_u.frontend_files, *b_u.frontend_files]))
             a_u.frontend_focus = "；".join(filter(None, [a_u.frontend_focus, b_u.frontend_focus]))
 
         # Split any overloaded unit (> max_per_unit) along controller boundary first
         while len(clean_units) < max_units:
             heavy_idx = next(
-                (i for i, u in enumerate(clean_units) if len(u.route_paths) > max_per_unit),
+                (i for i, u in enumerate(clean_units) if len(u.route_ids) > max_per_unit),
                 None,
             )
             if heavy_idx is None:
                 break
             hu = clean_units[heavy_idx]
             by_ctrl: Dict[str, List[str]] = {}
-            for rp in hu.route_paths:
-                ck = ctrl_by_canon.get(rp.lower(), "") or "default"
-                by_ctrl.setdefault(ck, []).append(rp)
+            for rid in hu.route_ids:
+                ck = ctrl_by_id.get(rid, "") or "default"
+                by_ctrl.setdefault(ck, []).append(rid)
             if len(by_ctrl) >= 2:
                 ordered_groups = sorted(by_ctrl.values(), key=len, reverse=True)
-                left_routes: List[str] = list(ordered_groups[0])
-                right_routes: List[str] = []
+                left_ids: List[str] = list(ordered_groups[0])
+                right_ids: List[str] = []
                 for grp in ordered_groups[1:]:
-                    if len(left_routes) + len(grp) <= max_per_unit and len(right_routes) > 0:
-                        left_routes.extend(grp)
+                    if len(left_ids) + len(grp) <= max_per_unit and len(right_ids) > 0:
+                        left_ids.extend(grp)
                     else:
-                        right_routes.extend(grp)
+                        right_ids.extend(grp)
             else:
-                mid = len(hu.route_paths) // 2
-                left_routes, right_routes = hu.route_paths[:mid], hu.route_paths[mid:]
-            if not left_routes or not right_routes:
+                mid = len(hu.route_ids) // 2
+                left_ids, right_ids = hu.route_ids[:mid], hu.route_ids[mid:]
+            if not left_ids or not right_ids:
                 break
-            hu.route_paths = left_routes
+            hu.route_ids = left_ids
             orig_name = hu.unit_name
             hu.unit_name = f"{orig_name}（A）"
             clean_units.insert(heavy_idx + 1, BehaviorUnitPlan(
                 unit_id="",
                 unit_name=f"{orig_name}（B）",
-                route_paths=right_routes,
+                route_ids=right_ids,
                 frontend_files=list(hu.frontend_files),
                 frontend_focus=hu.frontend_focus,
             ))
 
-        # Final invariant guard: every surviving unit must match >= 1 real BackendSlice via routes_match
-        def _matches_any_slice(rp: str) -> bool:
-            for s in all_slices:
-                sp = (s.route_path or s.route_name or "").strip()
-                sm = (s.route_method or "").strip().upper()
-                if sp and (
-                    eff_norm.routes_match(rp, sp, method_b=sm)
-                    or (s.route_name and eff_norm.routes_match(rp, s.route_name, method_b=sm))
-                ):
-                    return True
-            return False
-
-        clean_units = [
-            u for u in clean_units
-            if u.route_paths and any(_matches_any_slice(rp) for rp in u.route_paths)
-        ]
-        if len(clean_units) < 2:
-            return None
-
         for idx, u in enumerate(clean_units, 1):
             u.unit_id = f"U{idx}"
+            u.route_paths = [_format_display_route(effective_index[rid]) for rid in u.route_ids]
 
         return PageBehaviorPlan(
             page_summary=(plan.page_summary or "").strip(),
@@ -256,8 +254,14 @@ class ProgressivePlanner:
 
     def decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
         fact_index = context_builder.build_lightweight_fact_index(ctx)
+        route_index = (
+            context_builder.progressive.build_route_index(ctx)
+            if hasattr(context_builder, "progressive")
+            else None
+        )
+        system_prompt = build_s1_decompose_prompt(self.policy.max_routes_per_unit)
         msgs = [
-            {"role": "system", "content": _S1_DECOMPOSE_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": fact_index},
         ]
         try:
@@ -265,23 +269,36 @@ class ProgressivePlanner:
             for attempt in range(2):
                 with llm_call_stage("EXPLORE"):
                     turn = self.provider.chat_turn(
-                        msgs, temperature=0.1, max_tokens=4096, reasoning_effort="none", response_schema=PageBehaviorPlan,
+                        msgs,
+                        temperature=0.1,
+                        max_tokens=4096,
+                        reasoning_effort="none",
+                        response_schema=PageBehaviorPlan,
                     )
                 if not turn.truncated and isinstance(turn.parsed_dict, dict):
                     break
                 if attempt == 0:
                     msgs = list(msgs) + [
                         {"role": "assistant", "content": (turn.content or "")[:400]},
-                        {"role": "user", "content": "上轮输出未解析为合法 JSON 对象，请仅输出单个以 `{` 开头、`}` 结尾且符合模板字段名的合法 JSON 对象，严禁输出任何解释文本或 Markdown 说明。"},
+                        {
+                            "role": "user",
+                            "content": (
+                                "上轮输出未解析为合法 JSON 对象，请仅输出单个以 `{` 开头、`}` 结尾且符合模板字段名的合法 JSON 对象，"
+                                "严禁输出任何解释文本或 Markdown 说明。"
+                            ),
+                        },
                     ]
             if turn is None or turn.truncated or not isinstance(turn.parsed_dict, dict):
-                logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", getattr(turn, "truncated", None))
+                logger.warning(
+                    "[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式",
+                    getattr(turn, "truncated", None),
+                )
                 return None, fact_index
             raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
             return self.reconcile_behavior_plan(
                 raw_plan,
                 ctx,
-                normalizer=getattr(context_builder, "normalizer", None),
+                route_index=route_index,
                 policy=self.policy,
             ), fact_index
         except GatewayRequestError:

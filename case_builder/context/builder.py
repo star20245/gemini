@@ -192,20 +192,8 @@ class ContextBuilder:
             max_single_snippet_chars=init_max_single_chars,
             to_project_rel=self._to_project_rel,
         )
-        self.progressive = ProgressiveProjector(
-            formatter=self.formatter,
-            normalizer=self.normalizer,
-            client_root=self.client_root,
-            client_index=self.client_index,
-            graph_store=self.graph_store,
-            client_adapter=self.client_adapter,
-            catalog=self.catalog,
-            registered_routes=self.registered_routes,
-            project_config=self.project_config,
-            policy=self.progressive_policy,
-            to_project_rel=self._to_project_rel,
-            detect_anomalies_fn=detect_anomalies,
-        )
+        self._detect_anomalies = detect_anomalies
+        self.progressive = ProgressiveProjector(self)
 
     def _to_project_rel(self, client_rel: str) -> str:
         raw = (client_rel or "").replace("\\", "/").lstrip("./")
@@ -468,14 +456,14 @@ class ContextBuilder:
         return self.progressive.build_lightweight_fact_index(ctx)
 
     def build_unit_context(
-        self, ctx: EntryContext, *, unit_id: str, unit_name: str, route_paths: List[str],
+        self, ctx: EntryContext, *, unit_id: str, unit_name: str, route_ids: List[str],
         frontend_files: List[str], frontend_focus: str = "", shared_context: str = "",
-        sibling_units_summary: str = "", allow_full_fallback: bool = False,
+        sibling_units_summary: str = "",
     ) -> EntryContext:
         return self.progressive.build_unit_context(
-            ctx, unit_id=unit_id, unit_name=unit_name, route_paths=route_paths,
+            ctx, unit_id=unit_id, unit_name=unit_name, route_ids=route_ids,
             frontend_files=frontend_files, frontend_focus=frontend_focus, shared_context=shared_context,
-            sibling_units_summary=sibling_units_summary, allow_full_fallback=allow_full_fallback,
+            sibling_units_summary=sibling_units_summary,
         )
 
     @staticmethod

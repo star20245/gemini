@@ -906,13 +906,13 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     class ProgressiveProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             if response_schema is PageBehaviorPlan:
-                # Deliberately omit /api/file/op4 and duplicate /api/file/op0 across units to verify _reconcile_behavior_plan
+                # Deliberately omit R05 and duplicate R01 across units to verify reconcile_behavior_plan
                 return TurnResponse(parsed_dict={
                     "page_summary": "文件与目录工作台",
                     "shared_context": "共享知识库 ID",
                     "units": [
-                        {"unit_id": "U1", "unit_name": "文件操作", "route_paths": [f"/api/file/op{i}" for i in range(4)], "frontend_files": ["src/pages/UserPage.tsx"]},
-                        {"unit_id": "U2", "unit_name": "目录维护", "route_paths": ["/api/file/op0"] + [f"/api/tree/op{i}" for i in range(5, 10)], "frontend_files": ["src/pages/UserPage.tsx"]},
+                        {"unit_id": "U1", "unit_name": "文件操作", "route_ids": ["R01", "R02", "R03", "R04"], "frontend_files": ["src/pages/UserPage.tsx"]},
+                        {"unit_id": "U2", "unit_name": "目录维护", "route_ids": ["R01", "R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
                     ],
                 })
             if response_schema is SrsDraftOutput:
@@ -1154,19 +1154,21 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     assert len(merged.test_cases) == 5
 
 
-def test_reconcile_behavior_plan_custom_suffix_and_rpc_route_ssot():
-    """_reconcile_behavior_plan reuses PathNormalizer.routes_match for custom suffixes & RPC/EVENT routes; prompts stay neutral."""
+def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
+    """reconcile_behavior_plan binds route_ids deterministically and backfills HTTP/RPC/EVENT display routes; prompts stay neutral."""
+    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.prompts import build_s1_decompose_prompt
     from case_builder.agent.runner import _S1_DECOMPOSE_SYSTEM_PROMPT, _SHARED_EXAMPLES
     from case_builder.context.builder import BackendSlice, EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
-    from case_builder.workspace import PathNormalizer
 
     assert "控制器" not in _S1_DECOMPOSE_SYSTEM_PROMPT
     assert ".do" not in _S1_DECOMPOSE_SYSTEM_PROMPT
     assert ".do" not in json.dumps(_SHARED_EXAMPLES, ensure_ascii=False)
+    assert "route_ids" in _S1_DECOMPOSE_SYSTEM_PROMPT
+    assert "1~4 条强关联路由" in build_s1_decompose_prompt(4)
 
-    norm = PathNormalizer(context_paths=["/erp"], strip_suffixes=[".act"])
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
         ui_rules=UIRules(), network_calls=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
@@ -1180,14 +1182,15 @@ def test_reconcile_behavior_plan_custom_suffix_and_rpc_route_ssot():
         page_summary="订单与事件",
         shared_context="",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="订单保存", route_paths=["POST /api/order/save.act"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_paths=["RPC OrderService.create", "EVENT order:paid"]),
+            BehaviorUnitPlan(unit_id="U1", unit_name="订单保存", route_ids=["r1"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_ids=["R02", "R03"]),
         ],
     )
-    from case_builder.agent.planner import ProgressivePlanner
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, normalizer=norm)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
     assert rec is not None
+    assert rec.units[0].route_ids == ["R01"]
     assert rec.units[0].route_paths == ["POST /erp/order/save"]
+    assert rec.units[1].route_ids == ["R02", "R03"]
     assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
 
 
@@ -1455,32 +1458,72 @@ def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
         ],
     )
 
-    # Case 1: Only 1 unit maps to real slices, other unit has only fabricated routes -> returns None (single-pass fallback)
+    # Case 1: Only 1 unit maps to real S0 route_ids, other unit has only invalid IDs -> returns None (single-pass fallback)
     plan_one_valid = PageBehaviorPlan(
         page_summary="订单",
         shared_context="",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_paths=["POST /orders/create"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉路由", route_paths=["POST /phantom/does-not-exist"]),
+            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_ids=["R01"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉路由", route_ids=["R99", "BAD_ID"]),
         ],
     )
     assert ProgressivePlanner.reconcile_behavior_plan(plan_one_valid, ctx) is None
 
-    # Case 2: 2 valid units + 1 phantom unit -> phantom unit dropped, 2 surviving units renumbered U1..U2 and match real slices
+    # Case 2: 2 valid units + 1 phantom unit + duplicate & invalid IDs -> phantom dropped, 2 surviving units non-empty
     plan_two_valid = PageBehaviorPlan(
         page_summary="订单",
         shared_context="",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_paths=["POST /orders/create", "GET /phantom/skip"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉空单元", route_paths=["DELETE /phantom/only"]),
-            BehaviorUnitPlan(unit_id="U3", unit_name="删除", route_paths=["DELETE /orders/remove"]),
+            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_ids=["R01", "R99"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉空单元", route_ids=["R88"]),
+            BehaviorUnitPlan(unit_id="U3", unit_name="删除", route_ids=["R01", "R02"]),
         ],
     )
     rec = ProgressivePlanner.reconcile_behavior_plan(plan_two_valid, ctx)
     assert rec is not None
     assert [u.unit_id for u in rec.units] == ["U1", "U2"]
+    assert rec.units[0].route_ids == ["R01"]
     assert rec.units[0].route_paths == ["POST /orders/create"]
+    assert rec.units[1].route_ids == ["R02"]
     assert rec.units[1].route_paths == ["DELETE /orders/remove"]
+
+
+def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respects_policy_cap():
+    """Omitted route_ids break ties by -len(unit.route_ids) (smaller unit wins) and split honors policy.max_routes_per_unit."""
+    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.config import ProgressivePolicy
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.workspace import BackendSlice
+
+    # 5 routes in same controller & same /orders prefix: U1 has 3 routes, U2 has 1 route, R05 omitted -> R05 MUST go to U2
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        backend_slices=[
+            BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/orders/op{i}", route_name=f"POST /orders/op{i}", matched=True, controller_file="OrderCtrl.java", controller_line=i * 10)
+            for i in range(1, 6)
+        ],
+    )
+    plan = PageBehaviorPlan(
+        page_summary="订单",
+        shared_context="",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="大单元", route_ids=["R01", "R02", "R03"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="小单元", route_ids=["R04"]),
+        ],
+    )
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=4))
+    assert rec is not None
+    assert rec.units[0].route_ids == ["R01", "R02", "R03"]
+    assert rec.units[1].route_ids == ["R04", "R05"]
+
+    # With max_routes_per_unit=2, U1 (3 routes) splits deterministically
+    rec_split = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=2))
+    assert rec_split is not None
+    assert len(rec_split.units) == 3
+    assert all(len(u.route_ids) <= 2 for u in rec_split.units)
 
 
 

@@ -4,49 +4,30 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
-from ..config import ProgressivePolicy, ProjectConfig
-from ..frontend import IClientAdapter, NetworkCall
-from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
-from .catalog import DictCatalog
-from .formatter import SliceFormatter, is_executable_kind, is_write_slice, is_xml_snippet
-from .models import AnomalySignal, EntryContext, USER_PROMPT_TEMPLATE
+from ..config import ProgressivePolicy
+from ..frontend import NetworkCall
+from ..workspace import BackendSlice
+from .formatter import is_executable_kind, is_write_slice, is_xml_snippet
+from .models import EntryContext, USER_PROMPT_TEMPLATE
+
+if TYPE_CHECKING:
+    from .builder import ContextBuilder
 
 logger = logging.getLogger(__name__)
+_ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
 
 
 class ProgressiveProjector:
     """Projects a full EntryContext into S0 lightweight fact indices and isolated S2 unit contexts."""
 
-    def __init__(
-        self,
-        *,
-        formatter: SliceFormatter,
-        normalizer: PathNormalizer,
-        client_root: str,
-        client_index: RepoIndex,
-        graph_store: GraphStore,
-        client_adapter: IClientAdapter,
-        catalog: DictCatalog,
-        registered_routes: List[Dict[str, Any]],
-        project_config: ProjectConfig,
-        policy: ProgressivePolicy,
-        to_project_rel: Callable[[str], str],
-        detect_anomalies_fn: Callable[..., List[AnomalySignal]],
-    ) -> None:
-        self.formatter = formatter
-        self.normalizer = normalizer
-        self.client_root = client_root
-        self.client_index = client_index
-        self.graph_store = graph_store
-        self.client_adapter = client_adapter
-        self.catalog = catalog
-        self.registered_routes = registered_routes
-        self.project_config = project_config
-        self.policy = policy
-        self._to_project_rel = to_project_rel
-        self._detect_anomalies = detect_anomalies_fn
+    def __init__(self, builder: "ContextBuilder") -> None:
+        self._builder = builder
+
+    @property
+    def policy(self) -> ProgressivePolicy:
+        return self._builder.progressive_policy
 
     @staticmethod
     def compact_module_label(path: str) -> str:
@@ -58,16 +39,17 @@ class ProgressiveProjector:
 
     def select_representative_leaf(self, s: BackendSlice) -> Optional[Any]:
         """Select the most semantically representative executable method in a route slice using pure structural signals."""
+        formatter = self._builder.formatter
         exec_items = [
             it for it in s.call_tree
             if it.depth > 0
-            and not self.formatter.is_noise_call_item(it)
+            and not formatter.is_noise_call_item(it)
             and not is_xml_snippet(it.file_path, it.kind)
             and is_executable_kind(it.kind)
         ]
         if not exec_items:
             return None
-        # Within the same source file, keep the shallowest entry method(s) to avoid picking deeper private helpers over the class's primary entry
+        # Within the same source file, keep the shallowest entry method(s) to avoid picking deeper private helpers
         min_depth_by_file: Dict[str, int] = {}
         for it in exec_items:
             fp = (it.file_path or "").replace("\\", "/").lower()
@@ -113,10 +95,11 @@ class ProgressiveProjector:
         ctx: EntryContext,
     ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
         """Deterministically group backend slices by (frontend_callsite_file, backend_module_path)."""
+        formatter = self._builder.formatter
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
         route_rows: List[Tuple[str, str, str, str, BackendSlice, List[str]]] = []
         for s in ctx.backend_slices:
-            callsites = self.formatter.find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
+            callsites = formatter.find_frontend_callsites(s, ctx.network_calls, ctx.ui_rules)
             first_fe = (
                 callsites[0].split("`")[1].split(":")[0].replace("\\", "/")
                 if (callsites and "`" in callsites[0])
@@ -139,8 +122,20 @@ class ProgressiveProjector:
             clusters.setdefault((fe_f, ctrl_p), []).append((s, cs))
         return clusters
 
+    def build_route_index(self, ctx: EntryContext) -> Dict[str, BackendSlice]:
+        """Return the canonical S0 route_id ('R01'..'Rnn') -> BackendSlice mapping matching build_lightweight_fact_index."""
+        clusters = self.compute_fact_clusters(ctx)
+        index: Dict[str, BackendSlice] = {}
+        r_idx = 0
+        for items in clusters.values():
+            for s, _ in items:
+                r_idx += 1
+                index[f"R{r_idx:02d}"] = s
+        return index
+
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
         """S0: 0-LLM lightweight fact index (~3k-8k chars) for progressive disclosure decomposition."""
+        builder = self._builder
         lines: List[str] = [
             f"## 页面骨架事实索引: {ctx.entry.entry_title} (`{ctx.entry.route_path}`)",
             f"- 入口文件: `{ctx.entry.component_path}`",
@@ -158,17 +153,17 @@ class ProgressiveProjector:
         if fe_files:
             lines.append("\n### 前端文件大纲")
             for idx, rel in enumerate(fe_files[:12]):
-                lc = self.client_index.line_count(rel)
+                lc = builder.client_index.line_count(rel)
                 sym_str = ""
                 syms: List[Dict[str, Any]] = []
-                if self.graph_store.is_indexed():
-                    syms = self.graph_store.get_file_symbols(self._to_project_rel(rel), limit=12)
+                if builder.graph_store.is_indexed():
+                    syms = builder.graph_store.get_file_symbols(builder._to_project_rel(rel), limit=12)
                     if syms:
                         sym_str = " | 符号: " + ", ".join(f"{s['name']}(L{s['start_line']}-{s['end_line']})" for s in syms)
                 if lc is not None and lc >= 120:
                     fine_syms = [s for s in syms if (s["end_line"] - s["start_line"]) < int(lc * 0.8)]
                     if len(fine_syms) < 3:
-                        if outline := self.client_adapter.extract_component_outline(self.client_root, rel):
+                        if outline := builder.client_adapter.extract_component_outline(builder.client_root, rel):
                             sym_str += f" | {outline}"
                 lines.append(f"- [{'主入口' if idx == 0 else '关联文件'}] `{rel}` ({f'{lc} 行' if lc is not None else '未知行数'}{sym_str})")
 
@@ -180,13 +175,14 @@ class ProgressiveProjector:
         lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端模块预聚簇)")
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
         clusters = self.compute_fact_clusters(ctx)
+        large_cluster_threshold = self.policy.max_routes_per_unit
 
         r_idx = 0
         for (fe_f, ctrl_p), items in clusters.items():
             is_sub_comp = bool(fe_f and entry_fe_norm and fe_f.lower() != entry_fe_norm)
             if is_sub_comp and len(items) >= 3:
                 tag = "独立子组件簇 · 单独成单元，不与主入口混装"
-            elif len(items) > 6:
+            elif len(items) > large_cluster_threshold:
                 tag = "大模块簇 · 请按交互闭环拆分为多个纯净单元"
             elif len(items) >= 2:
                 tag = "独立模块原子簇 · 保持完整或仅与强调用闭环路由合并"
@@ -213,10 +209,11 @@ class ProgressiveProjector:
 
     def estimate_dynamic_backend_budget(self, slices: List[BackendSlice], *, ceiling: Optional[int] = None) -> int:
         """Estimate backend prompt budget from actual executable [start_line, end_line] snippet sizes."""
+        formatter = self._builder.formatter
         eff_ceiling = self.policy.unit_backend_budget_ceiling if ceiling is None else int(ceiling)
         seen: Set[Tuple[str, int, int]] = set()
         exec_chars = 0
-        max_single = self.formatter.max_single_snippet_chars
+        max_single = formatter.max_single_snippet_chars
         for s in slices or []:
             for it in s.call_tree:
                 if not it.code_snippet or not is_executable_kind(it.kind) or is_xml_snippet(it.file_path, it.kind):
@@ -225,7 +222,7 @@ class ProgressiveProjector:
                 if k not in seen:
                     seen.add(k)
                     exec_chars += min(len(it.code_snippet), max_single)
-        floor = self.formatter.max_backend_slice_chars
+        floor = formatter.max_backend_slice_chars
         if exec_chars <= 0:
             return floor
         return min(max(floor, eff_ceiling), max(floor, int(exec_chars * 1.15) + 4_000))
@@ -236,44 +233,42 @@ class ProgressiveProjector:
         *,
         unit_id: str,
         unit_name: str,
-        route_paths: List[str],
+        route_ids: List[str],
         frontend_files: List[str],
         frontend_focus: str = "",
         shared_context: str = "",
         sibling_units_summary: str = "",
-        allow_full_fallback: bool = False,
     ) -> EntryContext:
-        """Build a self-contained EntryContext for one Behavior Unit with a dedicated backend budget."""
-        cleaned_targets = [raw_p.strip() for raw_p in route_paths if raw_p and raw_p.strip()]
+        """Build a self-contained EntryContext for one Behavior Unit via exact S0 route_ids and SourceBlockSpec."""
+        builder = self._builder
+        formatter = builder.formatter
+        normalizer = builder.normalizer
 
-        def _slice_matches(s: BackendSlice) -> bool:
-            sp = (s.route_path or s.route_name or "").strip()
-            sm = (s.route_method or "").strip().upper()
-            return any(
-                self.normalizer.routes_match(raw_t, sp, method_b=sm)
-                or (s.route_name and self.normalizer.routes_match(raw_t, s.route_name, method_b=sm))
-                for raw_t in cleaned_targets
-            )
+        route_index = self.build_route_index(ctx)
+        unit_slices: List[BackendSlice] = []
+        seen_rids: Set[str] = set()
+        for raw_rid in route_ids or []:
+            tok = (raw_rid or "").strip().upper()
+            if tok not in route_index:
+                m = _ROUTE_ID_RE.match(tok)
+                if m:
+                    tok = f"R{int(m.group(1)):02d}"
+            if tok in route_index and tok not in seen_rids:
+                seen_rids.add(tok)
+                unit_slices.append(route_index[tok])
 
-        unit_slices = [s for s in ctx.backend_slices if _slice_matches(s)]
         if not unit_slices:
-            if allow_full_fallback:
-                logger.warning(
-                    "[ProgressiveProjector] 单元 %s (%s) 路由过滤命中 0 条切片 (targets=%s)，回退为整页 %d 条切片。",
-                    unit_id, unit_name, cleaned_targets[:5], len(ctx.backend_slices),
-                )
-                unit_slices = list(ctx.backend_slices)
-            else:
-                logger.warning(
-                    "[ProgressiveProjector] 单元 %s (%s) 路由过滤命中 0 条切片 (targets=%s)，已禁用整页回退，保留空切片上下文。",
-                    unit_id, unit_name, cleaned_targets[:5],
-                )
-                unit_slices = []
+            logger.warning(
+                "[ProgressiveProjector] 单元 %s (%s) 路由编号命中 0 条切片 (route_ids=%s)，保留空切片上下文。",
+                unit_id,
+                unit_name,
+                list(route_ids or [])[:8],
+            )
 
         unit_calls: List[NetworkCall] = [
             nc for nc in ctx.network_calls
             if any(
-                self.normalizer.routes_match(
+                normalizer.routes_match(
                     nc.path or "",
                     s.route_path or s.route_name or "",
                     method_a=nc.method,
@@ -305,18 +300,17 @@ class ProgressiveProjector:
             return False
 
         unit_blocks = [sb for sb in ctx.ui_rules.source_blocks if _fe_selected(sb.rel_path)]
-        unit_snips: List[str] = []
-        for snip in ctx.ui_rules.raw_snippets:
-            first_line = snip.splitlines()[0] if snip else ""
-            m = re.search(r"\(([^()]+)\)", first_line)
-            if m and _fe_selected(m.group(1)):
-                unit_snips.append(snip)
-        if not unit_snips:
-            unit_blocks = [sb for sb in ctx.ui_rules.source_blocks if sb.rel_path.replace("\\", "/").lower() == entry_rel_l] or list(ctx.ui_rules.source_blocks)
-            unit_snips = [
-                snip for snip in ctx.ui_rules.raw_snippets
-                if entry_rel_l and entry_rel_l in (snip.splitlines()[0].replace("\\", "/").lower() if snip else "")
-            ] or list(ctx.ui_rules.raw_snippets)
+        if not unit_blocks and ctx.ui_rules.source_blocks:
+            unit_blocks = [
+                sb for sb in ctx.ui_rules.source_blocks
+                if (sb.rel_path or "").replace("\\", "/").lower() == entry_rel_l
+            ] or list(ctx.ui_rules.source_blocks)
+
+        unit_snips = list(dict.fromkeys(
+            sb.rendered_snippet for sb in unit_blocks if sb.rendered_snippet
+        ))
+        if not unit_snips and ctx.ui_rules.raw_snippets and not any(sb.rendered_snippet for sb in ctx.ui_rules.source_blocks):
+            unit_snips = list(ctx.ui_rules.raw_snippets)
 
         unit_ui_rules = ctx.ui_rules.model_copy(update={
             "raw_snippets": unit_snips,
@@ -330,7 +324,7 @@ class ProgressiveProjector:
                 for r in [*(sb.rel_path for sb in unit_blocks if sb.rel_path), *frontend_files]
                 if r
             ))
-            fe_chunks = [txt for rel in unit_fe_rels if (txt := self.client_index.read_text(rel))]
+            fe_chunks = [txt for rel in unit_fe_rels if (txt := builder.client_index.read_text(rel))]
             if unit_snips:
                 fe_chunks.extend(unit_snips)
             unit_fe_corpus = "\n".join(fe_chunks)
@@ -352,19 +346,29 @@ class ProgressiveProjector:
                     unit_unresolved[af] = matched_fns
 
         unit_budget = self.estimate_dynamic_backend_budget(unit_slices)
-        backend_text, included_ranges, unread_index_count, truncated_snippet_count = self.formatter.format_backend_slices_detailed(
+        backend_text, included_ranges, unread_index_count, truncated_snippet_count = formatter.format_backend_slices_detailed(
             unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules, max_slice_chars=unit_budget
         )
-        manifest = self.formatter.build_evidence_manifest(
+        manifest = formatter.build_evidence_manifest(
             ctx.entry, unit_ui_rules, unit_calls, unit_slices, unit_unresolved, set(included_ranges.keys())
         )
         client_snippets = "\n\n".join(unit_snips) if unit_snips else "无额外脚本片段"
-        net_summary = "; ".join(f"{c.method} {c.path}" for c in unit_calls) or "; ".join(f"{s.route_method} {s.route_path}" for s in unit_slices) or "无显式网络调用"
+        net_summary = (
+            "; ".join(f"{c.method} {c.path}" for c in unit_calls)
+            or "; ".join(f"{s.route_method} {s.route_path}" for s in unit_slices)
+            or "无显式网络调用"
+        )
 
-        unit_anomalies = self._detect_anomalies(
-            client_root=self.client_root, entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls,
-            backend_slices=unit_slices, registered_routes=self.registered_routes,
-            project_config=self.project_config, unresolved_api_imports=unit_unresolved, repo_index=self.client_index,
+        unit_anomalies = builder._detect_anomalies(
+            client_root=builder.client_root,
+            entry=ctx.entry,
+            ui_rules=unit_ui_rules,
+            network_calls=unit_calls,
+            backend_slices=unit_slices,
+            registered_routes=builder.registered_routes,
+            project_config=builder.project_config,
+            unresolved_api_imports=unit_unresolved,
+            repo_index=builder.client_index,
         )
 
         scope_banner_parts = [
@@ -374,7 +378,9 @@ class ProgressiveProjector:
             "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 按本单元各接口及深层业务逻辑的真实校验、状态流转、写库与异常分支如实提炼（不设条数压缩上限，严禁跳过任何写接口的深层业务实现），**严禁**编造仅描述“入口层接收参数并透传委派给下游模块，不含额外校验”的低价值规则，遇到委派层请直读下游核心实现。",
         ]
         if frontend_focus:
-            scope_banner_parts.append(f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）")
+            scope_banner_parts.append(
+                f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）"
+            )
         if shared_context:
             scope_banner_parts.append(f"- 页面级共享状态与上下文：\n{shared_context}")
         if sibling_units_summary:
@@ -389,12 +395,16 @@ class ProgressiveProjector:
             client_snippets_text=client_snippets,
             backend_slice_text=backend_text,
         )
-        if skel := self.formatter.format_locked_skeleton(unit_calls, unit_slices):
+        if skel := formatter.format_locked_skeleton(unit_calls, unit_slices):
             prompt += f"\n\n【本单元已锁定的确定性主键骨架 (禁止改名，仅补齐语义字段)】\n{skel}"
         if ctx.menu_breadcrumb:
             prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{ctx.menu_breadcrumb}`"
         if ctx.known_roles:
-            roles_text = self.catalog.format_roles_for_prompt(ctx.entry.route_path, menu_code=ctx.menu_code, menu_name=ctx.entry.entry_title)
+            roles_text = builder.catalog.format_roles_for_prompt(
+                ctx.entry.route_path,
+                menu_code=ctx.menu_code,
+                menu_name=ctx.entry.entry_title,
+            )
             if roles_text:
                 prompt += f"\n\n【参与者角色实证约束】\n{roles_text}"
         if ctx.dict_context_text:
@@ -402,11 +412,23 @@ class ProgressiveProjector:
 
         corpus = "\n\n".join(filter(None, [client_snippets, backend_text]))
         return EntryContext(
-            entry=ctx.entry, ui_rules=unit_ui_rules, network_calls=unit_calls, backend_slices=unit_slices,
-            anomalies=unit_anomalies, unresolved_api_imports=unit_unresolved, user_prompt=prompt,
-            source_corpus=corpus, included_backend_ranges=included_ranges, dict_context_text=ctx.dict_context_text,
-            unresolved_dict_codes=ctx.unresolved_dict_codes, referenced_dict_codes=ctx.referenced_dict_codes,
-            known_roles=ctx.known_roles, menu_breadcrumb=ctx.menu_breadcrumb, menu_code=ctx.menu_code,
-            net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
-            unread_index_count=unread_index_count, truncated_snippet_count=truncated_snippet_count,
+            entry=ctx.entry,
+            ui_rules=unit_ui_rules,
+            network_calls=unit_calls,
+            backend_slices=unit_slices,
+            anomalies=unit_anomalies,
+            unresolved_api_imports=unit_unresolved,
+            user_prompt=prompt,
+            source_corpus=corpus,
+            included_backend_ranges=included_ranges,
+            dict_context_text=ctx.dict_context_text,
+            unresolved_dict_codes=ctx.unresolved_dict_codes,
+            referenced_dict_codes=ctx.referenced_dict_codes,
+            known_roles=ctx.known_roles,
+            menu_breadcrumb=ctx.menu_breadcrumb,
+            menu_code=ctx.menu_code,
+            net_summary=net_summary,
+            supplemental_context=builder.client_adapter.extract_verification_context(corpus),
+            unread_index_count=unread_index_count,
+            truncated_snippet_count=truncated_snippet_count,
         )

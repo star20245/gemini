@@ -128,7 +128,7 @@ class FeatureInvestigator:
             "[Progressive] [%s] S1 拆解为 %d 个业务动作单元: %s",
             ctx.entry.entry_title,
             len(plan.units),
-            " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_paths)}路由)" for u in plan.units),
+            " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_ids)}路由)" for u in plan.units),
         )
         if on_progressive_plan is not None:
             try:
@@ -151,12 +151,11 @@ class FeatureInvestigator:
                 ctx,
                 unit_id=u.unit_id,
                 unit_name=u.unit_name,
-                route_paths=u.route_paths,
+                route_ids=u.route_ids,
                 frontend_files=u.frontend_files,
                 frontend_focus=u.frontend_focus,
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
-                allow_full_fallback=False,
             )
             u_ledger = SourceLedger.from_entry_context(
                 u_ctx,

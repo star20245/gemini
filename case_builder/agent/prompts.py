@@ -61,20 +61,31 @@ def _build_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -
 
 STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
 
-_S1_PLAN_TPL = render_pydantic_prompt_template(PageBehaviorPlan, indent=None)
+_S1_PLAN_TPL = render_pydantic_prompt_template(
+    PageBehaviorPlan,
+    exclude_fields=("route_paths",),
+    field_examples={"units[].route_ids": ["R01", "R02"]},
+    indent=None,
+)
 
-_S1_DECOMPOSE_SYSTEM_PROMPT = f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端模块预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
+
+def build_s1_decompose_prompt(max_routes_per_unit: int = 6) -> str:
+    cap = max(1, int(max_routes_per_unit))
+    return f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端模块预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
 
 【通用拆解原则】
-1. `route_paths` 必须原样取自输入索引中的路由（**带方法前缀**，如 `POST /system/user`、`PUT /system/user`、`IPC get_channels`），**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
+1. `route_ids` 必须严格引用输入索引中的 S0 路由编号（如 `["R01", "R02"]`），**所有后端路由编号必须 100% 分配到各单元，禁止编造、遗漏或跨单元重复**；
 2. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
    - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
    - **独立模块原子簇**：标注为「独立模块原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
-   - **大模块簇**：标注为「大模块簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~6 条强关联路由）；
+   - **大模块簇**：标注为「大模块簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~{cap} 条强关联路由）；
 3. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
 4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
 5. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
 {_S1_PLAN_TPL}"""
+
+
+_S1_DECOMPOSE_SYSTEM_PROMPT = build_s1_decompose_prompt()
 
 
 def serialize_srs_for_stage2(asset: FeatureAsset) -> str:

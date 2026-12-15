@@ -346,11 +346,13 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
     assert "MoveAction.java:execute" in fact_idx
     assert "class MoveFileDto" not in fact_idx
 
+    route_index = builder.progressive.build_route_index(ctx)
+    move_rid = next(rid for rid, sl in route_index.items() if sl.route_path == "/lib/moveFile")
     u_ctx = builder.build_unit_context(
         ctx,
         unit_id="U1",
         unit_name="文件移动",
-        route_paths=["/lib/moveFile"],
+        route_ids=[move_rid],
         frontend_files=["src/pages/LibPage.tsx"],
         frontend_focus="移动弹窗",
         shared_context="klLibId 必填",
@@ -427,15 +429,15 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
         page_summary="测试",
         shared_context="ctx",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="重单元", route_paths=[f"/api/op{i}" for i in range(10)]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="轻单元", route_paths=["/api/op10", "/api/op11"]),
+            BehaviorUnitPlan(unit_id="U1", unit_name="重单元", route_ids=[f"R{i:02d}" for i in range(1, 11)]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="轻单元", route_ids=["R11", "R12"]),
         ],
     )
     from case_builder.agent.planner import ProgressivePlanner
     reconciled = ProgressivePlanner.reconcile_behavior_plan(heavy_plan, ctx)
     assert reconciled is not None
     assert len(reconciled.units) == 3
-    assert all(len(u.route_paths) <= 7 for u in reconciled.units)
+    assert all(len(u.route_ids) <= 6 for u in reconciled.units)
 
 
 def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_path: Path):
@@ -484,16 +486,26 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
         backend_slices=[s_create, s_update, s_delete, s_list],
         anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
+    route_index = builder.progressive.build_route_index(ctx)
+    rid_by_ep = {(s.route_method, s.route_path): rid for rid, s in route_index.items()}
     plan = PageBehaviorPlan(
         page_summary="方案管理",
         shared_context="共享状态",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="新建与修改", route_paths=["POST /kbHealth/plans", "PUT /kbHealth/plans"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="列表与删除", route_paths=["GET /kbHealth/plans/list", "POST /kbHealth/plans/{id}/delete"]),
+            BehaviorUnitPlan(
+                unit_id="U1",
+                unit_name="新建与修改",
+                route_ids=[rid_by_ep[("POST", "/kbHealth/plans")], rid_by_ep[("PUT", "/kbHealth/plans")]],
+            ),
+            BehaviorUnitPlan(
+                unit_id="U2",
+                unit_name="列表与删除",
+                route_ids=[rid_by_ep[("GET", "/kbHealth/plans/list")], rid_by_ep[("POST", "/kbHealth/plans/{id}/delete")]],
+            ),
         ],
     )
     from case_builder.agent.planner import ProgressivePlanner
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, route_index=route_index)
     assert rec is not None
     all_assigned = [r for u in rec.units for r in u.route_paths]
     assert "POST /kbHealth/plans" in all_assigned
@@ -503,7 +515,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     # 3. build_unit_context isolates U2 so POST /kbHealth/plans NEVER leaks into U2
     u2_ctx = builder.build_unit_context(
         ctx, unit_id="U2", unit_name="列表与删除",
-        route_paths=rec.units[1].route_paths, frontend_files=["src/views/Plans.vue"],
+        route_ids=rec.units[1].route_ids, frontend_files=["src/views/Plans.vue"],
     )
     u2_endpoints = {(s.route_method, s.route_path) for s in u2_ctx.backend_slices}
     assert u2_endpoints == {("GET", "/kbHealth/plans/list"), ("POST", "/kbHealth/plans/{id}/delete")}, u2_endpoints
@@ -644,7 +656,7 @@ def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Pa
     assert unread_cnt >= 1
     assert trunc_cnt >= 2
 
-    u_ctx = builder.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_paths=["POST /orders/save"], frontend_files=[])
+    u_ctx = builder.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_ids=["R01"], frontend_files=[])
     assert u_ctx.truncated_snippet_count >= 1
 
 
@@ -669,8 +681,18 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
     ui = UIRules(
         aggregated_components=["src/views/ReportModal.vue"],
         source_blocks=[
-            SourceBlockSpec(rel_path="src/views/OrderPanel.vue", start_line=1, end_line=1),
-            SourceBlockSpec(rel_path="src/views/ReportModal.vue", start_line=1, end_line=1),
+            SourceBlockSpec(
+                rel_path="src/views/OrderPanel.vue",
+                start_line=1,
+                end_line=1,
+                rendered_snippet="### 组件脚本 (src/views/OrderPanel.vue)\n```javascript\nsubmitOrder()\n```",
+            ),
+            SourceBlockSpec(
+                rel_path="src/views/ReportModal.vue",
+                start_line=1,
+                end_line=1,
+                rendered_snippet="### 组件脚本 (src/views/ReportModal.vue)\n```javascript\nexportReport()\n```",
+            ),
         ],
         raw_snippets=[
             "### 组件脚本 (src/views/OrderPanel.vue)\n```javascript\nsubmitOrder()\n```",
@@ -693,7 +715,7 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
 
     u1 = builder.build_unit_context(
         ctx, unit_id="U1", unit_name="订单提交",
-        route_paths=["POST /orders/submit"], frontend_files=["src/views/OrderPanel.vue"],
+        route_ids=["R01"], frontend_files=["src/views/OrderPanel.vue"],
     )
     assert u1.unresolved_api_imports == {"src/api/order.ts": ["submitOrder"]}
     assert any(a.code == "ANOMALY_PARTIAL_API_LOSS" and "submitOrder" in a.message for a in u1.anomalies)
@@ -701,21 +723,66 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
 
     with caplog.at_level(logging.WARNING, logger="case_builder.context"):
         u_miss = builder.build_unit_context(
-            ctx, unit_id="U2", unit_name="空路由禁用回退",
-            route_paths=["DELETE /nonexistent/route"], frontend_files=["src/views/OrderPanel.vue"],
+            ctx, unit_id="U2", unit_name="空路由无回退",
+            route_ids=["R99"], frontend_files=["src/views/OrderPanel.vue"],
         )
     assert len(u_miss.backend_slices) == 0
-    assert any("已禁用整页回退" in rec.message for rec in caplog.records)
+    assert any("保留空切片上下文" in rec.message for rec in caplog.records)
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="case_builder.context"):
-        u_miss_fb = builder.build_unit_context(
-            ctx, unit_id="U3", unit_name="空路由显式回退",
-            route_paths=["DELETE /nonexistent/route"], frontend_files=["src/views/OrderPanel.vue"],
-            allow_full_fallback=True,
-        )
-    assert len(u_miss_fb.backend_slices) == 1
-    assert any("回退为整页" in rec.message for rec in caplog.records)
+
+def test_build_unit_context_handles_nested_parentheses_in_frontend_paths_and_s0_dynamic_threshold(tmp_path: Path):
+    """SourceBlockSpec.rendered_snippet isolates frontend paths with nested parentheses; S0 tag reads policy.max_routes_per_unit."""
+    from case_builder.config import ProgressivePolicy
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.frontend.models import SourceBlockSpec
+
+    p_order = "src/views/(admin)/Order(v2).vue"
+    p_modal = "src/views/(admin)/Modal(extra(1)).vue"
+    ui = UIRules(
+        aggregated_components=[p_modal],
+        source_blocks=[
+            SourceBlockSpec(
+                rel_path=p_order,
+                title="组件模板",
+                start_line=1,
+                end_line=2,
+                rendered_snippet=f"### 组件模板 ({p_order})\n```html\n<div>ORDER_ONLY_MARKER</div>\n```",
+            ),
+            SourceBlockSpec(
+                rel_path=p_modal,
+                title="组件模板",
+                start_line=1,
+                end_line=2,
+                rendered_snippet=f"### 组件模板 ({p_modal})\n```html\n<div>MODAL_ONLY_MARKER</div>\n```",
+            ),
+        ],
+    )
+    slices = [_make_slice(f"r{i}", "POST", f"/orders/op{i}", "OrderCtrl.java", i * 10, []) for i in range(1, 5)]
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path=p_order),
+        ui_rules=ui,
+        network_calls=[],
+        backend_slices=slices,
+        anomalies=[],
+        unresolved_api_imports={},
+        user_prompt="",
+        source_corpus="",
+    )
+    builder = ContextBuilder(PipelineConfig(
+        project_root=str(tmp_path),
+        auto_index=False,
+        progressive=ProgressivePolicy(max_routes_per_unit=3),
+    ))
+    fact_idx = builder.build_lightweight_fact_index(ctx)
+    # 4 routes > max_routes_per_unit(3) -> tagged as 大模块簇
+    assert "大模块簇" in fact_idx
+
+    u_ctx = builder.build_unit_context(
+        ctx, unit_id="U1", unit_name="弹窗", route_ids=["R01"], frontend_files=[p_modal],
+    )
+    assert "MODAL_ONLY_MARKER" in u_ctx.user_prompt
+    assert "ORDER_ONLY_MARKER" not in u_ctx.user_prompt
 
 
 def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):

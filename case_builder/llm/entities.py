@@ -183,11 +183,12 @@ class Stage2TestCasesOutput(LLMBaseModel):
 
 
 class BehaviorUnitPlan(LLMBaseModel):
-    """S1 Behavior Decomposer unit: a cohesive subset of routes & UI focus for independent evidence pull."""
+    """S1 Behavior Decomposer unit: a cohesive subset of S0 route IDs & UI focus for independent evidence pull."""
 
     unit_id: str = Field(default="U1", description="动作单元编号 (如 U1, U2)")
     unit_name: str = Field(description="高内聚业务动作单元名称")
-    route_paths: List[str] = Field(default_factory=list, description="归属本单元的后端路由路径清单 (精确取自 S0 索引)")
+    route_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 路由编号清单 (如 ['R01', 'R02'])")
+    route_paths: List[str] = Field(default_factory=list, description="展示用路由路径清单 (由系统按 route_ids 确定性回填)")
     frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
     frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
 
