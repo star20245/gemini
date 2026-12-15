@@ -7,10 +7,11 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Type
 
 from pydantic import BaseModel
 
+from ..config import ProgressivePolicy
 from ..context.builder import EntryContext
 from ..context.rules import format_rules_prompt, load_rules, match_rules
 from ..llm.entities import (
@@ -38,6 +39,8 @@ from .tools import LocalCodeGraphToolkit, ToolRegistry
 from .verifier import SemanticEvidenceVerifier, SemanticVerificationResult
 
 logger = logging.getLogger(__name__)
+
+ProgressivePlanCallback = Callable[[str, PageBehaviorPlan], None]
 
 _CODE_DISCOVERY_CODES = frozenset({
     "UNOBSERVED_ANCHOR", "ANCHOR_LINE_UNOBSERVED", "ANCHOR_LINE_OUT_OF_RANGE",
@@ -404,6 +407,13 @@ class AgentLoop:
 class FeatureInvestigator:
     """High-level entry investigator wiring SourceLedger, Tools, AgentLoop, Critic, SemanticVerifier, and Stage 2."""
 
+    PROGRESSIVE_MIN_MATCHED_SLICES = 6
+    PROGRESSIVE_LARGE_CLUSTER_MIN = 7
+    PROGRESSIVE_MIN_NETWORK_CALLS = 12
+    PROGRESSIVE_ALT_MIN_SLICES = 6
+    PROGRESSIVE_ALT_MIN_D0_CHARS = 10_000
+    PROGRESSIVE_MAX_UNITS = 8
+
     def __init__(
         self,
         provider: IModelProvider,
@@ -413,7 +423,8 @@ class FeatureInvestigator:
         semantic_critic: str = "strict",
         verifier_provider: Optional[IModelProvider] = None,
         include_user_rules: Optional[bool] = None,
-        max_unit_workers: int = 4,
+        max_unit_workers: Optional[int] = None,
+        progressive_policy: Optional[ProgressivePolicy] = None,
     ) -> None:
         self.provider = provider
         self.verifier_provider = verifier_provider or provider
@@ -422,7 +433,13 @@ class FeatureInvestigator:
         ns = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = ns if ns in ("strict", "warn", "off") else "strict"
         self.include_user_rules = include_user_rules
-        self.max_unit_workers = max(1, int(max_unit_workers))
+        base_policy = progressive_policy or ProgressivePolicy()
+        if max_unit_workers is not None:
+            base_policy = base_policy.model_copy(
+                update={"max_unit_workers": max(1, int(max_unit_workers))}
+            )
+        self.progressive_policy = base_policy
+        self.max_unit_workers = self.progressive_policy.max_unit_workers
 
     @staticmethod
     def _apply_verification_tiers(asset: FeatureAsset, sem: Optional[SemanticVerificationResult]) -> None:
@@ -436,26 +453,25 @@ class FeatureInvestigator:
             else:
                 r.verification_tier = "ANCHOR"
 
-    PROGRESSIVE_MIN_MATCHED_SLICES = 6
-    PROGRESSIVE_LARGE_CLUSTER_MIN = 7
-    PROGRESSIVE_MIN_NETWORK_CALLS = 12
-    PROGRESSIVE_ALT_MIN_SLICES = 6
-    PROGRESSIVE_ALT_MIN_D0_CHARS = 10_000
-    PROGRESSIVE_MAX_UNITS = 8
-
     @classmethod
-    def _unit_capacity_bounds(cls, total_routes: int) -> Tuple[int, int]:
-        max_units = max(2, min(cls.PROGRESSIVE_MAX_UNITS, max(2, (max(1, total_routes) + 1) // 2)))
-        max_per_unit = 6
+    def _unit_capacity_bounds(
+        cls,
+        total_routes: int,
+        policy: Optional[ProgressivePolicy] = None,
+    ) -> Tuple[int, int]:
+        max_units_cap = policy.max_units if policy is not None else cls.PROGRESSIVE_MAX_UNITS
+        max_per_unit = policy.max_routes_per_unit if policy is not None else 6
+        max_units = max(2, min(max_units_cap, max(2, (max(1, total_routes) + 1) // 2)))
         return max_units, max_per_unit
 
     def _should_decompose(self, ctx: EntryContext, context_builder: Optional[Any]) -> bool:
-        if context_builder is None or self.max_steps <= 1:
+        policy = self.progressive_policy
+        if not policy.enabled or context_builder is None or self.max_steps <= 1:
             return False
         matched = [s for s in ctx.backend_slices if s.matched]
-        if len(ctx.network_calls) >= self.PROGRESSIVE_MIN_NETWORK_CALLS:
+        if len(ctx.network_calls) >= policy.min_network_calls:
             return True
-        if len(matched) < self.PROGRESSIVE_MIN_MATCHED_SLICES:
+        if len(matched) < policy.min_matched_slices:
             return False
         if hasattr(context_builder, "compute_fact_clusters"):
             clusters = context_builder.compute_fact_clusters(ctx)
@@ -465,20 +481,20 @@ class FeatureInvestigator:
             ]
             matched_clusters = [c for c in matched_clusters if c]
             max_cluster_size = max((len(c) for c in matched_clusters), default=0)
-            if max_cluster_size >= self.PROGRESSIVE_LARGE_CLUSTER_MIN:
+            if max_cluster_size >= policy.large_cluster_min:
                 return True
             if len(matched_clusters) >= 2:
                 return True
-        elif len(matched) >= self.PROGRESSIVE_LARGE_CLUSTER_MIN:
+        elif len(matched) >= policy.large_cluster_min:
             return True
-        if len(matched) >= self.PROGRESSIVE_ALT_MIN_SLICES:
+        if len(matched) >= policy.alt_min_slices:
             d0_chars = sum(
                 len(it.code_snippet or "")
                 for s in matched
                 for it in s.call_tree
                 if it.depth == 0 and it.code_snippet
             )
-            return d0_chars >= self.PROGRESSIVE_ALT_MIN_D0_CHARS
+            return d0_chars >= policy.alt_min_d0_chars
         return False
 
     @staticmethod
@@ -487,6 +503,7 @@ class FeatureInvestigator:
         ctx: EntryContext,
         *,
         normalizer: Optional[PathNormalizer] = None,
+        policy: Optional[ProgressivePolicy] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping (method, path) route assignment and balanced units."""
         eff_norm = normalizer or PathNormalizer()
@@ -576,7 +593,7 @@ class FeatureInvestigator:
             best_u.route_paths.append(canon)
             assigned_lower.add(cl)
 
-        max_units, max_per_unit = FeatureInvestigator._unit_capacity_bounds(len(canon_specs))
+        max_units, max_per_unit = FeatureInvestigator._unit_capacity_bounds(len(canon_specs), policy=policy)
 
         # Cap at max_units by preferring same-controller adjacent pairs first, then smallest adjacent pair
         while len(clean_units) > max_units:
@@ -665,7 +682,12 @@ class FeatureInvestigator:
                 logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", getattr(turn, "truncated", None))
                 return None, fact_index
             raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
-            return self._reconcile_behavior_plan(raw_plan, ctx, normalizer=getattr(context_builder, "normalizer", None)), fact_index
+            return self._reconcile_behavior_plan(
+                raw_plan,
+                ctx,
+                normalizer=getattr(context_builder, "normalizer", None),
+                policy=self.progressive_policy,
+            ), fact_index
         except GatewayRequestError:
             raise
         except Exception as exc:
@@ -782,7 +804,13 @@ class FeatureInvestigator:
         return (1 if is_ascii else 0, is_snake, anchor_w, len(raw_tn), raw_tn)
 
     @classmethod
-    def _tables_equivalent(cls, a: TableSchemaEntity, b: TableSchemaEntity) -> bool:
+    def _tables_equivalent(
+        cls,
+        a: TableSchemaEntity,
+        b: TableSchemaEntity,
+        *,
+        extra_prefixes: Sequence[str] = (),
+    ) -> bool:
         tn_a, ascii_a, ent_a, cols_a = cls._table_stem_info(a)
         tn_b, ascii_b, ent_b, cols_b = cls._table_stem_info(b)
         if not tn_a or not tn_b:
@@ -802,7 +830,7 @@ class FeatureInvestigator:
                 if suf_b == tn_a or suf_b.replace("_", "") == tn_a.replace("_", ""):
                     matched_prefix = pfx_b
             if matched_prefix is not None:
-                if matched_prefix in cls._TABLE_PREFIX_WHITELIST:
+                if matched_prefix in cls._TABLE_PREFIX_WHITELIST or (extra_prefixes and matched_prefix in extra_prefixes):
                     return True
                 if ent_a and ent_b and len(ent_a) >= 3 and ent_a == ent_b:
                     return True
@@ -851,9 +879,14 @@ class FeatureInvestigator:
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
         plan: PageBehaviorPlan,
         fact_index: str = "",
+        *,
+        policy: Optional[ProgressivePolicy] = None,
     ) -> Tuple[FeatureAsset, CriticReport]:
         """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
         from .critic import CriticFinding
+
+        _ = fact_index  # Kept for backward signature compatibility; progressive index is persisted via callback.
+        extra_prefixes = policy.extra_table_prefixes if policy is not None else ()
 
         merged_rules: List[BusinessRuleEntity] = []
         rule_dedup: Dict[Tuple[str, str], str] = {}
@@ -942,7 +975,11 @@ class FeatureInvestigator:
                 if not raw_tn:
                     continue
                 target_idx = next(
-                    (idx_t for idx_t, existing in enumerate(merged_tables) if cls._tables_equivalent(existing, ts)),
+                    (
+                        idx_t
+                        for idx_t, existing in enumerate(merged_tables)
+                        if cls._tables_equivalent(existing, ts, extra_prefixes=extra_prefixes)
+                    ),
                     None,
                 )
                 if target_idx is None:
@@ -1044,10 +1081,6 @@ class FeatureInvestigator:
             "critic_warnings": list(merged_critic.warnings),
             "applied_rules": applied_all,
             "test_case_rule_coverage": tc_cov,
-            "progressive_debug": {
-                "s0_fact_index": fact_index,
-                "s1_plan": plan.model_dump(),
-            },
         }
         return merged_asset, merged_critic
 
@@ -1058,6 +1091,7 @@ class FeatureInvestigator:
         context_builder: Any,
         *,
         mode: str = "full",
+        on_progressive_plan: Optional[ProgressivePlanCallback] = None,
     ) -> Optional[Tuple[FeatureAsset, CriticReport]]:
         plan, fact_index = self._decompose_behavior_units(ctx, context_builder)
         if plan is None or len(plan.units) < 2:
@@ -1069,6 +1103,15 @@ class FeatureInvestigator:
             len(plan.units),
             " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_paths)}路由)" for u in plan.units),
         )
+        if on_progressive_plan is not None:
+            try:
+                on_progressive_plan(fact_index, plan)
+            except Exception as exc:
+                logger.warning(
+                    "[Progressive] [%s] on_progressive_plan 回调异常，已忽略: %s",
+                    ctx.entry.entry_title,
+                    exc,
+                )
 
         def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]:
             u = plan.units[u_idx]
@@ -1083,28 +1126,13 @@ class FeatureInvestigator:
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
             )
-            u_ledger = SourceLedger(
-                context_builder.project_root,
-                context_builder.client_root,
+            u_ledger = SourceLedger.from_entry_context(
+                u_ctx,
+                project_root=context_builder.project_root,
+                client_root=context_builder.client_root,
                 repo_index=context_builder.repo_index,
                 graph_store=context_builder.graph_store,
             )
-            sb_files = set()
-            for sb in u_ctx.ui_rules.source_blocks:
-                sb_files.add(sb.rel_path.replace("\\", "/"))
-                u_ledger.register(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
-            if u_ctx.entry.component_path and u_ctx.entry.component_path.replace("\\", "/") not in sb_files:
-                u_ledger.register(u_ctx.entry.component_path, origin="initial")
-            for call in u_ctx.network_calls:
-                if call.api_file:
-                    u_ledger.register(call.api_file, origin="initial")
-            for inc_file, inc_ranges in sorted(u_ctx.included_backend_ranges.items()):
-                if inc_ranges is None:
-                    u_ledger.register(inc_file, origin="initial")
-                else:
-                    for s_ln, e_ln in inc_ranges:
-                        u_ledger.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
-            u_ledger.record_corpus(u_ctx.source_corpus)
             u_toolkit = LocalCodeGraphToolkit(
                 project_root=context_builder.project_root,
                 client_root=context_builder.client_root,
@@ -1138,7 +1166,13 @@ class FeatureInvestigator:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
                 toolkit.ledger.register(obs, origin="tool")
 
-        return self.merge_unit_assets(ctx, unit_results, plan, fact_index=fact_index)
+        return self.merge_unit_assets(
+            ctx,
+            unit_results,
+            plan,
+            fact_index=fact_index,
+            policy=self.progressive_policy,
+        )
 
     def investigate(
         self,
@@ -1147,12 +1181,19 @@ class FeatureInvestigator:
         *,
         mode: str = "full",
         context_builder: Optional[Any] = None,
+        on_progressive_plan: Optional[ProgressivePlanCallback] = None,
         _allow_decompose: bool = True,
         _case_budget: Optional[Tuple[int, int]] = None,
         _unit_scope: str = "",
     ) -> Tuple[FeatureAsset, CriticReport]:
         if _allow_decompose and self._should_decompose(ctx, context_builder):
-            prog = self._investigate_progressive(ctx, toolkit, context_builder, mode=mode)
+            prog = self._investigate_progressive(
+                ctx,
+                toolkit,
+                context_builder,
+                mode=mode,
+                on_progressive_plan=on_progressive_plan,
+            )
             if prog is not None:
                 return prog
         ledger: SourceLedger = toolkit.ledger

@@ -1185,3 +1185,96 @@ def test_reconcile_behavior_plan_custom_suffix_and_rpc_route_ssot():
     assert rec.units[0].route_paths == ["POST /erp/order/save"]
     assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
 
+
+def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: Path):
+    """SourceLedger.from_entry_context registers the exact same files, line spans, and corpus as manual registration."""
+    import copy
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend.models import ClientEntry, NetworkCall, SourceBlockSpec, UIRules
+    from case_builder.workspace.graph_store import GraphStore
+    from case_builder.workspace.repo_index import RepoIndex
+
+    # Create files on disk covering source_blocks, component_path, api_file, and backend ranges (ranged + full-file)
+    files = {
+        "src/pages/OrderView.tsx": "\n".join(f"// line {i}" for i in range(1, 31)) + "\n",
+        "src/pages/OrderModal.tsx": "\n".join(f"// modal {i}" for i in range(1, 21)) + "\n",
+        "src/api/order.ts": "export const saveOrder = () => fetch('/api/order');\n",
+        "backend/OrderController.java": "\n".join(f"// ctrl {i}" for i in range(1, 41)) + "\n",
+        "backend/OrderModel.java": "\n".join(f"// model {i}" for i in range(1, 16)) + "\n",
+    }
+    for rel, text in files.items():
+        fp = tmp_path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(text, encoding="utf-8")
+
+    ridx = RepoIndex(str(tmp_path))
+    gs = GraphStore(str(tmp_path), repo_index=ridx, auto_index=False)
+
+    # Case A: component_path NOT in source_blocks -> component_path registered as full file
+    ctx_a = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/pages/OrderView.tsx"),
+        ui_rules=UIRules(source_blocks=[
+            SourceBlockSpec(rel_path="src/pages/OrderModal.tsx", start_line=3, end_line=12, title="modal"),
+            SourceBlockSpec(rel_path="", start_line=1, end_line=2, title="empty"),
+        ]),
+        network_calls=[
+            NetworkCall(method="POST", path="/api/order", api_file="src/api/order.ts"),
+            NetworkCall(method="GET", path="/api/ping", api_file=""),
+        ],
+        backend_slices=[],
+        anomalies=[],
+        unresolved_api_imports={},
+        user_prompt="prompt",
+        source_corpus="=== CORPUS A ===",
+        included_backend_ranges={
+            "backend/OrderController.java": [(5, 15), (25, 35)],
+            "backend/OrderModel.java": None,
+        },
+    )
+
+    # Case B: component_path already in source_blocks (with backslash normalization) -> keeps ranged span, not overwritten to full file
+    ctx_b = copy.deepcopy(ctx_a)
+    ctx_b.ui_rules.source_blocks.append(
+        SourceBlockSpec(rel_path="src\\pages\\OrderView.tsx", start_line=2, end_line=8, title="entry")
+    )
+
+    for ctx in (ctx_a, ctx_b):
+        manual = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
+        sb_files = set()
+        for sb in ctx.ui_rules.source_blocks:
+            if not sb.rel_path:
+                continue
+            sb_files.add(sb.rel_path.replace("\\", "/"))
+            manual.register(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
+        if ctx.entry.component_path and ctx.entry.component_path.replace("\\", "/") not in sb_files:
+            manual.register(ctx.entry.component_path, origin="initial")
+        for call in ctx.network_calls:
+            if call.api_file:
+                manual.register(call.api_file, origin="initial")
+        for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
+            if inc_ranges is None:
+                manual.register(inc_file, origin="initial")
+            else:
+                for s_ln, e_ln in inc_ranges:
+                    manual.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
+        manual.record_corpus(ctx.source_corpus)
+
+        factory = SourceLedger.from_entry_context(
+            ctx,
+            project_root=str(tmp_path),
+            client_root=str(tmp_path),
+            repo_index=ridx,
+            graph_store=gs,
+        )
+
+        assert factory.get_observed_files() == manual.get_observed_files()
+        assert factory.get_source_corpus() == manual.get_source_corpus()
+        assert factory._observed_ranges == manual._observed_ranges
+        for rel in files:
+            m_src = manual.match(rel)
+            f_src = factory.match(rel)
+            assert f_src == m_src and f_src is not None
+            for probe in ((1, 5), (5, 12), (16, 20), (26, 34)):
+                assert factory.is_range_observed(f_src, probe[0], probe[1]) == manual.is_range_observed(m_src, probe[0], probe[1])
+
+
