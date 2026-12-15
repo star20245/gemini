@@ -1295,27 +1295,27 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
 
-    # A ~ B via whitelisted prefix 't', B ~ C via >= 50% shared non-audit columns, A !~ C directly
+    # A ~ B via generic technical prefix 'sys', B ~ C via entity_name match, A !~ C directly (t_a has empty entity_name)
     t_a = TableSchemaEntity(
-        table_name="t_order_meta",
-        entity_name="AlphaMeta",
+        table_name="sys_demo_item",
+        entity_name="",
         primary_key="id",
         key_columns=["id", "alpha_only"],
         source_anchor="migrations/001_meta.sql:10",
     )
     t_b = TableSchemaEntity(
-        table_name="order_meta",
-        entity_name="BetaMeta",
+        table_name="demo_item",
+        entity_name="DemoItem",
         primary_key="id",
         key_columns=["id", "meta_key", "meta_val"],
-        source_anchor="models/order_meta.py:5",
+        source_anchor="models/demo_item.py:5",
     )
     t_c = TableSchemaEntity(
-        table_name="custom_order_meta",
-        entity_name="GammaMeta",
+        table_name="示例条目表（视图模型）",
+        entity_name="DemoItem",
         primary_key="id",
-        key_columns=["id", "meta_key", "meta_val"],
-        source_anchor="services/meta.py:20",
+        key_columns=["id", "meta_val"],
+        source_anchor="services/demo.py:20",
     )
 
     assert AssetMerger.tables_equivalent(t_a, t_b)
@@ -1355,46 +1355,166 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
     assert set(baseline_dump["key_columns"]) == {"id", "alpha_only", "meta_key", "meta_val"}
 
 
-def test_table_prefix_whitelist_excludes_domain_roots_and_accepts_policy_extra_prefixes():
-    """Domain roots 'kb'/'kl' are not in default whitelist; injecting them via ProgressivePolicy enables merging."""
+def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge():
+    """Static BackendSlice tables anchor dedup; 2-column tables sharing user_id NEVER false-merge."""
     from case_builder.agent import AssetMerger
     from case_builder.agent.critic import CriticReport
     from case_builder.config import ProgressivePolicy
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.workspace import BackendSlice
 
-    assert "kb" not in AssetMerger.DEFAULT_TABLE_PREFIX_WHITELIST
-    assert "kl" not in AssetMerger.DEFAULT_TABLE_PREFIX_WHITELIST
+    assert AssetMerger.GENERIC_TABLE_PREFIXES == frozenset({"t", "tb", "tbl", "sys"})
 
-    t_kb = TableSchemaEntity(table_name="kb_doc", entity_name="KbDoc", primary_key="id", key_columns=["id", "kb_col"])
-    t_kl = TableSchemaEntity(table_name="kl_doc", entity_name="KlDoc", primary_key="id", key_columns=["id", "kl_col"])
-    t_doc = TableSchemaEntity(table_name="doc", entity_name="PlainDoc", primary_key="id", key_columns=["id", "doc_col"])
+    # 1. Two distinct 2-business-column tables sharing user_id must NOT false-merge
+    t_org_member = TableSchemaEntity(
+        table_name="org_member", entity_name="OrgMember", primary_key="id",
+        key_columns=["id", "user_id", "org_id"],
+    )
+    t_member = TableSchemaEntity(
+        table_name="member", entity_name="Member", primary_key="id",
+        key_columns=["id", "user_id", "level"],
+    )
+    assert not AssetMerger.tables_equivalent(t_org_member, t_member)
+    deduped_distinct = AssetMerger.deduplicate_tables([t_org_member, t_member])
+    assert len(deduped_distinct) == 2
 
-    assert not AssetMerger.tables_equivalent(t_kb, t_doc)
-    assert not AssetMerger.tables_equivalent(t_kl, t_doc)
-    assert AssetMerger.tables_equivalent(t_kb, t_doc, extra_prefixes=("kb_",))
-    assert AssetMerger.tables_equivalent(t_kl, t_doc, extra_prefixes=("KL",))
+    # 2. Domain-prefixed table anchored by static BackendSlice (table_name, entity_name) merges cleanly without prefix whitelist
+    static_doc = TableSchemaEntity(
+        table_name="erp_doc", entity_name="ErpDoc", primary_key="id",
+        key_columns=["id", "title"], source_anchor="mapper/ErpDocMapper.xml:5",
+    )
+    s_doc = BackendSlice(
+        route_id="r1", route_method="POST", route_path="/docs/save", route_name="POST /docs/save",
+        matched=True, controller_file="DocCtrl.java", controller_line=10, table_schemas=[static_doc],
+    )
+    t_llm_prefixed = TableSchemaEntity(table_name="erp_doc", entity_name="ErpDoc", primary_key="id", key_columns=["id", "title"])
+    t_llm_short = TableSchemaEntity(table_name="doc", entity_name="", primary_key="id", key_columns=["id", "author"])
+    t_llm_zh = TableSchemaEntity(table_name="文档表（视图模型）", entity_name="ErpDoc", primary_key="id", key_columns=["id", "summary"])
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="文档", route_path="/docs", component_path="src/Docs.tsx"),
-        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        ui_rules=UIRules(), network_calls=[], backend_slices=[s_doc], anomalies=[],
         unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"])
-    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"])
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_ids=["R01"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_ids=["R01"])
     plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
-    a1 = FeatureAsset(feature_name="A", menu_path="/docs", api_endpoint="/a", table_schemas=[t_kb, t_kl])
-    a2 = FeatureAsset(feature_name="B", menu_path="/docs", api_endpoint="/b", table_schemas=[t_doc])
+    a1 = FeatureAsset(feature_name="A", menu_path="/docs", api_endpoint="/a", table_schemas=[t_llm_prefixed, t_llm_zh])
+    a2 = FeatureAsset(feature_name="B", menu_path="/docs", api_endpoint="/b", table_schemas=[t_llm_short])
 
-    merged_default, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
-    assert len(merged_default.table_schemas) == 3
+    merged, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    assert len(merged.table_schemas) == 1
+    assert merged.table_schemas[0].table_name == "erp_doc"
+    assert set(merged.table_schemas[0].key_columns) == {"id", "title", "author", "summary"}
 
     # ProgressivePolicy only exposes the 5 public configuration fields
     assert set(ProgressivePolicy.model_fields.keys()) == {
         "enabled", "max_units", "max_routes_per_unit", "max_unit_workers", "unit_backend_budget_ceiling",
     }
+
+
+def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically():
+    """progressive_units agent_metadata includes critic_history ([unit_id]-tagged) and aggregated rule_lint."""
+    from case_builder.agent import AssetMerger
+    from case_builder.agent.critic import CriticReport
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_ids=["R01"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="审批", route_ids=["R02"])
+    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    rep = CriticReport(passed=True, grounding_score=1.0)
+
+    a1 = FeatureAsset.model_validate({
+        "feature_name": "新建", "menu_path": "/orders", "api_endpoint": "/a",
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "A.ts:1-2", "description": "规则A"}],
+        "agent_metadata": {
+            "critic_first_pass": True,
+            "critic_history": [{"turn": 1, "stage": "STAGE1_SRS", "passed": True, "grounding_score": 1.0}],
+            "rule_lint": {"total_warnings": 1, "by_code": {"RULE_LINT_GLOBAL_CLAIM": {"count": 1, "rule_ids": ["BR_001"]}}},
+        },
+    })
+    a2 = FeatureAsset.model_validate({
+        "feature_name": "审批", "menu_path": "/orders", "api_endpoint": "/b",
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "PERMISSION", "tier": "BACKEND_SERVICE", "code_anchor": "B.ts:1-2", "description": "规则B"}],
+        "agent_metadata": {
+            "critic_first_pass": True,
+            "critic_history": [{"turn": 1, "stage": "STAGE1_SRS", "passed": True, "grounding_score": 1.0}],
+            "rule_lint": {"total_warnings": 1, "by_code": {"RULE_LINT_GLOBAL_CLAIM": {"count": 1, "rule_ids": ["BR_001"]}}},
+        },
+    })
+
+    merged, merged_rep = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    meta = merged.agent_metadata
+    assert "critic_history" in meta and len(meta["critic_history"]) == 2
+    assert meta["critic_history"][0]["unit_id"] == "U1"
+    assert meta["critic_history"][1]["unit_id"] == "U2"
+    assert meta["critic_history"][0]["stage"].startswith("[U1]")
+    assert "rule_lint" in meta
+    assert meta["rule_lint"]["total_warnings"] == 2
+    assert meta["rule_lint"]["by_code"]["RULE_LINT_GLOBAL_CLAIM"]["rule_ids"] == ["BR_001", "BR_002"]
+    assert merged_rep.rule_lint_summary == meta["rule_lint"]
+
+
+def test_progressive_unit_value_error_falls_back_safely_to_single_track(tmp_path: Path, caplog):
+    """When one parallel behavior unit raises ValueError, _investigate_progressive logs a warning and falls back to single-track."""
+    import logging
+    from case_builder.context.builder import BackendSlice
+    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput
+
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+    ctx = builder.build_entry_context(entry)
+    ctx.backend_slices = [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
+        for i in range(5)
+    ] + [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
+        for i in range(5, 10)
+    ]
+    ledger = SourceLedger.from_entry_context(ctx, project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    tk = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    fallback_draft = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "POST /api/file/op0", "summary": "单轨兜底成功",
+        "sub_use_cases": [{"use_case_name": "兜底子用例", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
+    }
+
+    class FailingUnitProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            if response_schema is PageBehaviorPlan:
+                return TurnResponse(parsed_dict={
+                    "page_summary": "页面",
+                    "shared_context": "",
+                    "units": [
+                        {"unit_id": "U1", "unit_name": "正常单元", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/pages/UserPage.tsx"]},
+                        {"unit_id": "U2", "unit_name": "故障单元", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
+                    ],
+                })
+            if response_schema is SrsDraftOutput:
+                if any("业务动作单元 U2" in str(m.get("content") or "") for m in messages):
+                    raise ValueError("simulated unit schema exhaustion")
+                return TurnResponse(parsed_dict=fallback_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(fallback_draft, ensure_ascii=False)})
+            return TurnResponse(parsed_dict={})
+
+    inv = FeatureInvestigator(FailingUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    with caplog.at_level(logging.WARNING, logger="case_builder.agent"):
+        asset, rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
+    assert rep.passed
+    assert asset.agent_metadata["stage1_mode"] == "single"
+    assert asset.summary == "单轨兜底成功"
+    assert any("安全回退单轨模式" in rec.message for rec in caplog.records)
 
 
 def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_comments(tmp_path: Path):

@@ -186,12 +186,26 @@ class FeatureInvestigator:
             )
             return u, u_asset, u_rep
 
+        unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]] = []
         with ThreadPoolExecutor(max_workers=min(self.max_unit_workers, len(plan.units))) as pool:
             futs = [
-                pool.submit(contextvars.copy_context().run, _run_unit, idx)
+                (plan.units[idx], pool.submit(contextvars.copy_context().run, _run_unit, idx))
                 for idx in range(len(plan.units))
             ]
-            unit_results = [fut.result() for fut in futs]
+            for u_plan, fut in futs:
+                try:
+                    unit_results.append(fut.result())
+                except GatewayRequestError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "[Progressive] [%s] 动作单元 %s (%s) 执行失败，安全回退单轨模式: %s",
+                        ctx.entry.entry_title,
+                        u_plan.unit_id,
+                        u_plan.unit_name,
+                        exc,
+                    )
+                    return None
 
         for _, u_asset, _ in unit_results:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
