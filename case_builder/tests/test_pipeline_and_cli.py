@@ -262,3 +262,194 @@ def test_v3_10_quiet_mode_run_log_and_enriched_run_summary(tmp_path: Path):
     assert q["semantic_incomplete_pages"] == 0
     assert len(summary["top_slow_entries"]) == 1
     assert summary["top_slow_entries"][0]["entry"] == "Orders"
+
+
+def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Path, monkeypatch):
+    """CLI progressive flags parse, clamp lower bounds, and propagate through PipelineConfig to FeatureInvestigator."""
+    from case_builder import cli
+
+    captured: List[PipelineOrchestrator] = []
+
+    class CapturingOrch(PipelineOrchestrator):
+        def run_pipeline(self, *args, **kwargs):
+            captured.append(self)
+            return []
+
+        def scan_entries(self):
+            captured.append(self)
+            return []
+
+        def reexport_assets(self):
+            captured.append(self)
+            return []
+
+    monkeypatch.setattr(cli, "PipelineOrchestrator", CapturingOrch)
+
+    # 1. Explicit valid progressive args propagate to PipelineConfig.progressive & FeatureInvestigator
+    cli.main([
+        "build",
+        "--project", str(tmp_path),
+        "--entry", "Orders",
+        "--no-auto-index",
+        "--max-unit-workers", "2",
+        "--max-units", "6",
+        "--table-prefixes", "erp_, CRM, erp",
+    ])
+    assert len(captured) == 1
+    orch = captured[-1]
+    assert orch.config.progressive.max_unit_workers == 2
+    assert orch.config.progressive.max_units == 6
+    assert orch.config.progressive.extra_table_prefixes == ("erp", "crm")
+    assert orch.investigator is not None
+    assert orch.investigator.max_unit_workers == 2
+    assert orch.investigator.progressive_policy.max_units == 6
+    assert orch.investigator.progressive_policy.extra_table_prefixes == ("erp", "crm")
+
+    # 2. Out-of-range low values clamp to lower bounds (max_unit_workers >= 1, max_units >= 2)
+    cli.main([
+        "all",
+        "--project", str(tmp_path),
+        "--no-auto-index",
+        "--max-unit-workers", "0",
+        "--max-units", "1",
+    ])
+    orch_clamped = captured[-1]
+    assert orch_clamped.config.progressive.max_unit_workers == 1
+    assert orch_clamped.config.progressive.max_units == 2
+    assert orch_clamped.investigator is not None
+    assert orch_clamped.investigator.max_unit_workers == 1
+    assert orch_clamped.investigator.progressive_policy.max_units == 2
+
+    # 3. scan / export subcommands do not fail when build-only progressive flags are absent
+    cli.main(["scan", "--project", str(tmp_path)])
+    assert captured[-1].config.progressive.max_unit_workers == 4
+    assert captured[-1].config.progressive.max_units == 8
+    cli.main(["export", "--project", str(tmp_path)])
+    assert captured[-1].config.progressive.max_unit_workers == 4
+
+
+def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidechannel(tmp_path: Path, monkeypatch):
+    """progressive_index/<entry>.md is persisted via on_progressive_plan callback with no progressive_debug in agent_metadata."""
+    from case_builder.context.builder import BackendSlice
+    from case_builder.frontend.models import NetworkCall
+    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "Orders.tsx").write_text(
+        "export default function Orders() {\n  return <div>Orders</div>;\n}\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+
+    class ProgressivePipelineProvider(IModelProvider):
+        def chat_turn(
+            self,
+            messages: List[Dict[str, Any]],
+            tools: Optional[List[Dict[str, Any]]] = None,
+            tool_choice: Optional[str] = None,
+            temperature: float = 0.2,
+            max_tokens: int = 16384,
+            reasoning_effort: Optional[str] = None,
+            *,
+            response_schema: Optional[type[BaseModel]] = None,
+        ) -> TurnResponse:
+            if response_schema is PageBehaviorPlan:
+                return TurnResponse(parsed_dict={
+                    "page_summary": "订单综合工作台",
+                    "shared_context": "共享租户ID与订单状态枚举",
+                    "units": [
+                        {
+                            "unit_id": "U1",
+                            "unit_name": "订单查询",
+                            "route_paths": [f"POST /api/order/op{i}" for i in range(5)],
+                            "frontend_files": ["src/pages/Orders.tsx"],
+                            "frontend_focus": "列表筛选区",
+                        },
+                        {
+                            "unit_id": "U2",
+                            "unit_name": "订单审批",
+                            "route_paths": [f"POST /api/audit/op{i}" for i in range(5, 10)],
+                            "frontend_files": ["src/pages/Orders.tsx"],
+                            "frontend_focus": "审批弹窗",
+                        },
+                    ],
+                })
+            if response_schema is SrsDraftOutput:
+                user_msg = messages[-1]["content"]
+                is_u1 = "业务动作单元 U1" in user_msg
+                payload = {
+                    "feature_name": "订单查询" if is_u1 else "订单审批",
+                    "menu_path": "/Orders",
+                    "api_endpoint": "POST /api/order/op0" if is_u1 else "POST /api/audit/op5",
+                    "sub_use_cases": [{"use_case_name": "查询" if is_u1 else "审批", "scene_type": "LIST" if is_u1 else "FORM"}],
+                    "business_rules": [{
+                        "rule_id": "BR_001",
+                        "rule_type": "VALIDATION",
+                        "tier": "CLIENT_UI",
+                        "code_anchor": "src/pages/Orders.tsx:1-3",
+                        "description": "订单查询规则" if is_u1 else "订单审批规则",
+                    }],
+                }
+                return TurnResponse(parsed_dict=payload, raw_assistant_msg={"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)})
+            if response_schema is Stage2TestCasesOutput:
+                return TurnResponse(parsed_dict={
+                    "test_cases": [{
+                        "case_id": "TC_001",
+                        "type": "POSITIVE",
+                        "title": "主流程验证",
+                        "pre_condition": "已登录",
+                        "input_and_steps": "执行操作",
+                        "expected_ui": "成功",
+                        "expected_db": "落库",
+                        "related_rules": ["BR_001"],
+                    }]
+                })
+            raise AssertionError(f"Unexpected schema: {response_schema}")
+
+    cfg = PipelineConfig(
+        project_root=str(tmp_path),
+        output_dir=str(out_dir),
+        auto_index=False,
+        semantic_critic="off",
+        max_steps=3,
+        max_critic_retries=0,
+    )
+    orch = PipelineOrchestrator(cfg, model_provider=ProgressivePipelineProvider())
+    orig_build_ctx = orch.context.build_entry_context
+
+    def _heavy_ctx(entry):
+        ctx = orig_build_ctx(entry)
+        ctx.backend_slices = [
+            BackendSlice(
+                route_id=f"r{i}",
+                route_method="POST",
+                route_path=f"/api/{'order' if i < 5 else 'audit'}/op{i}",
+                route_name=f"POST /api/{'order' if i < 5 else 'audit'}/op{i}",
+                matched=True,
+                controller_file="OrderCtrl.java" if i < 5 else "AuditCtrl.java",
+                controller_line=i + 1,
+            )
+            for i in range(10)
+        ]
+        ctx.network_calls = [
+            NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}")
+            for i, s in enumerate(ctx.backend_slices)
+        ]
+        return ctx
+
+    monkeypatch.setattr(orch.context, "build_entry_context", _heavy_ctx)
+
+    entry = orch.scan_entries()[0]
+    asset = orch.build_feature(entry)
+
+    assert asset.agent_metadata["stage1_mode"] == "progressive_units"
+    assert "progressive_debug" not in asset.agent_metadata
+
+    idx_file = out_dir / "progressive_index" / "Orders.md"
+    assert idx_file.is_file()
+    content = idx_file.read_text(encoding="utf-8")
+    assert "## S1 业务动作拆解结果" in content
+    assert "共享租户ID与订单状态枚举" in content
+    assert "`U1` **订单查询**" in content
+    assert "`U2` **订单审批**" in content
+    assert "前端聚焦: 列表筛选区" in content

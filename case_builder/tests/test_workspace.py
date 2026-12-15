@@ -236,3 +236,84 @@ def test_graph_store_prunes_leaf_accessors_but_preserves_delegating_wrappers(tmp
     # 3-line delegating wrapper with outgoing calls edge & its downstream callee must be preserved
     assert {"createOrder", "getCurrentUser", "loadAuthenticatedUser", "OrderServiceImpl", "persistOrder"} <= names
 
+
+def test_graph_store_prunes_snake_case_leaf_accessors_and_preserves_wrappers(tmp_path: Path):
+    """GraphStore prunes <=4-line zero-outdegree snake_case accessors while preserving delegating wrappers and longer queries."""
+    import sqlite3
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    db_path = db_dir / "codegraph.db"
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "orders.py").write_text(
+        "def create_order(req):\n"
+        "    user = get_current_user()\n"
+        "    return get_order_summary(user)\n\n"
+        "def get_name(obj):\n"
+        "    return obj.name\n\n"
+        "def set_status(obj, v):\n"
+        "    obj.status = v\n\n"
+        "def is_draft(obj):\n"
+        "    return obj.status == 'draft'\n\n"
+        "def get_current_user():\n"
+        "    return load_authenticated_user()\n\n"
+        "def load_authenticated_user():\n"
+        "    return {'id': 1}\n\n"
+        "def get_order_summary(user):\n"
+        "    total = 0\n"
+        "    count = 0\n"
+        "    if user:\n"
+        "        count += 1\n"
+        "    return {'total': total, 'count': count}\n",
+        encoding="utf-8",
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("route:py", "route", "POST /orders", "POST /orders", "app/orders.py", "python", 1, 1),
+            ("fn:create", "function", "create_order", "orders.create_order", "app/orders.py", "python", 1, 3),
+            ("leaf:get_name", "function", "get_name", "orders.get_name", "app/orders.py", "python", 5, 6),
+            ("leaf:set_status", "function", "set_status", "orders.set_status", "app/orders.py", "python", 8, 9),
+            ("leaf:is_draft", "function", "is_draft", "orders.is_draft", "app/orders.py", "python", 11, 12),
+            ("wrap:get_current_user", "function", "get_current_user", "orders.get_current_user", "app/orders.py", "python", 14, 15),
+            ("fn:load_user", "function", "load_authenticated_user", "orders.load_authenticated_user", "app/orders.py", "python", 17, 18),
+            ("fn:get_order_summary", "function", "get_order_summary", "orders.get_order_summary", "app/orders.py", "python", 20, 26),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("route:py", "fn:create", "references", None),
+            ("fn:create", "leaf:get_name", "calls", None),
+            ("fn:create", "leaf:set_status", "calls", None),
+            ("fn:create", "leaf:is_draft", "calls", None),
+            ("fn:create", "wrap:get_current_user", "calls", None),
+            ("wrap:get_current_user", "fn:load_user", "calls", None),
+            ("fn:create", "fn:get_order_summary", "calls", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    routes = store.get_all_routes()
+    assert len(routes) == 1
+
+    bslice = store.slice_by_route(routes[0])
+    names = {n.name for n in bslice.call_tree}
+
+    # Pure leaf snake_case accessors (<= 4 lines, zero outgoing calls) must be pruned
+    assert "get_name" not in names
+    assert "set_status" not in names
+    assert "is_draft" not in names
+
+    # Thin delegating wrapper (+ downstream callee) and >4-line business query must be preserved
+    assert {"create_order", "get_current_user", "load_authenticated_user", "get_order_summary"} <= names
+
+

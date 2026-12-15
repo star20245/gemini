@@ -7,7 +7,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .utils import LLMBaseModel
 
@@ -107,6 +107,35 @@ def load_project_config(
         return ProjectConfig(), None
 
 
+class ProgressivePolicy(LLMBaseModel):
+    """Single source of truth for progressive disclosure thresholds, budgets, and concurrency."""
+
+    enabled: bool = True
+    min_matched_slices: int = Field(default=6, ge=1)
+    large_cluster_min: int = Field(default=7, ge=2)
+    min_network_calls: int = Field(default=12, ge=1)
+    alt_min_slices: int = Field(default=6, ge=1)
+    alt_min_d0_chars: int = Field(default=10_000, ge=0)
+    max_units: int = Field(default=8, ge=2)
+    max_routes_per_unit: int = Field(default=6, ge=1)
+    max_unit_workers: int = Field(default=4, ge=1)
+    unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
+    extra_table_prefixes: Tuple[str, ...] = ()
+
+    @field_validator("extra_table_prefixes", mode="before")
+    @classmethod
+    def _normalize_prefixes(cls, value: Any) -> Tuple[str, ...]:
+        if value is None:
+            return ()
+        items = value.split(",") if isinstance(value, str) else value
+        cleaned = [
+            str(x).strip().lower().rstrip("_")
+            for x in items
+            if str(x).strip().rstrip("_")
+        ]
+        return tuple(dict.fromkeys(cleaned))
+
+
 class PipelineConfig(BaseModel):
     """Typed runtime configuration shared across ContextBuilder, Pipeline, and CLI."""
 
@@ -128,3 +157,4 @@ class PipelineConfig(BaseModel):
     dict_file: Optional[str] = None
     context_file: Optional[str] = None
     include_user_rules: Optional[bool] = None
+    progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)

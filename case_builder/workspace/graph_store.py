@@ -174,7 +174,10 @@ class GraphStore:
             f"AND NOT ({alias}.kind IN ('method', 'function') "
             f"AND {alias}.start_line IS NOT NULL AND {alias}.end_line IS NOT NULL "
             f"AND ({alias}.end_line - {alias}.start_line) <= 3 "
-            f"AND ({alias}.name GLOB 'get[A-Z]*' OR {alias}.name GLOB 'set[A-Z]*' OR {alias}.name GLOB 'is[A-Z]*') "
+            f"AND ("
+            f"{alias}.name GLOB 'get[A-Z]*' OR {alias}.name GLOB 'set[A-Z]*' OR {alias}.name GLOB 'is[A-Z]*' "
+            f"OR {alias}.name GLOB 'get_[A-Za-z0-9]*' OR {alias}.name GLOB 'set_[A-Za-z0-9]*' OR {alias}.name GLOB 'is_[A-Za-z0-9]*'"
+            f") "
             f"AND NOT EXISTS (SELECT 1 FROM edges e_out WHERE e_out.source = {alias}.id AND e_out.kind = 'calls'))"
         )
 

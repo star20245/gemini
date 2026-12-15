@@ -19,18 +19,18 @@
 
 ## 二、5 层架构与依赖 DAG
 
-`case_builder/` 收敛为 33 个生产模块，严格遵循自底向上的单向依赖（由 `test_architecture_guards.py` 机械守护）：
+`case_builder/` 收敛为 39 个生产模块，严格遵循自底向上的单向依赖（由 `test_architecture_guards.py` 机械守护）：
 
 ```text
 Layer 4b (编排/体检/CLI)   cli.py ──▶ pipeline.py / audit.py
                                           │
 Layer 4a (交付仓储)                        ├──▶ store/ (repository.py, exporters.py)
                                           │
-Layer 3b (实证智能体)                      ├──▶ agent/ (runner.py, verifier.py, critic.py, tools.py, ledger.py)
+Layer 3b (实证智能体)                      ├──▶ agent/ (runner.py, planner.py, merger.py, prompts.py, verifier.py, critic.py, tools.py, ledger.py)
                                           │
 Layer 3a (网关与领域契约)                  ├──▶ llm/   (provider.py, schema.py, entities.py)
                                           │
-Layer 2b (先验与上下文)                    ├──▶ context/ (builder.py, catalog.py, rules.py)
+Layer 2b (先验与上下文)                    ├──▶ context/ (builder.py, progressive.py, formatter.py, models.py, catalog.py, rules.py)
                                           │
 Layer 2a (前端静态扫描)                    ├──▶ frontend/ (vue.py, generic.py, js_ast.py, models.py)
                                           │
@@ -43,14 +43,14 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 
 | 层级 | 包 / 模块 | 核心职责 | 关键约束 |
 | :--- | :--- | :--- | :--- |
-| **Layer 0** | `config.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、原子写盘与路径沙箱 | 零业务与框架逻辑 |
+| **Layer 0** | `config.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`、`ProgressivePolicy` 渐进式披露阈值/预算/并发/表前缀单一真源）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、原子写盘、预算裁剪与路径沙箱 | 零业务与框架逻辑 |
 | **Layer 1** | `workspace/` | `RepoIndex` 单次遍历文件/行/SHA256[:12] 缓存；`PathNormalizer` 路由与代理前缀归一化；`GraphStore` SQLite 只读连接池、路由递归 CTE、跨层边与 FTS5 检索 | 线程安全，只读查询 |
 | **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI：`GenericClientAdapter` 覆盖通用前端与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层；`js_ast` 封装 Tree-sitter 提取 | 严禁反向泄露至 `context/` 或 `agent/` |
-| **Layer 2b** | `context/` | `rules.py` 加载与 AND 匹配 4 字段便携规则；`catalog.py` 装配静态枚举与外部字典/菜单/角色快照；`builder.py` 执行双通道切片融合、异常探测与 `EntryContext` 组装 | 零 LLM 调用，纯确定性 |
-| **Layer 3a** | `llm/` | `entities.py` 定义 SRS/规则/用例/增量补丁模型；`schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
-| **Layer 3b** | `agent/` | `SourceLedger` 统一观察区间记账；`LocalCodeGraphToolkit` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py` 驱动单轨 ReAct 与顺序 Stage 2 | 严格只读工作区 |
+| **Layer 2b** | `context/` | `models.py` 定义 `EntryContext` 与 `AnomalySignal`；`formatter.py`（`SliceFormatter` / `is_write_slice`）负责切片排序、共享去重与动态预算渲染；`progressive.py`（`ProgressiveProjector`）负责 S0 轻量事实索引与 S2 单元隔离投影；`builder.py`（`ContextBuilder`）作为轻量化提取与兼容 Facade；`rules.py` 与 `catalog.py` 装配便携规则及轻量字典/菜单/角色先验目录 | 零 LLM 调用，纯确定性 |
+| **Layer 3a** | `llm/` | `entities.py` 定义 SRS/规则/用例/动作单元规划/增量补丁模型；`schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
+| **Layer 3b** | `agent/` | `prompts.py` 集中维护系统/阶段提示词；`planner.py`（`ProgressivePlanner`）负责 S1 动作单元拆解与分配校验；`merger.py`（`AssetMerger`）执行 S4 确定性合并与并查集表去重；`ledger.py`（`SourceLedger`，含 `from_entry_context()` 工厂）统一观察区间记账；`tools.py` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py`（`AgentLoop` / `FeatureInvestigator`）驱动单轨 ReAct、并行单元调度与顺序 Stage 2 | 严格只读工作区；严禁跨层调用 `context` 私有方法 |
 | **Layer 4a** | `store/` | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
-| **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度与内容寻址 `--resume`；`AuditRunner` 离线守恒体检与 4 套黄金基准门禁；`cli.py` 提供 5 子命令入口 | 统一入口与生命周期管理 |
+| **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度、内容寻址 `--resume` 与 `on_progressive_plan` 回调落盘；`AuditRunner` 离线守恒体检与 4 套黄金基准门禁；`cli.py` 提供 5 子命令及 `ProgressivePolicy` 参数（`--max-unit-workers` / `--max-units` / `--table-prefixes`） | 统一入口与生命周期管理 |
 
 ---
 
@@ -60,16 +60,18 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 
 1. **通道 A：静态路由归一化 + SQLite 递归 CTE（`PathNormalizer` + `GraphStore.slice_by_route`）**
    * `PathNormalizer.from_project()` 自动探测前端代理配置（`vite.config.*`、`vue.config.js`、`next.config.*`、`nuxt.config.*`）与后端 `application.yml` / `.properties` 的 `context-path`，结合 `.casebuilder.yml` 中的 `gateway_prefixes` / `strip_suffixes`，将前端请求路径与后端注册路由对齐。
-   * 命中路由后，`GraphStore.slice_by_route(..., max_depth=6)` 沿 `calls` / `references` / `implements`（实现展开上限 15）边执行递归 CTE 切片（受 `MAX_SLICE_NODES = 40` 预算控制），自动滤除 `<= 4` 行的 `get/set/is` 样板访问器、噪声方法（如 `toString`、`getId`、`success`）与 DTO/VO 样板类，并自动关联 MyBatis XML Mapper 与 `@Table` / `@TableName` 实体提取物理表结构（`TableSchemaEntity`）。
+   * 命中路由后，`GraphStore.slice_by_route(..., max_depth=6)` 沿 `calls` / `references` / `implements`（实现展开上限 15）边执行递归 CTE 切片（受 `MAX_SLICE_NODES = 40` 预算控制），自动滤除 `<= 4` 行的零出边叶访问器（同时覆盖 `camelCase` `get/set/is*` 与 `snake_case` `get_/set_/is_*`，并保护存在出边的薄委派包装器）、噪声方法（如 `toString`、`getId`、`success`）与 DTO/VO 样板类，并自动关联 MyBatis XML Mapper 与 `@Table` / `@TableName` 实体提取物理表结构（`TableSchemaEntity`）。
 2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
    * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层调用边（原生覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道）。
    * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=6`）或目标函数符号（`max_depth=4`），并自动消解前端 API 封装文件中的未解析导出符号。
-3. **按接口链路分组、共享去重与三轮轮询预算（`ContextBuilder.format_backend_slices_with_ranges`）**
-   * 后端切片按接口拆分为独立链路区块，稳定排序为 **写操作/状态变更接口 > 只读查询接口 > 外部未匹配接口**，并自动回标前端调用点（通道 B 跨层边 `source_file:source_line`，或通道 A 在已加载前端源码块中跳过 `import`/`export` 行的词边界定位）。
-   * 跨链路复用（引用数 `>= 2`）的共享片段（如公共 Service / XML Mapper）抽离至末尾 `4.9` 节仅内联一次，各链路仅保留短指针；独占片段**仅在单条链路内部**执行同文件间距 `<= 30` 行的相邻合并，避免跨接口误并相邻 Controller 方法。
-   * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），单页基础预算 `18,000` 字符（渐进式动作单元通过 `_estimate_dynamic_backend_budget` 按可执行代码 `[start_line, end_line]` 行区间动态估算至最高 `32,000` 字符），按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML 及深层可执行方法）→ Round 3 共享层与 XML 补充**；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
+3. **按接口链路分组、共享去重与三轮轮询预算（`SliceFormatter.format_backend_slices_with_ranges`）**
+   * 后端切片由 `context/formatter.py`（`SliceFormatter` + 公开 `is_write_slice`）按接口拆分为独立链路区块，稳定排序为 **写操作/状态变更接口 > 只读查询接口 > 外部未匹配接口**，并自动回标前端调用点（通道 B 跨层边 `source_file:source_line`，或通道 A 在已加载前端源码块中跳过 `import`/`export` 行的词边界定位）。
+   * 跨链路复用（引用数 `>= 2`）的共享片段（如公共 Service / XML Mapper）抽离至末尾 `4.9` 节仅内联一次，各链路仅保留短指针；独占片段**仅在单条链路内部**执行同文件间距 `<= 30` 行的相邻合并，避免跨接口误并相邻入口方法。
+   * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），单页基础预算 `18,000` 字符（渐进式动作单元通过 `ProgressiveProjector` 按可执行代码 `[start_line, end_line]` 行区间动态估算至 `ProgressivePolicy.unit_backend_budget_ceiling`，默认 `32,000` 字符），按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML 及深层可执行方法）→ Round 3 共享层与 XML 补充**；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
 4. **渐进式披露（`S0 → S1 → 并行单元 → S4 合并`）**：
-   * 仅当 S0 预聚簇存在 `>= 7` 路由大控制器簇、`>= 2` 独立簇（且总命中 `>= 6`）或网络调用 `>= 12` 时触发 S1 拆解；单元隔离采用 `(METHOD, PathNormalizer)` 精确契约；S4 合并执行全字段递归 `BR_xxx` 重编号（禁止跨单元回退）与跨单元物理表规范化去重。
+   * 由 `ProgressivePolicy`（`config.py`，支持 CLI 参数 `--max-unit-workers` / `--max-units` / `--table-prefixes`）作为唯一配置真源：当 S0 预聚簇存在 `>= 7` 路由大模块簇、`>= 2` 独立簇（且总命中 `>= 6`）或网络调用 `>= 12` 时触发 S1 拆解（`ProgressivePlanner`）。
+   * S1 拆解产物通过 `on_progressive_plan` 显式回调交由 `PipelineOrchestrator` 落盘至 `progressive_index/`（零 metadata 侧信道）；S2 `ProgressiveProjector.build_unit_context` 采用 `(METHOD, PathNormalizer)` 精确契约隔离切片，且默认 `allow_full_fallback=False`（禁用空切片静默回退全页）。
+   * S4 合并由 `AssetMerger` 执行全字段递归 `BR_xxx` 重编号（禁止跨单元回退）与跨单元物理表连通分量/并查集（Union-Find）无序去重（支持 `ProgressivePolicy.extra_table_prefixes` 可配置白名单）。
 
 ---
 
@@ -90,6 +92,6 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 | :--- | :---: | :--- |
 | `scan` | 0 Token | 扫描前端业务入口清单，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since` 过滤。 |
 | `audit` | 0 Token | 执行全仓守恒体检（输出 `audit_report.json`）或 `--golden-dir` 黄金基准回归；指定 `--fail-on-regression` 且存在退化或 `HIGH` 级集群时返回退出码 `1`。 |
-| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
-| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since`）；存在失败或驳回入口时返回退出码 `1`。 |
+| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；支持 `--max-unit-workers` / `--max-units` / `--table-prefixes` 配置 `ProgressivePolicy`；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
+| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since` 及 `ProgressivePolicy` 选项）；存在失败或驳回入口时返回退出码 `1`。 |
 | `export` | 0 Token | 基于已有 `features/*.json` 与最新 `DictCatalog` 纯离线重新生成 `README.md`、`all_test_cases.json`、`test_cases_matrix.csv` 与 `DATA_DICTIONARY.md`。 |

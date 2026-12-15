@@ -52,6 +52,7 @@ class PipelineOrchestrator:
                 semantic_critic=config.semantic_critic,
                 verifier_provider=verifier_provider,
                 include_user_rules=config.include_user_rules,
+                progressive_policy=config.progressive,
             )
             if model_provider is not None else None
         )
@@ -73,29 +74,33 @@ class PipelineOrchestrator:
         return self.repository.reexport_all()
 
     def _build_ledger(self, ctx: EntryContext) -> SourceLedger:
-        ledger = SourceLedger(
-            self.project_root,
-            self.client_root,
+        return SourceLedger.from_entry_context(
+            ctx,
+            project_root=self.project_root,
+            client_root=self.client_root,
             repo_index=self.context.repo_index,
             graph_store=self.context.graph_store,
         )
-        sb_files = set()
-        for sb in ctx.ui_rules.source_blocks:
-            sb_files.add(sb.rel_path.replace("\\", "/"))
-            ledger.register(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
-        if ctx.entry.component_path and ctx.entry.component_path.replace("\\", "/") not in sb_files:
-            ledger.register(ctx.entry.component_path, origin="initial")
-        for call in ctx.network_calls:
-            if call.api_file:
-                ledger.register(call.api_file, origin="initial")
-        for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
-            if inc_ranges is None:
-                ledger.register(inc_file, origin="initial")
-            else:
-                for s_ln, e_ln in inc_ranges:
-                    ledger.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
-        ledger.record_corpus(ctx.source_corpus)
-        return ledger
+
+    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: Any) -> None:
+        if not fact_index:
+            return
+        try:
+            dbg_dir = os.path.join(self.output_dir, "progressive_index")
+            os.makedirs(dbg_dir, exist_ok=True)
+            safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", entry.entry_title or entry.entry_id).strip("_") or "entry"
+            s1_plan = plan.model_dump() if hasattr(plan, "model_dump") else (plan if isinstance(plan, dict) else {})
+            s1_lines = ["\n## S1 业务动作拆解结果"]
+            if s1_plan.get("shared_context"):
+                s1_lines.append(f"- 共享上下文: {s1_plan['shared_context']}")
+            for u in s1_plan.get("units") or []:
+                s1_lines.append(f"- `{u.get('unit_id')}` **{u.get('unit_name')}** ({len(u.get('route_paths') or [])} 路由): {', '.join(u.get('route_paths') or [])}")
+                if u.get("frontend_focus"):
+                    s1_lines.append(f"  - 前端聚焦: {u['frontend_focus']}")
+            with open(os.path.join(dbg_dir, f"{safe_name}.md"), "w", encoding="utf-8") as df:
+                df.write(fact_index.rstrip() + "\n" + "\n".join(s1_lines) + "\n")
+        except OSError:
+            pass
 
     def build_feature(self, entry: ClientEntry) -> FeatureAsset:
         if self.investigator is None:
@@ -111,7 +116,13 @@ class PipelineOrchestrator:
                 ledger=ledger,
                 focus_dir=os.path.dirname(entry.component_path or ""),
             )
-            asset, critic = self.investigator.investigate(ctx, toolkit, mode=self.mode, context_builder=self.context)
+            asset, critic = self.investigator.investigate(
+                ctx,
+                toolkit,
+                mode=self.mode,
+                context_builder=self.context,
+                on_progressive_plan=lambda fact_index, plan: self._write_progressive_index(entry, fact_index, plan),
+            )
 
         if critic.passed:
             self.context.enrich_deterministic_appendix(asset, ctx)
@@ -134,24 +145,6 @@ class PipelineOrchestrator:
             asset.agent_metadata["menu_code"] = ctx.menu_code
         if ctx.referenced_dict_codes:
             asset.agent_metadata["referenced_dict_codes"] = ctx.referenced_dict_codes
-        prog_dbg = asset.agent_metadata.pop("progressive_debug", None)
-        if isinstance(prog_dbg, dict) and prog_dbg.get("s0_fact_index"):
-            try:
-                dbg_dir = os.path.join(self.output_dir, "progressive_index")
-                os.makedirs(dbg_dir, exist_ok=True)
-                safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", entry.entry_title or entry.entry_id).strip("_") or "entry"
-                s1_plan = prog_dbg.get("s1_plan") or {}
-                s1_lines = ["\n## S1 业务动作拆解结果"]
-                if s1_plan.get("shared_context"):
-                    s1_lines.append(f"- 共享上下文: {s1_plan['shared_context']}")
-                for u in s1_plan.get("units") or []:
-                    s1_lines.append(f"- `{u.get('unit_id')}` **{u.get('unit_name')}** ({len(u.get('route_paths') or [])} 路由): {', '.join(u.get('route_paths') or [])}")
-                    if u.get("frontend_focus"):
-                        s1_lines.append(f"  - 前端聚焦: {u['frontend_focus']}")
-                with open(os.path.join(dbg_dir, f"{safe_name}.md"), "w", encoding="utf-8") as df:
-                    df.write(prog_dbg["s0_fact_index"].rstrip() + "\n" + "\n".join(s1_lines) + "\n")
-            except OSError:
-                pass
 
         logger.info(
             "[%s] steps=%s | tools=%s | Critic=%s (grounding=%.2f)",

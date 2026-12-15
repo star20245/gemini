@@ -7,12 +7,15 @@ import re
 import threading
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..llm.entities import CodeAnchor
 from ..utils import safe_resolve_within
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
+
+if TYPE_CHECKING:
+    from ..context.models import EntryContext
 
 
 class SourceLedger:
@@ -43,6 +46,48 @@ class SourceLedger:
         self._by_name: Dict[str, Set[Path]] = defaultdict(set)
         self._observed_paths: Set[Path] = set()
         self._corpus_parts: List[str] = []
+
+    @classmethod
+    def from_entry_context(
+        cls,
+        ctx: EntryContext,
+        *,
+        project_root: Optional[str] = None,
+        client_root: Optional[str] = None,
+        repo_index: Optional[RepoIndex] = None,
+        graph_store: Optional[GraphStore] = None,
+    ) -> SourceLedger:
+        """Build and populate an initial SourceLedger from a static EntryContext."""
+        ledger = cls(
+            project_root,
+            client_root,
+            repo_index=repo_index,
+            graph_store=graph_store,
+        )
+        sb_files: Set[str] = set()
+        for sb in ctx.ui_rules.source_blocks:
+            if not sb.rel_path:
+                continue
+            sb_files.add(sb.rel_path.replace("\\", "/"))
+            ledger.register(
+                sb.rel_path,
+                start_line=sb.start_line,
+                end_line=sb.end_line,
+                origin="initial",
+            )
+        if ctx.entry.component_path and ctx.entry.component_path.replace("\\", "/") not in sb_files:
+            ledger.register(ctx.entry.component_path, origin="initial")
+        for call in ctx.network_calls:
+            if call.api_file:
+                ledger.register(call.api_file, origin="initial")
+        for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
+            if inc_ranges is None:
+                ledger.register(inc_file, origin="initial")
+            else:
+                for s_ln, e_ln in inc_ranges:
+                    ledger.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
+        ledger.record_corpus(ctx.source_corpus)
+        return ledger
 
     def safe_resolve(self, file_path: str) -> Optional[str]:
         raw = (file_path or "").strip()

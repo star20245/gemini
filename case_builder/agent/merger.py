@@ -1,0 +1,429 @@
+"""Deterministic S4 asset merger: collision-free BR/TC renumbering, Union-Find table dedup, and critic aggregation."""
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from ..config import ProgressivePolicy
+from ..context.models import EntryContext
+from ..llm.entities import (
+    AccessControlSpec,
+    ApiContractEntity,
+    BehaviorUnitPlan,
+    BusinessRuleEntity,
+    FeatureAsset,
+    PageBehaviorPlan,
+    SubUseCaseSpec,
+    TableSchemaEntity,
+    TestCaseEntity,
+)
+from .critic import CriticFinding, CriticReport
+
+_BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
+
+
+class AssetMerger:
+    """0-LLM deterministic merger for parallel Behavior Unit assets."""
+
+    DEFAULT_TABLE_PREFIX_WHITELIST = frozenset({
+        "t", "tb", "tbl", "sys", "biz", "app", "core", "base", "cfg", "conf",
+        "meta", "rel", "map", "log", "his", "tmp", "act", "wf",
+    })
+    _AUDIT_COLUMNS = frozenset({
+        "id", "tenant_id", "org_id", "dept_id", "del_flag", "is_deleted", "deleted", "status", "version", "remark",
+        "create_by", "created_by", "create_time", "created_at", "create_date",
+        "update_by", "updated_by", "update_time", "updated_at", "update_date",
+        "creator", "updater", "modifier", "modify_time", "gmt_create", "gmt_modified",
+    })
+
+    @staticmethod
+    def rewrite_br_refs(text: str, id_map: Dict[str, str]) -> str:
+        if not text:
+            return text
+        if not id_map:
+            cleaned = _BR_ID_RE.sub("", text)
+        else:
+            def _repl(m: re.Match[str]) -> str:
+                tok = m.group(0).upper()
+                return id_map.get(tok, "")
+            cleaned = _BR_ID_RE.sub(_repl, text)
+        if cleaned == text:
+            return text
+        cleaned = re.sub(r"[（(]\s*[)）]", "", cleaned)
+        cleaned = re.sub(r"(?:[,，、;；]\s*){2,}", ", ", cleaned)
+        cleaned = re.sub(r"^\s*[,，、;；]+\s*|\s*[,，、;；]+\s*$", "", cleaned)
+        return cleaned.strip()
+
+    @classmethod
+    def rewrite_br_refs_recursive(cls, value: Any, id_map: Dict[str, str]) -> Any:
+        if isinstance(value, str):
+            return cls.rewrite_br_refs(value, id_map) if _BR_ID_RE.search(value) else value
+        if isinstance(value, list):
+            return [cls.rewrite_br_refs_recursive(item, id_map) for item in value]
+        if isinstance(value, dict):
+            return {k: cls.rewrite_br_refs_recursive(v, id_map) for k, v in value.items()}
+        return value
+
+    @classmethod
+    def table_stem_info(cls, ts: TableSchemaEntity) -> Tuple[str, bool, str, Set[str]]:
+        raw_tn = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
+        is_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", raw_tn))
+        ent_head = re.split(r"[（(/\s,，]", (ts.entity_name or "").strip(), 1)[0].strip().lower()
+        cols: Set[str] = set()
+        for col in ts.key_columns or []:
+            c = re.split(r"[（(\s]", (col or "").strip(), 1)[0].strip().lower()
+            if c and c not in cls._AUDIT_COLUMNS:
+                cols.add(c)
+        return raw_tn, is_ascii, ent_head, cols
+
+    @staticmethod
+    def anchor_persistence_weight(anchor: str) -> int:
+        a = (anchor or "").strip().replace("\\", "/").lower()
+        if not a:
+            return 0
+        path_only = a.split(":", 1)[0]
+        if (
+            path_only.endswith((".sql", ".prisma", ".xml"))
+            or "/migrations/" in f"/{path_only}"
+            or "/alembic/" in f"/{path_only}"
+            or path_only.rsplit("/", 1)[-1].startswith("schema.")
+        ):
+            return 3
+        if any(
+            tok in f"/{path_only}"
+            for tok in ("entity", "model", "schema", "domain", "repository", "repo", "mapper", "dao", "table", "orm")
+        ):
+            return 2
+        return 1
+
+    @classmethod
+    def table_canonical_rank(cls, ts: TableSchemaEntity) -> Tuple[int, int, int, int, str]:
+        raw_tn, is_ascii, _, _ = cls.table_stem_info(ts)
+        is_snake = 1 if (is_ascii and "_" in raw_tn) else 0
+        anchor_w = cls.anchor_persistence_weight(ts.source_anchor or "")
+        return (1 if is_ascii else 0, is_snake, anchor_w, len(raw_tn), raw_tn)
+
+    @classmethod
+    def tables_equivalent(
+        cls,
+        a: TableSchemaEntity,
+        b: TableSchemaEntity,
+        *,
+        extra_prefixes: Sequence[str] = (),
+    ) -> bool:
+        tn_a, ascii_a, ent_a, cols_a = cls.table_stem_info(a)
+        tn_b, ascii_b, ent_b, cols_b = cls.table_stem_info(b)
+        if not tn_a or not tn_b:
+            return False
+        if tn_a == tn_b:
+            return True
+        norm_extra = {
+            str(p).strip().lower().rstrip("_")
+            for p in (extra_prefixes or ())
+            if str(p).strip().rstrip("_")
+        }
+        if ascii_a and ascii_b:
+            if tn_a.replace("_", "") == tn_b.replace("_", ""):
+                return True
+            matched_prefix: Optional[str] = None
+            if "_" in tn_a:
+                pfx_a, suf_a = tn_a.split("_", 1)
+                if suf_a == tn_b or suf_a.replace("_", "") == tn_b.replace("_", ""):
+                    matched_prefix = pfx_a
+            if matched_prefix is None and "_" in tn_b:
+                pfx_b, suf_b = tn_b.split("_", 1)
+                if suf_b == tn_a or suf_b.replace("_", "") == tn_a.replace("_", ""):
+                    matched_prefix = pfx_b
+            if matched_prefix is not None:
+                if matched_prefix in cls.DEFAULT_TABLE_PREFIX_WHITELIST or matched_prefix in norm_extra:
+                    return True
+                if ent_a and ent_b and len(ent_a) >= 3 and ent_a == ent_b:
+                    return True
+                if cols_a and cols_b and len(cols_a & cols_b) * 2 >= max(len(cols_a), len(cols_b)):
+                    return True
+            return False
+        return bool(ent_a and len(ent_a) >= 4 and ent_a == ent_b)
+
+    @classmethod
+    def merge_table_pair(cls, cur_t: TableSchemaEntity, ts: TableSchemaEntity) -> TableSchemaEntity:
+        """Strictly commutative merge of two equivalent TableSchemaEntity records."""
+        winner, loser = (ts, cur_t) if cls.table_canonical_rank(ts) > cls.table_canonical_rank(cur_t) else (cur_t, ts)
+        ent = (winner.entity_name or "").strip() or (loser.entity_name or "").strip()
+        pk = (winner.primary_key or "").strip() or (loser.primary_key or "").strip()
+        anchor = max(
+            (cur_t.source_anchor or "", ts.source_anchor or ""),
+            key=lambda s: (cls.anchor_persistence_weight(s), len(s.strip()), s.strip()),
+        )
+        constraints = max(
+            (cur_t.constraints or "", ts.constraints or ""),
+            key=lambda s: (len(s.strip()), s.strip()),
+        )
+        col_by_norm: Dict[str, str] = {}
+        for c in [*(cur_t.key_columns or []), *(ts.key_columns or [])]:
+            cs = (c or "").strip()
+            if not cs:
+                continue
+            ck = cs.lower()
+            if ck not in col_by_norm or (len(cs), cs) > (len(col_by_norm[ck]), col_by_norm[ck]):
+                col_by_norm[ck] = cs
+        pk_l = pk.strip().lower()
+        merged_cols = sorted(col_by_norm.values(), key=lambda c: (0 if pk_l and c.lower() == pk_l else 1, c.lower()))
+        return winner.model_copy(update={
+            "table_name": winner.table_name,
+            "entity_name": ent,
+            "primary_key": pk,
+            "key_columns": merged_cols,
+            "constraints": constraints,
+            "source_anchor": anchor,
+        })
+
+    @classmethod
+    def deduplicate_tables(
+        cls,
+        tables: Sequence[TableSchemaEntity],
+        *,
+        extra_prefixes: Sequence[str] = (),
+    ) -> List[TableSchemaEntity]:
+        """Union-Find connected-component table deduplication (strictly commutative & transitive)."""
+        valid = [ts for ts in tables if cls.table_stem_info(ts)[0]]
+        n = len(valid)
+        if n <= 1:
+            return [ts.model_copy(deep=True) for ts in valid]
+
+        parent = list(range(n))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        def _union(i: int, j: int) -> None:
+            ri, rj = _find(i), _find(j)
+            if ri != rj:
+                parent[rj] = ri
+
+        for i in range(n):
+            for j in range(i + 1, n):
+                if cls.tables_equivalent(valid[i], valid[j], extra_prefixes=extra_prefixes):
+                    _union(i, j)
+
+        components: Dict[int, List[int]] = {}
+        for idx in range(n):
+            components.setdefault(_find(idx), []).append(idx)
+
+        def _member_sort_key(ts: TableSchemaEntity) -> Tuple[Any, ...]:
+            return (
+                cls.table_canonical_rank(ts),
+                (ts.entity_name or "").strip(),
+                (ts.primary_key or "").strip(),
+                (ts.source_anchor or "").strip(),
+                (ts.constraints or "").strip(),
+                tuple(sorted(c.strip().lower() for c in (ts.key_columns or []) if c and c.strip())),
+            )
+
+        merged: List[TableSchemaEntity] = []
+        for comp_indices in sorted(components.values(), key=lambda idxs: min(idxs)):
+            ordered = sorted((valid[i] for i in comp_indices), key=_member_sort_key, reverse=True)
+            acc = ordered[0].model_copy(deep=True)
+            for item in ordered[1:]:
+                acc = cls.merge_table_pair(acc, item)
+            merged.append(acc)
+        return merged
+
+    @classmethod
+    def merge_unit_assets(
+        cls,
+        ctx: EntryContext,
+        unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
+        plan: PageBehaviorPlan,
+        fact_index: str = "",
+        *,
+        policy: Optional[ProgressivePolicy] = None,
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
+        _ = fact_index  # Kept for backward signature compatibility; progressive index is persisted via callback.
+        extra_prefixes = policy.extra_table_prefixes if policy is not None else ()
+
+        merged_rules: List[BusinessRuleEntity] = []
+        rule_dedup: Dict[Tuple[str, str], str] = {}
+        unit_id_maps: List[Dict[str, str]] = []
+        all_verdicts: List[Dict[str, Any]] = []
+
+        for _, u_asset, _ in unit_results:
+            u_map: Dict[str, str] = {}
+            old_verdicts = {
+                str(v.get("rule_id", "")).strip().upper(): v
+                for v in ((u_asset.agent_metadata or {}).get("semantic_verdicts") or [])
+                if isinstance(v, dict)
+            }
+            for r in u_asset.business_rules:
+                local_id = (r.rule_id or "").strip().upper()
+                norm_anchor = re.sub(r"\s+", "", (r.code_anchor or "").strip().lower())
+                norm_desc = re.sub(r"\s+", "", (r.description or "").strip().lower())
+                dkey = (norm_anchor, norm_desc)
+                if norm_desc and dkey in rule_dedup:
+                    gid = rule_dedup[dkey]
+                else:
+                    gid = f"BR_{len(merged_rules) + 1:03d}"
+                    if norm_desc:
+                        rule_dedup[dkey] = gid
+                    merged_rules.append(r.model_copy(update={"rule_id": gid}))
+                    if local_id in old_verdicts:
+                        vcopy = dict(old_verdicts[local_id])
+                        vcopy["rule_id"] = gid
+                        all_verdicts.append(vcopy)
+                if local_id:
+                    u_map[local_id] = gid
+            unit_id_maps.append(u_map)
+
+        merged_ucs: List[SubUseCaseSpec] = []
+        merged_tcs: List[TestCaseEntity] = []
+        seen_tc_keys: Set[Tuple[str, Tuple[str, ...], str]] = set()
+        merged_apis: List[ApiContractEntity] = []
+        api_idx: Dict[str, int] = {}
+        raw_tables: List[TableSchemaEntity] = []
+        perms: List[str] = []
+        data_scopes: List[str] = []
+
+        for (_, u_asset, _), u_map in zip(unit_results, unit_id_maps):
+            for uc in u_asset.sub_use_cases:
+                uc_data = cls.rewrite_br_refs_recursive(uc.model_dump(), u_map)
+                merged_ucs.append(SubUseCaseSpec.model_validate(uc_data))
+
+            for tc in u_asset.test_cases:
+                new_refs: List[str] = []
+                for rid in tc.related_rules or []:
+                    ru = str(rid).strip().upper()
+                    mapped = u_map.get(ru, "")
+                    if mapped and mapped not in new_refs:
+                        new_refs.append(mapped)
+                tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
+                if new_refs and tkey:
+                    dkey = ((tc.type or "").strip().upper(), tuple(sorted(new_refs)), tkey)
+                    if dkey in seen_tc_keys:
+                        continue
+                    seen_tc_keys.add(dkey)
+                tc_data = cls.rewrite_br_refs_recursive(tc.model_dump(), u_map)
+                tc_data["case_id"] = f"TC_{len(merged_tcs) + 1:03d}"
+                tc_data["related_rules"] = new_refs
+                merged_tcs.append(TestCaseEntity.model_validate(tc_data))
+
+            for ac in u_asset.api_contracts:
+                ek = " ".join((ac.endpoint or "").split()).upper()
+                if not ek:
+                    continue
+                if ek not in api_idx:
+                    api_idx[ek] = len(merged_apis)
+                    merged_apis.append(ac.model_copy(deep=True))
+                else:
+                    cur = merged_apis[api_idx[ek]]
+                    if ac.grounding_type == "源码实证" and cur.grounding_type != "源码实证":
+                        cur.grounding_type = "源码实证"
+                    if len(ac.purpose or "") > len(cur.purpose or ""):
+                        cur.purpose = ac.purpose
+                    if len(ac.request_params or "") > len(cur.request_params or ""):
+                        cur.request_params = ac.request_params
+                    if len(ac.error_handling or "") > len(cur.error_handling or ""):
+                        cur.error_handling = ac.error_handling
+
+            raw_tables.extend(u_asset.table_schemas)
+
+            if u_asset.access_control:
+                for p in u_asset.access_control.roles_or_permissions:
+                    if p and p not in perms:
+                        perms.append(p)
+                if u_asset.access_control.data_scope and u_asset.access_control.data_scope not in data_scopes:
+                    data_scopes.append(u_asset.access_control.data_scope)
+
+        merged_tables = cls.deduplicate_tables(raw_tables, extra_prefixes=extra_prefixes)
+
+        first_asset = unit_results[0][1]
+        summary = plan.page_summary or first_asset.summary
+        merged_asset = FeatureAsset(
+            feature_name=ctx.entry.entry_title or first_asset.feature_name,
+            menu_path=ctx.entry.route_path or first_asset.menu_path,
+            menu_breadcrumb=ctx.menu_breadcrumb or first_asset.menu_breadcrumb,
+            api_endpoint=ctx.net_summary or first_asset.api_endpoint,
+            summary=summary,
+            sub_use_cases=merged_ucs,
+            access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
+            table_schemas=merged_tables,
+            api_contracts=merged_apis,
+            business_rules=merged_rules,
+            test_cases=merged_tcs,
+        )
+
+        # Merge CriticReports weighted by unit rule count
+        merged_critic = CriticReport(passed=True, grounding_score=1.0)
+        total_w = 0
+        weighted_g = 0.0
+        sem_ratios: List[Tuple[float, int]] = []
+        observed_all: Set[str] = set()
+        queried_all: Set[str] = set()
+        tools_all: List[str] = []
+        applied_all: List[str] = []
+        steps_total = explore_total = critic_retries_total = patch_retries_total = 0
+        first_pass_all = True
+
+        for u_plan, u_asset, u_rep in unit_results:
+            u_meta = u_asset.agent_metadata or {}
+            w = max(1, len(u_asset.business_rules))
+            total_w += w
+            weighted_g += u_rep.grounding_score * w
+            if u_meta.get("semantic_verified_ratio") is not None:
+                sem_ratios.append((float(u_meta["semantic_verified_ratio"]), w))
+            merged_critic.merge([
+                CriticFinding(
+                    code=f.code,
+                    severity=f.severity,
+                    stage=f.stage,
+                    message=f"[{u_plan.unit_id}:{u_plan.unit_name}] {f.message}",
+                )
+                for f in u_rep.findings
+            ])
+            observed_all.update(u_meta.get("observed_files") or [])
+            queried_all.update(u_meta.get("tool_queried_files") or [])
+            tools_all.extend(f"[{u_plan.unit_id}] {tc}" for tc in (u_meta.get("tool_calls") or []))
+            for ar in u_meta.get("applied_rules") or []:
+                if ar not in applied_all:
+                    applied_all.append(ar)
+            steps_total += int(u_meta.get("steps_taken") or 0)
+            explore_total += int(u_meta.get("explore_steps") or 0)
+            critic_retries_total += int(u_meta.get("critic_retries") or 0)
+            patch_retries_total += int(u_meta.get("patch_retries") or 0)
+            first_pass_all = first_pass_all and bool(u_meta.get("critic_first_pass"))
+
+        merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
+        sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
+        valid_global_ids = {r.rule_id.upper() for r in merged_rules}
+        covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids
+        tc_cov = round(len(covered_ids) / len(valid_global_ids), 4) if valid_global_ids else None
+
+        merged_asset.agent_metadata = {
+            "mode": unit_results[0][1].agent_metadata.get("mode", "full"),
+            "stage1_mode": "progressive_units",
+            "behavior_units": len(unit_results),
+            "behavior_unit_names": [f"{u.unit_id}:{u.unit_name}" for u, _, _ in unit_results],
+            "steps_taken": steps_total,
+            "explore_steps": explore_total,
+            "critic_retries": critic_retries_total,
+            "patch_retries": patch_retries_total,
+            "tool_calls": tools_all,
+            "tool_calls_count": len(tools_all),
+            "tool_queried_files": sorted(queried_all),
+            "observed_files": sorted(observed_all),
+            "anomalies_detected": [a.model_dump() for a in ctx.anomalies],
+            "critic_passed": merged_critic.passed,
+            "critic_gate_version": merged_critic.gate_version,
+            "critic_first_pass": first_pass_all,
+            "grounding_score": merged_critic.grounding_score,
+            "semantic_critic_mode": unit_results[0][1].agent_metadata.get("semantic_critic_mode", "strict"),
+            "semantic_verified_ratio": sem_ratio,
+            "semantic_verdicts": all_verdicts,
+            "critic_issues": list(merged_critic.issues),
+            "critic_warnings": list(merged_critic.warnings),
+            "applied_rules": applied_all,
+            "test_case_rule_coverage": tc_cov,
+        }
+        return merged_asset, merged_critic
