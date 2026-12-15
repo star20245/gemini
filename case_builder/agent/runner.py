@@ -30,6 +30,8 @@ from ..llm.entities import (
 )
 from ..llm.provider import GatewayRequestError, IModelProvider, ToolCall, llm_call_stage
 from ..llm.schema import format_validation_error, render_pydantic_prompt_template
+from ..utils import clamp_budget
+from ..workspace.normalizer import PathNormalizer
 from .critic import CriticReport, verify_asset
 from .ledger import SourceLedger
 from .tools import LocalCodeGraphToolkit, ToolRegistry
@@ -47,7 +49,7 @@ _SHARED_EXAMPLES = {
     "sub_use_cases[].actors": "参与者角色（有角色实证用实证角色；无实证写'具备当前菜单访问权限的已登录用户'，禁编岗位名）",
     "sub_use_cases[].scene_type": "LIST | FORM | CUSTOM_PAGE | BACKGROUND",
     "table_schemas[].key_columns": ["col1", "col2"],
-    "api_contracts[].endpoint": "POST /sys/dept/save.do",
+    "api_contracts[].endpoint": "POST /api/orders/create",
     "business_rules[].rule_id": "BR_001",
     "business_rules[].code_anchor": "真实相对路径:起始行-结束行；同文件多段用逗号；跨文件用分号；无本地源码外部接口写【契约推演】",
     "business_rules[].description": "只描述一个可被锚点源码直接证实的原子行为，所含数值/默认值/提示文案须出现在锚点行中",
@@ -101,14 +103,14 @@ STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
 
 _S1_PLAN_TPL = render_pydantic_prompt_template(PageBehaviorPlan, indent=None)
 
-_S1_DECOMPOSE_SYSTEM_PROMPT = f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端控制器预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
+_S1_DECOMPOSE_SYSTEM_PROMPT = f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端模块预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
 
 【通用拆解原则】
 1. `route_paths` 必须原样取自输入索引中的路由（**带方法前缀**，如 `POST /system/user`、`PUT /system/user`、`IPC get_channels`），**所有后端路由必须 100% 分配到各单元，禁止遗漏或跨单元重复**；
 2. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
    - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
-   - **独立控制器原子簇**：标注为「独立控制器原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
-   - **大控制器簇**：标注为「大控制器簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~6 条强关联路由）；
+   - **独立模块原子簇**：标注为「独立模块原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
+   - **大模块簇**：标注为「大模块簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~6 条强关联路由）；
 3. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
 4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
 5. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
@@ -411,6 +413,7 @@ class FeatureInvestigator:
         semantic_critic: str = "strict",
         verifier_provider: Optional[IModelProvider] = None,
         include_user_rules: Optional[bool] = None,
+        max_unit_workers: int = 4,
     ) -> None:
         self.provider = provider
         self.verifier_provider = verifier_provider or provider
@@ -419,6 +422,7 @@ class FeatureInvestigator:
         ns = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = ns if ns in ("strict", "warn", "off") else "strict"
         self.include_user_rules = include_user_rules
+        self.max_unit_workers = max(1, int(max_unit_workers))
 
     @staticmethod
     def _apply_verification_tiers(asset: FeatureAsset, sem: Optional[SemanticVerificationResult]) -> None:
@@ -478,16 +482,14 @@ class FeatureInvestigator:
         return False
 
     @staticmethod
-    def _split_route_spec(raw: str) -> Tuple[str, str]:
-        txt = (raw or "").strip()
-        m = re.match(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|ALL|ANY)\s+(.+)$", txt, re.IGNORECASE)
-        if m:
-            return m.group(1).strip().upper(), m.group(2).strip()
-        return "", txt
-
-    @staticmethod
-    def _reconcile_behavior_plan(plan: PageBehaviorPlan, ctx: EntryContext) -> Optional[PageBehaviorPlan]:
+    def _reconcile_behavior_plan(
+        plan: PageBehaviorPlan,
+        ctx: EntryContext,
+        *,
+        normalizer: Optional[PathNormalizer] = None,
+    ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping (method, path) route assignment and balanced units."""
+        eff_norm = normalizer or PathNormalizer()
         all_slices = list(ctx.backend_slices)
         canon_specs: List[Tuple[str, str, str, str]] = []
         seen_canon: Set[str] = set()
@@ -518,19 +520,10 @@ class FeatureInvestigator:
             tl = txt.lower()
             if tl in canon_by_exact and tl not in assigned_lower:
                 return canon_by_exact[tl]
-            req_m, req_p = FeatureInvestigator._split_route_spec(txt)
-            req_pl = req_p.strip().lower()
-            req_pl_no_do = re.sub(r"\.do$", "", req_pl)
-            if not req_pl:
-                return None
-            # 1. Exact (method, path) match (including optional .do suffix strip)
             for canon, sm, sp_l, _ in canon_specs:
                 if canon.lower() in assigned_lower:
                     continue
-                if req_m and sm and req_m != sm and sm not in ("ANY", "ALL"):
-                    continue
-                sp_no_do = re.sub(r"\.do$", "", sp_l)
-                if req_pl == sp_l or req_pl_no_do == sp_no_do:
+                if eff_norm.routes_match(txt, sp_l, method_b=sm) or eff_norm.routes_match(txt, canon):
                     return canon
             return None
 
@@ -567,7 +560,7 @@ class FeatureInvestigator:
                 for ur in u.route_paths:
                     if c_ctrl and ctrl_by_canon.get(ur.lower(), "") == c_ctrl:
                         score += 10
-                    _, ur_p = FeatureInvestigator._split_route_spec(ur)
+                    _, ur_p = PathNormalizer.split_route_spec(ur)
                     segs_a = [seg for seg in sp_l.split("/") if seg]
                     segs_b = [seg for seg in ur_p.lower().split("/") if seg]
                     common = 0
@@ -672,7 +665,7 @@ class FeatureInvestigator:
                 logger.warning("[S1-Decompose] 拆解输出截断或非 JSON (truncated=%s)，回退单单元模式", getattr(turn, "truncated", None))
                 return None, fact_index
             raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
-            return self._reconcile_behavior_plan(raw_plan, ctx), fact_index
+            return self._reconcile_behavior_plan(raw_plan, ctx, normalizer=getattr(context_builder, "normalizer", None)), fact_index
         except GatewayRequestError:
             raise
         except Exception as exc:
@@ -738,6 +731,119 @@ class FeatureInvestigator:
             return {k: cls._rewrite_br_refs_recursive(v, id_map) for k, v in value.items()}
         return value
 
+    _TABLE_PREFIX_WHITELIST = frozenset({
+        "t", "tb", "tbl", "sys", "biz", "app", "core", "base", "cfg", "conf",
+        "meta", "rel", "map", "log", "his", "tmp", "kb", "kl", "act", "wf",
+    })
+    _AUDIT_COLUMNS = frozenset({
+        "id", "tenant_id", "org_id", "dept_id", "del_flag", "is_deleted", "deleted", "status", "version", "remark",
+        "create_by", "created_by", "create_time", "created_at", "create_date",
+        "update_by", "updated_by", "update_time", "updated_at", "update_date",
+        "creator", "updater", "modifier", "modify_time", "gmt_create", "gmt_modified",
+    })
+
+    @staticmethod
+    def _table_stem_info(ts: TableSchemaEntity) -> Tuple[str, bool, str, Set[str]]:
+        raw_tn = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
+        is_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", raw_tn))
+        ent_head = re.split(r"[（(/\s,，]", (ts.entity_name or "").strip(), 1)[0].strip().lower()
+        cols: Set[str] = set()
+        for col in ts.key_columns or []:
+            c = re.split(r"[（(\s]", (col or "").strip(), 1)[0].strip().lower()
+            if c and c not in FeatureInvestigator._AUDIT_COLUMNS:
+                cols.add(c)
+        return raw_tn, is_ascii, ent_head, cols
+
+    @staticmethod
+    def _anchor_persistence_weight(anchor: str) -> int:
+        a = (anchor or "").strip().replace("\\", "/").lower()
+        if not a:
+            return 0
+        path_only = a.split(":", 1)[0]
+        if (
+            path_only.endswith((".sql", ".prisma", ".xml"))
+            or "/migrations/" in f"/{path_only}"
+            or "/alembic/" in f"/{path_only}"
+            or path_only.rsplit("/", 1)[-1].startswith("schema.")
+        ):
+            return 3
+        if any(
+            tok in f"/{path_only}"
+            for tok in ("entity", "model", "schema", "domain", "repository", "repo", "mapper", "dao", "table", "orm")
+        ):
+            return 2
+        return 1
+
+    @classmethod
+    def _table_canonical_rank(cls, ts: TableSchemaEntity) -> Tuple[int, int, int, int, str]:
+        raw_tn, is_ascii, _, _ = cls._table_stem_info(ts)
+        is_snake = 1 if (is_ascii and "_" in raw_tn) else 0
+        anchor_w = cls._anchor_persistence_weight(ts.source_anchor or "")
+        return (1 if is_ascii else 0, is_snake, anchor_w, len(raw_tn), raw_tn)
+
+    @classmethod
+    def _tables_equivalent(cls, a: TableSchemaEntity, b: TableSchemaEntity) -> bool:
+        tn_a, ascii_a, ent_a, cols_a = cls._table_stem_info(a)
+        tn_b, ascii_b, ent_b, cols_b = cls._table_stem_info(b)
+        if not tn_a or not tn_b:
+            return False
+        if tn_a == tn_b:
+            return True
+        if ascii_a and ascii_b:
+            if tn_a.replace("_", "") == tn_b.replace("_", ""):
+                return True
+            matched_prefix: Optional[str] = None
+            if "_" in tn_a:
+                pfx_a, suf_a = tn_a.split("_", 1)
+                if suf_a == tn_b or suf_a.replace("_", "") == tn_b.replace("_", ""):
+                    matched_prefix = pfx_a
+            if matched_prefix is None and "_" in tn_b:
+                pfx_b, suf_b = tn_b.split("_", 1)
+                if suf_b == tn_a or suf_b.replace("_", "") == tn_a.replace("_", ""):
+                    matched_prefix = pfx_b
+            if matched_prefix is not None:
+                if matched_prefix in cls._TABLE_PREFIX_WHITELIST:
+                    return True
+                if ent_a and ent_b and len(ent_a) >= 3 and ent_a == ent_b:
+                    return True
+                if cols_a and cols_b and len(cols_a & cols_b) * 2 >= max(len(cols_a), len(cols_b)):
+                    return True
+            return False
+        return bool(ent_a and len(ent_a) >= 4 and ent_a == ent_b)
+
+    @classmethod
+    def _merge_table_pair(cls, cur_t: TableSchemaEntity, ts: TableSchemaEntity) -> TableSchemaEntity:
+        """Strictly commutative merge of two equivalent TableSchemaEntity records."""
+        winner, loser = (ts, cur_t) if cls._table_canonical_rank(ts) > cls._table_canonical_rank(cur_t) else (cur_t, ts)
+        ent = (winner.entity_name or "").strip() or (loser.entity_name or "").strip()
+        pk = (winner.primary_key or "").strip() or (loser.primary_key or "").strip()
+        anchor = max(
+            (cur_t.source_anchor or "", ts.source_anchor or ""),
+            key=lambda s: (cls._anchor_persistence_weight(s), len(s.strip()), s.strip()),
+        )
+        constraints = max(
+            (cur_t.constraints or "", ts.constraints or ""),
+            key=lambda s: (len(s.strip()), s.strip()),
+        )
+        col_by_norm: Dict[str, str] = {}
+        for c in [*(cur_t.key_columns or []), *(ts.key_columns or [])]:
+            cs = (c or "").strip()
+            if not cs:
+                continue
+            ck = cs.lower()
+            if ck not in col_by_norm or (len(cs), cs) > (len(col_by_norm[ck]), col_by_norm[ck]):
+                col_by_norm[ck] = cs
+        pk_l = pk.strip().lower()
+        merged_cols = sorted(col_by_norm.values(), key=lambda c: (0 if pk_l and c.lower() == pk_l else 1, c.lower()))
+        return winner.model_copy(update={
+            "table_name": winner.table_name,
+            "entity_name": ent,
+            "primary_key": pk,
+            "key_columns": merged_cols,
+            "constraints": constraints,
+            "source_anchor": anchor,
+        })
+
     @classmethod
     def merge_unit_assets(
         cls,
@@ -783,11 +889,10 @@ class FeatureInvestigator:
 
         merged_ucs: List[SubUseCaseSpec] = []
         merged_tcs: List[TestCaseEntity] = []
-        seen_tc_titles: Set[str] = set()
+        seen_tc_keys: Set[Tuple[str, Tuple[str, ...], str]] = set()
         merged_apis: List[ApiContractEntity] = []
         api_idx: Dict[str, int] = {}
         merged_tables: List[TableSchemaEntity] = []
-        table_idx: Dict[str, int] = {}
         perms: List[str] = []
         data_scopes: List[str] = []
 
@@ -797,17 +902,18 @@ class FeatureInvestigator:
                 merged_ucs.append(SubUseCaseSpec.model_validate(uc_data))
 
             for tc in u_asset.test_cases:
-                tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
-                if tkey and tkey in seen_tc_titles:
-                    continue
-                if tkey:
-                    seen_tc_titles.add(tkey)
                 new_refs: List[str] = []
                 for rid in tc.related_rules or []:
                     ru = str(rid).strip().upper()
                     mapped = u_map.get(ru, "")
                     if mapped and mapped not in new_refs:
                         new_refs.append(mapped)
+                tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
+                if new_refs and tkey:
+                    dkey = ((tc.type or "").strip().upper(), tuple(sorted(new_refs)), tkey)
+                    if dkey in seen_tc_keys:
+                        continue
+                    seen_tc_keys.add(dkey)
                 tc_data = cls._rewrite_br_refs_recursive(tc.model_dump(), u_map)
                 tc_data["case_id"] = f"TC_{len(merged_tcs) + 1:03d}"
                 tc_data["related_rules"] = new_refs
@@ -832,58 +938,17 @@ class FeatureInvestigator:
                         cur.error_handling = ac.error_handling
 
             for ts in u_asset.table_schemas:
-                raw_tn = re.split(r"[（(\s]", (ts.table_name or "").strip(), 1)[0].strip().lower()
+                raw_tn, _, _, _ = cls._table_stem_info(ts)
                 if not raw_tn:
                     continue
-                is_ascii_ident = bool(re.match(r"^[a-z][a-z0-9_]*$", raw_tn))
-                # Suffix after stripping a single module prefix (e.g. kb_knowledge_file -> knowledge_file)
-                stripped_suffix = raw_tn.split("_", 1)[1] if ("_" in raw_tn and is_ascii_ident) else raw_tn
-                ent_head = re.split(r"[（(/\s,，]", (ts.entity_name or "").strip(), 1)[0].strip().lower()
-
-                target_idx: Optional[int] = None
-                if raw_tn in table_idx:
-                    target_idx = table_idx[raw_tn]
-                else:
-                    for idx_t, existing in enumerate(merged_tables):
-                        ex_tn = re.split(r"[（(\s]", (existing.table_name or "").strip(), 1)[0].strip().lower()
-                        ex_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", ex_tn))
-                        ex_suffix = ex_tn.split("_", 1)[1] if ("_" in ex_tn and ex_ascii) else ex_tn
-                        ex_ent = re.split(r"[（(/\s,，]", (existing.entity_name or "").strip(), 1)[0].strip().lower()
-                        # 1. Same ASCII table stem after stripping a single module prefix or underscores (e.g. kb_knowledge_file <-> knowledge_file <-> KnowledgeFile)
-                        if is_ascii_ident and ex_ascii and (
-                            raw_tn == ex_suffix
-                            or stripped_suffix == ex_tn
-                            or raw_tn.replace("_", "") == ex_suffix.replace("_", "")
-                            or stripped_suffix.replace("_", "") == ex_tn.replace("_", "")
-                        ):
-                            target_idx = idx_t
-                            break
-                        # 2. Same primary entity identifier when at least one entry lacks a physical ASCII table name (e.g., Chinese alias)
-                        if (not is_ascii_ident or not ex_ascii) and ent_head and len(ent_head) >= 4 and ent_head == ex_ent:
-                            target_idx = idx_t
-                            break
-
+                target_idx = next(
+                    (idx_t for idx_t, existing in enumerate(merged_tables) if cls._tables_equivalent(existing, ts)),
+                    None,
+                )
                 if target_idx is None:
-                    table_idx[raw_tn] = len(merged_tables)
                     merged_tables.append(ts.model_copy(deep=True))
                 else:
-                    cur_t = merged_tables[target_idx]
-                    cur_tn = re.split(r"[（(\s]", (cur_t.table_name or "").strip(), 1)[0].strip().lower()
-                    cur_ascii = bool(re.match(r"^[a-z][a-z0-9_]*$", cur_tn))
-                    # Prefer canonical prefixed physical table name (e.g. kb_knowledge_file over knowledge_file or Chinese alias)
-                    if (is_ascii_ident and not cur_ascii) or (
-                        is_ascii_ident and cur_ascii and "_" in raw_tn and len(raw_tn) > len(cur_tn) and raw_tn.endswith("_" + cur_tn)
-                    ):
-                        cur_t.table_name = ts.table_name
-                        table_idx[raw_tn] = target_idx
-                    cur_t.entity_name = cur_t.entity_name or ts.entity_name
-                    cur_t.primary_key = cur_t.primary_key or ts.primary_key
-                    if len(ts.key_columns or []) > len(cur_t.key_columns or []):
-                        cur_t.key_columns = list(ts.key_columns)
-                    if (ts.source_anchor or "").endswith(".xml") and not (cur_t.source_anchor or "").endswith(".xml"):
-                        cur_t.source_anchor = ts.source_anchor
-                    else:
-                        cur_t.source_anchor = cur_t.source_anchor or ts.source_anchor
+                    merged_tables[target_idx] = cls._merge_table_pair(merged_tables[target_idx], ts)
 
             if u_asset.access_control:
                 for p in u_asset.access_control.roles_or_permissions:
@@ -1062,7 +1127,7 @@ class FeatureInvestigator:
             )
             return u, u_asset, u_rep
 
-        with ThreadPoolExecutor(max_workers=min(self.PROGRESSIVE_MAX_UNITS, len(plan.units))) as pool:
+        with ThreadPoolExecutor(max_workers=min(self.max_unit_workers, len(plan.units))) as pool:
             futs = [
                 pool.submit(contextvars.copy_context().run, _run_unit, idx)
                 for idx in range(len(plan.units))
@@ -1103,15 +1168,23 @@ class FeatureInvestigator:
         has_high = any(a.severity == "HIGH" for a in ctx.anomalies)
         has_med = any(a.severity == "MEDIUM" for a in ctx.anomalies)
         has_trunc = any(a.code == "ANOMALY_TRUNCATED_SOURCE" for a in ctx.anomalies)
-        trunc_hits = ctx.source_corpus.count("已截断") + ctx.source_corpus.count("已省略")
-        unread_idx_hits = ctx.source_corpus.count("仅索引·未内联源码")
+        trunc_hits = (
+            ctx.truncated_snippet_count
+            if ctx.truncated_snippet_count > 0
+            else (ctx.source_corpus.count("已截断") + ctx.source_corpus.count("已省略"))
+        )
+        unread_idx_hits = (
+            ctx.unread_index_count
+            if ctx.unread_index_count > 0
+            else ctx.source_corpus.count("仅索引·未内联源码")
+        )
         heavy_low = (has_trunc and (trunc_hits >= 1 or len(ctx.backend_slices) >= 3)) or unread_idx_hits >= 2
 
         raw_explore = 0 if self.max_steps == 1 else (self.max_steps - 1)
         if has_high:
             explore_budget = raw_explore
         elif unread_idx_hits >= 2 and raw_explore > 0:
-            explore_budget = min(max(raw_explore, 4), max(2, 1 + (unread_idx_hits + 2) // 3))
+            explore_budget = clamp_budget(1 + (unread_idx_hits + 2) // 3, hard_cap=raw_explore, policy_cap=4, floor=2)
         elif has_med or heavy_low:
             explore_budget = min(raw_explore, 2)
         else:

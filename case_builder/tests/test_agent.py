@@ -995,3 +995,193 @@ def test_stage2_fallback_serialization_preserves_buttons_and_contracts():
     assert raw["sub_use_cases"][0]["buttons"] == [{"name": "重推", "logic": "repush"}]
     assert raw["sub_use_cases"][0]["form_fields"][0]["label"] == "编码"
     assert raw["api_contracts"][0]["endpoint"] == "POST /repush"
+
+
+def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
+    """explore_budget never exceeds raw_explore (max_steps - 1) or policy_cap=4, and reads structured gap counts."""
+    repo = _make_sample_repo(tmp_path)
+    builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
+    entry = builder.scan_entries()[0]
+
+    draft_ok = {
+        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "校验",
+        "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
+    }
+
+    class GreedyToolProvider(IModelProvider):
+        def __init__(self):
+            self.n = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            if tools:
+                self.n += 1
+                return TurnResponse(tool_calls=[ToolCall(id=f"c{self.n}", name="read_code_lines", arguments={"file_path": "src/pages/UserPage.tsx", "start_line": self.n, "end_line": self.n})])
+            return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok, ensure_ascii=False)})
+
+    # Case 1: max_steps=2 (raw_explore=1) with unread_index_count=12 -> hard_cap=1 dominates floor=2
+    ctx1 = builder.build_entry_context(entry)
+    ctx1.unread_index_count = 12
+    ledger1 = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger1.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    tk1 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger1)
+    inv1 = FeatureInvestigator(GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off", max_unit_workers=2)
+    assert inv1.max_unit_workers == 2 and inv1.PROGRESSIVE_MAX_UNITS == 8
+    asset1, rep1 = inv1.investigate(ctx1, tk1, mode="srs")
+    assert rep1.passed
+    assert asset1.agent_metadata["explore_steps"] == 1
+
+    # Case 2: max_steps=10 (raw_explore=9) with unread_index_count=20 -> policy_cap=4 caps explore_steps at 4
+    ctx2 = builder.build_entry_context(entry)
+    ctx2.unread_index_count = 20
+    ledger2 = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    ledger2.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    tk2 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger2)
+    inv2 = FeatureInvestigator(GreedyToolProvider(), max_steps=10, max_critic_retries=0, semantic_critic="off")
+    asset2, rep2 = inv2.investigate(ctx2, tk2, mode="srs")
+    assert rep2.passed
+    assert asset2.agent_metadata["explore_steps"] == 4
+
+
+def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
+    """order_item vs item must not false-merge; equivalent tables merge identically regardless of unit order."""
+    from case_builder.agent.critic import CriticReport
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+
+    t_order_item = TableSchemaEntity(
+        table_name="order_item", entity_name="OrderItem", primary_key="id",
+        key_columns=["id", "status", "order_id", "sku_id", "qty"], source_anchor="models/order_item.py:10",
+    )
+    t_item = TableSchemaEntity(
+        table_name="item", entity_name="Item", primary_key="id",
+        key_columns=["id", "status", "item_code", "title", "price"], source_anchor="models/item.py:5",
+    )
+    assert not FeatureInvestigator._tables_equivalent(t_order_item, t_item)
+    assert not FeatureInvestigator._tables_equivalent(t_item, t_order_item)
+
+    # Whitelisted prefix t_order_item <-> order_item is equivalent and strictly commutative
+    t_prefixed = TableSchemaEntity(
+        table_name="t_order_item", entity_name="OrderItem", primary_key="id",
+        key_columns=["id", "order_id", "sku_id"], source_anchor="migrations/001_order.sql:12",
+    )
+    t_unprefixed = TableSchemaEntity(
+        table_name="order_item", entity_name="", primary_key="id",
+        key_columns=["id", "qty"], source_anchor="services/order.ts:40",
+    )
+    assert FeatureInvestigator._tables_equivalent(t_prefixed, t_unprefixed)
+    assert FeatureInvestigator._tables_equivalent(t_unprefixed, t_prefixed)
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"])
+    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+
+    a1 = FeatureAsset(feature_name="A", menu_path="/orders", api_endpoint="/a", table_schemas=[t_prefixed, t_item])
+    a2 = FeatureAsset(feature_name="B", menu_path="/orders", api_endpoint="/b", table_schemas=[t_unprefixed])
+    rep = CriticReport(passed=True, grounding_score=1.0)
+
+    merged_fwd, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    merged_rev, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u2, a2, rep), (u1, a1, rep)], plan)
+
+    assert len(merged_fwd.table_schemas) == 2
+    assert len(merged_rev.table_schemas) == 2
+    by_name_fwd = {t.table_name: t.model_dump() for t in merged_fwd.table_schemas}
+    by_name_rev = {t.table_name: t.model_dump() for t in merged_rev.table_schemas}
+    assert by_name_fwd == by_name_rev
+    assert set(by_name_fwd.keys()) == {"t_order_item", "item"}
+    assert by_name_fwd["t_order_item"]["source_anchor"] == "migrations/001_order.sql:12"
+    assert set(by_name_fwd["t_order_item"]["key_columns"]) == {"id", "order_id", "sku_id", "qty"}
+
+
+def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units():
+    """Cross-unit test cases with generic same title survive when related_rules is empty or maps to distinct global BRs."""
+    from case_builder.agent.critic import CriticReport
+    from case_builder.context.builder import EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[],
+        unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_paths=["/a"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="编辑", route_paths=["/b"])
+    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    rep = CriticReport(passed=True, grounding_score=1.0)
+
+    a1 = FeatureAsset.model_validate({
+        "feature_name": "新建", "menu_path": "/orders", "api_endpoint": "/a",
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "A.ts:1-2", "description": "新建标题必填"},
+            {"rule_id": "BR_002", "rule_type": "PERMISSION", "tier": "BACKEND_SERVICE", "code_anchor": "Auth.ts:1-2", "description": "需要管理员权限"},
+        ],
+        "test_cases": [
+            {"case_id": "TC_001", "type": "NEGATIVE", "title": "必填项校验失败", "pre_condition": "已登录", "input_and_steps": "留空提交", "expected_ui": "提示必填", "expected_db": "无落库", "related_rules": []},
+            {"case_id": "TC_002", "type": "NEGATIVE", "title": "提交参数校验", "pre_condition": "已登录", "input_and_steps": "空标题提交", "expected_ui": "提示标题必填", "expected_db": "无落库", "related_rules": ["BR_001"]},
+            {"case_id": "TC_003", "type": "SECURITY", "title": "无权限拦截", "pre_condition": "普通用户", "input_and_steps": "点击提交", "expected_ui": "提示无权限", "expected_db": "无变更", "related_rules": ["BR_002"]},
+        ],
+    })
+    a2 = FeatureAsset.model_validate({
+        "feature_name": "编辑", "menu_path": "/orders", "api_endpoint": "/b",
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "B.ts:1-2", "description": "编辑地址必填"},
+            {"rule_id": "BR_002", "rule_type": "PERMISSION", "tier": "BACKEND_SERVICE", "code_anchor": "Auth.ts:1-2", "description": "需要管理员权限"},
+        ],
+        "test_cases": [
+            {"case_id": "TC_001", "type": "NEGATIVE", "title": "必填项校验失败", "pre_condition": "已登录", "input_and_steps": "留空保存", "expected_ui": "提示必填", "expected_db": "无变更", "related_rules": []},
+            {"case_id": "TC_002", "type": "NEGATIVE", "title": "提交参数校验", "pre_condition": "已登录", "input_and_steps": "空地址保存", "expected_ui": "提示地址必填", "expected_db": "无变更", "related_rules": ["BR_001"]},
+            {"case_id": "TC_003", "type": "SECURITY", "title": "无权限拦截", "pre_condition": "普通用户", "input_and_steps": "点击保存", "expected_ui": "提示无权限", "expected_db": "无变更", "related_rules": ["BR_002"]},
+        ],
+    })
+
+    merged, _ = FeatureInvestigator.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    titles = [tc.title for tc in merged.test_cases]
+    # Both empty-ref generic cases survive; both distinct-BR same-title cases survive; identical shared-BR SECURITY case deduplicates
+    assert titles.count("必填项校验失败") == 2
+    assert titles.count("提交参数校验") == 2
+    assert titles.count("无权限拦截") == 1
+    assert len(merged.test_cases) == 5
+
+
+def test_reconcile_behavior_plan_custom_suffix_and_rpc_route_ssot():
+    """_reconcile_behavior_plan reuses PathNormalizer.routes_match for custom suffixes & RPC/EVENT routes; prompts stay neutral."""
+    from case_builder.agent.runner import _S1_DECOMPOSE_SYSTEM_PROMPT, _SHARED_EXAMPLES
+    from case_builder.context.builder import BackendSlice, EntryContext
+    from case_builder.frontend import ClientEntry, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.workspace import PathNormalizer
+
+    assert "控制器" not in _S1_DECOMPOSE_SYSTEM_PROMPT
+    assert ".do" not in _S1_DECOMPOSE_SYSTEM_PROMPT
+    assert ".do" not in json.dumps(_SHARED_EXAMPLES, ensure_ascii=False)
+
+    norm = PathNormalizer(context_paths=["/erp"], strip_suffixes=[".act"])
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
+        ui_rules=UIRules(), network_calls=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        backend_slices=[
+            BackendSlice(route_id="r1", route_method="POST", route_path="/erp/order/save", route_name="POST /erp/order/save", matched=True, controller_file="orders/handler.go", controller_line=10),
+            BackendSlice(route_id="r2", route_method="RPC", route_path="OrderService.create", route_name="RPC OrderService.create", matched=True, controller_file="rpc/order.go", controller_line=20),
+            BackendSlice(route_id="r3", route_method="EVENT", route_path="order:paid", route_name="EVENT order:paid", matched=True, controller_file="events/order.go", controller_line=30),
+        ],
+    )
+    plan = PageBehaviorPlan(
+        page_summary="订单与事件",
+        shared_context="",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="订单保存", route_paths=["POST /api/order/save.act"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_paths=["RPC OrderService.create", "EVENT order:paid"]),
+        ],
+    )
+    rec = FeatureInvestigator._reconcile_behavior_plan(plan, ctx, normalizer=norm)
+    assert rec is not None
+    assert rec.units[0].route_paths == ["POST /erp/order/save"]
+    assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
+

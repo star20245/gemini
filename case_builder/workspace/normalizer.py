@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .repo_index import RepoIndex
 
@@ -21,6 +21,11 @@ FRONTEND_PROXY_CONFIG_FILES = (
 
 class PathNormalizer:
     GENERIC_TAIL_SEGMENTS = frozenset({"api", "v1", "v2", "common", "tablelist", "form", "list", "detail", "index", "public"})
+    ROUTE_SPEC_RE = re.compile(
+        r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|RPC|EVENT|WS|GRPC|ALL|ANY)\s+(.+)$",
+        re.IGNORECASE,
+    )
+    WILDCARD_METHODS = frozenset({"ANY", "ALL"})
 
     def __init__(
         self,
@@ -73,7 +78,10 @@ class PathNormalizer:
                 cpath = os.path.join(base_dir, cfg)
                 if not os.path.isfile(cpath):
                     continue
-                txt = (idx.read_text(cpath) if idx else None) or open(cpath, "r", encoding="utf-8", errors="ignore").read(24576)
+                txt = idx.read_text(cpath) if idx else None
+                if txt is None:
+                    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read(24576)
                 for m in re.finditer(r"['\"](/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)['\"]\s*:\s*\{[^}]{0,240}?target\s*:", txt[:24576], re.S):
                     _add(pfx_set, m.group(1))
 
@@ -81,6 +89,23 @@ class PathNormalizer:
         norm.context_paths = sorted(ctx_set, key=len, reverse=True)
         norm.strip_suffixes = sorted(suf_set, key=len, reverse=True)
         return norm
+
+    @classmethod
+    def split_route_spec(cls, raw: str) -> Tuple[str, str]:
+        """Split 'METHOD /path' or 'IPC cmd' into (UPPER_METHOD, path); returns ('', raw) when method is absent."""
+        txt = (raw or "").strip()
+        if not txt:
+            return "", ""
+        if m := cls.ROUTE_SPEC_RE.match(txt):
+            return m.group(1).strip().upper(), m.group(2).strip()
+        return "", txt
+
+    @classmethod
+    def methods_compatible(cls, m1: str, m2: str) -> bool:
+        u1, u2 = (m1 or "").strip().upper(), (m2 or "").strip().upper()
+        if not u1 or not u2 or u1 in cls.WILDCARD_METHODS or u2 in cls.WILDCARD_METHODS:
+            return True
+        return u1 == u2
 
     @staticmethod
     def _normalize_path_params(path: str) -> str:
@@ -118,8 +143,24 @@ class PathNormalizer:
                     ext_cands.add(c[:-len(suf)])
                     stripped = True
             if not stripped:
-                ext_cands.add(f"{c}.do")
+                for suf in self.strip_suffixes:
+                    if suf:
+                        ext_cands.add(f"{c}{suf}")
         return sorted(ext_cands, key=len, reverse=True)
+
+    def routes_match(self, raw_a: str, raw_b: str, *, method_a: str = "", method_b: str = "") -> bool:
+        """Single source of truth for route equivalence across S0 clustering, S1 reconciliation, and S2 isolation."""
+        parsed_ma, path_a = self.split_route_spec(raw_a)
+        parsed_mb, path_b = self.split_route_spec(raw_b)
+        eff_ma = (method_a or "").strip().upper() or parsed_ma
+        eff_mb = (method_b or "").strip().upper() or parsed_mb
+        if not path_a or not path_b or not self.methods_compatible(eff_ma, eff_mb):
+            return False
+        cands_a = {c.lower() for c in self.generate_candidate_paths(path_a)}
+        cands_a.add(path_a.lower())
+        cands_b = {c.lower() for c in self.generate_candidate_paths(path_b)}
+        cands_b.add(path_b.lower())
+        return bool(cands_a & cands_b)
 
     @staticmethod
     def _segments(path: str) -> List[str]:

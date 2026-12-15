@@ -162,6 +162,22 @@ class GraphStore:
             np = tuple(self._cte_noise_methods)
         return lc, lp, nc, np
 
+    @staticmethod
+    def _build_node_filter_sql(alias: str = "n") -> str:
+        """Build language-agnostic SQL predicates pruning DTO/VO boilerplate and leaf-only accessors."""
+        fp = f"REPLACE(LOWER(COALESCE({alias}.file_path, '')), '\\', '/')"
+        return (
+            f"AND NOT ({alias}.kind IN ('method', 'function') AND ("
+            f"{fp} LIKE '%dto%' OR {fp} LIKE '%vo.%' OR {fp} LIKE '%vos.%' "
+            f"OR {fp} LIKE '%/vo/%' OR {fp} LIKE '%/vos/%' OR {fp} LIKE 'vo/%' OR {fp} LIKE 'vos/%'"
+            f")) "
+            f"AND NOT ({alias}.kind IN ('method', 'function') "
+            f"AND {alias}.start_line IS NOT NULL AND {alias}.end_line IS NOT NULL "
+            f"AND ({alias}.end_line - {alias}.start_line) <= 3 "
+            f"AND ({alias}.name GLOB 'get[A-Z]*' OR {alias}.name GLOB 'set[A-Z]*' OR {alias}.name GLOB 'is[A-Z]*') "
+            f"AND NOT EXISTS (SELECT 1 FROM edges e_out WHERE e_out.source = {alias}.id AND e_out.kind = 'calls'))"
+        )
+
     def find_enclosing_node(self, rel_path: str, line_no: int) -> Optional[Tuple[int, int]]:
         """Return tightest enclosing function/method/class/component line span for `rel_path:line_no`."""
         norm = (rel_path or "").replace("\\", "/").lstrip("./")
@@ -502,7 +518,7 @@ class GraphStore:
             return empty
         nid = str(node["id"])
         lc, lp, nc, np = self._sql_clauses(self.get_allowed_languages(node.get("language"), for_explore=True), "n")
-        dto_guard = "AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))"
+        node_filter = self._build_node_filter_sql("n")
 
         with self._use_conn(conn) as db_conn:
             if db_conn is None:
@@ -511,13 +527,13 @@ class GraphStore:
             out_q = f"""
             WITH RECURSIVE hop_tree(node_id, edge_kind, depth) AS (
                 SELECT e.target, e.kind, 1 FROM edges e JOIN nodes n ON e.target = n.id
-                WHERE e.source = ? AND e.kind IN ('calls', 'references', 'implements') {lc} {nc} {dto_guard}
+                WHERE e.source = ? AND e.kind IN ('calls', 'references', 'implements') {lc} {nc} {node_filter}
                 UNION
                 SELECT e.target, e.kind, ht.depth + 1 FROM edges e JOIN hop_tree ht ON e.source = ht.node_id JOIN nodes n ON e.target = n.id
-                WHERE e.kind IN ('calls', 'references', 'implements') AND ht.depth < ? {lc} {nc} {dto_guard}
+                WHERE e.kind IN ('calls', 'references', 'implements') AND ht.depth < ? {lc} {nc} {node_filter}
             )
             SELECT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, n.language, MIN(ht.depth), MIN(ht.edge_kind)
-            FROM hop_tree ht JOIN nodes n ON ht.node_id = n.id WHERE n.id != ? GROUP BY n.id ORDER BY 8 ASC, n.file_path ASC, n.start_line ASC LIMIT ?
+            FROM hop_tree ht JOIN nodes n ON ht.node_id = n.id WHERE n.id != ? GROUP BY n.id ORDER BY 8 ASC, n.file_path ASC, n.start_line ASC, n.id ASC LIMIT ?
             """
             c.execute(out_q, (nid,) + lp + np + (max(1, int(max_depth)),) + lp + np + (nid, max_outgoing * 3))
             outgoing, seen_out = [], set()
@@ -753,17 +769,16 @@ class GraphStore:
     def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int, skip_test_files: bool = False) -> BackendSlice:
         allowed_langs = self.BACKEND_LANG_GROUPS.get(lang) or language_family(lang)
         lc, lp, nc, np = self._sql_clauses(allowed_langs, "n")
+        node_filter = self._build_node_filter_sql("n")
         query = f"""
         WITH RECURSIVE call_tree(node_id, depth) AS (
             {seed_sql}
             UNION
             SELECT e.target, ct.depth + 1 FROM edges e JOIN call_tree ct ON e.source = ct.node_id JOIN nodes n ON e.target = n.id
-            WHERE e.kind IN ('calls', 'references') AND ct.depth < ? {lc} {nc}
-              AND NOT (n.kind = 'method' AND (LOWER(n.file_path) LIKE '%dto%' OR LOWER(n.file_path) LIKE '%vo.java' OR LOWER(n.file_path) LIKE '%vos.java'))
-              AND NOT (n.kind IN ('method', 'function') AND (n.end_line - n.start_line) <= 3 AND (n.name GLOB 'get[A-Z]*' OR n.name GLOB 'set[A-Z]*' OR n.name GLOB 'is[A-Z]*'))
+            WHERE e.kind IN ('calls', 'references') AND ct.depth < ? {lc} {nc} {node_filter}
         )
         SELECT DISTINCT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, MIN(ct.depth)
-        FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.start_line ASC LIMIT ?;
+        FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.file_path ASC, n.start_line ASC, n.id ASC LIMIT ?;
         """
         try:
             with self._use_conn() as conn:
@@ -779,15 +794,19 @@ class GraphStore:
                     bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=depth, code_snippet=self._read_source_snippet(fpath, sline, eline)))
 
                 iface_ids = {item.node_id for item in bslice.call_tree if item.kind == "interface"}
-                mfiles = list({item.file_path for item in bslice.call_tree if item.kind == "method" and item.file_path})
+                mfiles = sorted({item.file_path for item in bslice.call_tree if item.kind == "method" and item.file_path})
                 if mfiles:
                     iface_ids.update(r[0] for r in c.execute(f"SELECT id FROM nodes WHERE kind = 'interface' AND file_path IN ({','.join(['?'] * len(mfiles))})", tuple(mfiles)).fetchall())
 
                 if iface_ids:
+                    iids = sorted(iface_ids)
                     impl_files = []
                     for nid, kind, name, fpath, sline, eline in c.execute(
-                        f"SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line FROM edges e JOIN nodes impl ON e.source = impl.id WHERE e.target IN ({','.join(['?'] * len(iface_ids))}) AND e.kind = 'implements'",
-                        tuple(iface_ids),
+                        f"SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line "
+                        f"FROM edges e JOIN nodes impl ON e.source = impl.id "
+                        f"WHERE e.target IN ({','.join(['?'] * len(iids))}) AND e.kind = 'implements' "
+                        f"ORDER BY impl.file_path ASC, impl.start_line ASC, impl.id ASC",
+                        tuple(iids),
                     ).fetchall():
                         if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                             seen_ids.add(nid)
@@ -802,10 +821,13 @@ class GraphStore:
                         else:
                             src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))})"
                             src_params = tuple(impl_files)
+                        tgt_filter = self._build_node_filter_sql("tgt")
                         for nid, kind, name, fpath, sline, eline in c.execute(
-                            f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
-                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} LIMIT 15",
-                            src_params + lp,
+                            f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line "
+                            f"FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
+                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} {nc.replace('n.', 'tgt.')} {tgt_filter} "
+                            f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC LIMIT 15",
+                            src_params + lp + np,
                         ).fetchall():
                             if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                                 seen_ids.add(nid)
