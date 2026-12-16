@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
-from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS
+from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS, UI_MARKUP_EXTS
 from ..utils import render_numbered_lines
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
@@ -222,7 +222,11 @@ class LocalCodeGraphToolkit:
             return f"[search_code] 正则无效: {exc}"
 
         sc = (scope or "all").strip().lower()
-        exts = CLIENT_CODE_EXTS if sc == "client" else (BACKEND_CODE_EXTS + (".xml", ".sql") if sc == "backend" else ALL_CODEGRAPH_TEXT_EXTS)
+        exts = (
+            (*CLIENT_CODE_EXTS, *UI_MARKUP_EXTS)
+            if sc == "client"
+            else (BACKEND_CODE_EXTS + (".xml", ".sql") if sc == "backend" else ALL_CODEGRAPH_TEXT_EXTS)
+        )
         ctx_n = max(0, min(5, int(context_lines or 0)))
         glob_p = (path_glob or "").strip().replace("\\", "/")
 

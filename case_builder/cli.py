@@ -47,7 +47,7 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--project", default=d_proj, help="目标全栈工程根目录")
     p.add_argument("--client-dir", default=d_none, help="前端子目录 (默认自动探测)")
-    p.add_argument("--framework", default=d_none, help="客户端适配器: generic | vue (默认自动探测)")
+    p.add_argument("--framework", default=d_none, help="客户端适配器: generic | vue | manifest (默认自动探测)")
     p.add_argument("--profile", default=d_none, help="项目配置 .casebuilder.yml 路径")
     p.add_argument("--output", default=d_none, help="产物输出目录或体检报告路径")
     p.add_argument("--dict-file", default=d_none, help="外部字典快照 JSON 路径")

@@ -39,8 +39,9 @@
 version: 1
 
 project:
-  client_dir: web                   # 前端相对子目录
-  framework: vue                    # generic | vue
+  client_dir: web                   # 前端相对子目录（manifest 模式下未显式指定时默认锚定仓库根目录）
+  framework: vue                    # generic | vue | manifest
+  manifest_path: .casebuilder/entries.json  # 可选：自定义声明式入口清单相对路径
   include_patterns: ["/biz/"]       # 默认入口包含关键字
   exclude_patterns: ["/demo/"]      # 默认入口排除关键字
   ignore_path_patterns:             # 图谱切片与代码搜索忽略路径/通配符
@@ -124,3 +125,45 @@ backend_slicing:
 * **共享规则防污染**：本机全局共享规则（`~/.casebuilder/rules/*.yml`）强制要求声明至少一个 `ext` 或 `regex` 条件，无条件规则会被自动跳过。
 * **预算上限**：`writer` 角色最多注入 `10` 条 / `<= 1,000` 字符（拼入生成 Prompt）；`judge` 角色最多注入 `10` 条 / `<= 800` 字符（拼入 Tier-2 盲审系统提示）；命中规则 ID 统一记录于 `agent_metadata.applied_rules`。
 * **隔离开关**：执行基准对比或纯净评估时，传入 `--no-user-rules` 或设置环境变量 `CASEBUILDER_NO_USER_RULES=1` 可完全隔离 `~/.casebuilder/rules/*.yml`。
+
+---
+
+## 五、非 Web 与非常规路由工程接入（`.casebuilder/entries.json`）
+
+对于 JavaFX、Qt、WPF、Android、iOS 等非 Web 客户端，或存在数据库动态菜单、微前端、老旧非标路由的工程，**严禁编写有损转译壳（如生成假 `.vue`）**——假代码会污染 `SourceLedger` 并导致 Tier-1/Tier-2 门禁产生“账面 100% 实证、实际 0% 业务”的误导。
+
+统一通过仓库根目录的声明式入口清单 `.casebuilder/entries.json` 直连真实源码（存在该文件且未显式指定 `--framework` / `--client-dir` 时，引擎自动选用 `manifest` 适配器并将 `client_root` 锚定到仓库根目录；若需改走 Web 扫描，显式传入 `--framework vue|generic` 即可）：
+
+```json
+{
+  "version": 1,
+  "entries": [
+    {
+      "entry_id": "menu_006_down",
+      "entry_title": "下载管理",
+      "route_path": "/menu_006_down",
+      "component_path": "tool/src/main/resources/views/DownView.fxml",
+      "module": "down",
+      "files": [
+        "tool/src/main/java/com/example/DownController.java",
+        "tool/src/main/java/com/example/DownViewModel.java"
+      ],
+      "endpoints": [
+        {
+          "method": "POST",
+          "path": "/item/getBidItem",
+          "callee_name": "getBidItem",
+          "api_file": "tool/src/main/java/com/example/DownloadManager.java",
+          "source_line": 122
+        }
+      ],
+      "meta": {}
+    }
+  ]
+}
+```
+
+### 契约与机械门禁
+* **只声明边界，不转译内容**：`component_path` 与 `files[]` 必须指向仓库内真实源码；`endpoints` 为可选字段（纯本地桌面功能可留空；未来若 CodeGraph 补齐该语言 `client→server` 跨层边，`ContextBuilder` 通道 B 会自动发现并去重合并）。
+* **0-Token 离线防腐败核验**：运行 `python run_builder.py audit --project <repo> --fail-on-regression` 时，引擎自动校验路径沙箱、文件存在性、`source_line` 行号范围及调用点上下文匹配；任意一条清单漂移或行号幻觉都会触发 `HIGH` 级 `INV05_ANOMALY_MANIFEST_DRIFT` 直接拦截。
+* **增量重跑与变更过滤**：`.casebuilder/entries.json` 的内容指纹自动并入 `profile_hash`，修改清单后 `--resume` 自动失效旧缓存重跑；`--changed-since` 自动追踪清单内全部 `files[]` 及切片后端调用树。

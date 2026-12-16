@@ -18,9 +18,13 @@ description: 使用 Code2Req v3 CLI（`code2req` / `run_builder.py`）对前后�
 python run_builder.py scan --project "<目标工程>"
 python run_builder.py audit --project "<目标工程>"
 
-# 非 Vue 跨栈项目（如 React / Next.js / Tauri + Rust / Go / Python）
+# 非 Vue Web 跨栈项目（如 React / Next.js / Tauri + Rust / Go / Python）
 python run_builder.py scan --project "<目标工程>" --framework generic --client-dir .
 python run_builder.py audit --project "<目标工程>" --framework generic --client-dir .
+
+# 非 Web 客户端或非标路由项目（JavaFX / Qt / WPF / Android / iOS 等，仓库根含 .casebuilder/entries.json）
+python run_builder.py scan --project "<目标工程>"
+python run_builder.py audit --project "<目标工程>" --fail-on-regression
 
 # 4 套黄金基准防回归体检
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
@@ -52,3 +56,9 @@ python run_builder.py export --project "<目标工程>" --output "<输出目录>
 ```
 - 完成后向用户汇总交付目录 `<输出目录>` 下的核心资产：`README.md`、`DATA_DICTIONARY.md`、`all_test_cases.json`、`test_cases_matrix.csv`、`run_summary.json`、`run.log`、`features/*.md` 及 `drafts/`（确认残留为 0）。
 - 若需在目标仓沉淀项目级写作/评审约束，可在目标仓 `.casebuilder/rules.yml` 编写 4 字段规则（`id` / `role` / `when` / `text`），严禁用规则掩盖底层切片或工具缺陷。
+
+## 5. 非 Web / 非标路由项目接入闭环（`.casebuilder/entries.json`）
+针对 JavaFX / Qt / WPF / Android / iOS 或动态菜单 Web 工程，**严禁生成有损转译壳（如假 `.vue`）**：
+1. 先在目标仓运行 `codegraph init -i`，拉取后端注册路由真源与客户端文件符号；
+2. 按“顶层业务菜单 → 主视图 `component_path` + 关联真实源码 `files[]` + 逐条源码核验的 `endpoints[]`（带精确 `api_file` 与 `source_line`）”生成 `.casebuilder/entries.json`（禁止按包名粗粒度批量归类接口，纯本地菜单可省略 `endpoints`）；
+3. 运行 `python run_builder.py audit --project "<目标工程>" --fail-on-regression`，确认 `ANOMALY_MANIFEST_DRIFT = 0`、无串味与路径漂移后再执行 `build` / `all`。

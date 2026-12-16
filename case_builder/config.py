@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 class ProjectSection(LLMBaseModel):
     client_dir: Optional[str] = None
     framework: Optional[str] = None
+    manifest_path: Optional[str] = None
     include_patterns: List[str] = Field(default_factory=list)
     exclude_patterns: List[str] = Field(default_factory=list)
     ignore_path_patterns: List[str] = Field(default_factory=list)

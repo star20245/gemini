@@ -224,3 +224,175 @@ def test_vue_adapter_component_outline_long_and_static_bound_titles(tmp_path: Pa
     assert "dynamicDialogTitle" not in outline
     assert "submitAudit" in outline
 
+
+def test_manifest_adapter_entries_ui_blocks_endpoints_and_sandbox(tmp_path: Path):
+    """ManifestClientAdapter discovers real entries, builds per-file SourceBlockSpec, and blocks path escapes."""
+    from case_builder.frontend import ManifestClientAdapter
+
+    repo = tmp_path / "repo"
+    sibling = tmp_path / "outside"
+    (repo / ".casebuilder").mkdir(parents=True)
+    (repo / "client" / "views").mkdir(parents=True)
+    (repo / "client" / "ctrl").mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    (sibling / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+    (repo / "client" / "views" / "MainView.fxml").write_text(
+        "<VBox>\n  <Button text='Run' onAction='#onRun'/>\n</VBox>\n",
+        encoding="utf-8",
+    )
+    (repo / "client" / "ctrl" / "MainCtrl.java").write_text(
+        "class MainCtrl {\n"
+        "  void onRun() {\n"
+        "    http.post(\"/api/jobs/run\");\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [
+                {
+                    "entry_id": "job_center",
+                    "entry_title": "任务中心",
+                    "route_path": "/job_center",
+                    "component_path": "client/views/MainView.fxml",
+                    "files": [
+                        "client/ctrl/MainCtrl.java",
+                        "../outside/secret.txt",
+                    ],
+                    "endpoints": [
+                        {
+                            "method": "post",
+                            "path": "/api/jobs/run",
+                            "callee_name": "onRun",
+                            "api_file": "client/ctrl/MainCtrl.java",
+                            "source_line": 3,
+                        }
+                    ],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    assert "manifest" in ClientAdapterRegistry.list_supported()
+    assert detect_client_framework(str(repo)) == "manifest"
+
+    adapter = ManifestClientAdapter()
+    entries = adapter.discover_entries(str(repo))
+    assert len(entries) == 1
+    assert entries[0].entry_id == "job_center"
+    assert entries[0].component_path == "client/views/MainView.fxml"
+
+    ui = adapter.extract_ui_rules(str(repo), "client/views/MainView.fxml")
+    assert ui.aggregated_components == ["client/ctrl/MainCtrl.java"]
+    assert [sb.rel_path for sb in ui.source_blocks] == ["client/views/MainView.fxml", "client/ctrl/MainCtrl.java"]
+    assert ui.source_blocks[0].lang == "xml"
+    assert ui.source_blocks[1].lang == "java"
+    assert all("TOP_SECRET" not in sn for sn in ui.raw_snippets)
+
+    calls, unresolved = adapter.extract_network_calls_with_unresolved(str(repo), "client/views/MainView.fxml")
+    assert not unresolved
+    assert len(calls) == 1
+    assert calls[0].method == "POST"
+    assert calls[0].path == "/api/jobs/run"
+    assert calls[0].api_file == "client/ctrl/MainCtrl.java"
+    assert calls[0].source_line == 3
+    assert calls[0].source == "manifest"
+
+    # Sandbox escape in files[] must be caught deterministically by integrity validator
+    issues = adapter.validate_entry_integrity(str(repo), "client/views/MainView.fxml")
+    assert any("越界" in msg and "secret.txt" in msg for msg in issues)
+
+
+def test_manifest_adapter_schema_validation_and_drift_detection(tmp_path: Path):
+    """Invalid manifests fail fast; missing files, out-of-range lines, and hallucinated callsites are flagged."""
+    import pytest
+    from case_builder.frontend import ManifestClientAdapter
+
+    cb_dir = tmp_path / ".casebuilder"
+    cb_dir.mkdir(parents=True)
+    (tmp_path / "ui").mkdir()
+    (tmp_path / "ui" / "Home.xaml").write_text("<Window />\n", encoding="utf-8")
+    (tmp_path / "ui" / "Home.cs").write_text(
+        "class Home {\n"
+        "  void Init() { }\n"
+        "  void Padding1() { }\n"
+        "  void Padding2() { }\n"
+        "  void Padding3() { }\n"
+        "  void Padding4() { }\n"
+        "  void LoadOrders() { client.Post(\"/orders/list\"); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Unsupported version fails fast
+    (cb_dir / "entries.json").write_text(json.dumps({"version": 99, "entries": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="version"):
+        ManifestClientAdapter().discover_entries(str(tmp_path))
+
+    # Duplicate component_path fails fast
+    (cb_dir / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [
+                {"entry_id": "a", "entry_title": "A", "route_path": "/a", "component_path": "ui/Home.xaml"},
+                {"entry_id": "b", "entry_title": "B", "route_path": "/b", "component_path": "ui/Home.xaml"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="重复 component_path"):
+        ManifestClientAdapter().discover_entries(str(tmp_path))
+
+    # Drift detection: missing file + out-of-range line + hallucinated line
+    (cb_dir / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [
+                {
+                    "entry_id": "home",
+                    "entry_title": "首页",
+                    "route_path": "/home",
+                    "component_path": "ui/Home.xaml",
+                    "files": ["ui/Home.cs", "ui/Missing.cs"],
+                    "endpoints": [
+                        {"method": "POST", "path": "/orders/list", "callee_name": "LoadOrders", "api_file": "ui/Home.cs", "source_line": 7},
+                        {"method": "POST", "path": "/orders/oob", "callee_name": "Oob", "api_file": "ui/Home.cs", "source_line": 99},
+                        {"method": "POST", "path": "/orders/fake", "callee_name": "FakeCall", "api_file": "ui/Home.cs", "source_line": 2},
+                    ],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    issues = ManifestClientAdapter().validate_entry_integrity(str(tmp_path), "ui/Home.xaml")
+    assert any("Missing.cs" in msg and "不存在" in msg for msg in issues)
+    assert any("行号越界" in msg and "99" in msg for msg in issues)
+    assert any("未匹配到符号或路径片段" in msg and "/orders/fake" in msg for msg in issues)
+    assert not any("/orders/list" in msg for msg in issues)
+
+
+def test_non_web_ui_markup_anchors_and_fence_language():
+    """CodeAnchor parses common non-Web UI markup extensions and maps Markdown fence languages."""
+    from case_builder.languages import fence_language_for_path
+    from case_builder.llm.entities import CodeAnchor
+
+    for rel, expected_lang in (
+        ("tool/views/DownView.fxml", "xml"),
+        ("app/Views/MainWindow.xaml", "xml"),
+        ("qt/views/Dashboard.qml", "qml"),
+        ("qt/forms/Dialog.ui", "xml"),
+        ("ios/Views/Login.xib", "xml"),
+        ("miniapp/pages/index.wxml", "xml"),
+        ("miniapp/pages/index.axml", "xml"),
+    ):
+        refs = CodeAnchor.references(f"{rel}:12-20")
+        assert len(refs) == 1, f"Failed to parse anchor for {rel}"
+        assert refs[0].file == rel
+        assert refs[0].line_start == 12 and refs[0].line_end == 20
+        assert fence_language_for_path(rel) == expected_lang
+
+

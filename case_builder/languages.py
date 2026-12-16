@@ -17,10 +17,15 @@ BACKEND_CODE_EXTS: Tuple[str, ...] = (
     ".cfc", ".cfm", ".cfs", ".cbl", ".cob", ".cobol", ".cpy",
 )
 
+UI_MARKUP_EXTS: Tuple[str, ...] = (
+    ".fxml", ".xaml", ".qml", ".ui", ".xib", ".storyboard", ".wxml", ".axml",
+)
+
 CONFIG_DATA_EXTS: Tuple[str, ...] = (
     ".xml", ".yml", ".yaml", ".properties", ".sql", ".json", ".toml",
     ".md", ".graphql", ".proto", ".tf", ".tfvars", ".tofu", ".nix",
     ".twig", ".liquid", ".razor", ".cshtml",
+    *UI_MARKUP_EXTS,
 )
 
 ALL_CODEGRAPH_TEXT_EXTS: Tuple[str, ...] = tuple(
@@ -66,6 +71,14 @@ def language_family(lang: str) -> Tuple[str, ...]:
 
 _FENCE_LANG_MAP: Dict[str, str] = {
     ".xml": "xml",
+    ".fxml": "xml",
+    ".xaml": "xml",
+    ".ui": "xml",
+    ".xib": "xml",
+    ".storyboard": "xml",
+    ".wxml": "xml",
+    ".axml": "xml",
+    ".qml": "qml",
     ".java": "java",
     ".kt": "java",
     ".kts": "java",

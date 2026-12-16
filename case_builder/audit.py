@@ -129,14 +129,20 @@ def _build_clusters(metrics: AuditMetrics, records: List[Dict[str, Any]]) -> Lis
         _add("INV04_CONTROLLER_STARVATION", "INV-04", "HIGH", 1,
              f"核心 Controller/Service 留存率仅 {metrics.controller_survival_rate:.0%}。", [])
 
-    for code, sev in (("ANOMALY_ZERO_API", "HIGH"), ("ANOMALY_PARTIAL_API_LOSS", "HIGH"), ("ANOMALY_SHELL_COMPONENT", "HIGH")):
+    for code, sev in (
+        ("ANOMALY_MANIFEST_DRIFT", "HIGH"),
+        ("ANOMALY_ZERO_API", "HIGH"),
+        ("ANOMALY_PARTIAL_API_LOSS", "HIGH"),
+        ("ANOMALY_SHELL_COMPONENT", "HIGH"),
+    ):
         cnt = metrics.anomaly_counts.get(code, 0)
         if cnt > 0:
             samps = [
                 SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=r["anomaly_messages"].get(code, code))
                 for r in records if code in r.get("anomaly_codes", ())
             ]
-            _add(f"INV05_{code}", "INV-05", sev if cnt >= 2 else "MEDIUM", cnt, f"全仓共 {cnt} 个入口触发 `{code}`。", samps)
+            eff_sev = sev if (code == "ANOMALY_MANIFEST_DRIFT" or cnt >= 2) else "MEDIUM"
+            _add(f"INV05_{code}", "INV-05", eff_sev, cnt, f"全仓共 {cnt} 个入口触发 `{code}`。", samps)
 
     clusters.sort(key=lambda c: (-c.impact_score, c.cluster_id))
     return clusters
@@ -175,7 +181,7 @@ def compare_audit_reports(
     if c.controller_survival_rate < min(b.controller_survival_rate, min_controller_survival):
         regressions.append(MetricRegression(metric="controller_survival_rate", before=b.controller_survival_rate, after=c.controller_survival_rate, reason=f"核心代码留存率下降: {c.controller_survival_rate:.0%}"))
 
-    for code in ("ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_SHELL_COMPONENT"):
+    for code in ("ANOMALY_MANIFEST_DRIFT", "ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_SHELL_COMPONENT"):
         bv, cv = b.anomaly_counts.get(code, 0), c.anomaly_counts.get(code, 0)
         if cv > bv:
             regressions.append(MetricRegression(metric=f"anomaly:{code}", before=bv, after=cv, reason=f"高危异常 `{code}` 增加: {bv} -> {cv}"))

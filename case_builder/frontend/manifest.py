@@ -1,0 +1,329 @@
+"""Declarative manifest client adapter reading real source entries from `.casebuilder/entries.json`."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from pydantic import Field, model_validator
+
+from ..languages import fence_language_for_path
+from ..utils import LLMBaseModel, is_path_within, render_numbered_lines
+from ..workspace.repo_index import RepoIndex
+from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
+
+logger = logging.getLogger(__name__)
+DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
+
+
+def _norm_rel(raw: str) -> str:
+    s = (raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def resolve_manifest_path(client_root: str, manifest_path: Optional[str] = None) -> Optional[str]:
+    """Resolve and sandbox-check the declarative manifest file inside `client_root`."""
+    client_abs = os.path.abspath(client_root)
+    rel = (manifest_path or DEFAULT_MANIFEST_REL_PATH).strip()
+    if not rel:
+        return None
+    cand = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(client_abs, rel))
+    return cand if is_path_within(client_abs, cand) and os.path.isfile(cand) else None
+
+
+def has_client_manifest(client_root: str, manifest_path: Optional[str] = None) -> bool:
+    """Return True when a valid-location client manifest file exists under `client_root`."""
+    return resolve_manifest_path(client_root, manifest_path=manifest_path) is not None
+
+
+class ManifestEndpointSpec(LLMBaseModel):
+    """One declarative backend endpoint invoked by a client entry."""
+
+    method: str = Field(default="POST")
+    path: str
+    callee_name: str = Field(default="")
+    api_file: str = Field(default="")
+    source_line: int = Field(default=0, ge=0)
+    params: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "ManifestEndpointSpec":
+        self.method = (self.method or "POST").strip().upper() or "POST"
+        self.path = (self.path or "").strip()
+        if not self.path:
+            raise ValueError("manifest endpoint path 不能为空")
+        self.callee_name = (self.callee_name or "").strip()
+        self.api_file = _norm_rel(self.api_file)
+        return self
+
+
+class ManifestEntrySpec(LLMBaseModel):
+    """One business entry declaring its real primary view, companion files, and optional endpoints."""
+
+    entry_id: str
+    entry_title: str
+    route_path: str
+    component_path: str
+    module: str = Field(default="manifest")
+    files: List[str] = Field(default_factory=list)
+    endpoints: List[ManifestEndpointSpec] = Field(default_factory=list)
+    meta: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "ManifestEntrySpec":
+        self.entry_id = (self.entry_id or "").strip()
+        self.entry_title = (self.entry_title or "").strip()
+        self.route_path = (self.route_path or "").strip()
+        self.component_path = _norm_rel(self.component_path)
+        self.module = (self.module or "manifest").strip() or "manifest"
+        if not (self.entry_id and self.entry_title and self.route_path and self.component_path):
+            raise ValueError("manifest entry 必须提供非空的 entry_id / entry_title / route_path / component_path")
+        seen: Set[str] = {self.component_path}
+        self.files = [nf for raw_f in self.files if (nf := _norm_rel(raw_f)) and nf not in seen and not seen.add(nf)]
+        return self
+
+
+class ClientManifest(LLMBaseModel):
+    """Root schema for `.casebuilder/entries.json`."""
+
+    version: int = Field(default=1)
+    entries: List[ManifestEntrySpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_manifest(self) -> "ClientManifest":
+        if self.version != 1:
+            raise ValueError(f"不支持的 manifest version={self.version} (当前仅支持 version=1)")
+        seen_ids, seen_routes, seen_comps = set(), set(), set()
+        for e in self.entries:
+            if e.entry_id in seen_ids:
+                raise ValueError(f"manifest 存在重复 entry_id: {e.entry_id}")
+            if e.route_path in seen_routes:
+                raise ValueError(f"manifest 存在重复 route_path: {e.route_path}")
+            if e.component_path in seen_comps:
+                raise ValueError(f"manifest 存在重复 component_path: {e.component_path}")
+            seen_ids.add(e.entry_id)
+            seen_routes.add(e.route_path)
+            seen_comps.add(e.component_path)
+        return self
+
+
+class ManifestClientAdapter(IClientAdapter):
+    """Framework-agnostic client adapter backed by declarative `.casebuilder/entries.json`."""
+
+    MAX_SNIPPET_CHARS = 4000
+    MAX_INLINE_FILES = 16
+    CALLSITE_LINE_WINDOW = 3
+
+    def __init__(
+        self,
+        dialect_profile: Optional[Any] = None,
+        repo_index: Optional[RepoIndex] = None,
+        manifest_path: Optional[str] = None,
+    ) -> None:
+        self.dialect_profile = dialect_profile
+        self._injected_index = repo_index
+        self._explicit_manifest_path = manifest_path
+        self._manifest_cache: Dict[str, Tuple[str, int, ClientManifest, str]] = {}
+
+    def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
+        return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index, manifest_path=self._explicit_manifest_path)
+
+    def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
+        return type(self)(dialect_profile=self.dialect_profile, repo_index=repo_index, manifest_path=self._explicit_manifest_path)
+
+    def _effective_manifest_rel(self) -> str:
+        if self._explicit_manifest_path:
+            return self._explicit_manifest_path
+        proj_sec = getattr(self.dialect_profile, "project", None) if self.dialect_profile else None
+        cfg_mp = getattr(proj_sec, "manifest_path", None) if proj_sec else None
+        return (cfg_mp or DEFAULT_MANIFEST_REL_PATH).strip() or DEFAULT_MANIFEST_REL_PATH
+
+    def _per_file_char_budget(self) -> int:
+        bs_sec = getattr(self.dialect_profile, "backend_slicing", None) if self.dialect_profile else None
+        custom = getattr(bs_sec, "max_single_snippet_chars", None) if bs_sec else None
+        return int(custom) if custom and int(custom) > 0 else self.MAX_SNIPPET_CHARS
+
+    def _read_lines(self, full_path: str) -> Optional[List[str]]:
+        if self._injected_index is not None:
+            lines = self._injected_index.read_lines(full_path)
+            if lines is not None:
+                return lines
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().splitlines()
+        except OSError:
+            return None
+
+    def _load_manifest(self, client_root: str) -> Tuple[Optional[ClientManifest], str]:
+        client_abs = os.path.abspath(client_root)
+        rel = self._effective_manifest_rel()
+        full = resolve_manifest_path(client_abs, manifest_path=rel)
+        if not full:
+            return None, ""
+        try:
+            mtime_ns = os.stat(full).st_mtime_ns
+        except OSError:
+            return None, ""
+
+        cache_key = f"{client_abs}|{rel}"
+        cached = self._manifest_cache.get(cache_key)
+        if cached is not None and cached[0] == full and cached[1] == mtime_ns:
+            return cached[2], cached[3]
+
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+        except OSError as exc:
+            raise ValueError(f"无法读取清单文件 {full}: {exc}") from exc
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"清单文件 {full} 不是合法 JSON: {exc}") from exc
+
+        manifest = ClientManifest.model_validate(data)
+        fp = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
+        self._manifest_cache[cache_key] = (full, mtime_ns, manifest, fp)
+        return manifest, fp
+
+    def _find_entry(self, client_root: str, component_path: str) -> Optional[ManifestEntrySpec]:
+        manifest, _ = self._load_manifest(client_root)
+        if manifest is None:
+            return None
+        target = _norm_rel(component_path)
+        return next((item for item in manifest.entries if item.component_path == target), None)
+
+    @staticmethod
+    def _safe_abs(client_root: str, rel_path: str) -> Optional[str]:
+        raw = (rel_path or "").strip()
+        norm = _norm_rel(raw)
+        if not norm or os.path.isabs(raw) or os.path.splitdrive(raw)[0] or norm.startswith("/"):
+            return None
+        client_abs = os.path.abspath(client_root)
+        cand = os.path.normpath(os.path.join(client_abs, norm))
+        return cand if is_path_within(client_abs, cand) else None
+
+    def content_fingerprint(self, client_root: str) -> str:
+        _, fp = self._load_manifest(client_root)
+        return fp
+
+    def discover_entries(self, client_root: str) -> List[ClientEntry]:
+        manifest, _ = self._load_manifest(client_root)
+        if manifest is None:
+            logger.warning("[ManifestClientAdapter] 未找到清单文件 %s (root=%s)", self._effective_manifest_rel(), os.path.abspath(client_root))
+            return []
+        return [
+            ClientEntry(
+                entry_id=item.entry_id, entry_title=item.entry_title, route_path=item.route_path,
+                component_path=item.component_path, module=item.module,
+                consumed_components=list(item.files), meta=dict(item.meta),
+            )
+            for item in manifest.entries
+        ]
+
+    def extract_ui_rules(self, client_root: str, component_path: str) -> UIRules:
+        rules = UIRules()
+        entry = self._find_entry(client_root, component_path)
+        if entry is None:
+            return rules
+
+        valid_extra = [rel for rel in entry.files if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)]
+        rules.aggregated_components = valid_extra
+        ordered_files = [(entry.component_path, "主入口源码"), *((rel, "关联源码") for rel in valid_extra)]
+        char_budget = self._per_file_char_budget()
+
+        for rel, title in ordered_files[: self.MAX_INLINE_FILES]:
+            full = self._safe_abs(client_root, rel)
+            lines = self._read_lines(full) if (full and os.path.isfile(full)) else None
+            if not lines:
+                continue
+            snippet, actual_end, truncated = render_numbered_lines(
+                lines, start_line=1, char_budget=char_budget,
+                truncation_hint="// ... (已截断，可按证据地图符号行号用 read_code_lines 定向补读)",
+            )
+            lang = fence_language_for_path(rel)
+            rendered = f"### {title} ({rel})\n```{lang}\n{snippet}\n```"
+            rules.raw_snippets.append(rendered)
+            rules.source_blocks.append(SourceBlockSpec(
+                rel_path=rel, title=title, lang=lang, start_line=1, end_line=actual_end,
+                truncated=truncated, rendered_snippet=rendered,
+            ))
+        return rules
+
+    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
+        return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
+
+    def extract_network_calls_with_unresolved(
+        self, client_root: str, component_path: str
+    ) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
+        entry = self._find_entry(client_root, component_path)
+        if entry is None:
+            return [], {}
+        calls: List[NetworkCall] = []
+        seen: Set[str] = set()
+        for ep in entry.endpoints:
+            api_file = ep.api_file if (ep.api_file and self._safe_abs(client_root, ep.api_file)) else ""
+            key = f"{ep.method}:{ep.path}:{api_file}:{ep.source_line}:{ep.callee_name}"
+            if key in seen:
+                continue
+            seen.add(key)
+            calls.append(NetworkCall(
+                method=ep.method, path=ep.path, callee_name=ep.callee_name,
+                api_file=api_file, source_line=ep.source_line, params=list(ep.params), source="manifest",
+            ))
+        return calls, {}
+
+    def validate_entry_integrity(self, client_root: str, component_path: str) -> List[str]:
+        """Deterministic drift & anti-hallucination verification against disk source files."""
+        entry = self._find_entry(client_root, component_path)
+        if entry is None:
+            return [f"清单中未找到入口 `{_norm_rel(component_path)}`"]
+
+        issues: List[str] = []
+        seen_missing: Set[str] = set()
+
+        def _check_file(raw_rel: str, label: str) -> Optional[str]:
+            norm = _norm_rel(raw_rel)
+            full = self._safe_abs(client_root, raw_rel)
+            if full is None:
+                issues.append(f"{label}路径越界或非法: `{raw_rel}`")
+                return None
+            if not os.path.isfile(full):
+                if norm not in seen_missing:
+                    issues.append(f"{label}文件不存在: `{norm}`")
+                    seen_missing.add(norm)
+                return None
+            return full
+
+        _check_file(entry.component_path, "主入口")
+        for rel in entry.files:
+            _check_file(rel, "关联")
+
+        for ep in entry.endpoints:
+            if not ep.api_file:
+                continue
+            full = _check_file(ep.api_file, f"端点 `{ep.method} {ep.path}` 的 api_file ")
+            if full is None or ep.source_line <= 0:
+                continue
+            lines = self._read_lines(full)
+            if lines is None:
+                issues.append(f"端点 `{ep.method} {ep.path}` 无法读取 `{ep.api_file}`")
+                continue
+            if ep.source_line > len(lines):
+                issues.append(f"端点 `{ep.method} {ep.path}` 行号越界: `{ep.api_file}:{ep.source_line}` (文件共 {len(lines)} 行)")
+                continue
+            non_param = [s for s in ep.path.strip("/").split("/") if s and not s.startswith((":", "{", "$"))]
+            tail = non_param[-1] if non_param else ""
+            tokens = [tok.lower() for tok in (ep.callee_name, ep.path, tail) if tok and len(tok) >= 2]
+            if tokens:
+                lo = max(0, ep.source_line - 1 - self.CALLSITE_LINE_WINDOW)
+                hi = min(len(lines), ep.source_line + self.CALLSITE_LINE_WINDOW)
+                window_low = "\n".join(lines[lo:hi]).lower()
+                if not any(tok in window_low for tok in tokens):
+                    issues.append(
+                        f"端点 `{ep.method} {ep.path}` 声明调用点 `{ep.api_file}:{ep.source_line}` 附近未匹配到符号或路径片段 ({', '.join(tokens[:2])})"
+                    )
+        return issues

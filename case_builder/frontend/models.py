@@ -111,3 +111,9 @@ class IClientAdapter(ABC):
 
     def extract_component_outline(self, client_root: str, rel_path: str) -> str:
         return ""
+
+    def validate_entry_integrity(self, client_root: str, component_path: str) -> List[str]:
+        return []
+
+    def content_fingerprint(self, client_root: str) -> str:
+        return ""

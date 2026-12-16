@@ -19,7 +19,7 @@
 
 ## 二、5 层架构与依赖 DAG
 
-`case_builder/` 收敛为 40 个生产模块，严格遵循自底向上的单向依赖（由 `test_architecture_guards.py` 机械守护）：
+`case_builder/` 收敛为 41 个生产模块，严格遵循自底向上的单向依赖（由 `test_architecture_guards.py` 机械守护）：
 
 ```text
 Layer 4b (编排/体检/CLI)   cli.py ──▶ pipeline.py / audit.py
@@ -32,7 +32,7 @@ Layer 3a (网关与领域契约)                  ├──▶ llm/   (provider.
                                           │
 Layer 2b (先验与上下文)                    ├──▶ context/ (builder.py, progressive.py, formatter.py, models.py, catalog.py, rules.py)
                                           │
-Layer 2a (前端静态扫描)                    ├──▶ frontend/ (vue.py, generic.py, js_ast.py, models.py)
+Layer 2a (前端静态扫描)                    ├──▶ frontend/ (vue.py, generic.py, manifest.py, js_ast.py, models.py)
                                           │
 Layer 1  (工作区基础设施)                  └──▶ workspace/ (graph_store.py, normalizer.py, repo_index.py)
                                                     │
@@ -45,7 +45,7 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 | :--- | :--- | :--- | :--- |
 | **Layer 0** | `config.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`、`ProgressivePolicy` 收敛为 5 个公开字段并挂载至 `.casebuilder.yml`）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、原子写盘、预算裁剪与路径沙箱 | 零业务与框架逻辑 |
 | **Layer 1** | `workspace/` | `RepoIndex` 单次遍历文件/行/SHA256[:12] 缓存；`PathNormalizer` 路由与代理前缀归一化；`GraphStore` SQLite 只读连接池、路由递归 CTE、跨层边与 FTS5 检索 | 线程安全，只读查询 |
-| **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI：`GenericClientAdapter` 覆盖通用前端与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层；`SourceBlockSpec.rendered_snippet` 结构化承载前端渲染片段；`js_ast` 封装 Tree-sitter 提取 | 严禁反向泄露至 `context/` 或 `agent/` |
+| **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI（含 `validate_entry_integrity` / `content_fingerprint` 扩展钩子）：`GenericClientAdapter` 覆盖通用 Web 与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层；`ManifestClientAdapter` 读取声明式 `.casebuilder/entries.json` 直连真实源码（通吃桌面端/移动端及非标路由工程）；`SourceBlockSpec.rendered_snippet` 结构化承载前端渲染片段；`js_ast` 封装 Tree-sitter 提取 | 严禁反向泄露至 `context/` 或 `agent/`；严禁有损转译壳 |
 | **Layer 2b** | `context/` | `models.py` 定义 `EntryContext` 与 `AnomalySignal`；`formatter.py`（`SliceFormatter` / `is_write_slice`，噪声过滤收口至 `noise_backend_symbols`）负责切片排序、共享去重与动态预算渲染；`progressive.py`（`ProgressiveProjector`，持有 `ContextBuilder` 引用）负责 S0 轻量事实索引与 S2 按 `route_ids` + `SourceBlockSpec` 的结构化投影；`builder.py`（`ContextBuilder`）作为轻量化提取与公开 Facade；`rules.py` 与 `catalog.py` 装配便携规则及轻量字典/菜单/角色先验目录 | 零 LLM 调用，纯确定性 |
 | **Layer 3a** | `llm/` | `entities.py` 定义 SRS/规则/用例/`BehaviorUnitPlan(route_ids)`/增量补丁模型；`schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
 | **Layer 3b** | `agent/` | `loop.py`（`AgentLoop` / `GateResult` / `LoopResult`）封装零业务耦合的 ReAct 状态机；`prompts.py` 集中维护系统/阶段提示词（S1 动态注入 `max_routes_per_unit`）；`planner.py`（`ProgressivePlanner`）负责 S1 `route_ids` 强绑定拆解与容量重平衡；`merger.py`（`AssetMerger`）执行 S4 确定性合并、静态切片真源锚定表去重与 `critic_history`/`rule_lint` 聚合；`ledger.py`（`SourceLedger`，含 `from_entry_context()` 工厂）统一观察区间记账；`tools.py` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py`（`FeatureInvestigator`）驱动单轨调查、并行单元调度（含单单元异常安全回退）与顺序 Stage 2 | 严格只读工作区；严禁跨层调用 `context` 私有方法 |
@@ -79,8 +79,9 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 
 `IClientAdapter` 定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls`）及可选扩展钩子：
 
-* **`GenericClientAdapter`（默认跨栈底座）**：支持 React、Next.js、Vue、Svelte、Astro 及任意 JS/TS 工程；自动解析 `tsconfig.json` / `jsconfig.json`（含 JSONC 注释与尾逗号）中的 `baseUrl` 与 `paths` 别名，按目录层级生成唯一路由（`pages/`、`views/`、`screens/`），并通过 `js_ast` 静态追踪共享 API 模块中的前缀常量与封装调用。
+* **`GenericClientAdapter`（默认 Web 跨栈底座）**：支持 React、Next.js、Vue、Svelte、Astro 及任意 JS/TS 工程；自动解析 `tsconfig.json` / `jsconfig.json`（含 JSONC 注释与尾逗号）中的 `baseUrl` 与 `paths` 别名，按目录层级生成唯一路由（`pages/`、`views/`、`screens/`），并通过 `js_ast` 静态追踪共享 API 模块中的前缀常量与封装调用。
 * **`VueAdapter`（存量加速层）**：针对 Vue 2/3 企业存量项目保留路由树展开、路由边界隔离（嵌套独立子路由不混入父页）、双 `<script>` + `<script setup>` 合并、同级 `custom.js` 配置聚合、`x-page` / `<component :is="...">` 动态薄壳穿透及死导入剪枝。
+* **`ManifestClientAdapter`（通用声明式入口底座）**：读取目标仓 `.casebuilder/entries.json`（可在 `.casebuilder.yml` 通过 `project.manifest_path` 自定义），以零框架硬编码的方式直连真实源码文件与可选后端端点列表，通吃 JavaFX / Qt / WPF / Android / iOS 及非标准动态路由工程；内置路径沙箱、文件存在性、行号范围与调用点锚定校验（漂移时触发 `HIGH` 级 `ANOMALY_MANIFEST_DRIFT` 门禁），并将清单指纹并入 `profile_hash` 联动 `--resume` 增量重跑。**红线：严禁通过有损转译壳（如生成假 `.vue`）接入，避免伪源码污染 `SourceLedger` 真源账本。**
 
 ---
 

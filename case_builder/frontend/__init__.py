@@ -9,6 +9,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..languages import CLIENT_CODE_EXTS
 from ..utils import DEFAULT_IGNORE_DIRS
 from .generic import GenericClientAdapter
+from .manifest import (
+    DEFAULT_MANIFEST_REL_PATH,
+    ManifestClientAdapter,
+    has_client_manifest,
+    resolve_manifest_path,
+)
 from .models import (
     ClientEntry,
     FieldSpec,
@@ -45,14 +51,24 @@ class ClientAdapterRegistry:
 
 _vue = VueAdapter()
 _generic = GenericClientAdapter()
+_manifest = ManifestClientAdapter()
 for _name in ("vue", "vue2", "vue3"):
     ClientAdapterRegistry.register(_name, _vue)
 ClientAdapterRegistry.register("generic", _generic)
+ClientAdapterRegistry.register("manifest", _manifest)
 
 
 def resolve_project_root(raw_root: str) -> str:
     """Resolve actual project root when given an outer workspace directory."""
-    root_markers = (".codegraph/codegraph.db", "pom.xml", "build.gradle", "go.mod", "pyproject.toml", "package.json")
+    root_markers = (
+        ".codegraph/codegraph.db",
+        DEFAULT_MANIFEST_REL_PATH,
+        "pom.xml",
+        "build.gradle",
+        "go.mod",
+        "pyproject.toml",
+        "package.json",
+    )
     if any(os.path.isfile(os.path.join(raw_root, marker)) for marker in root_markers):
         return raw_root
     if os.path.isdir(raw_root):
@@ -68,6 +84,8 @@ def resolve_project_root(raw_root: str) -> str:
                 score += 100
             elif os.path.isdir(os.path.join(sub, ".codegraph")):
                 score += 60
+            if has_client_manifest(sub):
+                score += 50
             if any(os.path.isfile(os.path.join(sub, f)) for f in ("pom.xml", "build.gradle", "go.mod", "pyproject.toml")):
                 score += 40
             if os.path.isfile(os.path.join(sub, "package.json")):
@@ -164,8 +182,10 @@ def resolve_client_root(project_root: str, client_dir: Optional[str]) -> str:
     return chosen
 
 
-def detect_client_framework(client_root: str) -> str:
-    """Detect whether client_root is a Vue app; otherwise default to `generic`."""
+def detect_client_framework(client_root: str, manifest_path: Optional[str] = None) -> str:
+    """Detect client framework: declarative manifest -> Vue -> generic fallback."""
+    if has_client_manifest(client_root, manifest_path=manifest_path):
+        return "manifest"
     pkg_path = os.path.join(client_root, "package.json")
     if os.path.isfile(pkg_path):
         try:
@@ -201,15 +221,19 @@ def detect_client_framework(client_root: str) -> str:
 __all__ = [
     "ClientAdapterRegistry",
     "ClientEntry",
+    "DEFAULT_MANIFEST_REL_PATH",
     "FieldSpec",
     "GenericClientAdapter",
     "IClientAdapter",
+    "ManifestClientAdapter",
     "NetworkCall",
     "SourceBlockSpec",
     "UIActionSpec",
     "UIRules",
     "VueAdapter",
     "detect_client_framework",
+    "has_client_manifest",
     "resolve_client_root",
+    "resolve_manifest_path",
     "resolve_project_root",
 ]

@@ -75,6 +75,7 @@ def test_core_orchestration_module_size_caps():
         ROOT / "agent" / "prompts.py": 300,
         ROOT / "agent" / "planner.py": 650,
         ROOT / "agent" / "merger.py": 650,
+        ROOT / "frontend" / "manifest.py": 350,
     }
     for fp, max_lines in line_caps.items():
         assert fp.is_file(), f"Expected refactored module missing: {fp}"
@@ -114,3 +115,12 @@ def test_no_cross_layer_private_calls_or_text_gap_fallback():
 def test_no_obsolete_v2_directories_exist():
     for obsolete in ("client", "graph", "normalizer", "knowledge", "facts", "rules", "profile", "model", "exporter"):
         assert not (ROOT / obsolete).exists(), f"Obsolete v2 directory still exists: {obsolete}"
+
+
+def test_manifest_adapter_has_no_framework_hardcoding():
+    """ManifestClientAdapter must remain strictly framework-agnostic with zero client-framework special cases."""
+    manifest_py = ROOT / "frontend" / "manifest.py"
+    low = manifest_py.read_text(encoding="utf-8").lower()
+    for forbidden in ("javafx", "fxml2vue", "serviceutil", "httputil", "pyqt", "tkinter", "winforms", "android", "uikit"):
+        assert forbidden not in low, f"Framework-specific token {forbidden!r} leaked into manifest.py"
+

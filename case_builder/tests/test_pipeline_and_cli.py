@@ -476,3 +476,169 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
     assert "`U1` **订单查询**" in content
     assert "`U2` **订单审批**" in content
     assert "前端聚焦: 列表筛选区" in content
+
+
+def test_manifest_auto_anchors_project_root_with_sibling_web_dir_and_audit_drift_gate(tmp_path: Path):
+    """Manifest repos with a sibling backend `web/` dir auto-anchor client_root to project_root and enforce HIGH drift gate."""
+    import sqlite3
+    from case_builder.audit import AuditRunner, compare_audit_reports
+    from case_builder.context.builder import ContextBuilder
+
+    # Backend under `web/` (would mislead Web resolve_client_root if manifest wasn't prioritized)
+    (tmp_path / "web" / "src" / "main" / "java").mkdir(parents=True)
+    (tmp_path / "web" / "src" / "main" / "java" / "OrderController.java").write_text(
+        "class OrderController {\n"
+        "  @PostMapping(\"/orders/list\")\n"
+        "  public List list() { return repo.findAll(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Non-Web client under `tool/`
+    (tmp_path / "tool" / "views").mkdir(parents=True)
+    (tmp_path / "tool" / "views" / "OrderView.fxml").write_text("<VBox><TableView /></VBox>\n", encoding="utf-8")
+    (tmp_path / "tool" / "OrderCtrl.java").write_text(
+        "class OrderCtrl {\n"
+        "  void loadOrders() { http.post(\"/orders/list\"); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # CodeGraph SQLite with 1 route
+    (tmp_path / ".codegraph").mkdir()
+    conn = sqlite3.connect(tmp_path / ".codegraph" / "codegraph.db")
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+    conn.execute(
+        "INSERT INTO nodes VALUES ('r1', 'route', 'POST /orders/list', 'OrderController.list', 'web/src/main/java/OrderController.java', 'java', 2, 3)"
+    )
+    conn.commit()
+    conn.close()
+
+    # Clean manifest at project root
+    cb_dir = tmp_path / ".casebuilder"
+    cb_dir.mkdir()
+    manifest_file = cb_dir / "entries.json"
+    manifest_file.write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "orders",
+                "entry_title": "订单管理",
+                "route_path": "/orders",
+                "component_path": "tool/views/OrderView.fxml",
+                "files": ["tool/OrderCtrl.java"],
+                "endpoints": [{
+                    "method": "POST",
+                    "path": "/orders/list",
+                    "callee_name": "loadOrders",
+                    "api_file": "tool/OrderCtrl.java",
+                    "source_line": 2,
+                }],
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    assert builder.framework == "manifest"
+    assert Path(builder.client_root).resolve() == tmp_path.resolve()
+
+    # Explicit --framework generic still overrides manifest when requested
+    override_builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), framework="generic", auto_index=False))
+    assert override_builder.framework == "generic"
+
+    clean_report = AuditRunner.run(str(tmp_path))
+    assert clean_report.metrics.total_entries == 1
+    assert clean_report.metrics.matched_be_entries == 1
+    assert clean_report.metrics.matched_unique_routes == 1
+    assert clean_report.metrics.anomaly_counts.get("ANOMALY_MANIFEST_DRIFT", 0) == 0
+    assert not any(c.severity == "HIGH" for c in clean_report.clusters)
+
+    # Introduce drift (missing file + bad line) -> single entry still escalates to HIGH cluster & fails diff
+    manifest_file.write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "orders",
+                "entry_title": "订单管理",
+                "route_path": "/orders",
+                "component_path": "tool/views/OrderView.fxml",
+                "files": ["tool/DeletedCtrl.java"],
+                "endpoints": [{
+                    "method": "POST",
+                    "path": "/orders/list",
+                    "callee_name": "loadOrders",
+                    "api_file": "tool/OrderCtrl.java",
+                    "source_line": 99,
+                }],
+            }],
+        }),
+        encoding="utf-8",
+    )
+    drifted_report = AuditRunner.run(str(tmp_path))
+    assert drifted_report.metrics.anomaly_counts.get("ANOMALY_MANIFEST_DRIFT", 0) == 1
+    drift_clusters = [c for c in drifted_report.clusters if c.cluster_id == "INV05_ANOMALY_MANIFEST_DRIFT"]
+    assert len(drift_clusters) == 1 and drift_clusters[0].severity == "HIGH"
+    diff = compare_audit_reports(clean_report, drifted_report)
+    assert diff.passed is False
+    assert any(r.metric == "anomaly:ANOMALY_MANIFEST_DRIFT" for r in diff.regressions)
+
+
+def test_manifest_resume_invalidates_when_entries_json_changes(tmp_path: Path):
+    """Editing `.casebuilder/entries.json` changes profile_hash so `--resume` re-runs affected entries."""
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "views").mkdir()
+    (tmp_path / "views" / "App.fxml").write_text("<VBox><Label text='Hello'/></VBox>\n", encoding="utf-8")
+    (tmp_path / "views" / "Helper.java").write_text("class Helper { int limit = 30; }\n", encoding="utf-8")
+    manifest_file = tmp_path / ".casebuilder" / "entries.json"
+    out_dir = tmp_path / "out"
+
+    def _write_manifest(extra_files):
+        manifest_file.write_text(
+            json.dumps({
+                "version": 1,
+                "entries": [{
+                    "entry_id": "app",
+                    "entry_title": "应用主页",
+                    "route_path": "/app",
+                    "component_path": "views/App.fxml",
+                    "files": extra_files,
+                }],
+            }),
+            encoding="utf-8",
+        )
+
+    def _make_provider():
+        valid_payload = {
+            "feature_name": "应用主页", "menu_path": "/app", "api_endpoint": "无", "summary": "桌面主页",
+            "sub_use_cases": [{"use_case_name": "查看主页", "scene_type": "LIST"}],
+            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "views/App.fxml:1-1", "description": "渲染 Hello 标签"}],
+        }
+        s2_payload = {
+            "test_cases": [{"case_id": "TC_001", "type": "POSITIVE", "title": "打开主页", "pre_condition": "已启动", "input_and_steps": "进入主页", "expected_ui": "显示 Hello", "expected_db": "无", "related_rules": ["BR_001"]}]
+        }
+        return ScriptedProvider([valid_payload, s2_payload])
+
+    _write_manifest([])
+    cfg = PipelineConfig(project_root=str(tmp_path), output_dir=str(out_dir), auto_index=False, semantic_critic="off")
+    orch1 = PipelineOrchestrator(cfg, model_provider=_make_provider())
+    first_hash = orch1.context.profile_hash
+    assert first_hash != ""
+    res1 = orch1.run_pipeline(resume=True, workers=1)
+    assert len(res1) == 1
+
+    # Unchanged manifest -> resume skips cleanly with 0 LLM calls
+    p_skip = ScriptedProvider([])
+    orch2 = PipelineOrchestrator(cfg, model_provider=p_skip)
+    assert orch2.context.profile_hash == first_hash
+    orch2.run_pipeline(resume=True, workers=1)
+    assert p_skip.get_usage_stats()["calls"] == 0
+
+    # Manifest edited (new companion file added) -> profile_hash changes -> resume re-runs
+    _write_manifest(["views/Helper.java"])
+    p_rerun = _make_provider()
+    orch3 = PipelineOrchestrator(cfg, model_provider=p_rerun)
+    assert orch3.context.profile_hash != first_hash
+    res3 = orch3.run_pipeline(resume=True, workers=1)
+    assert len(res3) == 1
+    assert p_rerun.get_usage_stats()["calls"] == 2
+

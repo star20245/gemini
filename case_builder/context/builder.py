@@ -1,6 +1,7 @@
 """Static project analysis, dual-channel slicing, anomaly detection, and prompt context assembly."""
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import os
@@ -16,10 +17,12 @@ from ..frontend import (
     NetworkCall,
     UIRules,
     detect_client_framework,
+    has_client_manifest,
     resolve_client_root,
     resolve_project_root,
 )
 from ..llm.entities import AccessControlSpec, ApiContractEntity, FeatureAsset
+from ..utils import is_path_within
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 from .catalog import DictCatalog, load_catalog
 from .formatter import SliceFormatter
@@ -42,12 +45,22 @@ def detect_anomalies(
     project_config: Optional[ProjectConfig] = None,
     unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
     repo_index: Optional[RepoIndex] = None,
+    integrity_issues: Optional[List[str]] = None,
 ) -> List[AnomalySignal]:
     """Pure structural blind-spot detector (zero framework regexes in core)."""
     signals: List[AnomalySignal] = []
-    comp_full = os.path.join(client_root, entry.component_path)
-    content = (repo_index.read_text(comp_full) if repo_index is not None else None) or ""
-    if not content and os.path.isfile(comp_full):
+    if integrity_issues:
+        preview = "; ".join(integrity_issues[:3])
+        extra = f" (另有 {len(integrity_issues) - 3} 项)" if len(integrity_issues) > 3 else ""
+        signals.append(AnomalySignal(
+            code="ANOMALY_MANIFEST_DRIFT",
+            severity="HIGH",
+            message=f"入口清单与磁盘源码不一致: {preview}{extra}，请同步修正清单路径或行号。",
+        ))
+    comp_full = os.path.normpath(os.path.join(client_root, entry.component_path))
+    in_sandbox = is_path_within(client_root, comp_full)
+    content = ((repo_index.read_text(comp_full) if repo_index is not None else None) or "") if in_sandbox else ""
+    if in_sandbox and not content and os.path.isfile(comp_full):
         try:
             with open(comp_full, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
@@ -120,16 +133,30 @@ class ContextBuilder:
         self.profile_hash = self.project_config.fingerprint()
 
         eff_client_dir = config.client_dir or self.project_config.project.client_dir
-        self.client_root = resolve_client_root(self.project_root, eff_client_dir)
+        manifest_path = self.project_config.project.manifest_path
+        explicit_fw = (config.framework or self.project_config.project.framework or "").strip().lower() or None
+
+        if explicit_fw == "manifest":
+            self.framework = "manifest"
+            self.client_root = (
+                resolve_client_root(self.project_root, eff_client_dir)
+                if eff_client_dir
+                else self.project_root
+            )
+        elif explicit_fw:
+            self.framework = explicit_fw
+            self.client_root = resolve_client_root(self.project_root, eff_client_dir)
+        elif not eff_client_dir and has_client_manifest(self.project_root, manifest_path=manifest_path):
+            self.framework = "manifest"
+            self.client_root = self.project_root
+        else:
+            self.client_root = resolve_client_root(self.project_root, eff_client_dir)
+            self.framework = detect_client_framework(self.client_root, manifest_path=manifest_path)
+
         self.client_index = (
             self.repo_index
             if os.path.abspath(self.client_root) == os.path.abspath(self.project_root)
             else RepoIndex(self.client_root)
-        )
-        self.framework = (
-            config.framework
-            or self.project_config.project.framework
-            or detect_client_framework(self.client_root)
         )
 
         eff_inc = config.include_patterns if config.include_patterns is not None else self.project_config.project.include_patterns
@@ -148,6 +175,9 @@ class ContextBuilder:
         if not self.project_config.is_empty():
             adapter = adapter.with_dialect_profile(self.project_config)
         self.client_adapter: IClientAdapter = adapter.with_repo_index(self.client_index)
+        adapter_fp = self.client_adapter.content_fingerprint(self.client_root)
+        if adapter_fp:
+            self.profile_hash = hashlib.sha256(f"{self.profile_hash}:{adapter_fp}".encode("utf-8")).hexdigest()[:12]
 
         self.normalizer = PathNormalizer.from_project(
             self.project_root,
@@ -418,11 +448,12 @@ class ContextBuilder:
                             else:
                                 unresolved_api_imports.pop(api_rel, None)
 
+        integrity_issues = self.client_adapter.validate_entry_integrity(self.client_root, entry.component_path)
         anomalies = detect_anomalies(
             client_root=self.client_root, entry=entry, ui_rules=ui_rules, network_calls=network_calls,
             backend_slices=backend_slices, registered_routes=self.registered_routes,
             project_config=self.project_config, unresolved_api_imports=unresolved_api_imports,
-            repo_index=self.client_index,
+            repo_index=self.client_index, integrity_issues=integrity_issues,
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
