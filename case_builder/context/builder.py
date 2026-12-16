@@ -138,11 +138,24 @@ class ContextBuilder:
 
         if explicit_fw == "manifest":
             self.framework = "manifest"
-            self.client_root = (
+            cand_root = (
                 resolve_client_root(self.project_root, eff_client_dir)
                 if eff_client_dir
                 else self.project_root
             )
+            if (
+                eff_client_dir
+                and not has_client_manifest(cand_root, manifest_path=manifest_path)
+                and has_client_manifest(self.project_root, manifest_path=manifest_path)
+            ):
+                logger.info(
+                    "[ContextBuilder] manifest 模式下 `%s` 未发现清单，已回落锚定至工程根目录 %s",
+                    cand_root,
+                    self.project_root,
+                )
+                self.client_root = self.project_root
+            else:
+                self.client_root = cand_root
         elif explicit_fw:
             self.framework = explicit_fw
             self.client_root = resolve_client_root(self.project_root, eff_client_dir)

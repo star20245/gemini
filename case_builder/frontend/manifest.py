@@ -5,17 +5,20 @@ import hashlib
 import json
 import logging
 import os
+import re
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import Field, model_validator
 
 from ..languages import fence_language_for_path
-from ..utils import LLMBaseModel, is_path_within, render_numbered_lines
+from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
 from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
 
 logger = logging.getLogger(__name__)
 DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
+_ALNUM_RE = re.compile(r"[^a-z0-9]")
 
 
 def _norm_rel(raw: str) -> str:
@@ -82,8 +85,7 @@ class ManifestEntrySpec(LLMBaseModel):
         self.module = (self.module or "manifest").strip() or "manifest"
         if not (self.entry_id and self.entry_title and self.route_path and self.component_path):
             raise ValueError("manifest entry 必须提供非空的 entry_id / entry_title / route_path / component_path")
-        seen: Set[str] = {self.component_path}
-        self.files = [nf for raw_f in self.files if (nf := _norm_rel(raw_f)) and nf not in seen and not seen.add(nf)]
+        self.files = [nf for nf in dict.fromkeys(_norm_rel(f) for f in self.files) if nf and nf != self.component_path]
         return self
 
 
@@ -115,19 +117,16 @@ class ManifestClientAdapter(IClientAdapter):
     """Framework-agnostic client adapter backed by declarative `.casebuilder/entries.json`."""
 
     MAX_SNIPPET_CHARS = 4000
+    MAX_TOTAL_SNIPPET_CHARS = 24000
     MAX_INLINE_FILES = 16
     CALLSITE_LINE_WINDOW = 3
 
-    def __init__(
-        self,
-        dialect_profile: Optional[Any] = None,
-        repo_index: Optional[RepoIndex] = None,
-        manifest_path: Optional[str] = None,
-    ) -> None:
+    def __init__(self, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None, manifest_path: Optional[str] = None) -> None:
         self.dialect_profile = dialect_profile
         self._injected_index = repo_index
         self._explicit_manifest_path = manifest_path
-        self._manifest_cache: Dict[str, Tuple[str, int, ClientManifest, str]] = {}
+        self._lock = threading.RLock()
+        self._manifest_cache: Dict[str, Tuple[str, int, int, ClientManifest, str]] = {}
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index, manifest_path=self._explicit_manifest_path)
@@ -141,11 +140,6 @@ class ManifestClientAdapter(IClientAdapter):
         proj_sec = getattr(self.dialect_profile, "project", None) if self.dialect_profile else None
         cfg_mp = getattr(proj_sec, "manifest_path", None) if proj_sec else None
         return (cfg_mp or DEFAULT_MANIFEST_REL_PATH).strip() or DEFAULT_MANIFEST_REL_PATH
-
-    def _per_file_char_budget(self) -> int:
-        bs_sec = getattr(self.dialect_profile, "backend_slicing", None) if self.dialect_profile else None
-        custom = getattr(bs_sec, "max_single_snippet_chars", None) if bs_sec else None
-        return int(custom) if custom and int(custom) > 0 else self.MAX_SNIPPET_CHARS
 
     def _read_lines(self, full_path: str) -> Optional[List[str]]:
         if self._injected_index is not None:
@@ -165,28 +159,30 @@ class ManifestClientAdapter(IClientAdapter):
         if not full:
             return None, ""
         try:
-            mtime_ns = os.stat(full).st_mtime_ns
+            st = os.stat(full)
+            mtime_ns, fsize = st.st_mtime_ns, st.st_size
         except OSError:
             return None, ""
 
         cache_key = f"{client_abs}|{rel}"
-        cached = self._manifest_cache.get(cache_key)
-        if cached is not None and cached[0] == full and cached[1] == mtime_ns:
-            return cached[2], cached[3]
+        with self._lock:
+            cached = self._manifest_cache.get(cache_key)
+            if cached is not None and cached[0] == full and cached[1] == mtime_ns and cached[2] == fsize:
+                return cached[3], cached[4]
 
         try:
             with open(full, "r", encoding="utf-8") as f:
                 raw_text = f.read()
+            data = json.loads(raw_text)
         except OSError as exc:
             raise ValueError(f"无法读取清单文件 {full}: {exc}") from exc
-        try:
-            data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"清单文件 {full} 不是合法 JSON: {exc}") from exc
 
         manifest = ClientManifest.model_validate(data)
         fp = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
-        self._manifest_cache[cache_key] = (full, mtime_ns, manifest, fp)
+        with self._lock:
+            self._manifest_cache[cache_key] = (full, mtime_ns, fsize, manifest, fp)
         return manifest, fp
 
     def _find_entry(self, client_root: str, component_path: str) -> Optional[ManifestEntrySpec]:
@@ -233,15 +229,22 @@ class ManifestClientAdapter(IClientAdapter):
         valid_extra = [rel for rel in entry.files if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)]
         rules.aggregated_components = valid_extra
         ordered_files = [(entry.component_path, "主入口源码"), *((rel, "关联源码") for rel in valid_extra)]
-        char_budget = self._per_file_char_budget()
 
+        loaded: List[Tuple[str, str, List[str]]] = []
+        needs: Dict[str, int] = {}
         for rel, title in ordered_files[: self.MAX_INLINE_FILES]:
             full = self._safe_abs(client_root, rel)
             lines = self._read_lines(full) if (full and os.path.isfile(full)) else None
             if not lines:
                 continue
+            loaded.append((rel, title, lines))
+            needs[rel] = min(self.MAX_SNIPPET_CHARS, sum(len(ln) + 1 for ln in lines))
+
+        budgets = allocate_fair_budget(needs, self.MAX_TOTAL_SNIPPET_CHARS)
+        for rel, title, lines in loaded:
+            budget = max(1, budgets.get(rel, self.MAX_SNIPPET_CHARS))
             snippet, actual_end, truncated = render_numbered_lines(
-                lines, start_line=1, char_budget=char_budget,
+                lines, start_line=1, char_budget=budget,
                 truncation_hint="// ... (已截断，可按证据地图符号行号用 read_code_lines 定向补读)",
             )
             lang = fence_language_for_path(rel)
@@ -251,14 +254,18 @@ class ManifestClientAdapter(IClientAdapter):
                 rel_path=rel, title=title, lang=lang, start_line=1, end_line=actual_end,
                 truncated=truncated, rendered_snippet=rendered,
             ))
+
+        if len(ordered_files) > self.MAX_INLINE_FILES:
+            omitted = [rel for rel, _ in ordered_files[self.MAX_INLINE_FILES:]]
+            rules.raw_snippets.append(
+                f"<!-- 另有 {len(omitted)} 个关联源码文件未内联 ({', '.join(omitted[:5])}{'...' if len(omitted) > 5 else ''})，请按证据地图用 read_code_lines 定向补读 -->"
+            )
         return rules
 
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
         return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
 
-    def extract_network_calls_with_unresolved(
-        self, client_root: str, component_path: str
-    ) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
+    def extract_network_calls_with_unresolved(self, client_root: str, component_path: str) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
         entry = self._find_entry(client_root, component_path)
         if entry is None:
             return [], {}
@@ -270,11 +277,17 @@ class ManifestClientAdapter(IClientAdapter):
             if key in seen:
                 continue
             seen.add(key)
-            calls.append(NetworkCall(
-                method=ep.method, path=ep.path, callee_name=ep.callee_name,
-                api_file=api_file, source_line=ep.source_line, params=list(ep.params), source="manifest",
-            ))
+            calls.append(NetworkCall(method=ep.method, path=ep.path, callee_name=ep.callee_name, api_file=api_file, source_line=ep.source_line, params=list(ep.params), source="manifest"))
         return calls, {}
+
+    @staticmethod
+    def _token_matches_window(tok: str, window_low: str, window_compact: str) -> bool:
+        if len(tok) < 4:
+            return bool(re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", window_low))
+        if tok in window_low:
+            return True
+        tok_compact = _ALNUM_RE.sub("", tok)
+        return len(tok_compact) >= 4 and tok_compact in window_compact
 
     def validate_entry_integrity(self, client_root: str, component_path: str) -> List[str]:
         """Deterministic drift & anti-hallucination verification against disk source files."""
@@ -304,6 +317,8 @@ class ManifestClientAdapter(IClientAdapter):
 
         for ep in entry.endpoints:
             if not ep.api_file:
+                if ep.source_line > 0:
+                    issues.append(f"端点 `{ep.method} {ep.path}` 声明了 source_line={ep.source_line} 但缺少 api_file")
                 continue
             full = _check_file(ep.api_file, f"端点 `{ep.method} {ep.path}` 的 api_file ")
             if full is None or ep.source_line <= 0:
@@ -322,7 +337,8 @@ class ManifestClientAdapter(IClientAdapter):
                 lo = max(0, ep.source_line - 1 - self.CALLSITE_LINE_WINDOW)
                 hi = min(len(lines), ep.source_line + self.CALLSITE_LINE_WINDOW)
                 window_low = "\n".join(lines[lo:hi]).lower()
-                if not any(tok in window_low for tok in tokens):
+                window_compact = _ALNUM_RE.sub("", window_low)
+                if not any(self._token_matches_window(tok, window_low, window_compact) for tok in tokens):
                     issues.append(
                         f"端点 `{ep.method} {ep.path}` 声明调用点 `{ep.api_file}:{ep.source_line}` 附近未匹配到符号或路径片段 ({', '.join(tokens[:2])})"
                     )

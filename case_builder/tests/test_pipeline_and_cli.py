@@ -642,3 +642,53 @@ def test_manifest_resume_invalidates_when_entries_json_changes(tmp_path: Path):
     assert len(res3) == 1
     assert p_rerun.get_usage_stats()["calls"] == 2
 
+
+def test_manifest_client_dir_fallback_to_project_root_and_search_client_hint(tmp_path: Path):
+    """Explicit framework='manifest' with client_dir falls back to project_root when manifest is at repo root; search_code guides non-Web client queries."""
+    from case_builder.agent.ledger import SourceLedger
+    from case_builder.agent.tools import LocalCodeGraphToolkit
+    from case_builder.context.builder import ContextBuilder
+
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "tool" / "views").mkdir(parents=True)
+    (tmp_path / "tool" / "views" / "Main.fxml").write_text("<VBox />\n", encoding="utf-8")
+    (tmp_path / "tool" / "MainCtrl.java").write_text("class MainCtrl { void onRun() {} }\n", encoding="utf-8")
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "main",
+                "entry_title": "主界面",
+                "route_path": "/main",
+                "component_path": "tool/views/Main.fxml",
+                "files": ["tool/MainCtrl.java"],
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    builder = ContextBuilder(PipelineConfig(
+        project_root=str(tmp_path),
+        client_dir="tool",
+        framework="manifest",
+        auto_index=False,
+    ))
+    assert builder.framework == "manifest"
+    assert Path(builder.client_root).resolve() == tmp_path.resolve()
+    entries = builder.scan_entries()
+    assert len(entries) == 1 and entries[0].entry_id == "main"
+
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    kit = LocalCodeGraphToolkit(
+        project_root=str(tmp_path),
+        client_root=str(tmp_path),
+        repo_index=builder.repo_index,
+        graph_store=builder.graph_store,
+        ledger=ledger,
+    )
+    miss_msg = kit.search_code("onRun", scope="client")
+    assert "scope='all'" in miss_msg and "path_glob" in miss_msg
+    hit_msg = kit.search_code("onRun", scope="all", path_glob="*.java")
+    assert "MainCtrl.java:1" in hit_msg
+
+

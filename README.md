@@ -15,7 +15,7 @@
 ![v3.0 智能体实证与双层门禁流转图](docs/assets/verification-flow.svg)
 
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
-   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（40 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
+   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（41 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` / `ManifestClientAdapter` 边界、CLI 5 子命令与交付物生命周期。
 2. **[单轨实证智能体与双层门禁 (`docs/02-agent-and-gates.md`)](docs/02-agent-and-gates.md)**  
    阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
 3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
@@ -42,6 +42,7 @@ case_builder/
 │   ├── models.py      #   ClientEntry / UIRules / NetworkCall / IClientAdapter 3 方法 SPI
 │   ├── js_ast.py      #   Tree-sitter JS/TS/TSX/SFC 常量、导入、对象数组与调用链提取
 │   ├── generic.py     #   通用跨栈适配器 (React/Next/Tauri/TS/JS，支持 tsconfig paths)
+│   ├── manifest.py    #   声明式入口清单适配器 (.casebuilder/entries.json，直连非 Web/非标路由真实源码)
 │   └── vue.py         #   Vue 2/3 存量加速适配器 (路由边界隔离、双 script、薄壳穿透)
 ├── context/           # Layer 2b: 轻量先验目录与静态上下文装配
 │   ├── models.py      #   EntryContext 与 AnomalySignal 结构化上下文契约

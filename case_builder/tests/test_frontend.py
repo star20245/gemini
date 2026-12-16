@@ -396,3 +396,97 @@ def test_non_web_ui_markup_anchors_and_fence_language():
         assert fence_language_for_path(rel) == expected_lang
 
 
+def test_manifest_adapter_fair_total_budget_and_overflow_hint(tmp_path: Path):
+    """extract_ui_rules caps total inline budget via allocate_fair_budget, ignores backend_slicing cap, and hints overflow files."""
+    from case_builder.config import ProjectConfig
+    from case_builder.frontend import ManifestClientAdapter
+
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Main.fxml").write_text("<VBox>\n" + "  <Label text='line'/>\n" * 60 + "</VBox>\n", encoding="utf-8")
+    extra_files = []
+    for i in range(17):
+        rel = f"src/Comp{i:02d}.java"
+        (tmp_path / rel).write_text(f"class Comp{i:02d} {{\n" + f"  String f{i} = \"{'x' * 80}\";\n" * 45 + "}\n", encoding="utf-8")
+        extra_files.append(rel)
+
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "heavy",
+                "entry_title": "重型桌面页",
+                "route_path": "/heavy",
+                "component_path": "src/Main.fxml",
+                "files": extra_files,
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    # backend_slicing.max_single_snippet_chars must NOT leak into client snippet budgeting
+    cfg = ProjectConfig.model_validate({"backend_slicing": {"max_single_snippet_chars": 200}})
+    adapter = ManifestClientAdapter().with_dialect_profile(cfg)
+    ui = adapter.extract_ui_rules(str(tmp_path), "src/Main.fxml")
+
+    assert len(ui.source_blocks) == ManifestClientAdapter.MAX_INLINE_FILES
+    assert len(ui.aggregated_components) == 17
+    total_raw_chars = 0
+    for sb in ui.source_blocks:
+        lines = (tmp_path / sb.rel_path).read_text(encoding="utf-8").splitlines()
+        total_raw_chars += sum(len(ln) + 1 for ln in lines[sb.start_line - 1:sb.end_line])
+    assert total_raw_chars <= ManifestClientAdapter.MAX_TOTAL_SNIPPET_CHARS
+    # Each of the 16 files gets ~1500 chars (well above the unrelated backend 200-char setting)
+    assert total_raw_chars > 16 * 500
+    assert any("未内联" in sn and "Comp15.java" in sn and "Comp16.java" in sn for sn in ui.raw_snippets)
+
+
+def test_manifest_integrity_short_token_snake_const_and_missing_api_file(tmp_path: Path):
+    """validate_entry_integrity enforces word boundaries on short tokens, matches SNAKE_CASE constants, and flags missing api_file."""
+    from case_builder.frontend import ManifestClientAdapter
+
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "ui").mkdir()
+    (tmp_path / "ui" / "View.fxml").write_text("<VBox />\n", encoding="utf-8")
+    (tmp_path / "ui" / "Ctrl.java").write_text(
+        "class Ctrl {\n"
+        "  void renderWindow() { /* todo: valid check */ }\n"
+        "  void pad1() {}\n"
+        "  void pad2() {}\n"
+        "  void pad3() {}\n"
+        "  void pad4() {}\n"
+        "  void fetchItem() { http.post(ApiConst.GET_BID_ITEM); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "check",
+                "entry_title": "校验测试",
+                "route_path": "/check",
+                "component_path": "ui/View.fxml",
+                "files": ["ui/Ctrl.java"],
+                "endpoints": [
+                    # Short tail 'id' / 'do' must NOT falsely match 'void'/'valid'/'window'/'todo' on line 2
+                    {"method": "GET", "path": "/api/order/id", "api_file": "ui/Ctrl.java", "source_line": 2},
+                    {"method": "POST", "path": "/api/job/do", "api_file": "ui/Ctrl.java", "source_line": 2},
+                    # SNAKE_CASE constant GET_BID_ITEM must match /item/getBidItem on line 7 without false positive
+                    {"method": "POST", "path": "/item/getBidItem", "api_file": "ui/Ctrl.java", "source_line": 7},
+                    # source_line > 0 without api_file must be flagged
+                    {"method": "POST", "path": "/item/orphan", "source_line": 10},
+                ],
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    issues = ManifestClientAdapter().validate_entry_integrity(str(tmp_path), "ui/View.fxml")
+    assert any("/api/order/id" in msg for msg in issues)
+    assert any("/api/job/do" in msg for msg in issues)
+    assert any("/item/orphan" in msg and "缺少 api_file" in msg for msg in issues)
+    assert not any("/item/getBidItem" in msg for msg in issues)
+
+
+

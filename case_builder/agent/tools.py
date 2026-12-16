@@ -37,7 +37,7 @@ class ReadCodeLinesArgs(BaseModel):
 
 class SearchCodeArgs(BaseModel):
     keyword: str = Field(default="", description="待搜索的关键字或正则表达式", validation_alias=AliasChoices("keyword", "query"))
-    scope: str = Field(default="all", description="搜索范围: all | client | backend")
+    scope: str = Field(default="all", description="搜索范围: all | client | backend (非 Web 客户端如 JavaFX/WPF/Qt/Android 请用 all 配合 path_glob)")
     path_glob: str = Field(default="", description="可选文件路径通配符，如 '*.java' 或 'src/api/*'")
     regex: bool = Field(default=False, description="是否按正则表达式匹配")
     context_lines: int = Field(default=0, description="命中行前后上下文行数 (0~5)")
@@ -257,7 +257,8 @@ class LocalCodeGraphToolkit:
                 break
 
         if not hits:
-            return f"[search_code] 未在 scope={sc} 中匹配到 `{kw}`。"
+            hint = "（若目标为非 Web 客户端逻辑文件如 .java/.cs/.kt/.cpp，请改用 scope='all' 配合 path_glob）" if sc == "client" else ""
+            return f"[search_code] 未在 scope={sc} 中匹配到 `{kw}`。{hint}"
         out = f"[search_code] 命中 {len(hits)} 处 `{kw}`:\n" + "\n".join(hits)
         self.ledger.record_corpus(out)
         return out
