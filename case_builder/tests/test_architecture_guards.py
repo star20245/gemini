@@ -67,6 +67,7 @@ def test_core_orchestration_module_size_caps():
     """Prevent core orchestration and progressive-disclosure modules from regrowing into monoliths."""
     line_caps = {
         ROOT / "context" / "builder.py": 700,
+        ROOT / "agent" / "loop.py": 450,
         ROOT / "agent" / "runner.py": 700,
         ROOT / "context" / "models.py": 200,
         ROOT / "context" / "formatter.py": 650,

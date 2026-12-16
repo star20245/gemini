@@ -15,7 +15,7 @@
 ![v3.0 智能体实证与双层门禁流转图](docs/assets/verification-flow.svg)
 
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
-   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（39 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
+   阐述 v3.0 极简设计原则、5 层单向依赖 DAG（40 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` 边界、CLI 5 子命令与交付物生命周期。
 2. **[单轨实证智能体与双层门禁 (`docs/02-agent-and-gates.md`)](docs/02-agent-and-gates.md)**  
    阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
 3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
@@ -55,14 +55,15 @@ case_builder/
 │   ├── schema.py      #   Pydantic Prompt 示例模板生成、紧凑校验错误压缩与弹性列表解析
 │   └── provider.py    #   OpenAI 兼容同步连接池网关 (tools XOR json_schema + RunTelemetry)
 ├── agent/             # Layer 3b: 单轨实证智能体内核
-│   ├── prompts.py     #   系统提示词与 Stage 1/2/S1 阶段提示词模板
-│   ├── planner.py     #   ProgressivePlanner S1 动作单元拆解与分配校验
-│   ├── merger.py      #   AssetMerger S4 确定性合并、BR/TC 重编号与并查集表去重
+│   ├── loop.py        #   通用 ReAct 状态机内核 (AgentLoop / GateResult / LoopResult，零业务耦合)
+│   ├── prompts.py     #   系统提示词与 Stage 1/2/S1 阶段提示词模板 (动态注入 max_routes_per_unit)
+│   ├── planner.py     #   ProgressivePlanner S1 route_ids 强绑定拆解与三元组容量重平衡
+│   ├── merger.py      #   AssetMerger S4 确定性合并、静态真源锚定表去重与 critic_history/rule_lint 聚合
 │   ├── ledger.py      #   SourceLedger (from_entry_context 工厂、观察文件/行区间账本、注解上溯与未观察区间诚实报告)
 │   ├── tools.py       #   4 个只读工具 (codegraph_explore / read_code_lines / search_code / outline_file)
 │   ├── critic.py      #   Tier-1 确定性门禁 (v5) + 3 条语言无关 rule_lint
 │   ├── verifier.py    #   Tier-2 零历史预算装箱语义盲审器 (strict / warn / off)
-│   └── runner.py      #   单轨 AgentLoop + FeatureInvestigator (S0→S1→并行单元→S4 合并 + Explore -> Draft/Patch -> Gate -> Stage2)
+│   └── runner.py      #   FeatureInvestigator (S0→S1→并行单元+单轨容错→S4 合并 + Explore -> Draft/Patch -> Gate -> Stage2)
 ├── store/             # Layer 4a: 交付隔离仓储与多格式导出
 │   ├── repository.py  #   O(1) 增量落盘、drafts/ 驳回隔离与撤回、离线重导出
 │   └── exporters.py   #   Markdown / JSON / CSV 统一导出器 (含数据字典锚点联跳)

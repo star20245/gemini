@@ -293,17 +293,40 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
         "--no-auto-index",
         "--max-unit-workers", "2",
         "--max-units", "6",
-        "--table-prefixes", "erp_, CRM, erp",
     ])
     assert len(captured) == 1
     orch = captured[-1]
     assert orch.config.progressive.max_unit_workers == 2
     assert orch.config.progressive.max_units == 6
-    assert orch.config.progressive.extra_table_prefixes == ("erp", "crm")
     assert orch.investigator is not None
     assert orch.investigator.max_unit_workers == 2
     assert orch.investigator.progressive_policy.max_units == 6
-    assert orch.investigator.progressive_policy.extra_table_prefixes == ("erp", "crm")
+
+    # 1b. Removed --table-prefixes CLI option is rejected
+    import pytest as _pytest
+    with _pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["build", "--entry", "Orders", "--table-prefixes", "erp"])
+
+    # 1c. ProgressivePolicy loads from .casebuilder.yml and CLI flags selectively override it
+    (tmp_path / ".casebuilder.yml").write_text(
+        "version: 1\nprogressive:\n  enabled: false\n  max_units: 5\n  max_routes_per_unit: 4\n  max_unit_workers: 3\n  unit_backend_budget_ceiling: 20000\n",
+        encoding="utf-8",
+    )
+    cli.main([
+        "build",
+        "--project", str(tmp_path),
+        "--entry", "Orders",
+        "--no-auto-index",
+        "--max-units", "7",
+    ])
+    orch_yml = captured[-1]
+    assert orch_yml.investigator is not None
+    assert orch_yml.investigator.progressive_policy.enabled is False
+    assert orch_yml.investigator.progressive_policy.max_units == 7
+    assert orch_yml.investigator.progressive_policy.max_routes_per_unit == 4
+    assert orch_yml.investigator.progressive_policy.max_unit_workers == 3
+    assert orch_yml.investigator.progressive_policy.unit_backend_budget_ceiling == 20000
+    (tmp_path / ".casebuilder.yml").unlink()
 
     # 2. Out-of-range low values clamp to lower bounds (max_unit_workers >= 1, max_units >= 2)
     cli.main([
@@ -361,14 +384,14 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
                         {
                             "unit_id": "U1",
                             "unit_name": "订单查询",
-                            "route_paths": [f"POST /api/order/op{i}" for i in range(5)],
+                            "route_ids": ["R01", "R02", "R03", "R04", "R05"],
                             "frontend_files": ["src/pages/Orders.tsx"],
                             "frontend_focus": "列表筛选区",
                         },
                         {
                             "unit_id": "U2",
                             "unit_name": "订单审批",
-                            "route_paths": [f"POST /api/audit/op{i}" for i in range(5, 10)],
+                            "route_ids": ["R06", "R07", "R08", "R09", "R10"],
                             "frontend_files": ["src/pages/Orders.tsx"],
                             "frontend_focus": "审批弹窗",
                         },

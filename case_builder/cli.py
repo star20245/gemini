@@ -81,9 +81,8 @@ def _make_build_parser() -> argparse.ArgumentParser:
     p.add_argument("--semantic-critic", choices=["strict", "warn", "off"], default="strict", help="Tier-2 语义盲审模式")
     p.add_argument("--resume", action="store_true", default=False, help="断点续跑")
     p.add_argument("--workers", type=int, default=3, help="并发线程数")
-    p.add_argument("--max-unit-workers", type=int, default=4, help="渐进式拆解单元并发数 (下限 1)")
-    p.add_argument("--max-units", type=int, default=8, help="渐进式拆解最大动作单元数 (下限 2)")
-    p.add_argument("--table-prefixes", default=None, help="额外业务表前缀白名单 (逗号分隔)")
+    p.add_argument("--max-unit-workers", type=int, default=None, help="渐进式拆解单元并发数 (下限 1，默认 4 或读取 .casebuilder.yml)")
+    p.add_argument("--max-units", type=int, default=None, help="渐进式拆解最大动作单元数 (下限 2，默认 8 或读取 .casebuilder.yml)")
     p.add_argument("--no-user-rules", action="store_true", default=False, help="隔离 ~/.casebuilder/rules/*.yml")
     return p
 
@@ -161,13 +160,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         UniversalOpenAICompatibleProvider(base_url=args.base_url, api_key=args.api_key, model_name=args.model)
         if is_build else None
     )
-    raw_unit_workers = getattr(args, "max_unit_workers", 4)
-    raw_max_units = getattr(args, "max_units", 8)
-    progressive = ProgressivePolicy(
-        max_unit_workers=max(1, int(4 if raw_unit_workers is None else raw_unit_workers)),
-        max_units=max(2, int(8 if raw_max_units is None else raw_max_units)),
-        extra_table_prefixes=tuple(_split_csv(getattr(args, "table_prefixes", None)) or ()),
-    )
+    prog_kwargs = {}
+    raw_unit_workers = getattr(args, "max_unit_workers", None)
+    if raw_unit_workers is not None:
+        prog_kwargs["max_unit_workers"] = max(1, int(raw_unit_workers))
+    raw_max_units = getattr(args, "max_units", None)
+    if raw_max_units is not None:
+        prog_kwargs["max_units"] = max(2, int(raw_max_units))
+    progressive = ProgressivePolicy(**prog_kwargs)
     cfg = PipelineConfig(
         project_root=args.project, client_dir=args.client_dir, framework=args.framework,
         output_dir=args.output, profile_path=args.profile,

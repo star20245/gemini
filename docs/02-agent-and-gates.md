@@ -46,9 +46,9 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 * `AgentLoop`、Stage 2 与 `SemanticEvidenceVerifier` 在遭遇输出截断时，自动丢弃残缺内容并在重试轮注入 `reasoning_effort = "none"`（亦可通过环境变量 `CODEGRAPH_LLM_REASONING_EFFORT` 全局指定）。
 
 ### 5. 渐进式披露拆解与 S4 确定性合并（`planner.py` / `merger.py`）
-* **S1 规划与显式回调（`ProgressivePlanner`）**：复杂页面满足 `ProgressivePolicy` 触发条件时，由 `agent/planner.py` 执行 S1 动作单元拆解（受 `max_units` 约束），并通过 `on_progressive_plan(fact_index, plan)` 回调交由 `PipelineOrchestrator` 落盘至 `progressive_index/`（严禁在 `agent_metadata` 中塞入 `progressive_debug` 侧信道）。
-* **S2 单元隔离（`ProgressiveProjector.build_unit_context`）**：各单元并行数由 `ProgressivePolicy.max_unit_workers` 控制，默认 `allow_full_fallback=False`（禁用空切片静默回退全页上下文）。
-* **S4 确定性合并（`AssetMerger`）**：`agent/merger.py` 对并行单元产物执行全字段递归 `BR_xxx` / `TC_xxx` 无冲突重编号（禁止跨单元回退）；物理表去重采用**连通分量 / 并查集（Union-Find）无序归并**（同时满足交换律与传递律，结果不依赖单元完成顺序），并结合通用默认表前缀白名单与可配置 `ProgressivePolicy.extra_table_prefixes`（CLI `--table-prefixes`）识别规范表名。
+* **S1 规划与 `route_ids` 强绑定（`ProgressivePlanner`）**：复杂页面满足 `ProgressivePolicy` 触发条件时，由 `agent/planner.py` 动态注入 `policy.max_routes_per_unit` 执行 S1 拆解，动作单元通过 `route_ids`（`R01..Rnn`）强引用 S0 路由编号；`reconcile_behavior_plan` 去除模糊字符串匹配，确定性完成漏 ID 补归属（`(has_same_ctrl, max_common_prefix, -len(unit.route_ids))` 三元组，避免大单元偏置）、超 `max_units` 合并、超 `max_routes_per_unit` 二次拆分与展示路由回填，并通过 `on_progressive_plan(fact_index, plan)` 回调落盘至 `progressive_index/`。
+* **S2 单元隔离与单单元容错（`ProgressiveProjector.build_unit_context` / `runner.py`）**：各单元并行数由 `ProgressivePolicy.max_unit_workers` 控制，直接按 `route_ids` 取切片并按 `SourceBlockSpec.rel_path` / `rendered_snippet` 隔离前端源码片段；`_investigate_progressive` 捕获单单元非网关致命异常（如偶发截断或 Schema 耗尽），记录告警并安全返回 `None` 自动回退单轨完成构建。
+* **S4 确定性合并与元数据对称性（`AssetMerger`）**：`agent/merger.py` 对并行单元产物执行全字段递归 `BR_xxx` / `TC_xxx` 无冲突重编号；物理表去重以 `ctx.backend_slices` 静态提取的 `(table_name, entity_name)` 为规范真源锚定，仅保留通用技术前缀（`t`/`tb`/`tbl`/`sys`）与 `entity_name` 精确归并（移除列重叠启发式与业务前缀白名单）；同时汇总 `[unit_id]` 标记的 `critic_history` 与全局重编号后的 `rule_lint`，确保与 `single` 模式 `agent_metadata` 契约 100% 对称。
 
 ---
 

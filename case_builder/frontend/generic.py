@@ -250,9 +250,17 @@ class GenericClientAdapter(IClientAdapter):
             lines, start_line=1, char_budget=self.MAX_SNIPPET_CHARS,
             truncation_hint="// ... (已截断，可按证据地图符号行号定向补读)",
         )
-        rules.raw_snippets.append(f"### 源码片段 ({os.path.basename(component_path)})\n```\n{snippet}\n```")
+        rendered = f"### 源码片段 ({os.path.basename(component_path)})\n```\n{snippet}\n```"
+        rules.raw_snippets.append(rendered)
         if lines:
-            rules.source_blocks.append(SourceBlockSpec(rel_path=component_path.replace("\\", "/"), title="源码片段", start_line=1, end_line=actual_end, truncated=truncated))
+            rules.source_blocks.append(SourceBlockSpec(
+                rel_path=component_path.replace("\\", "/"),
+                title="源码片段",
+                start_line=1,
+                end_line=actual_end,
+                truncated=truncated,
+                rendered_snippet=rendered,
+            ))
         return rules
 
     _GENERIC_OUTLINE_SKIP = frozenset({"if", "for", "while", "switch", "catch", "else", "return", "try", "finally", "constructor"})

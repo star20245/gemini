@@ -52,7 +52,7 @@ class PipelineOrchestrator:
                 semantic_critic=config.semantic_critic,
                 verifier_provider=verifier_provider,
                 include_user_rules=config.include_user_rules,
-                progressive_policy=config.progressive,
+                progressive_policy=self.context.progressive_policy,
             )
             if model_provider is not None else None
         )

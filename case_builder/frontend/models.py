@@ -49,6 +49,7 @@ class SourceBlockSpec(BaseModel):
     start_line: int = 1
     end_line: int = 1
     truncated: bool = False
+    rendered_snippet: str = ""
 
 
 class UIRules(BaseModel):
