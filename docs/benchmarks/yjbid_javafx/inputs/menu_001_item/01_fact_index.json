@@ -1,0 +1,250 @@
+{
+  "entry_id": "menu_001_item",
+  "page_title": "项目管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/item/ItemView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/controller/ItemController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/pagemodel/ItemPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/item/BidFileView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/controller/BidFileController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/pagemodel/BidFilePageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/item/UpdateBidTime.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/controller/UpdateBidTimeController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/UpdateItemViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/pagemodel/UpdateItemPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/item/loadItem",
+      "is_write_op": false,
+      "entry_symbol": "loadItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 49,
+      "entry_end_line": 73,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:72` (`loadItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/setTop",
+      "is_write_op": true,
+      "entry_symbol": "setTop",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 167,
+      "entry_end_line": 188,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:163` (`setTop`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/moveUp",
+      "is_write_op": true,
+      "entry_symbol": "moveUp",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 195,
+      "entry_end_line": 216,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:198` (`moveUp`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/moveDown",
+      "is_write_op": true,
+      "entry_symbol": "moveDown",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 223,
+      "entry_end_line": 244,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:233` (`moveDown`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/checkEndBid",
+      "is_write_op": false,
+      "entry_symbol": "checkEndBid",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 143,
+      "entry_end_line": 161,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:77` (`checkEndBid`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/getBidItem",
+      "is_write_op": false,
+      "entry_symbol": "getBidItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 102,
+      "entry_end_line": 120,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:365` (`getBidItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/updateBidItem",
+      "is_write_op": true,
+      "entry_symbol": "updateBidItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 122,
+      "entry_end_line": 141,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/UpdateItemViewModel.java:47` (`updateBidItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFileBase/queryBidSubPackList",
+      "is_write_op": false,
+      "entry_symbol": "queryBidSubPackList",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileBeDataController.java",
+      "entry_start_line": 42,
+      "entry_end_line": 62,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:116` (`queryBidSubPackList`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFileBase/getFileTypeList",
+      "is_write_op": false,
+      "entry_symbol": "getFileTypeList",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileBeDataController.java",
+      "entry_start_line": 101,
+      "entry_end_line": 118,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:122` (`getFileTypeList`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/queryPage",
+      "is_write_op": false,
+      "entry_symbol": "queryPage",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 59,
+      "entry_end_line": 83,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:161` (`queryPage`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/reStartItemTrans",
+      "is_write_op": true,
+      "entry_symbol": "reStartItemTrans",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 89,
+      "entry_end_line": 109,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:215` (`reStartItemTrans`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/reStartTrans",
+      "is_write_op": true,
+      "entry_symbol": "reStartTrans",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 115,
+      "entry_end_line": 135,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:253` (`reStartTrans`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/getAttFileIds",
+      "is_write_op": false,
+      "entry_symbol": "getAttFileIds",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 184,
+      "entry_end_line": 201,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/BidFileViewModel.java:299` (`getAttFileIds`)"
+      ],
+      "tables": []
+    }
+  ]
+}

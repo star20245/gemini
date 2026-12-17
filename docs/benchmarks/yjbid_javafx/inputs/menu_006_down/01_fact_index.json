@@ -1,0 +1,155 @@
+{
+  "entry_id": "menu_006_down",
+  "page_title": "下载管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/down/DownView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/controller/DownController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/viewmodel/DownViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/pagemodel/DownPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/down/DownDetailView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/controller/DownDetailController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/viewmodel/DownDetailViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/pagemodel/DownDetailPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/item/getBidItem",
+      "is_write_op": false,
+      "entry_symbol": "getBidItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 102,
+      "entry_end_line": 120,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java:122` (`getBidItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/checkEndBid",
+      "is_write_op": false,
+      "entry_symbol": "checkEndBid",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 143,
+      "entry_end_line": 161,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/viewmodel/DownDetailViewModel.java:60` (`checkEndBid`)",
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java:192` (`checkEndBid`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/queryPage",
+      "is_write_op": false,
+      "entry_symbol": "queryPage",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 59,
+      "entry_end_line": 83,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java:234` (`queryList`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/reStartItemTrans",
+      "is_write_op": true,
+      "entry_symbol": "reStartItemTrans",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 89,
+      "entry_end_line": 109,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/viewmodel/DownDetailViewModel.java:220` (`reStartItemTrans`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/bidFile/reStartTrans",
+      "is_write_op": true,
+      "entry_symbol": "reStartTrans",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/BidFileManaController.java",
+      "entry_start_line": 115,
+      "entry_end_line": 135,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/viewmodel/DownDetailViewModel.java:259` (`reStartTrans`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "GET",
+      "path": "/sys/attExt/downAtt",
+      "is_write_op": false,
+      "entry_symbol": "downAtt",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 282,
+      "entry_end_line": 316,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java:526` (`downBidFileByDetailId`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/attExt/downloadUrlFile",
+      "is_write_op": false,
+      "entry_symbol": "downloadUrlFile",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 317,
+      "entry_end_line": 323,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/down/DownloadManager.java:526` (`downBidFileByDetailId`)"
+      ],
+      "tables": []
+    }
+  ]
+}

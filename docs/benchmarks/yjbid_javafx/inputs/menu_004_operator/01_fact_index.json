@@ -1,0 +1,179 @@
+{
+  "entry_id": "menu_004_operator",
+  "page_title": "账号管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/system/user/OperatorView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/controller/OperatorController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/pagemodel/OperatorPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/system/user/OperatorAddOrEditView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/controller/OperatorAddOrEditViewController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorAddOrEditViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/system/user/VerifyPwdView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/controller/VerifyPwdViewController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/VerifyPwdViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/system/user/EditPwdView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/controller/EditPwdViewController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/EditPwdViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/sys/operatorExt/queryPage",
+      "is_write_op": false,
+      "entry_symbol": "queryPage",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 65,
+      "entry_end_line": 89,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorViewModel.java:53` (`queryPage`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/roleExt/queryList",
+      "is_write_op": false,
+      "entry_symbol": "queryList",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/RoleExtController.java",
+      "entry_start_line": 30,
+      "entry_end_line": 50,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorAddOrEditViewModel.java:77` (`queryRoleList`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/operatorExt/queryEdit",
+      "is_write_op": false,
+      "entry_symbol": "queryEdit",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 184,
+      "entry_end_line": 241,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorAddOrEditViewModel.java:131` (`queryEdit`)",
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/EditPwdViewModel.java:55` (`queryEdit`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/operatorExt/saveAndBindRole",
+      "is_write_op": true,
+      "entry_symbol": "saveAndBindRole",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 128,
+      "entry_end_line": 160,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorAddOrEditViewModel.java:173` (`save`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/operatorExt/updateAndBindRole",
+      "is_write_op": true,
+      "entry_symbol": "updateAndBindRole",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 243,
+      "entry_end_line": 269,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/OperatorAddOrEditViewModel.java:207` (`updateAndBindRole`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "ANY",
+      "path": "/sys/operatorExt/verifyPwd",
+      "is_write_op": false,
+      "entry_symbol": "verifyPwd",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 272,
+      "entry_end_line": 301,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/VerifyPwdViewModel.java:39` (`verifyPwd`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "ANY",
+      "path": "/sys/operatorExt/modifyAnyPwd",
+      "is_write_op": true,
+      "entry_symbol": "modifyAnyPwd",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 91,
+      "entry_end_line": 126,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/system/user/viewmodel/EditPwdViewModel.java:90` (`modifyAnyPwd`)"
+      ],
+      "tables": []
+    }
+  ]
+}

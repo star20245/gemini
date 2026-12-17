@@ -1,0 +1,85 @@
+{
+  "entry_id": "menu_003_itemauth",
+  "page_title": "权限管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/itemauth/ItemAuthView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/controller/ItemAuthController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/viewmodel/ItemAuthViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/pagemodel/ItemAuthPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/sys/operatorExt/queryList",
+      "is_write_op": false,
+      "entry_symbol": "queryList",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/security/controller/OperatorExtController.java",
+      "entry_start_line": 162,
+      "entry_end_line": 182,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/viewmodel/ItemAuthViewModel.java:49` (`queryList`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/loadItem",
+      "is_write_op": false,
+      "entry_symbol": "loadItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 49,
+      "entry_end_line": 73,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/viewmodel/ItemAuthViewModel.java:86` (`loadItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/itemAuth/queryUserAuthItem",
+      "is_write_op": false,
+      "entry_symbol": "queryUserAuthItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemAuthController.java",
+      "entry_start_line": 42,
+      "entry_end_line": 65,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/viewmodel/ItemAuthViewModel.java:119` (`queryUserAuthItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/itemAuth/saveAuthConfig",
+      "is_write_op": true,
+      "entry_symbol": "saveAuthConfig",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemAuthController.java",
+      "entry_start_line": 71,
+      "entry_end_line": 92,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/itemauth/viewmodel/ItemAuthViewModel.java:153` (`saveAuthConfig`)"
+      ],
+      "tables": []
+    }
+  ]
+}

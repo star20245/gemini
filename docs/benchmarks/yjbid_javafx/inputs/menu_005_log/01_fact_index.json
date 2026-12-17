@@ -1,0 +1,97 @@
+{
+  "entry_id": "menu_005_log",
+  "page_title": "日志管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/log/OperateLogView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/log/controller/OperateLogController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/log/viewmodel/OperateLogViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/log/pagemodel/OperateLogPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/log/HighRiskLogView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/log/controller/HighRiskLogController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/sys/log/load",
+      "is_write_op": false,
+      "entry_symbol": "load",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/log/controller/BaseOperateLogController.java",
+      "entry_start_line": 57,
+      "entry_end_line": 83,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/log/viewmodel/OperateLogViewModel.java:73` (`queryPage`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/log/backup",
+      "is_write_op": true,
+      "entry_symbol": "backup",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/log/controller/BaseOperateLogController.java",
+      "entry_start_line": 211,
+      "entry_end_line": 229,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/log/viewmodel/OperateLogViewModel.java:125` (`backup`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/log/excel",
+      "is_write_op": false,
+      "entry_symbol": "excel",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/log/controller/BaseOperateLogController.java",
+      "entry_start_line": 156,
+      "entry_end_line": 209,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/log/viewmodel/OperateLogViewModel.java:147` (`exportExcel`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/log/highRisk",
+      "is_write_op": false,
+      "entry_symbol": "highRisk",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/log/controller/BaseOperateLogController.java",
+      "entry_start_line": 89,
+      "entry_end_line": 138,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/log/viewmodel/OperateLogViewModel.java:179` (`queryHighRiskLogs`)"
+      ],
+      "tables": []
+    }
+  ]
+}

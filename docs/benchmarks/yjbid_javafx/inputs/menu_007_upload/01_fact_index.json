@@ -1,0 +1,115 @@
+{
+  "entry_id": "menu_007_upload",
+  "page_title": "传输管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/upload/UploadView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/controller/UploadController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/viewmodel/UploadViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/pagemodel/UploadPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/upload/UploadDetailView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/controller/UploadDetailController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/viewmodel/UploadDetailViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/pagemodel/UploadDetailPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/txn/UploadFileAppService.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/sys/attExt/initUpload",
+      "is_write_op": true,
+      "entry_symbol": "initUpload",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 74,
+      "entry_end_line": 104,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/txn/UploadFileAppService.java:60` (`initUpload`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/attExt/uploadChunk",
+      "is_write_op": true,
+      "entry_symbol": "uploadChunk",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 111,
+      "entry_end_line": 146,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/txn/UploadFileAppService.java:99` (`uploadChunk`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/attExt/setBusyToFree",
+      "is_write_op": true,
+      "entry_symbol": "setBusyToFree",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 187,
+      "entry_end_line": 212,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/txn/UploadFileAppService.java:103` (`setBusyToFree`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/sys/attExt/completeUpload",
+      "is_write_op": true,
+      "entry_symbol": "completeUpload",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/attachment/controller/AttachFileExtController.java",
+      "entry_start_line": 148,
+      "entry_end_line": 181,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/upload/txn/UploadFileAppService.java:108` (`completeUpload`)"
+      ],
+      "tables": []
+    }
+  ]
+}

@@ -76,3 +76,4 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 * `docs/benchmarks/enterprise_kb/`：企业知识库全量 62 页全栈基准（`audit_enterprise_kb.json` 及 `exp5` ~ `exp10` 实测汇总）。
 * `docs/benchmarks/ruoyi/`：RuoYi 经典 Vue + Spring Boot 基准（`audit_vue.json` / `audit_generic.json` 及 `exp1` ~ `exp3` 实测）。
 * `docs/benchmarks/wali/`：WaLiAPI Tauri + React + Rust 跨语言 IPC 基准（`audit_wali.json` 及 `exp4` 实测）。
+* `docs/benchmarks/yjbid_javafx/`：`qh-wz-yjbid` JavaFX 桌面端（外部 XML 动态列配置 + 自定义单元格）+ Spring/MyBatis 全量 7 菜单跨栈基准（含脱敏 `run_summary.json`、7 菜单可复现 `inputs/*/01_fact_index.json` 与 `source_truth_audit.md` 逐菜单源码真源审计报告）。

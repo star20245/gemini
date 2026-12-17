@@ -1,0 +1,85 @@
+{
+  "entry_id": "menu_002_itemtrans",
+  "page_title": "搬运管理",
+  "frontend_files": [
+    {
+      "file_path": "tool/bidfile-tool/src/main/resources/views/bidfile/item/ItemTransView.fxml",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "entry"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/controller/ItemTransController.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    },
+    {
+      "file_path": "tool/bidfile-tool/src/main/java/com/bw/bidfile/item/pagemodel/ItemPageModel.java",
+      "start_line": 1,
+      "end_line": 0,
+      "role": "component"
+    }
+  ],
+  "frontend_actions": [],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/item/loadTransItem",
+      "is_write_op": false,
+      "entry_symbol": "loadTransItem",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 78,
+      "entry_end_line": 101,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:68` (`loadTransItem`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/setTop",
+      "is_write_op": true,
+      "entry_symbol": "setTop",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 167,
+      "entry_end_line": 188,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:163` (`setTop`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/moveUp",
+      "is_write_op": true,
+      "entry_symbol": "moveUp",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 195,
+      "entry_end_line": 216,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:198` (`moveUp`)"
+      ],
+      "tables": []
+    },
+    {
+      "method": "POST",
+      "path": "/item/moveDown",
+      "is_write_op": true,
+      "entry_symbol": "moveDown",
+      "entry_file": "web/bidfile-facade/src/main/java/com/bw/bidfile/controller/ItemController.java",
+      "entry_start_line": 223,
+      "entry_end_line": 244,
+      "frontend_call_sites": [
+        "`tool/bidfile-tool/src/main/java/com/bw/bidfile/item/viewmodel/ItemViewModel.java:233` (`moveDown`)"
+      ],
+      "tables": []
+    }
+  ]
+}
