@@ -62,6 +62,7 @@ ui_extraction:
   dict_call_functions: ["loadDict"] # 前端字典加载函数名
   dict_code_arg_keys: ["dicCode"]   # 字典编码参数键名
   shell_component_tags: ["x-page"]  # 动态薄壳容器标签
+  permission_directives: ["v-acl"]  # 可选：追加自定义模板权限指令（内置已支持 v-permission/v-hasPermi/v-has-permi/v-auth/v-perm）
   component_barrel_globs:           # 全局组件注册桶文件通配符
     - "src/components/*/index.js"
 

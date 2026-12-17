@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..utils import is_path_within, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
-from . import js_ast
-from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
+from . import js_ast, ui_markup
+from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIActionSpec, UIRules
 
 _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
@@ -158,17 +158,30 @@ class GenericClientAdapter(IClientAdapter):
         if not component_path.lower().endswith(cls._SCRIPT_CAPABLE_EXTS):
             return [], {}
         script_text = js_ast.extract_sfc_script_text(text, component_path)
+        is_tsx = component_path.lower().endswith((".tsx", ".jsx"))
         try:
-            imp_info = js_ast.extract_es_imports_ast(script_text, is_tsx=component_path.lower().endswith((".tsx", ".jsx")))
+            imp_info = js_ast.extract_es_imports_ast(script_text, is_tsx=is_tsx)
+            active_idents = js_ast.extract_non_import_identifiers_ast(script_text, is_tsx=is_tsx)
         except Exception:
             return [], {}
         mod_symbols: Dict[str, List[str]] = {}
         for mod_path, pairs in imp_info.get("named") or []:
-            syms = mod_symbols.setdefault(mod_path, [])
+            kept: List[str] = []
             for orig, alias in pairs:
-                if (orig or alias) and (orig or alias) not in syms:
-                    syms.append(orig or alias)
+                local_name = alias or orig
+                if active_idents and local_name and local_name not in active_idents:
+                    continue
+                sym = orig or alias
+                if sym and sym not in kept:
+                    kept.append(sym)
+            if kept:
+                syms = mod_symbols.setdefault(mod_path, [])
+                for sym in kept:
+                    if sym not in syms:
+                        syms.append(sym)
         for ident, mod_path in imp_info.get("default_or_ns") or []:
+            if active_idents and ident and ident not in active_idents:
+                continue
             syms = mod_symbols.setdefault(mod_path, [])
             if ident and ident not in syms:
                 syms.append(ident)
@@ -245,6 +258,21 @@ class GenericClientAdapter(IClientAdapter):
         rules.aggregated_components, _ = self._resolve_local_imports(
             client_root, component_path, text, alias_cache=self._ts_alias_cache
         )
+        norm_comp = component_path.replace("\\", "/")
+        perm_dirs = list(getattr(getattr(self.dialect_profile, "ui_extraction", None), "permission_directives", None) or [])
+        for rel_src in [norm_comp, *rules.aggregated_components[:6]]:
+            src_full = os.path.join(client_root, rel_src)
+            src_txt = text if rel_src == norm_comp else (self._read(src_full) if os.path.isfile(src_full) else "")
+            if not src_txt:
+                continue
+            low_rel = rel_src.lower()
+            if low_rel.endswith((".tsx", ".jsx")):
+                for act in js_ast.extract_jsx_actions_ast(src_txt, rel_path=rel_src):
+                    rules.actions.append(UIActionSpec(**act, origin="local", status="active"))
+            elif low_rel.endswith((".vue", ".svelte", ".astro", ".html")):
+                rules.actions.extend(ui_markup.extract_markup_actions(
+                    src_txt, rel_path=rel_src, line_offset=1, permission_directives=perm_dirs, origin="local",
+                ))
         lines = text.splitlines()
         snippet, actual_end, truncated = render_numbered_lines(
             lines, start_line=1, char_budget=self.MAX_SNIPPET_CHARS,

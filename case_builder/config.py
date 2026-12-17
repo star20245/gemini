@@ -35,6 +35,7 @@ class UIExtractionSection(LLMBaseModel):
     field_config_files: List[str] = Field(default_factory=list)
     dict_call_functions: List[str] = Field(default_factory=list)
     dict_code_arg_keys: List[str] = Field(default_factory=list)
+    permission_directives: List[str] = Field(default_factory=list)
     shell_component_tags: List[str] = Field(default_factory=list)
     component_barrel_globs: List[str] = Field(default_factory=list)
 

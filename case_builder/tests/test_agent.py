@@ -1646,4 +1646,132 @@ def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respect
     assert all(len(u.route_ids) <= 2 for u in rec_split.units)
 
 
+def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
+    """Critic Step 7b rejects commented buttons, enforces unconditional active button coverage in full-page mode only, and warns on unverified buttons."""
+    from case_builder.agent.critic import verify_asset
+    from case_builder.agent.ledger import SourceLedger
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
+    from case_builder.llm.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec, TestCaseEntity
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="item", entry_title="项目管理", route_path="/item", component_path="src/Item.vue"),
+        ui_rules=UIRules(actions=[
+            UIActionSpec(name="查询", source_file="src/Search.vue", source_line=10, origin="widget", widget_tag="my-search"),
+            UIActionSpec(name="重置", source_file="src/Search.vue", source_line=11, origin="widget", widget_tag="my-search"),
+            UIActionSpec(name="收起/更多", source_file="src/Search.vue", source_line=12, trigger_condition="arr.length > 3", origin="widget"),
+            UIActionSpec(name="批量删除", source_file="src/Item.vue", source_line=30, status="commented"),
+        ]),
+        network_calls=[], backend_slices=[], anomalies=[], unresolved_api_imports={},
+        user_prompt="", source_corpus="查询 重置",
+    )
+    ledger = SourceLedger()
+    ledger.register("src/Search.vue", start_line=1, end_line=20)
+
+    # 1. Missing '重置' + listing commented '批量删除' + unverified '幽灵保存' -> fails on MISSING + COMMENTED, warns on UNVERIFIED
+    bad_asset = FeatureAsset(
+        feature_name="项目管理",
+        route_path="/item",
+        sub_use_cases=[SubUseCaseSpec(
+            use_case_name="列表查询",
+            actors="已登录用户",
+            buttons=[
+                ButtonLogicSpec(name="查询", logic="触发列表查询"),
+                ButtonLogicSpec(name="批量删除", logic="批量删除"),
+                ButtonLogicSpec(name="幽灵保存", logic="脚本孤儿方法"),
+                ButtonLogicSpec(name="确定", logic="隐式弹窗确认"),
+            ],
+        )],
+    )
+    rep_full = verify_asset(bad_asset, ctx, ledger, is_unit_scope=False)
+    codes_full = {f.code for f in rep_full.findings}
+    assert rep_full.passed is False
+    assert "COMMENTED_BUTTON_LISTED" in codes_full
+    assert "MISSING_UI_BUTTON" in codes_full
+    assert "UNVERIFIED_UI_BUTTON" in codes_full
+    unverified_msg = next(f.message for f in rep_full.findings if f.code == "UNVERIFIED_UI_BUTTON")
+    assert "幽灵保存" in unverified_msg and "确定" not in unverified_msg
+
+    # 2. In unit scope, MISSING_UI_BUTTON is skipped (other buttons belong to sibling units), while COMMENTED_BUTTON_LISTED still blocks
+    rep_unit = verify_asset(bad_asset, ctx, ledger, is_unit_scope=True)
+    codes_unit = {f.code for f in rep_unit.findings}
+    assert "MISSING_UI_BUTTON" not in codes_unit
+    assert "COMMENTED_BUTTON_LISTED" in codes_unit
+
+    # 3. Clean asset covering unconditional '查询' and '重置' passes without errors or unverified warnings
+    good_asset = FeatureAsset(
+        feature_name="项目管理",
+        route_path="/item",
+        sub_use_cases=[SubUseCaseSpec(
+            use_case_name="列表查询",
+            actors="已登录用户",
+            buttons=[
+                ButtonLogicSpec(name="查询", logic="查询列表"),
+                ButtonLogicSpec(name="重置", logic="重置条件"),
+                ButtonLogicSpec(name="更多/收起", logic="展开收起"),
+            ],
+        )],
+        business_rules=[BusinessRuleEntity(
+            rule_id="BR_001",
+            rule_type="VALIDATION",
+            tier="CLIENT_UI",
+            related_action="列表查询",
+            code_anchor="src/Search.vue:10-11",
+            description="点击查询触发列表检索，点击重置清空筛选条件。",
+        )],
+        test_cases=[TestCaseEntity(
+            case_id="TC_001",
+            type="POSITIVE",
+            title="列表查询与重置",
+            pre_condition="已打开项目管理页",
+            input_and_steps="输入筛选条件点击查询，再点击重置",
+            expected_ui="列表刷新后筛选条件清空",
+            expected_db="无写库变更",
+            related_rules=["BR_001"],
+        )],
+    )
+    rep_good = verify_asset(good_asset, ctx, ledger, is_unit_scope=False)
+    assert rep_good.passed is True
+    assert not any(f.code in ("COMMENTED_BUTTON_LISTED", "MISSING_UI_BUTTON", "UNVERIFIED_UI_BUTTON") for f in rep_good.findings)
+
+
+def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_container():
+    """Omitted pure-navigation and widget-mounted buttons are deterministically assigned to matching units in reconcile_behavior_plan."""
+    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
+    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.workspace import BackendSlice
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="分析详情", route_path="/detail", component_path="src/Detail.vue"),
+        ui_rules=UIRules(actions=[
+            UIActionSpec(name="返回", source_file="src/Detail.vue", source_line=5),
+            UIActionSpec(name="指标分析", source_file="src/Detail.vue", source_line=70),
+            UIActionSpec(name="上传文件", source_file="src/Upload.vue", source_line=12, container="导入工程数据", origin="widget", widget_tag="my-upload"),
+            UIActionSpec(name="确定", source_file="src/Detail.vue", source_line=90),
+        ]),
+        network_calls=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        backend_slices=[
+            BackendSlice(route_id="r1", route_method="GET", route_path="/detail/info", route_name="GET /detail/info", matched=True, controller_file="DetailCtrl.java", controller_line=10),
+            BackendSlice(route_id="r2", route_method="POST", route_path="/detail/import", route_name="POST /detail/import", matched=True, controller_file="DetailCtrl.java", controller_line=40),
+        ],
+    )
+    plan = PageBehaviorPlan(
+        page_summary="详情页",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="详情初始化与返回", route_ids=["R01"], frontend_files=["src/Detail.vue"], frontend_focus="返回与基础展示"),
+            BehaviorUnitPlan(unit_id="U2", unit_name="工程数据导入", route_ids=["R02"], frontend_files=["src/Detail.vue"], frontend_focus="导入弹窗提交"),
+        ],
+    )
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    assert rec is not None
+    # '指标分析' (pure nav) attaches to U1; '上传文件(导入工程数据)' attaches to U2 by container match; generic '确定' ignored
+    assert "指标分析" in rec.units[0].frontend_focus
+    assert "上传文件(导入工程数据)" in rec.units[1].frontend_focus
+    assert "确定" not in rec.units[0].frontend_focus and "确定" not in rec.units[1].frontend_focus
+
+
+
+
 

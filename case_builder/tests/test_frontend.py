@@ -489,4 +489,181 @@ def test_manifest_integrity_short_token_snake_const_and_missing_api_file(tmp_pat
     assert not any("/item/getBidItem" in msg for msg in issues)
 
 
+def test_ui_markup_active_commented_container_ternary_and_widget_pruning():
+    """Shared ui_markup extracts active/commented buttons, containers, ternary/prop labels, FXML buttons, and prunes widget private popups."""
+    from case_builder.frontend.ui_markup import (
+        extract_markup_actions,
+        extract_permission_codes_from_markup,
+        extract_script_prop_defaults,
+        strip_html_comments,
+    )
+
+    tpl = (
+        "<div class='page'>\n"
+        "  <!-- <x-button @click='oldDel'>批量删除</x-button> -->\n"
+        "  <x-button v-auth=\"'item_add'\" @click='add'>新建</x-button>\n"
+        "  <x-button v-auth=\"''\" @click='noop'>空权限</x-button>\n"
+        "  <x-dialog title='导入弹窗'>\n"
+        "    <template #btns>\n"
+        "      <x-button @click='confirm'>确定</x-button>\n"
+        "    </template>\n"
+        "  </x-dialog>\n"
+        "  <x-button @click='toggle'>{{ expanded ? '收起' : '更多' }}</x-button>\n"
+        "</div>\n"
+    )
+    stripped = strip_html_comments(tpl)
+    assert stripped.count("\n") == tpl.count("\n")
+
+    actions = extract_markup_actions(tpl, rel_path="src/Demo.vue", line_offset=1)
+    active = [a for a in actions if a.status == "active"]
+    commented = [a for a in actions if a.status == "commented"]
+    assert [a.name for a in active] == ["新建", "空权限", "确定", "收起/更多"]
+    assert active[0].permission == "item_add" and active[0].source_line == 3
+    assert active[1].permission == ""
+    assert active[2].container == "导入弹窗 > btns"
+    assert [a.name for a in commented] == ["批量删除"] and commented[0].source_line == 2
+    assert extract_permission_codes_from_markup(tpl) == ["item_add"]
+
+    # Reusable widget: prop defaults + :show-file-list kept, :show.sync popup & v-if=false branch pruned
+    widget_script = "export default { props: { btnText: { type: String, default: '上传文件' }, showExtra: { type: Boolean, default: false } } }"
+    defaults = extract_script_prop_defaults(widget_script)
+    assert defaults == {"btnText": "上传文件", "showExtra": False}
+    widget_tpl = (
+        "<div>\n"
+        "  <upload-box :show-file-list='true'><x-button>{{ btnText }}</x-button></upload-box>\n"
+        "  <x-button v-if='showExtra'>隐藏分支</x-button>\n"
+        "  <x-dialog :show.sync='innerDlg'><x-button>私有弹窗确认</x-button></x-dialog>\n"
+        "</div>\n"
+    )
+    w_actions = extract_markup_actions(
+        widget_tpl, rel_path="src/Upload.vue", origin="widget", widget_tag="my-upload", prop_env=defaults
+    )
+    assert [a.name for a in w_actions] == ["上传文件"]
+
+    # Desktop FXML self-closing button
+    fxml = '<VBox><Button text="查 询" onAction="#onQuery" /><Button text="重 置" /></VBox>'
+    fx_actions = extract_markup_actions(fxml, rel_path="ui/List.fxml")
+    assert [(a.name, a.handler) for a in fx_actions] == [("查 询", "#onQuery"), ("重 置", "")]
+
+
+def test_vue_adapter_dead_import_pruning_global_widgets_and_custom_perm_directives(tmp_path: Path):
+    """VueAdapter prunes commented-out child imports, extracts global widget buttons without inlining source, and honors custom permission_directives."""
+    from case_builder.config import ProjectConfig, UIExtractionSection
+    from case_builder.frontend import VueAdapter
+
+    (tmp_path / "src" / "components").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "components").mkdir(parents=True)
+    (tmp_path / "src" / "components" / "index.js").write_text(
+        "import MySearch from './MySearch.vue'\nexport default { install(Vue) { Vue.component('my-search', MySearch) } }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "components" / "MySearch.vue").write_text(
+        "<template><div>"
+        "<x-button @click='onQuery'>查询</x-button>"
+        "<x-button @click='onReset'>重置</x-button>"
+        "<x-dialog :show.sync='cfgOpen'><x-button>私有配置</x-button></x-dialog>"
+        "</div></template>\n"
+        "<script>export default { name: 'MySearch' }</script>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "components" / "ActiveChild.vue").write_text(
+        "<template><x-button v-my-perm=\"'child_run'\" @click='run'>执行子操作</x-button></template>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "components" / "DeadChild.vue").write_text(
+        "<template><x-button @click='ghost'>幽灵按钮</x-button></template>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "Demo.vue").write_text(
+        "<template><div>\n"
+        "  <x-dialog title='导入工程数据'><my-search /></x-dialog>\n"
+        "  <active-child />\n"
+        "  <!-- <dead-child /> -->\n"
+        "  <x-button v-my-perm=\"'demo_add'\" @click='add'>新建</x-button>\n"
+        "</div></template>\n"
+        "<script>\n"
+        "import ActiveChild from './components/ActiveChild.vue'\n"
+        "import DeadChild from './components/DeadChild.vue'\n"
+        "export default { components: { ActiveChild, DeadChild } }\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+
+    cfg = ProjectConfig(ui_extraction=UIExtractionSection(permission_directives=["v-my-perm"]))
+    rules = VueAdapter(dialect_profile=cfg).extract_ui_rules(str(tmp_path), "src/views/Demo.vue")
+    active_names = [a.name for a in rules.actions if a.status == "active"]
+    assert "新建" in active_names
+    assert "执行子操作" in active_names
+    assert "查询" in active_names and "重置" in active_names
+    query_act = next(a for a in rules.actions if a.name == "查询")
+    assert query_act.container == "导入工程数据"
+    assert "幽灵按钮" not in active_names
+    assert "私有配置" not in active_names
+    assert set(rules.permissions) >= {"demo_add", "child_run"}
+    assert any(wr["tag"] == "my-search" for wr in rules.widget_refs)
+    # Global widget & dead child source must NOT be inlined into raw_snippets or aggregated_components
+    assert "DeadChild.vue" not in " ".join(rules.aggregated_components)
+    assert not any("MySearch.vue" in sn for sn in rules.raw_snippets)
+    assert not any("### 组件模板 (DeadChild.vue)" in sn for sn in rules.raw_snippets)
+
+
+def test_generic_adapter_tsx_dead_import_pruning_and_jsx_buttons(tmp_path: Path):
+    """GenericClientAdapter prunes commented JSX imports and extracts TSX buttons via Tree-sitter AST."""
+    from case_builder.frontend import GenericClientAdapter
+
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "DeadPanel.tsx").write_text(
+        "export function DeadPanel() { return <button onClick={ghost}>死组件按钮</button>; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pages" / "UsersPage.tsx").write_text(
+        "import { DeadPanel } from './DeadPanel';\n"
+        "export function UsersPage({ active }: { active: boolean }) {\n"
+        "  return (\n"
+        "    <div>\n"
+        "      {/* <DeadPanel /> */}\n"
+        "      <button onClick={onCreate}>新建用户</button>\n"
+        "      <PrimaryButton title={active ? '禁用' : '启用'} onClick={onToggle} />\n"
+        "    </div>\n"
+        "  );\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    rules = GenericClientAdapter().extract_ui_rules(str(tmp_path), "src/pages/UsersPage.tsx")
+    names = [a.name for a in rules.actions if a.status == "active"]
+    assert "新建用户" in names
+    assert "禁用/启用" in names
+    assert "死组件按钮" not in names
+
+
+def test_manifest_adapter_extracts_markup_buttons(tmp_path: Path):
+    """ManifestClientAdapter extracts active buttons from declarative markup files (e.g. FXML/XAML)."""
+    from case_builder.frontend import ManifestClientAdapter
+
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "ui").mkdir()
+    (tmp_path / "ui" / "Main.fxml").write_text(
+        '<HBox><Button text="上传文件夹" onAction="#onUpload" /><Button text="返 回" /></HBox>\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [{
+                "entry_id": "upload",
+                "entry_title": "传输管理",
+                "route_path": "/upload",
+                "component_path": "ui/Main.fxml",
+                "files": [],
+                "endpoints": [],
+            }],
+        }),
+        encoding="utf-8",
+    )
+    rules = ManifestClientAdapter().extract_ui_rules(str(tmp_path), "ui/Main.fxml")
+    assert [a.name for a in rules.actions if a.status == "active"] == ["上传文件夹", "返 回"]
+
+
+
 

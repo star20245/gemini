@@ -246,6 +246,54 @@ class ProgressivePlanner:
             u.unit_id = f"U{idx}"
             u.route_paths = [_format_display_route(effective_index[rid]) for rid in u.route_ids]
 
+        # Deterministically assign any omitted active non-dialog UI buttons so pure-navigation / widget-mounted buttons never slip between route-based units
+        active_actions = [a for a in (ctx.ui_rules.actions or []) if a.status == "active" and (a.name or "").strip()]
+        if active_actions:
+            generic_dlg = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
+            all_focus_norm = "".join(
+                re.sub(r"\s+", "", f"{u.unit_name} {u.frontend_focus}").lower()
+                for u in clean_units
+            )
+            extra_by_unit: Dict[int, List[str]] = {}
+            seen_omitted: Set[str] = set()
+            for a in active_actions:
+                raw_name = a.name.strip()
+                norm_name = re.sub(r"\s+", "", raw_name).lower()
+                if not norm_name or norm_name in generic_dlg or norm_name in seen_omitted or "{{" in raw_name:
+                    continue
+                parts = [p for p in norm_name.split("/") if p]
+                if norm_name in all_focus_norm or (len(parts) >= 2 and any(p in all_focus_norm for p in parts)):
+                    continue
+                seen_omitted.add(norm_name)
+                c_clean = re.sub(r"^插槽:", "", (a.container or "").split(">")[0]).strip()
+                c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", c_clean)]
+                src_l = (a.source_file or "").replace("\\", "/").lower()
+
+                def _btn_unit_score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int]:
+                    uidx, u = pair
+                    utxt = f"{u.unit_name} {u.frontend_focus}".lower()
+                    container_hit = sum(1 for tok in c_tokens if tok.lower() in utxt) if c_tokens else 0
+                    # Match 2-char Chinese bi-grams of container title (e.g. '导入工程数据' <-> '导入')
+                    if not container_hit and len(c_clean) >= 2:
+                        container_hit = sum(
+                            1 for bi in (c_clean[k : k + 2] for k in range(len(c_clean) - 1))
+                            if bi in utxt
+                        )
+                    name_hit = 1 if any(
+                        tok.lower() in utxt
+                        for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", raw_name)
+                    ) else 0
+                    file_hit = 1 if (src_l and any(f.replace("\\", "/").lower() == src_l for f in u.frontend_files)) else 0
+                    return (container_hit, name_hit, file_hit, -uidx)
+
+                best_idx, _ = max(enumerate(clean_units), key=_btn_unit_score)
+                label = f"{raw_name}({c_clean})" if c_clean else raw_name
+                extra_by_unit.setdefault(best_idx, []).append(label)
+            for uidx, labels in extra_by_unit.items():
+                u = clean_units[uidx]
+                note = f"须覆盖前端按钮：{'、'.join(labels[:8])}"
+                u.frontend_focus = f"{u.frontend_focus}；{note}" if u.frontend_focus else note
+
         return PageBehaviorPlan(
             page_summary=(plan.page_summary or "").strip(),
             shared_context=(plan.shared_context or "").strip(),

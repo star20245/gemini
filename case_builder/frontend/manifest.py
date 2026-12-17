@@ -11,9 +11,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import Field, model_validator
 
-from ..languages import fence_language_for_path
+from ..languages import UI_MARKUP_EXTS, fence_language_for_path
 from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
+from . import ui_markup
 from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
 
 logger = logging.getLogger(__name__)
@@ -241,7 +242,13 @@ class ManifestClientAdapter(IClientAdapter):
             needs[rel] = min(self.MAX_SNIPPET_CHARS, sum(len(ln) + 1 for ln in lines))
 
         budgets = allocate_fair_budget(needs, self.MAX_TOTAL_SNIPPET_CHARS)
+        _markup_exts = (*UI_MARKUP_EXTS, ".html", ".vue", ".svelte", ".astro")
+        perm_dirs = list(getattr(getattr(self.dialect_profile, "ui_extraction", None), "permission_directives", None) or [])
         for rel, title, lines in loaded:
+            if rel.lower().endswith(_markup_exts):
+                rules.actions.extend(ui_markup.extract_markup_actions(
+                    "\n".join(lines), rel_path=rel, line_offset=1, permission_directives=perm_dirs, origin="local",
+                ))
             budget = max(1, budgets.get(rel, self.MAX_SNIPPET_CHARS))
             snippet, actual_end, truncated = render_numbered_lines(
                 lines, start_line=1, char_budget=budget,

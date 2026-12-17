@@ -619,3 +619,117 @@ def resolve_api_module_calls(
     val_exports = extract_value_exports_ast(api_content)
     unresolved = [fn for fn in missing if fn in val_exports]
     return parsed_map, unresolved
+
+
+def extract_non_import_identifiers_ast(code: str, *, is_tsx: bool = False) -> Set[str]:
+    """Collect all identifier tokens referenced outside import declarations and comments."""
+    if not code or not code.strip():
+        return set()
+    tree = _parse_tree(code, is_tsx=is_tsx)
+    used: Set[str] = set()
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_statement", "comment"):
+            continue
+        if node.type in ("identifier", "shorthand_property_identifier", "jsx_identifier"):
+            txt = _node_text(node).strip()
+            if txt:
+                used.add(txt)
+            continue
+        for ch in reversed(getattr(node, "children", None) or []):
+            stack.append(ch)
+    return used
+
+
+def _is_jsx_button_name(name: str) -> bool:
+    low = (name or "").strip().lower().split(".")[-1]
+    if not low or low in ("buttongroup", "radiobutton", "togglebuttongroup"):
+        return False
+    if low.endswith(("buttongroup", "radiobutton", "buttonbar")):
+        return False
+    return low == "button" or low.endswith("button")
+
+
+def extract_jsx_actions_ast(code: str, *, rel_path: str) -> List[Dict[str, Any]]:
+    """Extract active JSX/TSX button elements (<button>, <*Button>) via Tree-sitter TSX AST."""
+    if not code or "<" not in code:
+        return []
+    tree = _parse_tree(code, is_tsx=True)
+    results: List[Dict[str, Any]] = []
+
+    def _jsx_text(node: Any) -> str:
+        parts: List[str] = []
+        for ch in getattr(node, "children", None) or []:
+            ct = ch.type
+            if ct == "jsx_text":
+                t = re.sub(r"\s+", " ", _node_text(ch)).strip()
+                if t:
+                    parts.append(t)
+            elif ct == "jsx_expression":
+                for sub in getattr(ch, "named_children", None) or []:
+                    if sub.type == "string":
+                        s = _unquote(sub).strip()
+                        if s:
+                            parts.append(s)
+                    elif sub.type == "ternary_expression":
+                        cons = sub.child_by_field_name("consequence")
+                        alt = sub.child_by_field_name("alternative")
+                        a = _unquote(cons).strip() if cons is not None and cons.type == "string" else ""
+                        b = _unquote(alt).strip() if alt is not None and alt.type == "string" else ""
+                        if a and b:
+                            parts.append(f"{a}/{b}")
+                        elif a or b:
+                            parts.append(a or b)
+            elif ct == "jsx_element":
+                sub_t = _jsx_text(ch)
+                if sub_t:
+                    parts.append(sub_t)
+        return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+    def _jsx_attrs(opening: Any) -> Dict[str, str]:
+        attrs: Dict[str, str] = {}
+        for ch in getattr(opening, "named_children", None) or []:
+            if ch.type != "jsx_attribute":
+                continue
+            ncs = getattr(ch, "named_children", None) or []
+            if not ncs:
+                continue
+            k = _node_text(ncs[0]).strip()
+            v = ""
+            if len(ncs) >= 2:
+                vn = ncs[1]
+                v = _unquote(vn) if vn.type == "string" else _node_text(vn).strip("{}").strip()
+            attrs[k] = v
+        return attrs
+
+    for node in _walk(tree.root_node):
+        if node.type not in ("jsx_element", "jsx_self_closing_element"):
+            continue
+        opening = node.child_by_field_name("open_tag") if node.type == "jsx_element" else node
+        if opening is None:
+            continue
+        name_node = opening.child_by_field_name("name")
+        tag_name = _node_text(name_node).strip() if name_node is not None else ""
+        if not _is_jsx_button_name(tag_name):
+            continue
+        attrs = _jsx_attrs(opening)
+        label = _jsx_text(node) if node.type == "jsx_element" else ""
+        if not label:
+            for ak in ("title", "label", "aria-label", "text"):
+                raw_av = (attrs.get(ak) or "").strip()
+                if raw_av:
+                    tm = re.match(r"""^.+?\?\s*['"]([^'"]+)['"]\s*:\s*['"]([^'"]+)['"]$""", raw_av)
+                    label = f"{tm.group(1).strip()}/{tm.group(2).strip()}" if tm else raw_av
+                    break
+        if not label or len(label) > 60:
+            continue
+        handler = (attrs.get("onClick") or attrs.get("onPress") or "")[:80]
+        results.append({
+            "name": label,
+            "handler": handler,
+            "source_file": rel_path,
+            "source_line": int(opening.start_point[0]) + 1,
+        })
+    return results
+

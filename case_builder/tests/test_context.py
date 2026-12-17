@@ -849,6 +849,65 @@ def test_slice_formatter_noise_only_uses_explicit_symbol_set_and_preserves_domai
     ) is False
 
 
+def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_path: Path):
+    """UIActionSpec renders into Stage-1 skeleton, Evidence Manifest widget_refs, S0 fact index, and S2 unit context."""
+    from case_builder.context.formatter import SliceFormatter
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend import ClientEntry, NetworkCall, UIActionSpec, UIRules
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    ui = UIRules(
+        actions=[
+            UIActionSpec(name="新建", handler="openAdd", permission="item_add", source_file="src/Item.vue", source_line=12, container="插槽:btns"),
+            UIActionSpec(name="查询", handler="onSearch", source_file="src/Search.vue", source_line=20, origin="widget", widget_tag="my-search"),
+            UIActionSpec(name="查询", handler="onSearch", source_file="src/Search.vue", source_line=20, origin="widget", widget_tag="my-search"),
+            UIActionSpec(name="批量删除", handler="batchDel", source_file="src/Item.vue", source_line=15, status="commented"),
+        ],
+        widget_refs=[{"tag": "my-search", "rel_path": "src/Search.vue", "lines": "120"}],
+        permissions=["item_add"],
+    )
+
+    skeleton = SliceFormatter.format_ui_action_skeleton(ui)
+    assert skeleton.count("「查询」") == 1
+    assert "「新建」" in skeleton and "权限=item_add" in skeleton
+    assert "已注释/隐藏按钮" in skeleton and "「批量删除」" in skeleton
+
+    entry = ClientEntry(entry_id="item", entry_title="项目管理", route_path="/item", component_path="src/Item.vue")
+    manifest = builder.formatter.build_evidence_manifest(entry, ui, [], [], {}, set())
+    assert "`<my-search>` -> `src/Search.vue` (120 行)" in manifest
+
+    s_list = _make_slice("r1", "POST", "/item/list", "ItemCtrl.java", 10, [])
+    s_add = _make_slice("r2", "POST", "/item/add", "ItemCtrl.java", 20, [])
+    ctx = EntryContext(
+        entry=entry,
+        ui_rules=ui,
+        network_calls=[
+            NetworkCall(method="POST", path="/item/list"),
+            NetworkCall(method="POST", path="/item/add"),
+        ],
+        backend_slices=[s_list, s_add],
+        anomalies=[],
+        unresolved_api_imports={},
+        user_prompt="",
+        source_corpus="",
+    )
+    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    assert "### 前端活跃交互入口清单" in s0
+    assert "「新建」" in s0 and "「查询」" in s0
+    # Commented-out buttons must NOT pollute S0 active planning index, but MUST appear in S2 anti-hallucination skeleton
+    assert "「批量删除」" not in s0
+
+    unit_ctx = builder.progressive.build_unit_context(
+        ctx, unit_id="U1", unit_name="项目新增", route_ids=["R01"],
+        frontend_files=["src/Item.vue"], frontend_focus="新建项目弹窗提交",
+    )
+    assert any(a.name == "新建" for a in unit_ctx.ui_rules.actions)
+    assert "前端真实交互按钮清单" in unit_ctx.user_prompt
+    assert "严禁把兄弟单元按钮塞入本单元" in unit_ctx.user_prompt
+    assert "「批量删除」" in unit_ctx.user_prompt
+
+
+
 
 
 

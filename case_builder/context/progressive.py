@@ -169,6 +169,19 @@ class ProgressiveProjector:
 
         if ctx.ui_rules.permissions:
             lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
+        if active_btns := [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]:
+            seen_b: Set[Tuple[str, str, str]] = set()
+            btn_items: List[str] = []
+            for a in active_btns:
+                bk = (a.name.strip(), a.container.strip(), a.widget_tag.strip())
+                if bk in seen_b:
+                    continue
+                seen_b.add(bk)
+                ctx_tag = a.container or (f"<{a.widget_tag}>" if a.widget_tag else "")
+                btn_items.append(f"「{a.name.strip()}」" + (f"({ctx_tag})" if ctx_tag else ""))
+                if len(btn_items) >= 35:
+                    break
+            lines.append(f"\n### 前端活跃交互入口清单 (纯跳转与弹窗入口按钮也须归属到对应动作单元)\n- {', '.join(btn_items)}")
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
 
@@ -312,9 +325,21 @@ class ProgressiveProjector:
         if not unit_snips and ctx.ui_rules.raw_snippets and not any(sb.rendered_snippet for sb in ctx.ui_rules.source_blocks):
             unit_snips = list(ctx.ui_rules.raw_snippets)
 
+        unit_fe_set = {
+            (sb.rel_path or "").replace("\\", "/").strip().lower()
+            for sb in unit_blocks
+            if sb.rel_path
+        } | wanted_fe
+        unit_actions = [
+            a for a in ctx.ui_rules.actions
+            if a.origin == "widget"
+            or not unit_fe_set
+            or (a.source_file or "").replace("\\", "/").strip().lower() in unit_fe_set
+        ]
         unit_ui_rules = ctx.ui_rules.model_copy(update={
             "raw_snippets": unit_snips,
             "source_blocks": unit_blocks,
+            "actions": unit_actions,
         })
 
         unit_unresolved: Dict[str, List[str]] = {}
@@ -397,6 +422,8 @@ class ProgressiveProjector:
         )
         if skel := formatter.format_locked_skeleton(unit_calls, unit_slices):
             prompt += f"\n\n【本单元已锁定的确定性主键骨架 (禁止改名，仅补齐语义字段)】\n{skel}"
+        if ui_skel := formatter.format_ui_action_skeleton(unit_ui_rules, unit_scope=True):
+            prompt += f"\n\n【本单元涉及的前端真实交互按钮清单 (仅输出归属本单元职责的按钮，严禁塞入兄弟单元按钮或虚构未挂载按钮)】\n{ui_skel}"
         if ctx.menu_breadcrumb:
             prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{ctx.menu_breadcrumb}`"
         if ctx.known_roles:

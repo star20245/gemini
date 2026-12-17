@@ -86,6 +86,9 @@ EntryContext ──▶ [EXPLORE: native tools] ──▶ [DRAFT / PATCH: json_sc
 | `INVALID_RULE_REF` | `ISSUE` | Stage 2 用例的 `related_rules` 引用了不存在的 `BR_xxx` 编号。 |
 | `INVALID_STEP_RULE_REF` | `ISSUE` | 子用例 `flow_steps[].business_rule` 引用了本单元 `business_rules` 中不存在的 `BR_xxx` 编号。 |
 | `EMPTY_SUB_USE_CASE_FIELD` | `ISSUE` | 子用例关键语义字段（`description` / `post_condition` / `actors`）出现 `"-"` / `"暂无"` / `"n/a"` 等无效占位符。 |
+| `COMMENTED_BUTTON_LISTED` | `ISSUE` | `sub_use_cases[].buttons` 列入了源码中已被注释隐藏的不可达按钮。 |
+| `MISSING_UI_BUTTON` | `ISSUE` | 整页单轨模式下，静态提取的无条件活跃可见按钮遗漏未出现在任何子用例 `buttons` 表中（单单元模式跳过以防兄弟单元误报）。 |
+| `UNVERIFIED_UI_BUTTON` | `WARNING` | 输出的 `buttons` 条目未在静态提取的活跃模板/JSX 按钮清单中命中（排除隐式弹窗确认/取消），提示核查非孤儿脚本方法编造。 |
 | `UNRESOLVED_DICT_ENUM_HINT` | `WARNING` | 表单字段或规则引用未解析字典编码且同条描述内出现“例如/可选值/枚举值”等猜测枚举。 |
 | `UNVERIFIED_ACTOR` | `WARNING` | 零硬编码反向语料校验：子用例参与者既非通用兜底措辞、也未出现在角色快照或 `source_corpus` 中。 |
 | `MISSING_WRITE_ENDPOINT` | `WARNING` | 关键写操作接口（`save`/`delete`/`update`/`login`/`approve` 等）未在 `api_contracts` 中体现。 |

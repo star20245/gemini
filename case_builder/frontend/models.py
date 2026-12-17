@@ -38,6 +38,12 @@ class UIActionSpec(BaseModel):
     permission: str = ""
     trigger_condition: str = ""
     api_ref: str = ""
+    source_file: str = ""
+    source_line: int = 0
+    container: str = ""
+    status: str = "active"  # active | commented
+    origin: str = "local"  # local | widget
+    widget_tag: str = ""
 
 
 class SourceBlockSpec(BaseModel):
@@ -62,6 +68,7 @@ class UIRules(BaseModel):
     actions: List[UIActionSpec] = Field(default_factory=list)
     permissions: List[str] = Field(default_factory=list)
     aggregated_components: List[str] = Field(default_factory=list)
+    widget_refs: List[Dict[str, str]] = Field(default_factory=list)
     child_entry_refs: List[Dict[str, str]] = Field(default_factory=list)
     unresolved_shells: List[str] = Field(default_factory=list)
     referenced_dict_codes: List[str] = Field(default_factory=list)

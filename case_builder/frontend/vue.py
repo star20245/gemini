@@ -10,8 +10,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..workspace.repo_index import RepoIndex
 from ..utils import allocate_fair_budget, render_numbered_lines
-from . import js_ast
-from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
+from . import js_ast, ui_markup
+from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIActionSpec, UIRules
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ class VueAdapter(IClientAdapter):
         routed_components_by_root: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
     ):
         self._global_comp_cache: Dict[str, Dict[str, str]] = {}
+        self._widget_cache: Dict[Tuple[str, str], Tuple[str, int, Dict[str, Any]]] = {}
         self._child_comp_cache: Dict[Tuple[str, str, int, bool, bool], Tuple[List[str], List[Dict[str, str]]]] = {}
         self._routed_components_by_root: Dict[str, Dict[str, Tuple[str, str]]] = dict(routed_components_by_root or {})
         self._cache_lock = threading.Lock()
@@ -103,6 +104,113 @@ class VueAdapter(IClientAdapter):
 
     def _get_ui_dialect(self) -> Any:
         return getattr(self.dialect_profile, "ui_extraction", None) if self.dialect_profile else None
+
+    def _get_permission_directives(self) -> List[str]:
+        ui_d = self._get_ui_dialect()
+        return list(getattr(ui_d, "permission_directives", None) or []) if ui_d else []
+
+    @staticmethod
+    def _camel_to_kebab(name: str) -> str:
+        s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1-\2", name or "")
+        return re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", s1).lower()
+
+    @classmethod
+    def _is_imported_vue_comp_active(cls, alias: str, active_tpl: str, script_src: str) -> bool:
+        """Return False when a static `.vue` import is only registered/imported but commented out or unused in template."""
+        if not alias or not active_tpl:
+            return True
+        names: Set[str] = {alias, cls._camel_to_kebab(alias)}
+        # Include renamed keys in `components: { customTag: alias }`
+        for km in re.finditer(rf"""['"]?([A-Za-z0-9_-]+)['"]?\s*:\s*{re.escape(alias)}\b""", script_src):
+            k = km.group(1).strip()
+            if k:
+                names.add(k)
+                names.add(cls._camel_to_kebab(k))
+        for nm in names:
+            if not nm:
+                continue
+            esc = re.escape(nm)
+            if re.search(rf"<{esc}(?=[\s/>])", active_tpl, re.IGNORECASE):
+                return True
+            if re.search(rf"""\b:?is\s*=\s*(?:"'?{esc}'?"|'"?{esc}"?')""", active_tpl, re.IGNORECASE):
+                return True
+        # Also keep if referenced in executable script outside `import` and `components: { ... }`
+        cleaned = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", script_src)
+        cleaned = re.sub(r"^\s*import\b[^;\n]*;?", "", cleaned, flags=re.M)
+        cleaned = re.sub(r"\bcomponents\s*:\s*\{[^{}]*\}", "", cleaned, flags=re.S)
+        return bool(re.search(rf"(?<![\w$]){re.escape(alias)}(?![\w$])", cleaned))
+
+    def _get_widget_meta(self, client_root: str, widget_rel: str) -> Tuple[str, int, Dict[str, Any]]:
+        key = (os.path.abspath(client_root), widget_rel)
+        with self._cache_lock:
+            cached = self._widget_cache.get(key)
+        if cached is not None:
+            return cached
+        full = os.path.join(client_root, widget_rel)
+        text = self._read_text(client_root, full) if os.path.isfile(full) else ""
+        tpl_blocks = self._extract_tag_blocks_with_lines(text, "template")
+        if tpl_blocks:
+            t_start, t_lines = tpl_blocks[0]
+            tpl_str = "\n".join(t_lines)
+        else:
+            t_start, tpl_str = 1, ""
+        prop_defaults = ui_markup.extract_script_prop_defaults(self._extract_script_block(text))
+        res = (tpl_str, t_start, prop_defaults)
+        with self._cache_lock:
+            self._widget_cache[key] = res
+        return res
+
+    def _extract_global_widget_actions(
+        self,
+        client_root: str,
+        active_tpl: str,
+        *,
+        local_tag_names: Set[str],
+        seen_widget_keys: Set[Tuple[str, str]],
+        rules: UIRules,
+    ) -> None:
+        """Resolve globally registered custom tags used in active template into lightweight widget pointers & actions."""
+        if not active_tpl or "<" not in active_tpl:
+            return
+        gidx = self._get_global_component_index(client_root)
+        if not gidx:
+            return
+        perm_dirs = self._get_permission_directives()
+        idx = self._index_for(client_root)
+        seen_ref_paths = {r.get("rel_path", "") for r in rules.widget_refs}
+        for tag, attr_str, caller_container in ui_markup.iter_custom_tag_mounts(active_tpl):
+            if tag.startswith(_UI_LIB_PREFIXES) or tag in local_tag_names or tag.replace("-", "") in local_tag_names:
+                continue
+            w_rel = gidx.get(tag) or gidx.get(tag.replace("-", ""))
+            if not w_rel or w_rel in rules.aggregated_components:
+                continue
+            call_props = ui_markup.parse_tag_static_props(attr_str)
+            sig = (tag, f"{caller_container}|" + ",".join(f"{k}={call_props[k]!r}" for k in sorted(call_props)))
+            if sig in seen_widget_keys:
+                continue
+            seen_widget_keys.add(sig)
+            if w_rel not in seen_ref_paths:
+                seen_ref_paths.add(w_rel)
+                lc = idx.line_count(w_rel)
+                rules.widget_refs.append({"tag": tag, "rel_path": w_rel, "lines": str(lc or "")})
+            tpl_str, t_start, prop_defaults = self._get_widget_meta(client_root, w_rel)
+            if not tpl_str:
+                continue
+            merged_env = {**prop_defaults, **call_props}
+            w_actions = ui_markup.extract_markup_actions(
+                tpl_str,
+                rel_path=w_rel,
+                line_offset=t_start,
+                permission_directives=perm_dirs,
+                origin="widget",
+                widget_tag=tag,
+                prop_env=merged_env,
+            )
+            if caller_container:
+                for wa in w_actions:
+                    if not wa.container:
+                        wa.container = caller_container
+            rules.actions.extend(w_actions)
 
     def _get_api_prefix_vars(self) -> List[str]:
         rd = getattr(self.dialect_profile, "routing", None) if self.dialect_profile else None
@@ -286,11 +394,21 @@ class VueAdapter(IClientAdapter):
             content = self._read_text(client_root, cur_full)
             cur_dir = os.path.dirname(cur_full)
             script_src = self._extract_script_block(content)
+            tpl_blocks = self._extract_tag_blocks_with_lines(content, "template")
+            active_tpl = ui_markup.strip_html_comments("\n".join(tpl_blocks[0][1])) if tpl_blocks else ""
             ast_imp = js_ast.extract_es_imports_ast(script_src)
-            specs = [m for _, m in ast_imp["default_or_ns"]] + [m for m, _ in ast_imp["named"]] + ast_imp["dynamic"]
 
             raw_candidates: List[str] = []
-            for spec in specs:
+            for alias, spec in ast_imp["default_or_ns"]:
+                s = (spec or "").strip()
+                if not s.startswith((".", "@/")) or "components/layouts" in s or "/mixins/" in s or s.startswith("@/mixins/"):
+                    continue
+                resolved = self._resolve_vue_module_path(client_root, cur_dir, s)
+                if resolved:
+                    if active_tpl and not self._is_imported_vue_comp_active(alias, active_tpl, script_src):
+                        continue
+                    raw_candidates.append(os.path.relpath(resolved, client_root).replace("\\", "/"))
+            for spec in [m for m, _ in ast_imp["named"]] + ast_imp["dynamic"]:
                 s = (spec or "").strip()
                 if not s.startswith((".", "@/")) or "components/layouts" in s or "/mixins/" in s or s.startswith("@/mixins/"):
                     continue
@@ -323,8 +441,7 @@ class VueAdapter(IClientAdapter):
                     raw_candidates.append(t_rel)
 
             if len(content) < 1800 and len(visited) == 1 and not raw_candidates:
-                tpl_m = re.search(r"<template[^>]*>([\s\S]*)</template>", content, re.IGNORECASE)
-                tpl_src = tpl_m.group(1) if tpl_m else ""
+                tpl_src = active_tpl
                 for tm in re.finditer(r"<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?=\s|/|>)", tpl_src):
                     tag_name = tm.group(1).lower()
                     if tag_name.startswith(_UI_LIB_PREFIXES):
@@ -488,9 +605,8 @@ class VueAdapter(IClientAdapter):
         for p in ast_perms:
             if p not in rules.permissions:
                 rules.permissions.append(p)
-        for m in re.finditer(r"""(?:v-permission|v-hasPermi)\s*=\s*(?:"'([^']+)'"|'([^']+)'|"([^"]+)")""", text):
-            pc = next((g for g in m.groups() if g), "").strip()
-            if pc and pc not in rules.permissions:
+        for pc in ui_markup.extract_permission_codes_from_markup(text, permission_directives=self._get_permission_directives()):
+            if pc not in rules.permissions:
                 rules.permissions.append(pc)
 
         existing_upper = {c.upper() for c in rules.referenced_dict_codes}
@@ -556,6 +672,17 @@ class VueAdapter(IClientAdapter):
             needs = {vrel: sum(len(ln) + 1 for ln in t_lines) for vrel, t_lines in tpl_comps}
             tpl_budgets = allocate_fair_budget(needs, total_tpl_cap)
 
+        perm_dirs = self._get_permission_directives()
+        local_tag_names: Set[str] = set()
+        for c_rel in [component_path, *child_rels]:
+            stem = os.path.splitext(os.path.basename(c_rel))[0]
+            if stem.lower() == "index":
+                stem = os.path.basename(os.path.dirname(c_rel))
+            if stem:
+                local_tag_names.add(stem.lower())
+                local_tag_names.add(self._camel_to_kebab(stem))
+        seen_widget_keys: Set[Tuple[str, str]] = set()
+
         for vrel, vfull, comp_content, tpl_blocks in comp_items:
             vdir = os.path.dirname(vfull)
             self._extract_dict_and_permission_refs(comp_content, rules)
@@ -567,6 +694,24 @@ class VueAdapter(IClientAdapter):
 
             limit = 8000 if (vrel == component_path or vrel in promoted) else 4000
             norm_vrel = vrel.replace("\\", "/")
+
+            if tpl_blocks:
+                full_t_start, full_t_lines = tpl_blocks[0]
+                full_tpl_text = "\n".join(full_t_lines)
+                rules.actions.extend(ui_markup.extract_markup_actions(
+                    full_tpl_text,
+                    rel_path=norm_vrel,
+                    line_offset=full_t_start,
+                    permission_directives=perm_dirs,
+                    origin="local",
+                ))
+                self._extract_global_widget_actions(
+                    client_root,
+                    ui_markup.strip_html_comments(full_tpl_text),
+                    local_tag_names=local_tag_names,
+                    seen_widget_keys=seen_widget_keys,
+                    rules=rules,
+                )
 
             if tpl_blocks and tpl_budgets.get(vrel, 0) > 0:
                 t_start, t_lines = tpl_blocks[0]

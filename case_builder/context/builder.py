@@ -491,6 +491,9 @@ class ContextBuilder:
     def format_locked_skeleton(self, network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
         return self.formatter.format_locked_skeleton(network_calls, backend_slices)
 
+    def format_ui_action_skeleton(self, ui_rules: UIRules) -> str:
+        return self.formatter.format_ui_action_skeleton(ui_rules)
+
     def compute_fact_clusters(
         self, ctx: EntryContext,
     ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
@@ -545,6 +548,8 @@ class ContextBuilder:
         )
         if skel := self.formatter.format_locked_skeleton(calls, slices):
             prompt += f"\n\n【已锁定的确定性主键骨架 (禁止改名，仅补齐语义字段)】\n{skel}"
+        if ui_skel := self.formatter.format_ui_action_skeleton(ui_rules):
+            prompt += f"\n\n【前端真实交互按钮清单 (源自完整未截断模板/标记，严禁遗漏或虚构)】\n{ui_skel}"
         if ui_rules.child_entry_refs:
             nav = "\n".join(f"- `{r.get('entry_title', '')}` (`{r.get('route_path', '')}`) -> `{r.get('component_path', '')}`" for r in ui_rules.child_entry_refs[:15])
             prompt += f"\n\n【嵌套独立子页面导航 (已独立建档，勿重复展开其内部细节)】\n{nav}"

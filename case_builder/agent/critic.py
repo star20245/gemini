@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ..context.models import EntryContext
@@ -119,6 +119,7 @@ def verify_asset(
     ledger: SourceLedger,
     *,
     require_test_cases: bool = True,
+    is_unit_scope: bool = False,
 ) -> CriticReport:
     """Run deterministic Tier-1 grounding, contract, and anti-hallucination checks."""
     findings: List[CriticFinding] = []
@@ -279,6 +280,88 @@ def verify_asset(
             stem = (nc.path or "").strip("/").split("/")[-1].split(".")[0].lower()
             if stem in CRITICAL_ENDPOINT_STEMS and not any(nc.path.lower() in ep for ep in covered_eps):
                 findings.append(CriticFinding(code="MISSING_WRITE_ENDPOINT", severity="WARNING", message=f"关键写操作接口 `{nc.method} {nc.path}` 未出现在 api_contracts 中。"))
+
+    # 7b. Deterministic UI button grounding (cross-stack, strictly consumes structured UIRules.actions)
+    if ctx.ui_rules.actions:
+        def _norm_btn(txt: str) -> str:
+            return re.sub(r"\s+", "", (txt or "").strip()).lower()
+
+        def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
+            en = _norm_btn(expected)
+            if not en:
+                return True
+            parts = [p for p in en.split("/") if p]
+            for an in actual_norms:
+                if en == an or en in an or an in en:
+                    return True
+                if len(parts) >= 2 and all(p in an for p in parts):
+                    return True
+                if len(parts) >= 2 and any(an == p for p in parts):
+                    return True
+            return False
+
+        output_btn_names = [
+            (b.name or "").strip()
+            for uc in asset.sub_use_cases
+            for b in (uc.buttons or [])
+            if (b.name or "").strip()
+        ]
+        output_norms = [_norm_btn(n) for n in output_btn_names]
+        active_actions = [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
+        commented_actions = [a for a in ctx.ui_rules.actions if a.status == "commented" and (a.name or "").strip()]
+        active_norms = [_norm_btn(a.name) for a in active_actions]
+
+        # Reject commented-out buttons falsely listed as active visible buttons
+        for ca in commented_actions:
+            cn = _norm_btn(ca.name)
+            if not cn or any(cn == an or cn in an for an in active_norms):
+                continue
+            hit = next((raw for raw, rn in zip(output_btn_names, output_norms) if rn == cn or (len(cn) >= 2 and cn in rn)), None)
+            if hit:
+                findings.append(CriticFinding(
+                    code="COMMENTED_BUTTON_LISTED",
+                    message=f"操作按钮 `{hit}` 对应源码 `{ca.source_file}:{ca.source_line}` 中已被注释隐藏的按钮，请从 `buttons` 表中移除（如需说明可写入备注）。",
+                ))
+
+        # Full-page mode: enforce coverage of statically confirmed unconditional active buttons
+        if not is_unit_scope and active_actions:
+            required_btns: List[Any] = []
+            seen_req: Set[str] = set()
+            for a in active_actions:
+                if "{{" in a.name or "}}" in a.name or a.trigger_condition:
+                    continue
+                rn = _norm_btn(a.name)
+                if rn and rn not in seen_req:
+                    seen_req.add(rn)
+                    required_btns.append(a)
+            if 0 < len(required_btns) <= 25:
+                missing_btns = [a for a in required_btns if not _btn_matches(a.name, output_norms)]
+                if missing_btns:
+                    desc = "、".join(
+                        f"「{a.name.strip()}」({a.source_file}:{a.source_line})" if a.source_line else f"「{a.name.strip()}」"
+                        for a in missing_btns[:8]
+                    )
+                    findings.append(CriticFinding(
+                        code="MISSING_UI_BUTTON",
+                        message=f"源码可见操作按钮遗漏，未出现在任何子用例的 `buttons` 表中: {desc}。请按源码文案补齐至对应子用例的 `buttons`。",
+                    ))
+
+        # Warn on buttons in output not backed by any statically extracted active button
+        if active_actions and not ctx.ui_rules.unresolved_shells and output_btn_names:
+            _implicit_dialog_btns = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
+            unverified_btns: List[str] = []
+            for raw, rn in zip(output_btn_names, output_norms):
+                if rn in _implicit_dialog_btns:
+                    continue
+                if not any(_btn_matches(a.name, [rn]) for a in active_actions):
+                    if raw not in unverified_btns:
+                        unverified_btns.append(raw)
+            if unverified_btns:
+                findings.append(CriticFinding(
+                    code="UNVERIFIED_UI_BUTTON",
+                    severity="WARNING",
+                    message=f"以下 `buttons` 条目未在静态提取的活跃模板按钮清单中命中，请确认非脚本残留孤儿方法或文案改写: {', '.join(unverified_btns[:6])}。",
+                ))
 
     # 8. Language-agnostic rule lint
     lint_findings, lint_summary = run_rule_lint(asset, ledger)

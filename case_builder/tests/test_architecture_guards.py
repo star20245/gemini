@@ -75,7 +75,8 @@ def test_core_orchestration_module_size_caps():
         ROOT / "agent" / "prompts.py": 300,
         ROOT / "agent" / "planner.py": 650,
         ROOT / "agent" / "merger.py": 650,
-        ROOT / "frontend" / "manifest.py": 350,
+        ROOT / "frontend" / "manifest.py": 450,
+        ROOT / "frontend" / "ui_markup.py": 400,
     }
     for fp, max_lines in line_caps.items():
         assert fp.is_file(), f"Expected refactored module missing: {fp}"
@@ -123,4 +124,15 @@ def test_manifest_adapter_has_no_framework_hardcoding():
     low = manifest_py.read_text(encoding="utf-8").lower()
     for forbidden in ("javafx", "fxml2vue", "serviceutil", "httputil", "pyqt", "tkinter", "winforms", "android", "uikit"):
         assert forbidden not in low, f"Framework-specific token {forbidden!r} leaked into manifest.py"
+
+
+def test_ui_markup_has_no_project_or_uilib_hardcoding():
+    """Shared declarative UI markup extractor must contain zero project- or UI-library-specific hardcoding."""
+    ui_markup_py = ROOT / "frontend" / "ui_markup.py"
+    low = ui_markup_py.read_text(encoding="utf-8").lower()
+    for forbidden in (
+        "project-search", "project-table", "bw-upload", "bw-popup", "bw-form",
+        "shjjsys", "el-button", "el-radio", "a-button", "n-button", "t-button", "element-ui",
+    ):
+        assert forbidden not in low, f"UI-library or project token {forbidden!r} leaked into ui_markup.py"
 

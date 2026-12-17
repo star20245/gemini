@@ -449,7 +449,7 @@ class FeatureInvestigator:
                 state["changed_rules"] = None
                 state["body_changed"] = True
 
-            rep = verify_asset(asset, ctx, ledger, require_test_cases=False)
+            rep = verify_asset(asset, ctx, ledger, require_test_cases=False, is_unit_scope=bool(_unit_scope))
             sem: Optional[SemanticVerificationResult] = None
             if rep.passed and self.semantic_critic != "off":
                 sem = SemanticEvidenceVerifier.verify(

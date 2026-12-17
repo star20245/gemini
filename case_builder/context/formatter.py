@@ -514,6 +514,12 @@ class SliceFormatter:
                 lc = self.repo_index.line_count(fp)
                 lines.append(f"  * `{fp}` ({f'{lc} 行' if lc is not None else '未知行数'} | 符号: {', '.join(syms[:6])})")
 
+        if ui_rules.widget_refs:
+            lines.append("- 引用全局复用组件（默认按钮已静态提取，深层细节可按需用 `read_code_lines` 精读）:")
+            for wr in ui_rules.widget_refs[:10]:
+                lc_txt = f" ({wr['lines']} 行)" if wr.get("lines") else ""
+                lines.append(f"  * `<{wr.get('tag', '')}>` -> `{wr.get('rel_path', '')}`{lc_txt}")
+
         if ui_rules.permissions:
             lines.append(f"- 权限标识: {', '.join(f'`{p}`' for p in ui_rules.permissions[:15])}")
         return "\n".join(lines) if lines else "暂无关联文件索引"
@@ -557,4 +563,51 @@ class SliceFormatter:
         if t_lines:
             lines.append("- 已锁定物理表主键 (`table_schemas[].table_name` 原样复用):")
             lines.extend(t_lines[:12])
+        return "\n".join(lines)
+
+    @staticmethod
+    def format_ui_action_skeleton(ui_rules: UIRules, *, unit_scope: bool = False) -> str:
+        """Render deterministic active & commented UI buttons extracted from full untruncated markup/JSX."""
+        if not ui_rules.actions:
+            return ""
+        active = [a for a in ui_rules.actions if a.status == "active" and (a.name or "").strip()]
+        commented = [a for a in ui_rules.actions if a.status == "commented" and (a.name or "").strip()]
+        lines: List[str] = []
+        if active:
+            if unit_scope:
+                lines.append("- 本页/相关组件前端可见操作按钮参考清单（仅将归属本单元职责与前端聚焦范围的按钮列入本单元子用例 `buttons` 表，严禁把兄弟单元按钮塞入本单元；按钮名称严格沿用源码文案）:")
+            else:
+                lines.append("- 已锁定前端可见操作按钮（须全部归入对应子用例 `buttons` 表，按钮名称严格沿用源码文案）:")
+            seen_a: Set[Tuple[str, str, str, str]] = set()
+            shown = 0
+            for a in active:
+                key = (a.name.strip(), a.container.strip(), a.permission.strip(), a.widget_tag.strip())
+                if key in seen_a:
+                    continue
+                seen_a.add(key)
+                loc = f"{a.source_file}:{a.source_line}" if (a.source_file and a.source_line) else a.source_file
+                meta_parts = [
+                    f"容器={a.container}" if a.container else "",
+                    f"复用组件=<{a.widget_tag}>" if a.widget_tag else "",
+                    f"权限={a.permission}" if a.permission else "",
+                    f"事件={a.handler}" if a.handler else "",
+                    f"条件={a.trigger_condition}" if a.trigger_condition else "",
+                    loc,
+                ]
+                meta_str = " | ".join(p for p in meta_parts if p)
+                lines.append(f"  * 「{a.name.strip()}」" + (f" ({meta_str})" if meta_str else ""))
+                shown += 1
+                if shown >= 40:
+                    break
+            lines.append("  * [严格约束] 仅在脚本中定义而未在上方可见按钮清单或模板中挂载的孤儿方法，严禁编造为 `buttons` 表项（仅可在规则/接口备注说明未挂载）。")
+        if commented:
+            seen_c: Set[Tuple[str, int]] = set()
+            c_items: List[str] = []
+            for a in commented:
+                ck = (a.name.strip(), a.source_line)
+                if ck not in seen_c:
+                    seen_c.add(ck)
+                    c_items.append(f"「{a.name.strip()}」({a.source_file}:{a.source_line})")
+            if c_items:
+                lines.append(f"- 已注释/隐藏按钮（源码已注释不可达，严禁列入 `buttons` 表或编造操作用例）: {', '.join(c_items[:12])}")
         return "\n".join(lines)
