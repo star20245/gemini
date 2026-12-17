@@ -762,17 +762,22 @@ class VueAdapter(IClientAdapter):
                     if any(tag in s for s in rules.raw_snippets):
                         continue
                     clines = self._read_text(client_root, ep).splitlines()
+                    c_start = 1
                     while clines and not clines[0].strip():
                         clines.pop(0)
+                        c_start += 1
                     while clines and not clines[-1].strip():
                         clines.pop()
                     if clines:
-                        cex, cend, ctrunc = render_numbered_lines(clines, start_line=1, char_budget=5000, truncation_hint="// ... (custom.js 已截断)")
+                        cex, cend, ctrunc = render_numbered_lines(
+                            clines, start_line=1, display_start_line=c_start, char_budget=5000,
+                            truncation_hint="// ... (custom.js 已截断)",
+                        )
                         cfg_snippet = f"{tag}\n```javascript\n{cex}\n```"
                         rules.raw_snippets.append(cfg_snippet)
                         rules.source_blocks.append(SourceBlockSpec(
                             rel_path=erel, title="配置文件", lang="javascript",
-                            start_line=1, end_line=cend, truncated=ctrunc,
+                            start_line=c_start, end_line=cend, truncated=ctrunc,
                             rendered_snippet=cfg_snippet,
                         ))
         return rules

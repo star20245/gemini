@@ -13,7 +13,7 @@
 3. **单一真源账本与双层实证门禁（Single-Ledger & Two-Tier Gates）**  
    所有源码切片与工具补读统一记入 `SourceLedger`。模型产出的每条业务规则必须附带真实文件与行号锚点，依次经过 **Tier-1 确定性校验（`CRITIC_GATE_VERSION = "5"`）** 与 **Tier-2 零历史语义盲审**，未通过门禁的草稿隔离落盘至 `drafts/`，严禁污染正式交付物。
 4. **Schema 单一事实源（Pydantic-Driven Contracts）**  
-   大模型输出契约、Prompt JSON 示例模板、运行时校验与纠偏压缩均由 `case_builder/llm/entities.py` 中的 Pydantic 模型自动派生；系统托管字段（如 `anchor`、`verification_tier`）对模型完全隐藏，由系统在后处理阶段确定性水合。
+   大模型输出契约、Prompt JSON 示例模板、运行时校验与纠偏压缩均由 Layer 0 `case_builder/entities.py` 中的 Pydantic 模型自动派生；系统托管字段（如 `anchor`、`verification_tier`）对模型完全隐藏，由系统在后处理阶段确定性水合。
 
 ---
 
@@ -28,7 +28,7 @@ Layer 4a (交付仓储)                        ├──▶ store/ (repository.p
                                           │
 Layer 3b (实证智能体)                      ├──▶ agent/ (runner.py, loop.py, planner.py, merger.py, prompts.py, verifier.py, critic.py, tools.py, ledger.py)
                                           │
-Layer 3a (网关与领域契约)                  ├──▶ llm/   (provider.py, schema.py, entities.py)
+Layer 3a (网关与 Schema 工具)               ├──▶ llm/   (provider.py, schema.py)
                                           │
 Layer 2b (先验与上下文)                    ├──▶ context/ (builder.py, progressive.py, formatter.py, models.py, catalog.py, rules.py)
                                           │
@@ -36,18 +36,18 @@ Layer 2a (前端静态扫描)                    ├──▶ frontend/ (vue.py,
                                           │
 Layer 1  (工作区基础设施)                  └──▶ workspace/ (graph_store.py, normalizer.py, repo_index.py)
                                                     │
-Layer 0  (公共底座)                                 └──▶ config.py, languages.py, utils.py
+Layer 0  (公共底座与领域契约)                       └──▶ config.py, entities.py, languages.py, utils.py
 ```
 
 ### 各层职责边界
 
 | 层级 | 包 / 模块 | 核心职责 | 关键约束 |
 | :--- | :--- | :--- | :--- |
-| **Layer 0** | `config.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`、`ProgressivePolicy` 收敛为 5 个公开字段并挂载至 `.casebuilder.yml`）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、原子写盘、预算裁剪与路径沙箱 | 零业务与框架逻辑 |
+| **Layer 0** | `config.py` / `entities.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`、`ProgressivePolicy` 收敛为 5 个公开字段并挂载至 `.casebuilder.yml`）、领域实体单一真源（SRS/规则/用例/库表/`BehaviorUnitPlan(route_ids)`/增量补丁）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、`norm_rel_path`、原子写盘、预算裁剪与路径沙箱 | 零框架与运行期依赖 |
 | **Layer 1** | `workspace/` | `RepoIndex` 单次遍历文件/行/SHA256[:12] 缓存；`PathNormalizer` 路由与代理前缀归一化；`GraphStore` SQLite 只读连接池、路由递归 CTE、跨层边与 FTS5 检索 | 线程安全，只读查询 |
 | **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI（含 `validate_entry_integrity` / `content_fingerprint` 扩展钩子）：`GenericClientAdapter` 覆盖通用 Web 与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层（含死导入剪枝与全局复用组件按钮提取）；`ManifestClientAdapter` 读取声明式 `.casebuilder/entries.json` 直连真实源码；`ui_markup.py` 与 `js_ast.py` 提供跨栈无截断 `UIActionSpec` 按钮/注释/权限指令提取与死导入剪枝；`SourceBlockSpec.rendered_snippet` 结构化承载前端渲染片段 | 严禁反向泄露至 `context/` 或 `agent/`；严禁有损转译壳与 UI 库硬编码 |
 | **Layer 2b** | `context/` | `models.py` 定义 `EntryContext` 与 `AnomalySignal`；`formatter.py`（`SliceFormatter` / `is_write_slice`，噪声过滤收口至 `noise_backend_symbols`）负责切片排序、共享去重与动态预算渲染；`progressive.py`（`ProgressiveProjector`，持有 `ContextBuilder` 引用）负责 S0 轻量事实索引与 S2 按 `route_ids` + `SourceBlockSpec` 的结构化投影；`builder.py`（`ContextBuilder`）作为轻量化提取与公开 Facade；`rules.py` 与 `catalog.py` 装配便携规则及轻量字典/菜单/角色先验目录 | 零 LLM 调用，纯确定性 |
-| **Layer 3a** | `llm/` | `entities.py` 定义 SRS/规则/用例/`BehaviorUnitPlan(route_ids)`/增量补丁模型；`schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
+| **Layer 3a** | `llm/` | `schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
 | **Layer 3b** | `agent/` | `loop.py`（`AgentLoop` / `GateResult` / `LoopResult`）封装零业务耦合的 ReAct 状态机；`prompts.py` 集中维护系统/阶段提示词（S1 动态注入 `max_routes_per_unit`）；`planner.py`（`ProgressivePlanner`）负责 S1 `route_ids` 强绑定拆解与容量重平衡；`merger.py`（`AssetMerger`）执行 S4 确定性合并、静态切片真源锚定表去重与 `critic_history`/`rule_lint` 聚合；`ledger.py`（`SourceLedger`，含 `from_entry_context()` 工厂）统一观察区间记账；`tools.py` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py`（`FeatureInvestigator`）驱动单轨调查、并行单元调度（含单单元异常安全回退）与顺序 Stage 2 | 严格只读工作区；严禁跨层调用 `context` 私有方法 |
 | **Layer 4a** | `store/` | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
 | **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度、内容寻址 `--resume` 与 `on_progressive_plan` 回调落盘；`AuditRunner` 离线守恒体检与 4 套黄金基准门禁；`cli.py` 提供 5 子命令及 `ProgressivePolicy` 参数（`--max-unit-workers` / `--max-units`） | 统一入口与生命周期管理 |
@@ -71,7 +71,7 @@ Layer 0  (公共底座)                                 └──▶ config.py, 
 4. **渐进式披露（`S0 → S1 → 并行单元 → S4 合并`）**：
    * 由 `ProgressivePolicy`（`config.py`，公开字段收敛为 `enabled` / `max_units` / `max_routes_per_unit` / `max_unit_workers` / `unit_backend_budget_ceiling`，挂载至 `.casebuilder.yml` 并支持 CLI `--max-unit-workers` / `--max-units` 覆写）作为唯一配置真源；S0 大模块簇打标阈值、S1 提示词与 `ProgressivePlanner` 二次拆分上限统一读取 `max_routes_per_unit`。
    * S1 规划强绑定 S0 路由编号 `route_ids`（`R01..Rnn`）与前端活跃交互入口清单，遗漏路由编号按 `(has_same_ctrl, max_common_prefix, -len(unit.route_ids))` 三元组确定性补归属，遗漏活跃按钮按容器/文件匹配确定性归属至对应单元 `frontend_focus`；S1 拆解产物通过 `on_progressive_plan` 显式回调交由 `PipelineOrchestrator` 落盘至 `progressive_index/`（零 metadata 侧信道）；S2 `ProgressiveProjector.build_unit_context` 直接按 `route_ids` 取切片并按 `SourceBlockSpec.rel_path` / `rendered_snippet` 结构化隔离前端片段，按钮骨架以 `unit_scope=True` 约束防止兄弟单元按钮串味。
-   * S4 合并由 `AssetMerger` 执行全字段递归 `BR_xxx` 重编号、以 `ctx.backend_slices` 静态提取物理表 `(table_name, entity_name)` 为真源锚定的并查集去重（仅保留通用技术前缀 `t`/`tb`/`tbl`/`sys` 与 `entity_name` 精确归并），并补齐与单轨模式对称的 `critic_history` 与 `rule_lint` 聚合。
+   * S4 合并由 `AssetMerger` 执行全字段递归 `BR_xxx` 重编号、以 `ctx.backend_slices` 静态提取物理表 `(table_name, entity_name)` 为真源锚定的并查集去重（仅保留通用技术前缀 `t`/`tb`/`tbl`/`sys` 与 `entity_name` 精确归并）、合并后整页级 `MISSING_UI_BUTTON` 守卫，并补齐与单轨模式对称的 `critic_history` 与 `rule_lint` 聚合。
 
 ---
 

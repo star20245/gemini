@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from ..llm.entities import FeatureAsset, PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+from ..entities import FeatureAsset, PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 from ..llm.schema import render_pydantic_prompt_template
 
 _SHARED_EXAMPLES = {

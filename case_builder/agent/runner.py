@@ -10,7 +10,7 @@ from ..config import ProgressivePolicy
 from ..context.formatter import is_write_slice
 from ..context.models import EntryContext
 from ..context.rules import format_rules_prompt, load_rules, match_rules
-from ..llm.entities import (
+from ..entities import (
     BehaviorUnitPlan,
     FeatureAsset,
     FeaturePatchOutput,
@@ -168,6 +168,7 @@ class FeatureInvestigator:
                 project_root=context_builder.project_root,
                 client_root=context_builder.client_root,
                 repo_index=context_builder.repo_index,
+                client_index=context_builder.client_index,
                 graph_store=context_builder.graph_store,
                 ledger=u_ledger,
                 focus_dir=toolkit.focus_dir,

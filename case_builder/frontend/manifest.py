@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import Field, model_validator
 
 from ..languages import UI_MARKUP_EXTS, fence_language_for_path
-from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, render_numbered_lines
+from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, norm_rel_path, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
 from . import ui_markup
 from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
@@ -22,11 +22,7 @@ DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
 _ALNUM_RE = re.compile(r"[^a-z0-9]")
 
 
-def _norm_rel(raw: str) -> str:
-    s = (raw or "").strip().replace("\\", "/")
-    while s.startswith("./"):
-        s = s[2:]
-    return s
+_norm_rel = norm_rel_path
 
 
 def resolve_manifest_path(client_root: str, manifest_path: Optional[str] = None) -> Optional[str]:

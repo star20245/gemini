@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from ..frontend import ClientEntry, NetworkCall, UIRules
 from ..languages import fence_language_for_path
+from ..utils import norm_rel_path, render_numbered_lines
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 
 _WRITE_ENDPOINT_STEMS = frozenset({
@@ -119,11 +120,11 @@ class SliceFormatter:
             ))
             # Prefer view/component files over matched API definition modules when searching callsites
             api_files = {
-                (nc.api_file or "").replace("\\", "/").lstrip("./").lower()
+                norm_rel_path(nc.api_file).lower()
                 for nc in matched_calls
                 if nc.api_file
             }
-            scan_rels.sort(key=lambda r: (1 if r.lstrip("./").lower() in api_files else 0))
+            scan_rels.sort(key=lambda r: (1 if norm_rel_path(r).lower() in api_files else 0))
             for callee in callees:
                 if len(pointers) >= 2:
                     break
@@ -171,7 +172,7 @@ class SliceFormatter:
                     prev_k = next((mk for mk in merged_cands if mk[0] == fpath and mk[1] > 0 and 0 < sline - mk[2] - 1 <= 30), None)
                     if prev_k is not None and eline <= len(flines):
                         new_end = max(prev_k[2], eline)
-                        mcode = "\n".join(flines[prev_k[1] - 1:new_end]).strip()
+                        mcode = "\n".join(flines[prev_k[1] - 1:new_end])
                         if len(mcode) <= self.max_single_snippet_chars:
                             pd, pk, pn, _, po = merged_cands.pop(prev_k)
                             merged_cands[(fpath, prev_k[1], new_end)] = (min(pd, depth), pk, pn if name in pn else f"{pn}, {name}", mcode, po | {k})
@@ -271,17 +272,28 @@ class SliceFormatter:
             if orig_keys and orig_keys.issubset(inlined_keys):
                 return None
             lang = fence_language_for_path(fp)
-            trimmed, kept_end = code, el
+            kept_end = el
             body_truncated = False
-            if len(trimmed) > self.max_single_snippet_chars:
-                cut = trimmed[:self.max_single_snippet_chars]
-                nl = cut.rfind("\n")
-                if nl > 0:
-                    cut = cut[:nl]
-                trimmed = cut + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
-                body_truncated = True
-                if sl > 0:
-                    kept_end = min(el, sl + max(1, len(cut.splitlines())) - 1) if el >= sl else sl + max(1, len(cut.splitlines())) - 1
+            code_lines = code.splitlines()
+            if sl > 0 and code_lines:
+                trimmed, actual_end, body_truncated = render_numbered_lines(
+                    code_lines,
+                    start_line=1,
+                    display_start_line=sl,
+                    char_budget=self.max_single_snippet_chars,
+                    truncation_hint="// ... (单文件切片已截断，可按需使用 read_code_lines 补读)",
+                )
+                if body_truncated:
+                    kept_end = min(el, actual_end) if el >= sl else actual_end
+            else:
+                trimmed = code
+                if len(trimmed) > self.max_single_snippet_chars:
+                    cut = trimmed[:self.max_single_snippet_chars]
+                    nl = cut.rfind("\n")
+                    if nl > 0:
+                        cut = cut[:nl]
+                    trimmed = cut + "\n// ... (单文件切片已截断，可按需使用 read_code_lines 补读)"
+                    body_truncated = True
             block = f"#### `{name}` ({fp}:{sl}-{el})\n```{lang}\n{trimmed}\n```"
             if used_chars + len(block) > effective_max_chars and used_chars > 0:
                 omitted += 1

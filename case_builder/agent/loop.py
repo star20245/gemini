@@ -90,11 +90,14 @@ class AgentLoop:
     def _call_sig(tc: ToolCall) -> str:
         return f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)}"
 
-    @staticmethod
-    def _is_full_draft_dict(parsed: Dict[str, Any]) -> bool:
-        has_draft_keys = "feature_name" in parsed and "business_rules" in parsed
-        has_patch_keys = any(k.startswith(("upsert_", "remove_")) for k in parsed)
-        return has_draft_keys and not has_patch_keys
+    def _is_full_draft_dict(self, parsed: Dict[str, Any]) -> bool:
+        out_fields = set(self.output_schema.model_fields.keys())
+        patch_fields = set(self.patch_schema.model_fields.keys()) if self.patch_schema is not None else set()
+        patch_only = patch_fields - out_fields
+        out_only = out_fields - patch_fields
+        if patch_only and any(k in patch_only for k in parsed):
+            return False
+        return bool(out_only and any(k in out_only for k in parsed))
 
     def run(
         self,
@@ -161,6 +164,8 @@ class AgentLoop:
                 if format_retries > 1 or turn_no >= max_total_turns:
                     result.error_message = f"第 {turn_no} 步调用/解析失败: {exc}"
                     raise
+                if messages and messages[-1].get("role") != "assistant":
+                    messages.append({"role": "assistant", "content": "[上轮响应解析异常，已忽略]"})
                 messages.append({
                     "role": "user",
                     "content": f"上轮响应异常 ({str(exc)[:300]})，请严格输出单个以 `{{` 开头的合法 JSON 对象。",
@@ -329,10 +334,7 @@ class AgentLoop:
                 and not self._is_full_draft_dict(turn.parsed_dict)
                 and (
                     use_patch
-                    or any(
-                        k.startswith(("upsert_", "remove_")) or k == "summary"
-                        for k in turn.parsed_dict
-                    )
+                    or any(k in self.patch_schema.model_fields for k in turn.parsed_dict)
                 )
             )
             try:
@@ -346,7 +348,7 @@ class AgentLoop:
                 err = format_validation_error(
                     exc,
                     raw_data=turn.parsed_dict,
-                    root_model=active_schema,
+                    root_model=(self.patch_schema if is_patch_payload else self.output_schema),
                     max_groups=6,
                     max_chars=800,
                 )

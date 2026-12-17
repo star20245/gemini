@@ -1,6 +1,7 @@
 """Mechanical architecture purity guards for v3-clean."""
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -66,6 +67,7 @@ def test_no_protocol_or_language_suffix_hardcoding_in_core():
 def test_core_orchestration_module_size_caps():
     """Prevent core orchestration and progressive-disclosure modules from regrowing into monoliths."""
     line_caps = {
+        ROOT / "entities.py": 400,
         ROOT / "context" / "builder.py": 700,
         ROOT / "agent" / "loop.py": 450,
         ROOT / "agent" / "runner.py": 700,
@@ -77,6 +79,9 @@ def test_core_orchestration_module_size_caps():
         ROOT / "agent" / "merger.py": 650,
         ROOT / "frontend" / "manifest.py": 450,
         ROOT / "frontend" / "ui_markup.py": 400,
+        ROOT / "frontend" / "js_ast.py": 780,
+        ROOT / "frontend" / "vue.py": 980,
+        ROOT / "workspace" / "graph_store.py": 950,
     }
     for fp, max_lines in line_caps.items():
         assert fp.is_file(), f"Expected refactored module missing: {fp}"
@@ -107,10 +112,74 @@ def test_no_cross_layer_private_calls_or_text_gap_fallback():
             f"Forbidden text-count gap fallback {forbidden_count!r} in runner.py"
         )
 
+    builder_text = (ROOT / "context" / "builder.py").read_text(encoding="utf-8")
+    assert '"已截断" in sn' not in builder_text, (
+        "builder.py must use structured sb.truncated flag rather than Chinese text matching"
+    )
+
     pipeline_text = (ROOT / "pipeline.py").read_text(encoding="utf-8")
     assert "progressive_debug" not in pipeline_text, (
         "Forbidden metadata sidechannel progressive_debug in pipeline.py"
     )
+
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        assert '.lstrip("./")' not in text and ".lstrip('./')" not in text, (
+            f"Use utils.norm_rel_path() instead of .lstrip('./') which corrupts dotfile prefixes in {py}"
+        )
+
+
+def test_strict_five_layer_import_dag():
+    """Enforce strict bottom-up 5-layer dependency DAG across all production modules via AST."""
+    layer_map = {
+        "config": 0,
+        "entities": 0,
+        "languages": 0,
+        "utils": 0,
+        "workspace": 1,
+        "frontend": 2,
+        "context": 3,
+        "llm": 4,
+        "agent": 5,
+        "store": 6,
+        "pipeline": 7,
+        "audit": 7,
+        "cli": 7,
+    }
+
+    def _layer_of(mod_name: str) -> int:
+        parts = mod_name.split(".")
+        if len(parts) < 2:
+            return 0
+        assert parts[1] in layer_map, f"Unclassified production module {mod_name!r}; register it in layer_map"
+        return layer_map[parts[1]]
+
+    violations = []
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts or py == ROOT / "__init__.py":
+            continue
+        rel = py.relative_to(ROOT.parent).with_suffix("")
+        mod = ".".join(rel.parts)
+        pkg = mod[:-9] if mod.endswith(".__init__") else mod.rsplit(".", 1)[0]
+        src_layer = _layer_of(mod)
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level > 0:
+                base = pkg.split(".")
+                up = base[: len(base) - (node.level - 1)]
+                target = ".".join(up + ([node.module] if node.module else []))
+                if target == "case_builder":
+                    continue
+                tgt_layer = _layer_of(target)
+                if tgt_layer > src_layer:
+                    violations.append(f"L{src_layer} {mod}:{node.lineno} -> L{tgt_layer} {target}")
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("case_builder."):
+                tgt_layer = _layer_of(node.module)
+                if tgt_layer > src_layer:
+                    violations.append(f"L{src_layer} {mod}:{node.lineno} -> L{tgt_layer} {node.module}")
+    assert not violations, "5-layer DAG upward import violation(s):\n" + "\n".join(violations)
 
 
 def test_no_obsolete_v2_directories_exist():

@@ -242,7 +242,7 @@ def test_semantic_frozen_fixtures_schema_integrity():
 
 
 def test_draft_schema_excludes_internal_fields_and_hydrates_defaults(tmp_path: Path):
-    from case_builder.llm.entities import FeaturePatchOutput, SrsDraftOutput
+    from case_builder.entities import FeaturePatchOutput, SrsDraftOutput
 
     draft_schema = json.dumps(SrsDraftOutput.model_json_schema())
     patch_schema = json.dumps(FeaturePatchOutput.model_json_schema())
@@ -275,7 +275,7 @@ def test_draft_schema_excludes_internal_fields_and_hydrates_defaults(tmp_path: P
 
 
 def test_ledger_normalizes_internal_dotdot_and_blocks_escape(tmp_path: Path):
-    from case_builder.llm.entities import CodeAnchor
+    from case_builder.entities import CodeAnchor
 
     repo = _make_sample_repo(tmp_path)
     ledger = SourceLedger(str(repo), str(repo))
@@ -327,7 +327,7 @@ def test_semantic_verifier_parallel_batches_preserve_all_verdicts(tmp_path: Path
 def test_agent_loop_truncation_retry_disables_reasoning():
     from case_builder.agent.runner import AgentLoop, GateResult
     from case_builder.agent.tools import ToolRegistry
-    from case_builder.llm.entities import SrsDraftOutput
+    from case_builder.entities import SrsDraftOutput
 
     efforts: list = []
 
@@ -539,7 +539,7 @@ def test_v3_06_critic_five_hardening_guards(tmp_path: Path):
 def test_v3_07_source_ledger_symbol_annotations_header_and_bridge(tmp_path: Path):
     """V3-07: symbol lookup, @ annotation lookback + long method header retention, trivial line bridge."""
     import sqlite3
-    from case_builder.llm.entities import CodeAnchor
+    from case_builder.entities import CodeAnchor
     from case_builder.workspace.graph_store import GraphStore
     from case_builder.workspace.repo_index import RepoIndex
 
@@ -641,7 +641,7 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
     """V3-09: immutable max_tool_turns, folded assistant before schema retry, soft tool budget, Stage2 >140k + truncation retry."""
     from case_builder.agent.runner import AgentLoop, GateResult
     from case_builder.agent.tools import ToolRegistry, ToolSpec
-    from case_builder.llm.entities import SrsDraftOutput
+    from case_builder.entities import SrsDraftOutput
     from pydantic import BaseModel
 
     class DummyArgs(BaseModel):
@@ -873,7 +873,7 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     """Regular pages skip S1 decomposition; heavy pages decompose, reconcile 100% routes, and merge without BR collisions."""
     from case_builder.context.builder import BackendSlice
     from case_builder.frontend.models import NetworkCall
-    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
@@ -1050,7 +1050,7 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     from case_builder.agent.critic import CriticReport
     from case_builder.context.builder import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
 
     t_order_item = TableSchemaEntity(
         table_name="order_item", entity_name="OrderItem", primary_key="id",
@@ -1107,7 +1107,7 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     from case_builder.agent.critic import CriticReport
     from case_builder.context.builder import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
@@ -1161,7 +1161,7 @@ def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
     from case_builder.agent.runner import _S1_DECOMPOSE_SYSTEM_PROMPT, _SHARED_EXAMPLES
     from case_builder.context.builder import BackendSlice, EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
     assert "控制器" not in _S1_DECOMPOSE_SYSTEM_PROMPT
     assert ".do" not in _S1_DECOMPOSE_SYSTEM_PROMPT
@@ -1194,20 +1194,19 @@ def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
     assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
 
 
-def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: Path):
-    """SourceLedger.from_entry_context registers the exact same files, line spans, and corpus as manual registration."""
+def test_source_ledger_from_entry_context_preserves_spans_and_excludes_unread_api_files(tmp_path: Path):
+    """SourceLedger.from_entry_context preserves exact source_blocks spans even when network_calls.api_file points to the same file, and never marks un-inlined api_file as observed."""
     import copy
     from case_builder.context.builder import EntryContext
     from case_builder.frontend.models import ClientEntry, NetworkCall, SourceBlockSpec, UIRules
     from case_builder.workspace.graph_store import GraphStore
     from case_builder.workspace.repo_index import RepoIndex
 
-    # Create files on disk covering source_blocks, component_path, api_file, and backend ranges (ranged + full-file)
     files = {
         "src/pages/OrderView.tsx": "\n".join(f"// line {i}" for i in range(1, 31)) + "\n",
         "src/pages/OrderModal.tsx": "\n".join(f"// modal {i}" for i in range(1, 21)) + "\n",
         "src/api/order.ts": "export const saveOrder = () => fetch('/api/order');\n",
-        "backend/OrderController.java": "\n".join(f"// ctrl {i}" for i in range(1, 41)) + "\n",
+        "backend/OrderController.java": "\n".join(f"int ctrl_{i} = {i};" for i in range(1, 41)) + "\n",
         "backend/OrderModel.java": "\n".join(f"// model {i}" for i in range(1, 16)) + "\n",
     }
     for rel, text in files.items():
@@ -1218,7 +1217,7 @@ def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: 
     ridx = RepoIndex(str(tmp_path))
     gs = GraphStore(str(tmp_path), repo_index=ridx, auto_index=False)
 
-    # Case A: component_path NOT in source_blocks -> component_path registered as full file
+    # Case A: component_path NOT in source_blocks -> fallback registers component_path; un-inlined api_file stays unobserved
     ctx_a = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/pages/OrderView.tsx"),
         ui_rules=UIRules(source_blocks=[
@@ -1227,6 +1226,7 @@ def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: 
         ]),
         network_calls=[
             NetworkCall(method="POST", path="/api/order", api_file="src/api/order.ts"),
+            NetworkCall(method="POST", path="/api/inline", api_file="src/pages/OrderView.tsx"),
             NetworkCall(method="GET", path="/api/ping", api_file=""),
         ],
         backend_slices=[],
@@ -1240,50 +1240,31 @@ def test_source_ledger_from_entry_context_matches_manual_registration(tmp_path: 
         },
     )
 
-    # Case B: component_path already in source_blocks (with backslash normalization) -> keeps ranged span, not overwritten to full file
+    # Case B: component_path already in source_blocks (with backslash) AND referenced by network_calls.api_file -> MUST keep exact span (2, 8)
     ctx_b = copy.deepcopy(ctx_a)
     ctx_b.ui_rules.source_blocks.append(
         SourceBlockSpec(rel_path="src\\pages\\OrderView.tsx", start_line=2, end_line=8, title="entry")
     )
 
-    for ctx in (ctx_a, ctx_b):
-        manual = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
-        sb_files = set()
-        for sb in ctx.ui_rules.source_blocks:
-            if not sb.rel_path:
-                continue
-            sb_files.add(sb.rel_path.replace("\\", "/"))
-            manual.register(sb.rel_path, start_line=sb.start_line, end_line=sb.end_line, origin="initial")
-        if ctx.entry.component_path and ctx.entry.component_path.replace("\\", "/") not in sb_files:
-            manual.register(ctx.entry.component_path, origin="initial")
-        for call in ctx.network_calls:
-            if call.api_file:
-                manual.register(call.api_file, origin="initial")
-        for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
-            if inc_ranges is None:
-                manual.register(inc_file, origin="initial")
-            else:
-                for s_ln, e_ln in inc_ranges:
-                    manual.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
-        manual.record_corpus(ctx.source_corpus)
+    ledger_a = SourceLedger.from_entry_context(
+        ctx_a, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=ridx, graph_store=gs,
+    )
+    assert ledger_a.match("src/api/order.ts") is None
+    assert ledger_a.match("src/pages/OrderView.tsx") is not None
+    assert ledger_a.is_range_observed(ledger_a.match("src/pages/OrderModal.tsx"), 3, 12, tolerance=0)[0] is True
+    assert ledger_a.is_range_observed(ledger_a.match("src/pages/OrderModal.tsx"), 18, 20, tolerance=0)[0] is False
+    assert ledger_a.is_range_observed(ledger_a.match("backend/OrderController.java"), 5, 15, tolerance=0)[0] is True
+    assert ledger_a.is_range_observed(ledger_a.match("backend/OrderController.java"), 18, 22, tolerance=0)[0] is False
+    assert ledger_a.is_range_observed(ledger_a.match("backend/OrderModel.java"), 1, 15, tolerance=0)[0] is True
 
-        factory = SourceLedger.from_entry_context(
-            ctx,
-            project_root=str(tmp_path),
-            client_root=str(tmp_path),
-            repo_index=ridx,
-            graph_store=gs,
-        )
-
-        assert factory.get_observed_files() == manual.get_observed_files()
-        assert factory.get_source_corpus() == manual.get_source_corpus()
-        assert factory._observed_ranges == manual._observed_ranges
-        for rel in files:
-            m_src = manual.match(rel)
-            f_src = factory.match(rel)
-            assert f_src == m_src and f_src is not None
-            for probe in ((1, 5), (5, 12), (16, 20), (26, 34)):
-                assert factory.is_range_observed(f_src, probe[0], probe[1]) == manual.is_range_observed(m_src, probe[0], probe[1])
+    ledger_b = SourceLedger.from_entry_context(
+        ctx_b, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=ridx, graph_store=gs,
+    )
+    view_src = ledger_b.match("src/pages/OrderView.tsx")
+    assert view_src is not None
+    assert ledger_b.is_range_observed(view_src, 2, 8, tolerance=0)[0] is True
+    assert ledger_b.is_range_observed(view_src, 20, 28, tolerance=0)[0] is False
+    assert ledger_b.match("src/api/order.ts") is None
 
 
 def test_table_dedup_union_find_transitivity_across_all_permutations():
@@ -1293,7 +1274,7 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
     from case_builder.agent.critic import CriticReport
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
 
     # A ~ B via generic technical prefix 'sys', B ~ C via entity_name match, A !~ C directly (t_a has empty entity_name)
     t_a = TableSchemaEntity(
@@ -1362,7 +1343,7 @@ def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge
     from case_builder.config import ProgressivePolicy
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
     from case_builder.workspace import BackendSlice
 
     assert AssetMerger.GENERIC_TABLE_PREFIXES == frozenset({"t", "tb", "tbl", "sys"})
@@ -1422,7 +1403,7 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
     from case_builder.agent.critic import CriticReport
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
@@ -1469,7 +1450,7 @@ def test_progressive_unit_value_error_falls_back_safely_to_single_track(tmp_path
     """When one parallel behavior unit raises ValueError, _investigate_progressive logs a warning and falls back to single-track."""
     import logging
     from case_builder.context.builder import BackendSlice
-    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput
+    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
 
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
@@ -1566,7 +1547,7 @@ def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
     from case_builder.agent import ProgressivePlanner
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
     from case_builder.workspace import BackendSlice
 
     ctx = EntryContext(
@@ -1614,7 +1595,7 @@ def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respect
     from case_builder.config import ProgressivePolicy
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
     from case_builder.workspace import BackendSlice
 
     # 5 routes in same controller & same /orders prefix: U1 has 3 routes, U2 has 1 route, R05 omitted -> R05 MUST go to U2
@@ -1652,7 +1633,7 @@ def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     from case_builder.agent.ledger import SourceLedger
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
-    from case_builder.llm.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec, TestCaseEntity
+    from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec, TestCaseEntity
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="item", entry_title="项目管理", route_path="/item", component_path="src/Item.vue"),
@@ -1740,7 +1721,7 @@ def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_conta
     from case_builder.agent.planner import ProgressivePlanner
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
     from case_builder.workspace import BackendSlice
 
     ctx = EntryContext(
@@ -1770,6 +1751,145 @@ def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_conta
     assert "指标分析" in rec.units[0].frontend_focus
     assert "上传文件(导入工程数据)" in rec.units[1].frontend_focus
     assert "确定" not in rec.units[0].frontend_focus and "确定" not in rec.units[1].frontend_focus
+
+
+def test_merger_enforces_full_page_missing_ui_button_gate():
+    """S4 AssetMerger enforces full-page MISSING_UI_BUTTON after merging parallel units."""
+    from case_builder.agent import AssetMerger
+    from case_builder.agent.critic import CriticReport
+    from case_builder.context.models import EntryContext
+    from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, PageBehaviorPlan, SubUseCaseSpec
+    from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="项目管理", route_path="/proj", component_path="src/Proj.vue"),
+        ui_rules=UIRules(actions=[
+            UIActionSpec(name="查询", source_file="src/Proj.vue", source_line=10),
+            UIActionSpec(name="导出", source_file="src/Proj.vue", source_line=12),
+            UIActionSpec(name="新增", source_file="src/Proj.vue", source_line=14),
+        ]),
+        network_calls=[], backend_slices=[], anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="查询", route_ids=["R01"])
+    u2 = BehaviorUnitPlan(unit_id="U2", unit_name="新增", route_ids=["R02"])
+    plan = PageBehaviorPlan(page_summary="项目管理", units=[u1, u2])
+    rep = CriticReport(passed=True, grounding_score=1.0)
+
+    a1 = FeatureAsset(
+        feature_name="查询", menu_path="/proj",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="列表查询", buttons=[ButtonLogicSpec(name="查询", logic="查询")])],
+    )
+    a2_missing = FeatureAsset(
+        feature_name="新增", menu_path="/proj",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="项目新增", buttons=[ButtonLogicSpec(name="新增", logic="新增")])],
+    )
+    merged_bad, rep_bad = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2_missing, rep)], plan)
+    assert rep_bad.passed is False
+    assert any(f.code == "MISSING_UI_BUTTON" and "导出" in f.message for f in rep_bad.findings)
+    assert merged_bad.agent_metadata["critic_passed"] is False
+
+    a2_ok = FeatureAsset(
+        feature_name="新增", menu_path="/proj",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="项目新增", buttons=[
+            ButtonLogicSpec(name="新增", logic="新增"),
+            ButtonLogicSpec(name="导出", logic="导出"),
+        ])],
+    )
+    merged_ok, rep_ok = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2_ok, rep)], plan)
+    assert rep_ok.passed is True
+    assert merged_ok.agent_metadata["critic_passed"] is True
+
+
+def test_critic_actor_grounding_accepts_tool_read_corpus():
+    """UNVERIFIED_ACTOR checks ledger tool-read corpus in addition to initial static corpus."""
+    from case_builder.agent.critic import verify_asset
+    from case_builder.context.models import EntryContext
+    from case_builder.entities import BusinessRuleEntity, SubUseCaseSpec
+    from case_builder.frontend import ClientEntry, UIRules
+
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="审批", route_path="/approve", component_path="src/Approve.vue"),
+        ui_rules=UIRules(), network_calls=[], backend_slices=[], anomalies=[], unresolved_api_imports={},
+        user_prompt="", source_corpus="initial snippet without role",
+    )
+    ledger = SourceLedger()
+    ledger.register("src/Approve.vue", start_line=1, end_line=20)
+    ledger.record_corpus("initial snippet without role")
+    ledger.record_corpus("if (user.hasRole('财务审核员')) { allow(); }")
+
+    asset = FeatureAsset(
+        feature_name="审批", menu_path="/approve",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="财务审批", description="财务审批流", actors="财务审核员", post_condition="更新审批状态")],
+        business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="PERMISSION", tier="BACKEND_SERVICE", code_anchor="src/Approve.vue:1-5", description="仅财务审核员可操作")],
+    )
+    rep = verify_asset(asset, ctx, ledger, require_test_cases=False)
+    assert not any(f.code == "UNVERIFIED_ACTOR" for f in rep.findings)
+
+
+def test_tools_split_repo_search_and_read_code_lines(tmp_path: Path):
+    """LocalCodeGraphToolkit searches and reads external client_root outside project_root without '../' path breakage."""
+    from case_builder.workspace.graph_store import GraphStore
+    from case_builder.workspace.repo_index import RepoIndex
+
+    backend = tmp_path / "backend"
+    frontend = tmp_path / "frontend"
+    (backend / "src").mkdir(parents=True)
+    (frontend / "src" / "views").mkdir(parents=True)
+    (frontend / "src" / "views" / "SplitView.vue").write_text(
+        "<template>\n  <button>EXTERNAL_SPLIT_MARKER</button>\n</template>\n", encoding="utf-8",
+    )
+
+    be_idx = RepoIndex(str(backend))
+    fe_idx = RepoIndex(str(frontend))
+    gs = GraphStore(str(backend), auto_index=False, repo_index=be_idx)
+    ledger = SourceLedger(str(backend), str(frontend), repo_index=be_idx, graph_store=gs)
+    kit = LocalCodeGraphToolkit(
+        project_root=str(backend), client_root=str(frontend),
+        repo_index=be_idx, client_index=fe_idx, graph_store=gs, ledger=ledger,
+    )
+
+    search_out = kit.search_code("EXTERNAL_SPLIT_MARKER", scope="client")
+    assert "SplitView.vue" in search_out
+
+    read1 = kit.read_code_lines("src/views/SplitView.vue", 1, 3)
+    assert "EXTERNAL_SPLIT_MARKER" in read1
+    assert "../" not in read1
+    read2 = kit.read_code_lines("src/views/SplitView.vue", 1, 3)
+    assert "已读取过" in read2
+
+
+def test_agent_loop_preserves_role_alternation_on_chat_turn_exception():
+    """When chat_turn raises a non-gateway exception on Step 1, AgentLoop inserts an assistant placeholder before user retry."""
+    from case_builder.agent.loop import AgentLoop, GateResult
+    from case_builder.agent.tools import ToolRegistry
+    from case_builder.entities import SrsDraftOutput
+
+    seen_roles = []
+
+    class _FlakyProvider(IModelProvider):
+        def __init__(self):
+            self.calls = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.calls += 1
+            seen_roles.append([m["role"] for m in messages])
+            if self.calls == 1:
+                raise ValueError("malformed tool args")
+            return TurnResponse(
+                content='{"feature_name":"demo","business_rules":[]}',
+                parsed_dict={"feature_name": "demo", "business_rules": []},
+            )
+
+    loop = AgentLoop(
+        _FlakyProvider(),
+        ToolRegistry([]),
+        SrsDraftOutput,
+        lambda draft, turn_no: GateResult(passed=True),
+        max_tool_turns=0,
+    )
+    res = loop.run("sys", "usr")
+    assert res.output is not None
+    assert seen_roles[1] == ["system", "user", "assistant", "user"]
 
 
 

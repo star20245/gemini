@@ -106,7 +106,7 @@ def test_cli_minimal_5_commands():
 def test_v3_05_markdown_exporter_page_elements_and_dict_catalog(tmp_path: Path):
     """V3-05: MarkdownExporter renders page_elements and wires DictCatalog inline hints."""
     from case_builder.context.catalog import DictCatalog, DictDefinition, DictItem
-    from case_builder.llm.entities import FeatureAsset
+    from case_builder.entities import FeatureAsset
     from case_builder.store.exporters import MarkdownExporter
 
     catalog = DictCatalog(dictionaries={
@@ -151,7 +151,7 @@ def test_v3_05_markdown_exporter_page_elements_and_dict_catalog(tmp_path: Path):
 def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
     """P2: UniversalOpenAICompatibleProvider tools XOR response_format, 429 retry, pseudo-stop truncation, <think> strip, RunTelemetry."""
     import requests
-    from case_builder.llm.entities import SrsDraftOutput
+    from case_builder.entities import SrsDraftOutput
     from case_builder.llm.provider import (
         RunTelemetry,
         UniversalOpenAICompatibleProvider,
@@ -355,7 +355,7 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
     """progressive_index/<entry>.md is persisted via on_progressive_plan callback with no progressive_debug in agent_metadata."""
     from case_builder.context.builder import BackendSlice
     from case_builder.frontend.models import NetworkCall
-    from case_builder.llm.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 
     (tmp_path / "src" / "pages").mkdir(parents=True)
     (tmp_path / "src" / "pages" / "Orders.tsx").write_text(

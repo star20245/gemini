@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 
 from ..context.catalog import DictCatalog
 from ..frontend.models import ClientEntry
-from ..llm.entities import FeatureAsset
+from ..entities import FeatureAsset
 from .exporters import CsvExporter, JsonExporter, MarkdownExporter
 
 logger = logging.getLogger(__name__)

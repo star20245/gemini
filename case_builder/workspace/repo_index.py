@@ -7,7 +7,7 @@ import threading
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from ..utils import DEFAULT_IGNORE_DIRS, safe_resolve_within
+from ..utils import DEFAULT_IGNORE_DIRS, is_path_within, norm_rel_path, safe_resolve_within
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ class RepoIndex:
             return None
         if os.path.isabs(path_or_rel):
             return path_or_rel if os.path.isfile(path_or_rel) else None
-        norm = path_or_rel.replace("\\", "/").lstrip("./")
+        norm = norm_rel_path(path_or_rel)
         self._ensure_walked()
         item = self._by_rel.get(norm)
         if item and os.path.isfile(item.abs_path):
@@ -174,14 +174,18 @@ class RepoIndex:
                 continue
             seen_abs.add(hit[2])
             if digest := self.sha12(hit[2]):
-                rel = os.path.relpath(hit[2], self.root).replace("\\", "/")
+                rel = (
+                    os.path.relpath(hit[2], self.root).replace("\\", "/")
+                    if is_path_within(self.root, hit[2])
+                    else hit[1]
+                )
                 hashes[rel] = digest
         return hashes
 
     def is_fresh(self, evidence_hashes: Dict[str, str], *, extra_roots: Sequence[str] = ()) -> bool:
         if not evidence_hashes:
             return False
-        bases = tuple(dict.fromkeys([*extra_roots, self.root]))
+        bases = tuple(dict.fromkeys([self.root, *extra_roots]))
         for rel_p, expected in evidence_hashes.items():
             if not rel_p or not expected:
                 return False

@@ -378,7 +378,7 @@ def test_manifest_adapter_schema_validation_and_drift_detection(tmp_path: Path):
 def test_non_web_ui_markup_anchors_and_fence_language():
     """CodeAnchor parses common non-Web UI markup extensions and maps Markdown fence languages."""
     from case_builder.languages import fence_language_for_path
-    from case_builder.llm.entities import CodeAnchor
+    from case_builder.entities import CodeAnchor
 
     for rel, expected_lang in (
         ("tool/views/DownView.fxml", "xml"),
@@ -663,6 +663,79 @@ def test_manifest_adapter_extracts_markup_buttons(tmp_path: Path):
     )
     rules = ManifestClientAdapter().extract_ui_rules(str(tmp_path), "ui/Main.fxml")
     assert [a.name for a in rules.actions if a.status == "active"] == ["上传文件夹", "返 回"]
+
+
+def test_ui_markup_void_html_tags_do_not_hide_sibling_widget_buttons():
+    """Unclosed HTML void elements (e.g. <input v-if='showFilter'>) must not pollute widget hidden stack onto sibling buttons."""
+    from case_builder.frontend import ui_markup
+
+    tpl = (
+        "<div>\n"
+        '  <input v-if="showFilter" type="text">\n'
+        '  <img v-if="showIcon" src="a.png">\n'
+        '  <button @click="onSearch">查询</button>\n'
+        '  <button @click="onReset">重置</button>\n'
+        "</div>\n"
+    )
+    actions = ui_markup.extract_markup_actions(
+        tpl, rel_path="src/SearchBar.vue", line_offset=1, origin="widget",
+        widget_tag="search-bar", prop_env={"showFilter": False, "showIcon": False},
+    )
+    assert [a.name for a in actions] == ["查询", "重置"]
+
+
+def test_generic_adapter_preserves_sfc_template_only_imports_and_dedups_required(tmp_path: Path):
+    """GenericClientAdapter keeps <script setup> imports referenced only in <template> and deduplicates required rules."""
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "api").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "ChildModal.vue").write_text(
+        "<template><button @click='ok'>子弹窗确认</button></template>\n", encoding="utf-8",
+    )
+    (tmp_path / "src" / "api" / "orderApi.ts").write_text(
+        "import axios from 'axios';\nexport const saveOrder = () => axios.post('/api/order/save');\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pages" / "OrderPage.vue").write_text(
+        "<template>\n"
+        "  <div>\n"
+        "    <child-modal />\n"
+        "    <button @click='saveOrder'>保存</button>\n"
+        "  </div>\n"
+        "</template>\n"
+        "<script setup lang='ts'>\n"
+        "import ChildModal from './ChildModal.vue';\n"
+        "import { saveOrder } from '../api/orderApi';\n"
+        "const rules = [{ required: true }, { required: true }, { required: true }];\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+
+    adapter = GenericClientAdapter()
+    ui = adapter.extract_ui_rules(str(tmp_path), "src/pages/OrderPage.vue")
+    assert "src/pages/ChildModal.vue" in ui.aggregated_components
+    assert any(a.name == "子弹窗确认" for a in ui.actions)
+    assert len(ui.validation_rules) == 1
+
+    calls = adapter.extract_network_calls(str(tmp_path), "src/pages/OrderPage.vue")
+    assert any(c.path == "/api/order/save" for c in calls)
+
+
+def test_vue_adapter_custom_js_preserves_leading_blank_line_numbers(tmp_path: Path):
+    """VueAdapter preserves exact 1-based line numbers for sibling custom.js when leading blank lines exist."""
+    from case_builder.frontend import VueAdapter
+
+    view_dir = tmp_path / "src" / "views" / "demo"
+    view_dir.mkdir(parents=True)
+    (view_dir / "index.vue").write_text("<template><div>demo</div></template><script>export default {}</script>\n", encoding="utf-8")
+    (view_dir / "custom.js").write_text("\n\n\nexport const fields = [{ prop: 'name', required: true }];\n", encoding="utf-8")
+
+    rules = VueAdapter().extract_ui_rules(str(tmp_path), "src/views/demo/index.vue")
+    cfg_blocks = [sb for sb in rules.source_blocks if sb.rel_path.endswith("custom.js")]
+    assert len(cfg_blocks) == 1
+    assert cfg_blocks[0].start_line == 4
+    assert cfg_blocks[0].end_line == 4
+    assert "4: export const fields" in cfg_blocks[0].rendered_snippet
+
 
 
 

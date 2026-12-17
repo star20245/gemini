@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
 from ..frontend import NetworkCall
+from ..utils import norm_rel_path
 from ..workspace import BackendSlice
 from .formatter import is_executable_kind, is_write_slice, is_xml_snippet
 from .models import EntryContext, USER_PROMPT_TEMPLATE
@@ -31,7 +32,7 @@ class ProgressiveProjector:
 
     @staticmethod
     def compact_module_label(path: str) -> str:
-        norm = (path or "").replace("\\", "/").strip().lstrip("./")
+        norm = norm_rel_path(path)
         if not norm:
             return ""
         parts = [p for p in norm.split("/") if p]
@@ -106,7 +107,7 @@ class ProgressiveProjector:
                 else (ctx.entry.component_path or "").replace("\\", "/")
             )
             ctrl_path = (
-                (s.controller_file or "").replace("\\", "/").strip().lstrip("./")
+                norm_rel_path(s.controller_file)
                 if (s.matched and s.controller_file)
                 else "external"
             ) or "external"
@@ -354,12 +355,12 @@ class ProgressiveProjector:
                 fe_chunks.extend(unit_snips)
             unit_fe_corpus = "\n".join(fe_chunks)
             unit_call_api_files = {
-                (nc.api_file or "").replace("\\", "/").lstrip("./").lower()
+                norm_rel_path(nc.api_file).lower()
                 for nc in unit_calls
                 if nc.api_file
             }
             for af, fns in ctx.unresolved_api_imports.items():
-                af_norm = (af or "").replace("\\", "/").lstrip("./").lower()
+                af_norm = norm_rel_path(af).lower()
                 matched_fns = [
                     fn for fn in fns
                     if fn and (

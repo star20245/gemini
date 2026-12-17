@@ -10,13 +10,15 @@ import re
 import sqlite3
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
 from ..config import ProjectConfig
+from ..entities import TableSchemaEntity
 from ..languages import fence_language_for_path, language_family
-from ..llm.entities import TableSchemaEntity
+from ..utils import norm_rel_path
 from .repo_index import RepoIndex
 
 logger = logging.getLogger(__name__)
@@ -130,7 +132,8 @@ class GraphStore:
         if not self.is_indexed():
             yield None
             return
-        conn = sqlite3.connect(self.db_path)
+        db_uri = f"{Path(self.db_path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True)
         try:
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA cache_size = -16384")
@@ -183,7 +186,7 @@ class GraphStore:
 
     def find_enclosing_node(self, rel_path: str, line_no: int) -> Optional[Tuple[int, int]]:
         """Return tightest enclosing function/method/class/component line span for `rel_path:line_no`."""
-        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        norm = norm_rel_path(rel_path)
         if not norm or not self.is_indexed():
             return None
         key = (norm, int(line_no))
@@ -200,8 +203,8 @@ class GraphStore:
                         "AND kind IN ('method', 'function', 'component', 'class', 'struct', 'interface') "
                         "AND start_line IS NOT NULL AND end_line IS NOT NULL "
                         "AND start_line <= ? AND end_line >= ? "
-                        "ORDER BY (end_line - start_line) ASC LIMIT 1",
-                        (norm, f"%/{os.path.basename(norm).lower()}", int(line_no), int(line_no)),
+                        "ORDER BY CASE WHEN file_path = ? THEN 0 ELSE 1 END ASC, (end_line - start_line) ASC LIMIT 1",
+                        (norm, f"%/{os.path.basename(norm).lower()}", int(line_no), int(line_no), norm),
                     ).fetchone()
                     if row and row[0] and row[1] and int(row[1]) >= int(row[0]):
                         span = (int(row[0]), int(row[1]))
@@ -212,7 +215,7 @@ class GraphStore:
         return span
 
     def get_file_symbols(self, rel_path: str, limit: int = 16) -> List[Dict[str, Any]]:
-        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        norm = norm_rel_path(rel_path)
         if not norm or not self.is_indexed():
             return []
         try:
@@ -259,7 +262,7 @@ class GraphStore:
         return self._fts_supported
 
     def get_covering_symbol_names(self, rel_path: str, lines: Set[int]) -> Set[str]:
-        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        norm = norm_rel_path(rel_path)
         if not norm or not lines or not self.is_indexed():
             return set()
         try:
@@ -275,7 +278,7 @@ class GraphStore:
             return set()
 
     def get_non_callable_symbol_names(self, rel_path: str) -> Set[str]:
-        norm = (rel_path or "").replace("\\", "/").lstrip("./")
+        norm = norm_rel_path(rel_path)
         if not norm or not self.is_indexed():
             return set()
         try:
@@ -307,7 +310,7 @@ class GraphStore:
         return (channel.upper() or "RPC"), target_name
 
     def discover_cross_tier_targets(self, entry_files: List[str], max_fe_depth: int = 4) -> List[Dict[str, Any]]:
-        norm_files = list(dict.fromkeys((f or "").replace("\\", "/").lstrip("./") for f in (entry_files or []) if f and f.strip()))
+        norm_files = list(dict.fromkeys(norm_rel_path(f) for f in (entry_files or []) if f and f.strip()))
         if not norm_files or not self.is_indexed():
             return []
         try:
@@ -394,7 +397,7 @@ class GraphStore:
     def matches_ignore_patterns(cls, file_path: str, patterns: Tuple[str, ...] = ()) -> bool:
         if not file_path:
             return False
-        norm = file_path.replace("\\", "/").lstrip("./").lower()
+        norm = norm_rel_path(file_path).lower()
         if not norm:
             return False
         parts = [p for p in norm.split("/") if p]
@@ -701,13 +704,11 @@ class GraphStore:
                 if nid in seen_ids:
                     continue
                 seen_ids.add(nid)
-                txt = (self.repo_index.read_text(full) or "").strip()
-                if not txt:
+                raw_txt = self.repo_index.read_text(full) or ""
+                if not raw_txt.strip():
                     continue
-                ol = txt.count("\n") + 1
-                if len(txt) > 8500:
-                    txt = txt[:4000] + "\n<!-- ... (中间通用批量 CRUD 已省略) ... -->\n" + txt[-4000:]
-                bslice.call_tree.append(CallTreeNode(node_id=nid, kind="sql_mapper", name=os.path.basename(full), file_path=rel, start_line=1, end_line=ol, depth=3, code_snippet=txt))
+                ol = max(1, len(raw_txt.splitlines()))
+                bslice.call_tree.append(CallTreeNode(node_id=nid, kind="sql_mapper", name=os.path.basename(full), file_path=rel, start_line=1, end_line=ol, depth=3, code_snippet=raw_txt))
                 added += 1
 
         for key in keys:
@@ -891,8 +892,9 @@ class GraphStore:
         if lines is None:
             return f"// [文件未在磁盘找到: {rel_path}]"
         s, e = max(1, start_line), min(len(lines), end_line)
-        snippet = "\n".join(lines[s - 1:e]).strip()
-        return (snippet[:3500] + "\n// ... (代码片段过长已截断)") if len(snippet) > 3500 else snippet
+        if s > len(lines) or e < s:
+            return ""
+        return "\n".join(lines[s - 1:e])
 
     @staticmethod
     def _format_markdown_context(bslice: BackendSlice) -> str:

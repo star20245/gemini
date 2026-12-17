@@ -365,7 +365,7 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
 
 
 def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_unit(tmp_path):
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
     from case_builder.agent.runner import FeatureInvestigator
 
     big_vue_lines = [
@@ -446,7 +446,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     from case_builder.context.builder import EntryContext
     from case_builder.frontend import ClientEntry, NetworkCall, UIRules
     from case_builder.frontend.models import SourceBlockSpec
-    from case_builder.llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
     comp = tmp_path / "src" / "views" / "Plans.vue"
     comp.parent.mkdir(parents=True, exist_ok=True)
@@ -905,6 +905,37 @@ def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_pat
     assert "前端真实交互按钮清单" in unit_ctx.user_prompt
     assert "严禁把兄弟单元按钮塞入本单元" in unit_ctx.user_prompt
     assert "「批量删除」" in unit_ctx.user_prompt
+
+
+def test_backend_slice_numbered_lines_and_honest_truncation_range(tmp_path: Path):
+    """Backend slices render numbered lines and record exact truncated kept_end without over-reporting observed lines."""
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.formatter.max_single_snippet_chars = 400
+    builder.formatter.max_backend_slice_chars = 10000
+
+    body = "\n".join(f"    int v{i} = {i}; // rule_body_padding_text_1234567890" for i in range(10, 50))
+    big_slice = _make_slice(
+        "r_big", "POST", "/order/submit", "OrderService.java", 10,
+        [_make_node(0, "method", "submit", "OrderService.java", 10, 49, body)],
+    )
+
+    formatted, ranges, unread_cnt, trunc_cnt = builder.formatter.format_backend_slices_detailed([big_slice])
+    assert unread_cnt == 0
+    assert trunc_cnt == 1
+    assert "10:     int v10 = 10;" in formatted
+    assert "单文件切片已截断" in formatted
+    assert "OrderService.java" in ranges
+    s_ln, kept_end = ranges["OrderService.java"][0]
+    assert s_ln == 10 and 10 <= kept_end < 49
+    assert f"{kept_end + 1}:" not in formatted
+
+    # Raising max_single_snippet_chars renders full method without any hidden 3500-char ceiling
+    builder.formatter.max_single_snippet_chars = 8000
+    full_fmt, full_ranges, _, full_trunc = builder.formatter.format_backend_slices_detailed([big_slice])
+    assert full_trunc == 0
+    assert "49:     int v49 = 49;" in full_fmt
+    assert full_ranges["OrderService.java"] == [(10, 49)]
+
 
 
 

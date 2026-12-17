@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
 from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS, UI_MARKUP_EXTS
-from ..utils import render_numbered_lines
+from ..utils import is_path_within, render_numbered_lines
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
 from .ledger import SourceLedger
@@ -121,28 +121,45 @@ class LocalCodeGraphToolkit:
         graph_store: GraphStore,
         ledger: SourceLedger,
         focus_dir: str = "",
+        client_index: Optional[RepoIndex] = None,
     ) -> None:
         self.project_root = os.path.abspath(project_root)
         self.client_root = os.path.abspath(client_root)
         self.repo_index = repo_index
+        self.client_index = (
+            client_index
+            if client_index is not None
+            else (
+                repo_index
+                if is_path_within(self.project_root, self.client_root)
+                else (RepoIndex(self.client_root) if os.path.isdir(self.client_root) else repo_index)
+            )
+        )
         self.graph_store = graph_store
         self.ledger = ledger
         self.focus_dir = (focus_dir or "").strip().replace("\\", "/").strip("/")
+
+    def _display_rel(self, abs_p: str) -> str:
+        if is_path_within(self.project_root, abs_p):
+            return os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        if is_path_within(self.client_root, abs_p):
+            return os.path.relpath(abs_p, self.client_root).replace("\\", "/")
+        return os.path.relpath(abs_p, self.project_root).replace("\\", "/")
 
     def read_code_lines(self, file_path: str, start: int = 1, end: int = 120) -> str:
         abs_p = self.ledger.safe_resolve(file_path)
         if not abs_p:
             return f"[read_code_lines] 未找到工程内文件或路径受限: {file_path}"
-        rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        rel = self._display_rel(abs_p)
         lines = self.repo_index.read_lines(abs_p)
         if lines is None:
             return f"[read_code_lines] 读取失败: {file_path}"
         total = len(lines)
         s = max(1, int(start))
         e = min(total, max(s, int(end)), s + 199)
-        if self.ledger.is_tool_range_covered(rel, s, e):
+        if self.ledger.is_tool_range_covered(abs_p, s, e):
             return f"[read_code_lines] {rel} L{s}-L{e} 已读取过，请直接复用前文源码或读取其他行区间。"
-        self.ledger.register(rel, start_line=s, end_line=e, origin="tool")
+        self.ledger.register(abs_p, start_line=s, end_line=e, origin="tool")
         block = f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(f"{i}: {lines[i - 1].rstrip()}" for i in range(s, e + 1))
         self.ledger.record_corpus(block)
         return block
@@ -151,7 +168,7 @@ class LocalCodeGraphToolkit:
         abs_p = self.ledger.safe_resolve(file_path)
         if not abs_p:
             return f"[outline_file] 未找到工程内文件: {file_path}"
-        rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        rel = self._display_rel(abs_p)
         lines = self.repo_index.read_lines(abs_p)
         if lines is None:
             return f"[outline_file] 读取失败: {file_path}"
@@ -231,7 +248,14 @@ class LocalCodeGraphToolkit:
         glob_p = (path_glob or "").strip().replace("\\", "/")
 
         hits: List[str] = []
-        files = self.repo_index.all_files(exts=exts)
+        files = list(self.repo_index.all_files(exts=exts))
+        if sc in ("all", "client") and self.client_index is not self.repo_index and not is_path_within(self.project_root, self.client_root):
+            seen_abs = {os.path.abspath(f.abs_path) for f in files}
+            for cf in self.client_index.all_files(exts=exts):
+                ca = os.path.abspath(cf.abs_path)
+                if ca not in seen_abs:
+                    seen_abs.add(ca)
+                    files.append(cf)
         if self.focus_dir:
             files = sorted(files, key=lambda f: (0 if self.focus_dir in f.rel_path else 1, f.rel_path))
 
@@ -247,7 +271,7 @@ class LocalCodeGraphToolkit:
             for idx, ln in enumerate(lines, 1):
                 if pat.search(ln):
                     s_ln, e_ln = max(1, idx - ctx_n), min(len(lines), idx + ctx_n)
-                    self.ledger.register(item.rel_path, start_line=s_ln, end_line=e_ln, origin="tool")
+                    self.ledger.register(item.abs_path, start_line=s_ln, end_line=e_ln, origin="tool")
                     excerpt = "\n".join(f"  {i}: {lines[i - 1].rstrip()[:200]}" for i in range(s_ln, e_ln + 1))
                     hits.append(f"- `{item.rel_path}:{idx}`\n{excerpt}")
                     file_hits += 1

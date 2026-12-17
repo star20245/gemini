@@ -32,8 +32,9 @@
 ```text
 case_builder/
 ├── config.py          # Layer 0: PipelineConfig 运行配置 + ProjectConfig (.casebuilder.yml) + ProgressivePolicy 渐进式策略
+├── entities.py        # Layer 0: 领域资产与结构化契约单一真源 (FeatureAsset / SubUseCaseSpec / BusinessRuleEntity / TableSchemaEntity / PageBehaviorPlan / Patch)
 ├── languages.py       # Layer 0: 多语言扩展名、代码围栏语言与行锚点正则单一真源
-├── utils.py           # Layer 0: LLMBaseModel 容错基座、预算裁剪、原子写盘、路径沙箱与编号行渲染
+├── utils.py           # Layer 0: LLMBaseModel 容错基座、norm_rel_path、预算裁剪、原子写盘、路径沙箱与编号行渲染
 ├── workspace/         # Layer 1: 代码仓基础设施
 │   ├── repo_index.py  #   单次遍历线程安全文件、行列表与 SHA256[:12] 内容哈希缓存
 │   ├── normalizer.py  #   网关前缀、ContextPath、.do/.action 后缀与路径参数归一化
@@ -52,8 +53,7 @@ case_builder/
 │   ├── rules.py       #   4 字段便携规则层 (.casebuilder/rules.yml: id/role/when/text)
 │   ├── catalog.py     #   轻量字典/菜单/角色目录 (仓库静态枚举 + --dict-file/--context-file)
 │   └── builder.py     #   ContextBuilder 双通道切片提取编排与兼容 Facade
-├── llm/               # Layer 3a: 模型网关与强类型领域契约
-│   ├── entities.py    #   FeatureAsset / SubUseCaseSpec / BusinessRuleEntity / TestCaseEntity / PageBehaviorPlan / Patch
+├── llm/               # Layer 3a: 模型网关与 Schema 编解码工具
 │   ├── schema.py      #   Pydantic Prompt 示例模板生成、紧凑校验错误压缩与弹性列表解析
 │   └── provider.py    #   OpenAI 兼容同步连接池网关 (tools XOR json_schema + RunTelemetry)
 ├── agent/             # Layer 3b: 单轨实证智能体内核

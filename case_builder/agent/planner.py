@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
 from ..context.models import EntryContext
-from ..llm.entities import BehaviorUnitPlan, PageBehaviorPlan
+from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..workspace import BackendSlice
 from .prompts import build_s1_decompose_prompt

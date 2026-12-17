@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..utils import is_path_within, render_numbered_lines
@@ -27,6 +28,7 @@ class GenericClientAdapter(IClientAdapter):
     def __init__(self, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None):
         self.dialect_profile = dialect_profile
         self._injected_index = repo_index
+        self._alias_lock = threading.Lock()
         self._ts_alias_cache: Dict[str, Tuple[str, int, str, List[Tuple[str, List[str]]]]] = {}
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
@@ -56,6 +58,7 @@ class GenericClientAdapter(IClientAdapter):
         cls,
         client_root: str,
         cache: Optional[Dict[str, Tuple[str, int, str, List[Tuple[str, List[str]]]]]] = None,
+        lock: Optional[threading.Lock] = None,
     ) -> Tuple[str, List[Tuple[str, List[str]]]]:
         client_abs = os.path.abspath(client_root)
         cfg_path = ""
@@ -69,10 +72,16 @@ class GenericClientAdapter(IClientAdapter):
                     mtime_ns = 0
                 cfg_path = cand
                 break
-        if cache is not None and client_abs in cache:
-            c_path, c_mtime, c_base, c_aliases = cache[client_abs]
-            if c_path == cfg_path and c_mtime == mtime_ns:
-                return c_base, c_aliases
+        if cache is not None:
+            if lock is not None:
+                with lock:
+                    cached = cache.get(client_abs)
+            else:
+                cached = cache.get(client_abs)
+            if cached is not None:
+                c_path, c_mtime, c_base, c_aliases = cached
+                if c_path == cfg_path and c_mtime == mtime_ns:
+                    return c_base, c_aliases
         base_url = "."
         aliases: List[Tuple[str, List[str]]] = []
         if cfg_path:
@@ -94,7 +103,11 @@ class GenericClientAdapter(IClientAdapter):
             except Exception:
                 pass
         if cache is not None:
-            cache[client_abs] = (cfg_path, mtime_ns, base_url, aliases)
+            if lock is not None:
+                with lock:
+                    cache[client_abs] = (cfg_path, mtime_ns, base_url, aliases)
+            else:
+                cache[client_abs] = (cfg_path, mtime_ns, base_url, aliases)
         return base_url, aliases
 
     @classmethod
@@ -105,6 +118,7 @@ class GenericClientAdapter(IClientAdapter):
         mod_path: str,
         *,
         alias_cache: Optional[Dict[str, Tuple[str, int, str, List[Tuple[str, List[str]]]]]] = None,
+        alias_lock: Optional[threading.Lock] = None,
     ) -> Optional[str]:
         if not mod_path:
             return None
@@ -116,7 +130,7 @@ class GenericClientAdapter(IClientAdapter):
             base_dir = os.path.dirname(os.path.join(client_abs, component_path))
             candidate_bases.append(os.path.normpath(os.path.join(base_dir, norm_mod)))
         else:
-            base_url, aliases = cls._load_ts_path_aliases(client_abs, cache=alias_cache)
+            base_url, aliases = cls._load_ts_path_aliases(client_abs, cache=alias_cache, lock=alias_lock)
             alias_root = os.path.normpath(os.path.join(client_abs, base_url))
             for pat, targets in aliases:
                 if "*" in pat:
@@ -154,6 +168,7 @@ class GenericClientAdapter(IClientAdapter):
         text: str,
         *,
         alias_cache: Optional[Dict[str, Tuple[str, int, str, List[Tuple[str, List[str]]]]]] = None,
+        alias_lock: Optional[threading.Lock] = None,
     ) -> Tuple[List[str], Dict[str, List[str]]]:
         if not component_path.lower().endswith(cls._SCRIPT_CAPABLE_EXTS):
             return [], {}
@@ -164,6 +179,15 @@ class GenericClientAdapter(IClientAdapter):
             active_idents = js_ast.extract_non_import_identifiers_ast(script_text, is_tsx=is_tsx)
         except Exception:
             return [], {}
+        if component_path.lower().endswith((".vue", ".svelte", ".astro")):
+            markup_only = ui_markup.strip_html_comments(re.sub(r"<script[^>]*>[\s\S]*?</script>", "", text, flags=re.I))
+            for tok in re.findall(r"[A-Za-z_$][\w$-]*", markup_only):
+                active_idents.add(tok)
+                if "-" in tok:
+                    parts = [p for p in tok.split("-") if p]
+                    if parts:
+                        active_idents.add("".join(p[:1].upper() + p[1:] for p in parts))
+                        active_idents.add(parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:]))
         mod_symbols: Dict[str, List[str]] = {}
         for mod_path, pairs in imp_info.get("named") or []:
             kept: List[str] = []
@@ -191,7 +215,7 @@ class GenericClientAdapter(IClientAdapter):
         components, apis = [], {}
         norm_self = component_path.replace("\\", "/")
         for mod_path, syms in mod_symbols.items():
-            rel = cls._resolve_import_path(client_root, component_path, mod_path, alias_cache=alias_cache)
+            rel = cls._resolve_import_path(client_root, component_path, mod_path, alias_cache=alias_cache, alias_lock=alias_lock)
             if not rel or rel == norm_self or ".test." in rel.lower() or ".spec." in rel.lower():
                 continue
             low = rel.lower()
@@ -253,10 +277,10 @@ class GenericClientAdapter(IClientAdapter):
         if not os.path.isfile(full):
             return rules
         text = self._read(full)
-        for _ in re.finditer(r"\brequired\s*[:=]\s*true\b", text):
+        if re.search(r"\brequired\s*[:=]\s*true\b", text):
             rules.validation_rules.append(f"[{os.path.basename(component_path)}] 存在必填约束 (required=true)")
         rules.aggregated_components, _ = self._resolve_local_imports(
-            client_root, component_path, text, alias_cache=self._ts_alias_cache
+            client_root, component_path, text, alias_cache=self._ts_alias_cache, alias_lock=self._alias_lock
         )
         norm_comp = component_path.replace("\\", "/")
         perm_dirs = list(getattr(getattr(self.dialect_profile, "ui_extraction", None), "permission_directives", None) or [])
@@ -327,7 +351,7 @@ class GenericClientAdapter(IClientAdapter):
         prefix_vars, ignored_pfxs = self._get_routing_hints()
         entry_text = self._read(full)
         components, _ = self._resolve_local_imports(
-            client_root, component_path, entry_text, alias_cache=self._ts_alias_cache
+            client_root, component_path, entry_text, alias_cache=self._ts_alias_cache, alias_lock=self._alias_lock
         )
 
         calls: List[NetworkCall] = []
@@ -352,7 +376,7 @@ class GenericClientAdapter(IClientAdapter):
                     calls.append(NetworkCall(method="GET" if m.group(1) else m.group(2).upper(), path=m.group(3), callee_name="http_call", api_file=cur_rel))
 
             _, apis = self._resolve_local_imports(
-                client_root, cur_rel, text, alias_cache=self._ts_alias_cache
+                client_root, cur_rel, text, alias_cache=self._ts_alias_cache, alias_lock=self._alias_lock
             )
             for api_rel, syms in apis.items():
                 api_full = os.path.join(client_root, api_rel)

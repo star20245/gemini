@@ -22,6 +22,9 @@ _CONTAINER_TAGS_SKIP = frozenset({
     "template", "div", "span", "p", "a", "i", "b", "em", "strong", "label", "img", "input",
     "select", "option", "table", "tr", "td", "th", "ul", "ol", "li", "br", "hr", "slot",
 })
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+})
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
 _TERNARY_RE = re.compile(r"""^(.+?)\?\s*(['"])([^'"]*)\2\s*:\s*(['"])([^'"]*)\4$""")
 _BOOL_EXPR_RE = re.compile(r"""^(!?)\s*([A-Za-z_$][\w$]*)(?:\s*(&&|\|\|)\s*(!?)\s*([A-Za-z_$][\w$]*))?$""")
@@ -316,7 +319,7 @@ def _scan_region_actions(
                 open_btn = (tag_low, attrs, line_no, m.end(), cur_container, this_hidden)
             continue
 
-        if not is_self_close:
+        if not is_self_close and tag_low not in _VOID_HTML_TAGS:
             stack.append((tag_low, _container_label_from_tag(tag_name, attrs), this_hidden))
 
     return actions
@@ -367,7 +370,7 @@ def iter_custom_tag_mounts(active_tpl: str) -> List[Tuple[str, str, str]]:
         outer = next((lbl for _, lbl in reversed(stack) if lbl and not lbl.startswith("插槽:")), "")
         if "-" in tag_low:
             mounts.append((tag_low, attr_str, outer))
-        if not is_self_close:
+        if not is_self_close and tag_low not in _VOID_HTML_TAGS:
             stack.append((tag_low, _container_label_from_tag(tag_name, _parse_attrs(attr_str))))
     return mounts
 

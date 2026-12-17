@@ -112,6 +112,7 @@ class PipelineOrchestrator:
                 project_root=self.project_root,
                 client_root=self.client_root,
                 repo_index=self.context.repo_index,
+                client_index=self.context.client_index,
                 graph_store=self.context.graph_store,
                 ledger=ledger,
                 focus_dir=os.path.dirname(entry.component_path or ""),
@@ -136,7 +137,12 @@ class PipelineOrchestrator:
         elif not asset.api_endpoint:
             asset.api_endpoint = ctx.net_summary
 
-        hash_files = set(ledger.get_observed_files()) | set(asset.agent_metadata.get("observed_files") or []) | set(ctx.ui_rules.aggregated_components)
+        hash_files = (
+            set(ledger.get_observed_files())
+            | set(asset.agent_metadata.get("observed_files") or [])
+            | set(ctx.ui_rules.aggregated_components)
+            | {nc.api_file for nc in ctx.network_calls if nc.api_file}
+        )
         asset.agent_metadata["evidence_hashes"] = self.context.repo_index.compute_hashes(
             hash_files, extra_roots=(self.client_root,)
         )

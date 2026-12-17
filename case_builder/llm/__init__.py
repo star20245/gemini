@@ -1,5 +1,5 @@
 """LLM domain entities, schema prompt/error utilities, and OpenAI-compatible provider."""
-from .entities import (
+from ..entities import (
     CRITIC_GATE_VERSION,
     AccessControlSpec,
     ApiContractEntity,

@@ -113,6 +113,14 @@ def is_path_within(base_dir: str, target_path: str) -> bool:
         return False
 
 
+def norm_rel_path(raw_path: str) -> str:
+    """Normalize a relative path to forward slashes and strip leading `./` segments without touching dotfiles."""
+    s = (raw_path or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def safe_resolve_within(
     bases: Sequence[str],
     raw_path: str,
@@ -139,7 +147,7 @@ def safe_resolve_within(
                 return str(base_res), rel, str(cand)
         return None
 
-    clean = norm.lstrip("./")
+    clean = norm_rel_path(norm).lstrip("/")
     if not clean or ".." in clean.split("/"):
         return None
     for base in bases:

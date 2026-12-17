@@ -317,3 +317,85 @@ def test_graph_store_prunes_snake_case_leaf_accessors_and_preserves_wrappers(tmp
     assert {"create_order", "get_current_user", "load_authenticated_user", "get_order_summary"} <= names
 
 
+def test_norm_rel_path_and_safe_resolve_preserve_dotfiles(tmp_path: Path):
+    """norm_rel_path and safe_resolve_within strip leading './' without corrupting dotfile prefixes."""
+    from case_builder.utils import norm_rel_path, safe_resolve_within
+
+    assert norm_rel_path("./.casebuilder/entries.json") == ".casebuilder/entries.json"
+    assert norm_rel_path("././.github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert norm_rel_path(".eslintrc.js") == ".eslintrc.js"
+
+    dot_file = tmp_path / ".casebuilder" / "entries.json"
+    dot_file.parent.mkdir(parents=True)
+    dot_file.write_text("{}", encoding="utf-8")
+
+    hit = safe_resolve_within([str(tmp_path)], "./.casebuilder/entries.json", require_file=True)
+    assert hit is not None and hit[1] == ".casebuilder/entries.json"
+    assert safe_resolve_within([str(tmp_path)], "../escape.json", require_file=False) is None
+
+
+def test_repo_index_split_repo_compute_hashes_and_is_fresh(tmp_path: Path):
+    """Split frontend/backend directories outside project_root compute clean hashes and pass is_fresh."""
+    backend = tmp_path / "backend"
+    frontend = tmp_path / "frontend"
+    (backend / "src").mkdir(parents=True)
+    (frontend / "src" / "views").mkdir(parents=True)
+    be_file = backend / "src" / "OrderCtrl.java"
+    fe_file = frontend / "src" / "views" / "OrderView.vue"
+    be_file.write_text("class OrderCtrl {}\n", encoding="utf-8")
+    fe_file.write_text("<template><button>Save</button></template>\n", encoding="utf-8")
+
+    ridx = RepoIndex(str(backend))
+    hashes = ridx.compute_hashes(["src/OrderCtrl.java", "src/views/OrderView.vue"], extra_roots=(str(frontend),))
+    assert "src/OrderCtrl.java" in hashes
+    assert "src/views/OrderView.vue" in hashes
+    assert all(".." not in k for k in hashes)
+    assert ridx.is_fresh(hashes, extra_roots=(str(frontend),)) is True
+
+    fe_file.write_text("<template><button>Save V2</button></template>\n", encoding="utf-8")
+    assert ridx.is_fresh(hashes, extra_roots=(str(frontend),)) is False
+
+
+def test_graph_store_enclosing_exact_path_readonly_and_no_premature_3500_truncation(tmp_path: Path):
+    """find_enclosing_node prefers exact file_path over basename collision, db_session is read-only, and snippets are not prematurely cut at 3500 chars."""
+    import pytest
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    db_path = db_dir / "codegraph.db"
+    (tmp_path / "backend").mkdir()
+    big_method = "\n".join(f"    int line_{i} = {i}; // padding_for_large_method_body_test" for i in range(1, 121))
+    (tmp_path / "backend" / "BigService.java").write_text(big_method + "\n", encoding="utf-8")
+    assert len(big_method) > 4500
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("a:fn", "method", "handleA", "a.handleA", "src/views/a/index.vue", "vue", 1, 20),
+            ("b:fn", "method", "handleB", "b.handleB", "src/views/b/index.vue", "vue", 5, 10),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    # Exact path must beat tighter span in another directory with same basename 'index.vue'
+    assert store.find_enclosing_node("src/views/a/index.vue", 7) == (1, 20)
+    assert store.find_enclosing_node("src/views/b/index.vue", 7) == (5, 10)
+
+    # db_session opens SQLite in read-only mode
+    with store.db_session() as ro_conn:
+        assert ro_conn is not None
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute("DELETE FROM nodes")
+
+    # _read_source_snippet preserves full lines without premature 3500-char cutoff
+    snip = store._read_source_snippet("backend/BigService.java", 1, 120)
+    assert len(snip) > 4500
+    assert "line_120" in snip
+
+
+

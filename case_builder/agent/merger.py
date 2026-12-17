@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..config import ProgressivePolicy
 from ..context.models import EntryContext
-from ..llm.entities import (
+from ..entities import (
     AccessControlSpec,
     ApiContractEntity,
     BehaviorUnitPlan,
@@ -17,7 +17,7 @@ from ..llm.entities import (
     TableSchemaEntity,
     TestCaseEntity,
 )
-from .critic import CriticFinding, CriticReport
+from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
 
 _BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
 
@@ -481,6 +481,8 @@ class AssetMerger:
         }
         merged_critic.rule_lint_summary = merged_rule_lint
         merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
+        if ctx.ui_rules.actions:
+            merged_critic.merge(check_missing_ui_buttons(merged_asset, ctx))
         sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
         valid_global_ids = {r.rule_id.upper() for r in merged_rules}
         covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids

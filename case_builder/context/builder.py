@@ -21,8 +21,8 @@ from ..frontend import (
     resolve_client_root,
     resolve_project_root,
 )
-from ..llm.entities import AccessControlSpec, ApiContractEntity, FeatureAsset
-from ..utils import is_path_within
+from ..entities import AccessControlSpec, ApiContractEntity, FeatureAsset
+from ..utils import is_path_within, norm_rel_path
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 from .catalog import DictCatalog, load_catalog
 from .formatter import SliceFormatter
@@ -103,7 +103,7 @@ def detect_anomalies(
                 message=f"后端存在 {len(registered_routes)} 条注册路由，但本页接口 ({eps}) 未匹配到后端切片，请用 `codegraph_explore` 查证。",
             ))
 
-    if any("已截断" in sn for sn in ui_rules.raw_snippets):
+    if any(sb.truncated for sb in ui_rules.source_blocks):
         signals.append(AnomalySignal(
             code="ANOMALY_TRUNCATED_SOURCE", severity="LOW",
             message="部分前端源码切片已按预算截断，如涉及深层校验或状态分支请用 `read_code_lines` 定向补读。",
@@ -239,21 +239,21 @@ class ContextBuilder:
         self.progressive = ProgressiveProjector(self)
 
     def _to_project_rel(self, client_rel: str) -> str:
-        raw = (client_rel or "").replace("\\", "/").lstrip("./")
+        raw = norm_rel_path(client_rel)
         if not raw:
             return ""
         if os.path.abspath(self.client_root) != os.path.abspath(self.project_root):
             rel = os.path.relpath(os.path.join(self.client_root, raw), self.project_root).replace("\\", "/")
-            return "" if rel.startswith("..") else rel.lstrip("./")
+            return "" if rel.startswith("..") else norm_rel_path(rel)
         return raw
 
     def _to_client_rel(self, proj_rel: str) -> str:
-        raw = (proj_rel or "").replace("\\", "/").lstrip("./")
+        raw = norm_rel_path(proj_rel)
         if not raw:
             return ""
         if os.path.abspath(self.client_root) != os.path.abspath(self.project_root):
             rel = os.path.relpath(os.path.join(self.project_root, raw), self.client_root).replace("\\", "/")
-            return raw if rel.startswith("..") else rel.lstrip("./")
+            return raw if rel.startswith("..") else norm_rel_path(rel)
         return raw
 
     def scan_entries(self) -> List[ClientEntry]:
@@ -297,13 +297,13 @@ class ContextBuilder:
                     if not raw.strip():
                         continue
                     s = raw[3:].strip().split(" -> ", 1)[-1].strip() if cmd[1] == "status" else raw.strip()
-                    norm = s.strip('"').replace("\\", "/").lstrip("./")
+                    norm = norm_rel_path(s.strip('"'))
                     if norm:
                         changed.add(norm)
                         abs_p = os.path.abspath(os.path.join(git_root, norm.replace("/", os.sep)))
                         rel_p = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
                         if not rel_p.startswith(".."):
-                            changed.add(rel_p.lstrip("./"))
+                            changed.add(norm_rel_path(rel_p))
             except Exception:
                 continue
         return changed
@@ -316,7 +316,7 @@ class ContextBuilder:
         client_pfx = "" if client_pfx in (".", "") else client_pfx.strip("/") + "/"
 
         def _norm_c(rel: str) -> Set[str]:
-            r = (rel or "").replace("\\", "/").lstrip("./")
+            r = norm_rel_path(rel)
             return {r, f"{client_pfx}{r}"} if client_pfx else {r}
 
         affected: List[ClientEntry] = []

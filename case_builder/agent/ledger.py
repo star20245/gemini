@@ -9,8 +9,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
-from ..llm.entities import CodeAnchor
-from ..utils import safe_resolve_within
+from ..entities import CodeAnchor
+from ..utils import is_path_within, norm_rel_path, safe_resolve_within
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
 
@@ -68,18 +68,15 @@ class SourceLedger:
         for sb in ctx.ui_rules.source_blocks:
             if not sb.rel_path:
                 continue
-            sb_files.add(sb.rel_path.replace("\\", "/"))
+            sb_files.add(norm_rel_path(sb.rel_path))
             ledger.register(
                 sb.rel_path,
                 start_line=sb.start_line,
                 end_line=sb.end_line,
                 origin="initial",
             )
-        if ctx.entry.component_path and ctx.entry.component_path.replace("\\", "/") not in sb_files:
+        if ctx.entry.component_path and norm_rel_path(ctx.entry.component_path) not in sb_files:
             ledger.register(ctx.entry.component_path, origin="initial")
-        for call in ctx.network_calls:
-            if call.api_file:
-                ledger.register(call.api_file, origin="initial")
         for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
             if inc_ranges is None:
                 ledger.register(inc_file, origin="initial")
@@ -98,7 +95,7 @@ class SourceLedger:
         if hit:
             return hit[2]
         if not os.path.isabs(raw):
-            clean = raw.replace("\\", "/").lstrip("./")
+            clean = norm_rel_path(raw)
             cname = os.path.basename(self.client_root).strip("/\\")
             if cname and clean.startswith(cname + "/"):
                 if hit2 := safe_resolve_within(bases, clean[len(cname) + 1:], require_file=True):
@@ -116,15 +113,14 @@ class SourceLedger:
         raw = (path or "").strip().replace("\\", "/")
         if not raw:
             return None
-        norm_rel = raw.lstrip("./")
+        norm_rel = norm_rel_path(raw)
         abs_p = self.safe_resolve(raw) if self.on_disk else None
         key_path = Path(abs_p).resolve() if abs_p else Path(norm_rel)
 
-        if abs_p and self.project_root:
-            try:
-                norm_rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
-            except ValueError:
-                pass
+        if abs_p and self.project_root and is_path_within(self.project_root, abs_p):
+            norm_rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        elif abs_p and self.client_root and is_path_within(self.client_root, abs_p):
+            norm_rel = os.path.relpath(abs_p, self.client_root).replace("\\", "/")
 
         span: Optional[Tuple[int, int]] = None
         if start_line is not None and start_line > 0:
@@ -172,7 +168,7 @@ class SourceLedger:
 
     def is_tool_range_covered(self, path: str, start: int, end: int) -> bool:
         abs_p = self.safe_resolve(path) if self.on_disk else None
-        key_path = Path(abs_p).resolve() if abs_p else Path((path or "").replace("\\", "/").lstrip("./"))
+        key_path = Path(abs_p).resolve() if abs_p else Path(norm_rel_path(path))
         with self._lock:
             spans = self.merge_spans(self._tool_ranges.get(key_path, ()))
         return any(rs <= start and end <= re_ln for rs, re_ln in spans)
@@ -205,7 +201,7 @@ class SourceLedger:
                     cand = Path(abs_p).resolve()
                     if cand in self._observed_paths:
                         return cand
-            p = Path(raw.lstrip("./"))
+            p = Path(norm_rel_path(raw))
             if p in self._observed_paths:
                 return p
             cands = self._by_name.get(p.name, set())

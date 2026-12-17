@@ -6,7 +6,7 @@ import io
 from typing import Dict, List, Optional
 
 from ..context.catalog import DictCatalog
-from ..llm.entities import FeatureAsset
+from ..entities import FeatureAsset
 from ..utils import atomic_write_json, atomic_write_text
 
 

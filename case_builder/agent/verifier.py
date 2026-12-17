@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ..context.rules import ProjectRule, format_rules_prompt, load_rules, match_rules
-from ..llm.entities import CodeAnchor, FeatureAsset
+from ..entities import CodeAnchor, FeatureAsset
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..llm.schema import parse_model_list_resilient
 from ..utils import LLMBaseModel

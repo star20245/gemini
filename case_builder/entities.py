@@ -6,8 +6,8 @@ import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import Field, model_validator
 
-from ..languages import CODE_FILE_PATTERN
-from ..utils import LLMBaseModel
+from .languages import CODE_FILE_PATTERN
+from .utils import LLMBaseModel
 
 CRITIC_GATE_VERSION = "5"
 
