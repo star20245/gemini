@@ -177,7 +177,29 @@ def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: P
         encoding="utf-8",
     )
     (tmp_path / "src" / "views" / "item" / "localApi.js").write_text(
-        "export const ping = () => '/api/item/ping';\n",
+        "import request from '@/utils/request';\n"
+        "export const ping = () => request.post('/api/item/ping');\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "remote.js").write_text(
+        "import request from '@/utils/request';\n"
+        "export const fetchRemote = () => request.get('/api/item/remote');\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "serviceColumns.ts").write_text(
+        "export const svcCols = [{ prop: 'svc', label: '服务项' }];\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "requestFormRules.ts").write_text(
+        "export const reqRules = { name: [{ required: true }] };\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "capitalConfig.js").write_text(
+        "export const capCfg = [{ prop: 'cap', label: '资本金' }];\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "deadConfig.js").write_text(
+        "export const neverUsed = [{ prop: 'x', label: '死导入' }];\n",
         encoding="utf-8",
     )
     (tmp_path / "src" / "views" / "item" / "config.js").write_text(
@@ -202,16 +224,22 @@ def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: P
         "import itemApi from '@/api/itemApi'\n"
         "import { tableCol } from './config'\n"
         "import { extraCols } from './sub/columns'\n"
+        "import { svcCols } from './serviceColumns'\n"
+        "import { reqRules } from './requestFormRules'\n"
+        "import { capCfg } from './capitalConfig'\n"
+        "import {\n  neverUsed,\n} from './deadConfig'\n"
         "import { ping } from './localApi'\n"
+        "import { fetchRemote } from './remote'\n"
         "import { sharedUtil } from '../shared'\n"
         "import { sharedUtil as esc } from './../shared'\n"
         "export default {\n"
-        "  data() { return { tableCol, extraCols, isEdit: false } },\n"
+        "  data() { return { tableCol, extraCols, svcCols, reqRules, capCfg, isEdit: false } },\n"
         "  methods: {\n"
         "    submit(payload) {\n"
         "      // itemApi.oldDelete(1)\n"
+        "      this.itemApi.unused(99);\n"
         "      const fn = this.isEdit ? itemApi.update : itemApi.save;\n"
-        "      return fn(payload) || ping() || sharedUtil() || esc();\n"
+        "      return fn(payload) || ping() || fetchRemote() || sharedUtil() || esc();\n"
         "    }\n"
         "  }\n"
         "}\n"
@@ -231,9 +259,37 @@ def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: P
     block_paths = {b.rel_path for b in ui.source_blocks}
     assert "src/views/item/config.js" in block_paths
     assert "src/views/item/sub/columns.ts" in block_paths
+    assert "src/views/item/serviceColumns.ts" in block_paths
+    assert "src/views/item/requestFormRules.ts" in block_paths
+    assert "src/views/item/capitalConfig.js" in block_paths
     assert "src/views/item/localApi.js" not in block_paths
+    assert "src/views/item/remote.js" not in block_paths
+    assert "src/views/item/deadConfig.js" not in block_paths
     assert "src/views/item/unimported.js" not in block_paths
     assert "src/views/shared.js" not in block_paths
     cfg_block = next(b for b in ui.source_blocks if b.rel_path == "src/views/item/config.js")
     assert cfg_block.start_line == 2
     assert "ITEM_STATUS" in ui.referenced_dict_codes
+
+    # Shared companion config budget (15,000 chars) bounds snippet expansion across many large modules.
+    big_dir = tmp_path / "src" / "views" / "many"
+    big_dir.mkdir(parents=True)
+    imports = []
+    names = []
+    for idx in range(5):
+        (big_dir / f"cfg{idx}.js").write_text(
+            f"export const c{idx} = [\n" + "".join(f"  'row_{j:03d}_" + "x" * 80 + "',\n" for j in range(60)) + "];\n",
+            encoding="utf-8",
+        )
+        imports.append(f"import {{ c{idx} }} from './cfg{idx}'")
+        names.append(f"c{idx}")
+    (big_dir / "index.vue").write_text(
+        "<template><div /></template>\n<script>\n"
+        + "\n".join(imports)
+        + f"\nexport default {{ data() {{ return {{ {', '.join(names)} }} }} }}\n</script>\n",
+        encoding="utf-8",
+    )
+    big_ui = adapter.extract_ui_rules(str(tmp_path), "src/views/many/index.vue")
+    cfg_blocks = [b for b in big_ui.source_blocks if b.title == "配置文件"]
+    assert 1 <= len(cfg_blocks) <= 4
+    assert sum(len(s) for s in big_ui.raw_snippets if "配置文件" in s) <= 18000
