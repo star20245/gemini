@@ -169,6 +169,55 @@ class VueAdapter(IClientAdapter):
         hit = self._resolve_file(client_root, current_dir, import_spec, (".vue", f"{os.sep}index.vue"))
         return hit if (hit and hit.endswith(".vue")) else None
 
+    @staticmethod
+    def _is_api_module_spec(mod: str) -> bool:
+        ml = (mod or "").lower()
+        return (
+            any(k in ml for k in ("/api", "/service", "/services", "/request", "/requests", "/http"))
+            or any(k in os.path.basename(ml) for k in ("api", "service", "request", "http"))
+        )
+
+    def _collect_local_script_imports(self, client_root: str, current_dir: str, comp_content: str) -> List[str]:
+        """Resolve same-directory / nested relative `./*.js|ts` non-API companion modules via ES import AST."""
+        script_src = self._extract_script_block(comp_content)
+        if not script_src:
+            return []
+        imp = js_ast.extract_es_imports_ast(script_src)
+        specs = list(
+            dict.fromkeys(
+                [
+                    *(mod for mod, _ in imp["named"]),
+                    *(mod for _, mod in imp["default_or_ns"]),
+                    *imp["dynamic"],
+                ]
+            )
+        )
+        base_real = os.path.realpath(current_dir)
+        resolved: List[str] = []
+        seen: Set[str] = set()
+        for mod in specs:
+            if not mod or not mod.startswith("./") or self._is_api_module_spec(mod):
+                continue
+            hit = self._resolve_file(
+                client_root,
+                current_dir,
+                mod,
+                (".js", ".ts", f"{os.sep}index.js", f"{os.sep}index.ts"),
+            )
+            if not hit or not hit.lower().endswith((".js", ".ts")):
+                continue
+            hit_real = os.path.realpath(hit)
+            try:
+                if os.path.commonpath([base_real, hit_real]) != base_real:
+                    continue
+            except ValueError:
+                continue
+            norm_hit = os.path.normpath(hit)
+            if norm_hit not in seen:
+                seen.add(norm_hit)
+                resolved.append(norm_hit)
+        return resolved
+
     def _get_global_component_index(self, client_root: str) -> Dict[str, str]:
         with self._cache_lock:
             if client_root in self._global_comp_cache:
@@ -534,7 +583,7 @@ class VueAdapter(IClientAdapter):
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
         rem_tpl = 4000
         seen: Set[str] = set()
-        extra_cfgs = list(dict.fromkeys(["custom.js", "custom.ts", "config.js", "rules.js", *(getattr(ui_d, "field_config_files", None) or [])]))
+        configured_cfgs = list(dict.fromkeys(f for f in (getattr(ui_d, "field_config_files", None) or []) if f))
 
         for vrel in [component_path] + child_rels:
             vfull = os.path.join(client_root, vrel)
@@ -544,9 +593,20 @@ class VueAdapter(IClientAdapter):
             comp_content = self._read_text(client_root, vfull)
             vdir = os.path.dirname(vfull)
             self._extract_dict_and_permission_refs(comp_content, rules)
-            for ename in extra_cfgs:
-                ep = os.path.join(vdir, ename)
-                if os.path.isfile(ep) and ep not in seen:
+            companion_scripts = list(
+                dict.fromkeys(
+                    [
+                        *self._collect_local_script_imports(client_root, vdir, comp_content),
+                        *(
+                            os.path.normpath(os.path.join(vdir, ename))
+                            for ename in configured_cfgs
+                            if os.path.isfile(os.path.join(vdir, ename))
+                        ),
+                    ]
+                )
+            )
+            for ep in companion_scripts:
+                if ep not in seen:
                     seen.add(ep)
                     self._extract_dict_and_permission_refs(self._read_text(client_root, ep), rules)
 
@@ -583,22 +643,29 @@ class VueAdapter(IClientAdapter):
                         joined += "\n... (源码已截断，可按文件补查)"
                     rules.raw_snippets.append(f"### 组件脚本 ({vrel})\n```javascript\n{joined}\n```")
 
-            for ename in ("custom.js", "custom.ts"):
-                ep = os.path.join(vdir, ename)
-                if os.path.isfile(ep):
-                    erel = os.path.relpath(ep, client_root).replace("\\", "/")
-                    tag = f"### 配置文件 ({erel})"
-                    if any(tag in s for s in rules.raw_snippets):
-                        continue
-                    clines = self._read_text(client_root, ep).splitlines()
-                    while clines and not clines[0].strip():
-                        clines.pop(0)
-                    while clines and not clines[-1].strip():
-                        clines.pop()
-                    if clines:
-                        cex, cend, ctrunc = render_numbered_lines(clines, start_line=1, char_budget=5000, truncation_hint="// ... (custom.js 已截断)")
-                        rules.raw_snippets.append(f"{tag}\n```javascript\n{cex}\n```")
-                        rules.source_blocks.append(SourceBlockSpec(rel_path=erel, title="配置文件", lang="javascript", start_line=1, end_line=cend, truncated=ctrunc))
+            for ep in companion_scripts:
+                erel = os.path.relpath(ep, client_root).replace("\\", "/")
+                tag = f"### 配置文件 ({erel})"
+                if any(tag in s for s in rules.raw_snippets):
+                    continue
+                clines = self._read_text(client_root, ep).splitlines()
+                cstart = 1
+                while clines and not clines[0].strip():
+                    clines.pop(0)
+                    cstart += 1
+                while clines and not clines[-1].strip():
+                    clines.pop()
+                if clines:
+                    clang = "typescript" if erel.lower().endswith(".ts") else "javascript"
+                    cex, cend, ctrunc = render_numbered_lines(
+                        clines,
+                        start_line=1,
+                        display_start_line=cstart,
+                        char_budget=5000,
+                        truncation_hint=f"// ... ({os.path.basename(erel)} 已截断)",
+                    )
+                    rules.raw_snippets.append(f"{tag}\n```{clang}\n{cex}\n```")
+                    rules.source_blocks.append(SourceBlockSpec(rel_path=erel, title="配置文件", lang=clang, start_line=cstart, end_line=cend, truncated=ctrunc))
         return rules
 
     def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
@@ -618,7 +685,11 @@ class VueAdapter(IClientAdapter):
             script_body = re.sub(r"^\s*import\b[^;\n]*;?", "", script_src, flags=re.M)
             script_body = re.sub(r"//[^\n]*|/\*.*?\*/", "", script_body, flags=re.S)
             tpl_blocks = self._extract_tag_blocks_with_lines(src_text, "template")
-            template_src = "\n".join(ln for _, lines in tpl_blocks for ln in lines) if tpl_blocks else ""
+            template_src = (
+                re.sub(r"<!--.*?-->", "", "\n".join(ln for _, lines in tpl_blocks for ln in lines), flags=re.S)
+                if tpl_blocks
+                else ""
+            )
             usage_corpus = f"{script_body}\n{template_src}"
             clean_body = re.sub(
                 r"\b(?:methods|watch|props|components)\s*:\s*\{\s*\}|data\s*\(\)\s*\{\s*return\s*\{\s*\}\s*;?\s*\}|(?:created|mounted)\s*\(\)\s*\{\s*\}",
@@ -633,7 +704,7 @@ class VueAdapter(IClientAdapter):
             targets: List[Tuple[str, List[str]]] = []
             for mod, specs in imp["named"]:
                 ml = mod.lower()
-                if any(k in ml for k in ("/api", "/service", "/services", "/request", "/requests", "/http")) or any(k in os.path.basename(ml) for k in ("api", "service", "request", "http")) or mod.startswith("."):
+                if self._is_api_module_spec(mod) or mod.startswith("."):
                     used_fns = [
                         orig for orig, local in specs
                         if orig and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(local or orig)}(?![A-Za-z0-9_$])", usage_corpus)
@@ -649,9 +720,15 @@ class VueAdapter(IClientAdapter):
                     if fns:
                         targets.append((mod, fns))
             for alias, mod in imp["default_or_ns"]:
-                ml = mod.lower()
-                if not mod.endswith(".vue") and (any(k in ml for k in ("/api", "/service", "/services", "/request", "/requests", "/http")) or any(k in os.path.basename(ml) for k in ("api", "service", "request", "http")) or mod.startswith(".")):
-                    used = list(dict.fromkeys(re.findall(rf"\b{re.escape(alias)}\.([A-Za-z_$][\w$]*)\s*\(", src_text)))
+                if not mod.endswith(".vue") and (self._is_api_module_spec(mod) or mod.startswith(".")):
+                    used = list(
+                        dict.fromkeys(
+                            re.findall(
+                                rf"(?<![A-Za-z0-9_$]){re.escape(alias)}\.([A-Za-z_$][\w$]*)(?![A-Za-z0-9_$])",
+                                usage_corpus,
+                            )
+                        )
+                    )
                     if used:
                         targets.append((mod, used))
             for mod, fns in targets:

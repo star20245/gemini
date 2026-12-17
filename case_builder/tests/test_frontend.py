@@ -155,3 +155,85 @@ def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(
     assert "RealBody" in joined_snippets or any("RealBody.vue" in c for c in ui.aggregated_components)
     assert "custom.js" in joined_snippets or any("custom.js" in c for c in ui.aggregated_components)
     assert not any("detail.vue" in c for c in ui.aggregated_components)
+
+
+def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: Path):
+    """Default-imported API member references without `(` (e.g. ternary/callback) are resolved while
+    commented-out calls are ignored; AST-imported local non-API `./*.js` configs attach automatically
+    without filename hardcoding, excluding local API modules and parent `../` escapes."""
+    from case_builder.frontend import VueAdapter
+
+    (tmp_path / "src" / "api").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "item" / "sub").mkdir(parents=True)
+
+    (tmp_path / "src" / "api" / "itemApi.js").write_text(
+        "import request from '@/utils/request';\n"
+        "export default {\n"
+        "  save(data) { return request.post('/api/item/save', data); },\n"
+        "  update(data) { return request.post('/api/item/update', data); },\n"
+        "  oldDelete(id) { return request.post('/api/item/oldDelete', id); },\n"
+        "  unused(id) { return request.post('/api/item/unused', id); },\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "localApi.js").write_text(
+        "export const ping = () => '/api/item/ping';\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "config.js").write_text(
+        "\nexport const tableCol = [{ prop: 'name', label: '名称', dictCode: 'ITEM_STATUS' }];\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "sub" / "columns.ts").write_text(
+        "export const extraCols = [{ prop: 'code', label: '编码' }];\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "unimported.js").write_text(
+        "export const dead = 1;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "shared.js").write_text(
+        "export const sharedUtil = () => {};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "views" / "item" / "index.vue").write_text(
+        "<template><!-- itemApi.oldDelete() --><button @click='submit'>保存</button></template>\n"
+        "<script>\n"
+        "import itemApi from '@/api/itemApi'\n"
+        "import { tableCol } from './config'\n"
+        "import { extraCols } from './sub/columns'\n"
+        "import { ping } from './localApi'\n"
+        "import { sharedUtil } from '../shared'\n"
+        "import { sharedUtil as esc } from './../shared'\n"
+        "export default {\n"
+        "  data() { return { tableCol, extraCols, isEdit: false } },\n"
+        "  methods: {\n"
+        "    submit(payload) {\n"
+        "      // itemApi.oldDelete(1)\n"
+        "      const fn = this.isEdit ? itemApi.update : itemApi.save;\n"
+        "      return fn(payload) || ping() || sharedUtil() || esc();\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+
+    adapter = VueAdapter()
+    calls, _ = adapter.extract_network_calls_with_unresolved(str(tmp_path), "src/views/item/index.vue")
+    paths = {c.path for c in calls}
+    assert "/api/item/save" in paths
+    assert "/api/item/update" in paths
+    assert "/api/item/oldDelete" not in paths
+    assert "/api/item/unused" not in paths
+
+    ui = adapter.extract_ui_rules(str(tmp_path), "src/views/item/index.vue")
+    block_paths = {b.rel_path for b in ui.source_blocks}
+    assert "src/views/item/config.js" in block_paths
+    assert "src/views/item/sub/columns.ts" in block_paths
+    assert "src/views/item/localApi.js" not in block_paths
+    assert "src/views/item/unimported.js" not in block_paths
+    assert "src/views/shared.js" not in block_paths
+    cfg_block = next(b for b in ui.source_blocks if b.rel_path == "src/views/item/config.js")
+    assert cfg_block.start_line == 2
+    assert "ITEM_STATUS" in ui.referenced_dict_codes
