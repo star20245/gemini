@@ -21,7 +21,7 @@
 3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
    阐述零改源码接入 React / Next.js / Vue / Tauri / JavaFX / Qt / WPF 等多端工程（含 `.casebuilder/entries.json` 声明式清单）、`.casebuilder.yml` 五段声明式配置、`DictCatalog` 轻量字典/菜单/角色目录，以及 `.casebuilder/rules.yml` 4 字段便携规则层。
 4. **[离线体检、黄金基准与发布评测 (`docs/04-audit-and-benchmarks.md`)](docs/04-audit-and-benchmarks.md)**  
-   阐述 0-Token `code2req audit` 守恒探针（`INV-00/01/02/04/05`）与根因聚类、4 套黄金基准防回归门禁、`run_summary.json` 质量/账单/慢页诊断及 `docs/benchmarks/` 基准归档索引。
+   阐述 0-Token `code2req audit` 守恒探针（`INV-00/01/02/04/05`）与根因聚类、6 套黄金基准防回归门禁、`run_summary.json` 质量/账单/慢页诊断及 `docs/benchmarks/` 基准归档索引。
 5. **[页面粒度上限与渐进式演进分析 (`docs/05-granularity-limits-and-evolution.md`)](docs/05-granularity-limits-and-evolution.md)**  
    阐述复杂页面粒度上限与 `S0` 事实索引、`S1` 动作单元拆解（`PageBehaviorPlan`）、并行单元取证与 `S4` 确定性合并设计。
 
@@ -69,7 +69,7 @@ case_builder/
 ├── store/             # Layer 4a: 交付隔离仓储与多格式导出
 │   ├── repository.py  #   O(1) 增量落盘、drafts/ 驳回隔离与撤回、离线重导出
 │   └── exporters.py   #   Markdown / JSON / CSV 统一导出器 (含数据字典锚点联跳)
-├── audit.py           # Layer 4b: 离线全仓体检、基线回归对比与 4 套黄金基准门禁
+├── audit.py           # Layer 4b: 离线全仓体检、基线回归对比与 6 套黄金基准门禁
 ├── pipeline.py        # Layer 4b: 同步并发调度器 (ThreadPoolExecutor、内容寻址 --resume、progressive_index、run.log/summary)
 └── cli.py             # Layer 4b: 5 个核心子命令: scan | build | all | export | audit
 ```
@@ -116,7 +116,7 @@ python run_builder.py export --project /path/to/repo
 # 运行全部单元测试与架构净度守卫
 pytest -q
 
-# 运行 4 套脱敏黄金基准回归门禁
+# 运行 6 套脱敏黄金基准回归门禁
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 

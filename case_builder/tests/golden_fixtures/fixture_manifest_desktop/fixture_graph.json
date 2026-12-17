@@ -1,0 +1,21 @@
+{
+  "nodes": [
+    {"id": "r:query", "kind": "route", "name": "POST /tasks/query", "file_path": "backend/TaskController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "r:start", "kind": "route", "name": "POST /tasks/startTransfer", "file_path": "backend/TaskController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "r:cancel", "kind": "route", "name": "POST /tasks/cancel", "file_path": "backend/TaskController.java", "language": "java", "start_line": 9, "end_line": 11},
+    {"id": "m:query", "kind": "method", "name": "query", "file_path": "backend/TaskController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:start", "kind": "method", "name": "startTransfer", "file_path": "backend/TaskController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "m:cancel", "kind": "method", "name": "cancel", "file_path": "backend/TaskController.java", "language": "java", "start_line": 9, "end_line": 11},
+    {"id": "m:select", "kind": "method", "name": "selectList", "file_path": "backend/TaskMapper.java", "language": "java", "start_line": 3, "end_line": 3},
+    {"id": "m:insert", "kind": "method", "name": "insert", "file_path": "backend/TaskMapper.java", "language": "java", "start_line": 4, "end_line": 4},
+    {"id": "m:update", "kind": "method", "name": "updateStatus", "file_path": "backend/TaskMapper.java", "language": "java", "start_line": 5, "end_line": 5}
+  ],
+  "edges": [
+    {"source": "r:query", "target": "m:query", "kind": "references"},
+    {"source": "m:query", "target": "m:select", "kind": "calls"},
+    {"source": "r:start", "target": "m:start", "kind": "references"},
+    {"source": "m:start", "target": "m:insert", "kind": "calls"},
+    {"source": "r:cancel", "target": "m:cancel", "kind": "references"},
+    {"source": "m:cancel", "target": "m:update", "kind": "calls"}
+  ]
+}

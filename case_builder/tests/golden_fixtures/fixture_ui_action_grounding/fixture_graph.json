@@ -1,0 +1,21 @@
+{
+  "nodes": [
+    {"id": "r:list", "kind": "route", "name": "POST /catalog/list", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "r:create", "kind": "route", "name": "POST /catalog/create", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "r:dead", "kind": "route", "name": "GET /catalog/deadStats", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 9, "end_line": 11},
+    {"id": "m:list", "kind": "method", "name": "list", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 3, "end_line": 5},
+    {"id": "m:create", "kind": "method", "name": "create", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 6, "end_line": 8},
+    {"id": "m:dead", "kind": "method", "name": "deadStats", "file_path": "backend/CatalogController.java", "language": "java", "start_line": 9, "end_line": 11},
+    {"id": "m:sel", "kind": "method", "name": "selectList", "file_path": "backend/CatalogMapper.java", "language": "java", "start_line": 3, "end_line": 3},
+    {"id": "m:ins", "kind": "method", "name": "insert", "file_path": "backend/CatalogMapper.java", "language": "java", "start_line": 4, "end_line": 4},
+    {"id": "m:stat", "kind": "method", "name": "selectStats", "file_path": "backend/CatalogMapper.java", "language": "java", "start_line": 5, "end_line": 5}
+  ],
+  "edges": [
+    {"source": "r:list", "target": "m:list", "kind": "references"},
+    {"source": "m:list", "target": "m:sel", "kind": "calls"},
+    {"source": "r:create", "target": "m:create", "kind": "references"},
+    {"source": "m:create", "target": "m:ins", "kind": "calls"},
+    {"source": "r:dead", "target": "m:dead", "kind": "references"},
+    {"source": "m:dead", "target": "m:stat", "kind": "calls"}
+  ]
+}

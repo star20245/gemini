@@ -27,13 +27,13 @@ python run_builder.py audit --project /path/to/repo --baseline baseline_audit.js
 | **INV-04** | `INV04_CONTROLLER_STARVATION` | 入口层 Controller / Service 源码片段在预算裁剪后的留存率 `< 90%`。 |
 | **INV-05** | `INV05_ANOMALY_*` | 统计全仓触发 `ANOMALY_ZERO_API`、`ANOMALY_PARTIAL_API_LOSS` 或 `ANOMALY_SHELL_COMPONENT` 的受影响入口与样本证据。 |
 
-`compare_audit_reports()` 对比基线与当前报告时，严格校验 `matched_be_entries`、`matched_unique_routes`、`entries_with_tables`、`total_unique_tables`、`unique_dict_codes` 与 `controller_survival_rate` 不得退化，且扇出上限与高危异常计数不得恶化。
+`compare_audit_reports()` 对比基线与当前报告时，严格校验 `matched_be_entries`、`matched_unique_routes`、`entries_with_tables`、`total_unique_tables`、`unique_dict_codes`、`active_ui_actions`、`commented_ui_actions`、`unique_permissions` 与 `controller_survival_rate` 不得退化，且扇出上限、`max_metrics` 过提取防膨胀上限与高危异常计数不得恶化。
 
 ---
 
-## 二、4 套黄金基准防回归门禁
+## 二、6 套黄金基准防回归门禁
 
-`case_builder/tests/golden_fixtures/` 内置 4 套脱敏跨栈基准工程，每次修改前端扫描、路由归一化或图谱切片逻辑后均须执行离线回归门禁：
+`case_builder/tests/golden_fixtures/` 内置 6 套全脱敏跨栈基准工程，每次修改前端扫描、路由归一化、UI 按钮提取或图谱切片逻辑后均须执行离线回归门禁：
 
 ```bash
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
@@ -43,7 +43,9 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 | :--- | :--- |
 | `fixture_kb_dialect` | 企业知识库方言配置（`custom.js`、`x-page` 薄壳穿透、`gateway_prefixes`、多表关联抽表）。 |
 | `fixture_legacy_extend` | 老旧 Vue 2 `Vue.extend` / 混入继承、相对路径子路由与 `.do` 接口后缀映射。 |
+| `fixture_manifest_desktop` | 桌面端声明式入口清单（`.casebuilder/entries.json` + `.fxml` 按钮提取 + `SNAKE_CASE` 常量漂移零误报 + 后端抽表）。 |
 | `fixture_precision_guard` | 精确度防膨胀门禁（`max_metrics` 约束 `unique_dict_codes == 0`，防止误把普通字符串识别为字典）。 |
+| `fixture_ui_action_grounding` | 重页 UI 按钮实证与防膨胀门禁（>4K 模板截断后按钮召回、注释死导入子组件与接口双裁剪、全局复用搜索/上传组件展开与私有弹窗剪枝、`v-auth` 与空权限过滤、注释按钮负样本捕获）。 |
 | `fixture_vue3_modern` | Vue 3 `<script setup lang="ts">` + TypeScript 模块化 API 封装与现代路由写法。 |
 
 ---

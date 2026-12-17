@@ -1,0 +1,7 @@
+<VBox xmlns:fx="http://javafx.com/fxml" fx:controller="com.demo.client.TaskListCtrl">
+  <HBox spacing="8">
+    <Button text="查 询" onAction="#onQuery" />
+    <Button text="重 置" onAction="#onReset" />
+    <Button text="返 回" onAction="#onBack" />
+  </HBox>
+</VBox>

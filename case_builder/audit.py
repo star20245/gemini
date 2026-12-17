@@ -1,4 +1,4 @@
-"""Zero-LLM offline repository health audit, baseline regression diff, and 4-fixture golden suite."""
+"""Zero-LLM offline repository health audit, baseline regression diff, and golden fixture suite."""
 from __future__ import annotations
 
 import collections
@@ -32,6 +32,9 @@ class AuditMetrics(BaseModel):
     entries_with_tables: int = 0
     total_unique_tables: int = 0
     unique_dict_codes: int = 0
+    active_ui_actions: int = 0
+    commented_ui_actions: int = 0
+    unique_permissions: int = 0
     max_call_tree_nodes: int = 0
     max_prompt_slice_chars: int = 0
     controller_survival_rate: float = 1.0
@@ -167,6 +170,9 @@ def compare_audit_reports(
         ("entries_with_tables", "成功抽表入口数"),
         ("total_unique_tables", "抽取去重数据表总数"),
         ("unique_dict_codes", "提取去重字典编码数"),
+        ("active_ui_actions", "活跃 UI 按钮数"),
+        ("commented_ui_actions", "已注释 UI 按钮数"),
+        ("unique_permissions", "提取去重权限标识数"),
     ]:
         bv, cv = getattr(b, fname), getattr(c, fname)
         if cv < bv:
@@ -220,7 +226,8 @@ class AuditRunner:
         ignored_pfxs = list(builder.project_config.routing.ignore_unmatched_prefixes)
 
         anomalies = collections.Counter()
-        matched_routes, all_tables, all_dicts = set(), set(), set()
+        matched_routes, all_tables, all_dicts, all_perms = set(), set(), set(), set()
+        active_actions_seen, commented_actions_seen = set(), set()
         zero_calls = matched_be = with_tables = max_nodes = max_chars = core_tot = core_surv = unmatched_tot = param_unmatched = 0
         unmatched_seg1: Dict[str, set] = collections.defaultdict(set)
         records: List[Dict[str, Any]] = []
@@ -236,6 +243,15 @@ class AuditRunner:
                 if not calls:
                     zero_calls += 1
                 all_dicts.update(ContextBuilder.collect_dict_codes(ui))
+                all_perms.update(p.strip() for p in (ui.permissions or []) if p and p.strip())
+                for act in (ui.actions or []):
+                    aname = (act.name or "").strip()
+                    if not aname:
+                        continue
+                    if act.status == "commented":
+                        commented_actions_seen.add((e.entry_id, aname, act.source_file, act.source_line))
+                    elif act.status == "active":
+                        active_actions_seen.add((e.entry_id, aname, act.container.strip(), act.widget_tag.strip()))
 
                 mslices = [s for s in slices if s.matched]
                 if mslices:
@@ -280,6 +296,8 @@ class AuditRunner:
             total_entries=len(entries), registered_routes=len(routes), backend_controller_files=ctrl_cnt,
             zero_call_entries=zero_calls, matched_be_entries=matched_be, matched_unique_routes=len(matched_routes),
             entries_with_tables=with_tables, total_unique_tables=len(all_tables), unique_dict_codes=len(all_dicts),
+            active_ui_actions=len(active_actions_seen), commented_ui_actions=len(commented_actions_seen),
+            unique_permissions=len(all_perms),
             max_call_tree_nodes=max_nodes, max_prompt_slice_chars=max_chars,
             controller_survival_rate=round(core_surv / core_tot, 4) if core_tot > 0 else 1.0,
             unmatched_calls_total=unmatched_tot, param_prefix_unmatched_calls=param_unmatched,

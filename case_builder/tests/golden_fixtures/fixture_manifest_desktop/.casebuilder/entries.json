@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "entry_id": "task_list",
+      "entry_title": "传输任务查询",
+      "route_path": "/tasks/list",
+      "component_path": "client/views/TaskListView.fxml",
+      "files": ["client/ctrl/TaskListCtrl.java"],
+      "endpoints": [
+        {
+          "method": "POST",
+          "path": "/tasks/query",
+          "api_file": "client/ctrl/TaskListCtrl.java",
+          "source_line": 4
+        }
+      ]
+    },
+    {
+      "entry_id": "task_upload",
+      "entry_title": "文件夹上传管理",
+      "route_path": "/tasks/upload",
+      "component_path": "client/views/TaskUploadView.fxml",
+      "files": ["client/ctrl/TaskUploadCtrl.java"],
+      "endpoints": [
+        {
+          "method": "POST",
+          "path": "/tasks/startTransfer",
+          "api_file": "client/ctrl/TaskUploadCtrl.java",
+          "source_line": 4
+        },
+        {
+          "method": "POST",
+          "path": "/tasks/cancel",
+          "api_file": "client/ctrl/TaskUploadCtrl.java",
+          "source_line": 7
+        }
+      ]
+    }
+  ]
+}

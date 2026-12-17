@@ -39,10 +39,17 @@ class ScriptedProvider(IModelProvider):
         return {"calls": self.call_count, "prompt_tokens": 100 * self.call_count, "completion_tokens": 50 * self.call_count, "total_tokens": 150 * self.call_count}
 
 
-def test_golden_fixtures_4_of_4_pass():
+def test_golden_fixtures_6_of_6_pass():
     golden_dir = Path(__file__).resolve().parent / "golden_fixtures"
     passed, details = run_golden_suite(str(golden_dir))
-    assert len(details) == 4
+    assert set(details.keys()) == {
+        "fixture_kb_dialect",
+        "fixture_legacy_extend",
+        "fixture_manifest_desktop",
+        "fixture_precision_guard",
+        "fixture_ui_action_grounding",
+        "fixture_vue3_modern",
+    }
     assert passed, f"Golden suite failed: {details}"
 
 

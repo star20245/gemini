@@ -1,0 +1,6 @@
+<VBox xmlns:fx="http://javafx.com/fxml" fx:controller="com.demo.client.TaskUploadCtrl">
+  <HBox spacing="8">
+    <Button text="上传文件夹" onAction="#onUploadDir" />
+    <Button text="取消任务" onAction="#onCancel" />
+  </HBox>
+</VBox>

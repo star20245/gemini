@@ -50,7 +50,7 @@ Layer 0  (公共底座与领域契约)                       └──▶ config
 | **Layer 3a** | `llm/` | `schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
 | **Layer 3b** | `agent/` | `loop.py`（`AgentLoop` / `GateResult` / `LoopResult`）封装零业务耦合的 ReAct 状态机；`prompts.py` 集中维护系统/阶段提示词（S1 动态注入 `max_routes_per_unit`）；`planner.py`（`ProgressivePlanner`）负责 S1 `route_ids` 强绑定拆解与容量重平衡；`merger.py`（`AssetMerger`）执行 S4 确定性合并、静态切片真源锚定表去重与 `critic_history`/`rule_lint` 聚合；`ledger.py`（`SourceLedger`，含 `from_entry_context()` 工厂）统一观察区间记账；`tools.py` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py`（`FeatureInvestigator`）驱动单轨调查、并行单元调度（含单单元异常安全回退）与顺序 Stage 2 | 严格只读工作区；严禁跨层调用 `context` 私有方法 |
 | **Layer 4a** | `store/` | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
-| **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度、内容寻址 `--resume` 与 `on_progressive_plan` 回调落盘；`AuditRunner` 离线守恒体检与 4 套黄金基准门禁；`cli.py` 提供 5 子命令及 `ProgressivePolicy` 参数（`--max-unit-workers` / `--max-units`） | 统一入口与生命周期管理 |
+| **Layer 4b** | `pipeline.py` / `audit.py` / `cli.py` | `PipelineOrchestrator` 并发调度、内容寻址 `--resume` 与 `on_progressive_plan` 回调落盘；`AuditRunner` 离线守恒体检与 6 套黄金基准门禁；`cli.py` 提供 5 子命令及 `ProgressivePolicy` 参数（`--max-unit-workers` / `--max-units`） | 统一入口与生命周期管理 |
 
 ---
 
