@@ -33,7 +33,7 @@
 
 ## 二、声明式工程配置（`.casebuilder.yml`）
 
-在目标工程根目录放置 `.casebuilder.yml`（或 `.casebuilder.yaml`，亦可通过 `--profile <path>` 指定），`config.py` 中的 `ProjectConfig` 支持以下 4 段配置；配置变更会自动刷新 `profile_hash`，使 `--resume` 增量重跑受影响入口：
+在目标工程根目录放置 `.casebuilder.yml`（或 `.casebuilder.yaml`，亦可通过 `--profile <path>` 指定），`config.py` 中的 `ProjectConfig` 支持以下 5 段配置；配置变更会自动刷新 `profile_hash`，使 `--resume` 增量重跑受影响入口：
 
 ```yaml
 version: 1
@@ -72,6 +72,13 @@ backend_slicing:
   max_slice_nodes: 40               # 单路由最大调用树节点数
   max_prompt_slice_chars: 18000     # 单页后端切片基础字符预算（渐进单元按行区间动态扩至 32,000）
   max_single_snippet_chars: 4000    # 单文件代码片段字符上限
+
+progressive:
+  enabled: true                     # 是否对重型/多簇页面启用 S0→S1→并行单元→S4 渐进式披露
+  max_units: 8                      # 单页最大拆解单元数（CLI 可用 --max-units 覆写）
+  max_routes_per_unit: 6            # 单单元路由上限（同时作为 S0 大簇打标与 S1 拆分阈值）
+  max_unit_workers: 4               # 单元级并行度（CLI 可用 --max-unit-workers 覆写）
+  unit_backend_budget_ceiling: 32000 # 单单元后端动态预算上限（字符）
 ```
 
 ---

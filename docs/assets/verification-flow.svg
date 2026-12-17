@@ -22,7 +22,7 @@
   <!-- Step 1 -->
   <rect x="36" y="102" width="152" height="68" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
   <text x="112" y="131" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">上下文装配</text>
-  <text x="112" y="150" font-size="10" fill="#3b82f6" text-anchor="middle">双通道切片 · S0/S1 单元拆解</text>
+  <text x="112" y="150" font-size="10" fill="#3b82f6" text-anchor="middle">双通道 · 按钮骨架 · S0/S1</text>
 
   <line x1="188" y1="136" x2="216" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
@@ -43,7 +43,7 @@
   <!-- Step 4 -->
   <rect x="588" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
   <text x="664" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-1 确定性门禁</text>
-  <text x="664" y="150" font-size="10" fill="#db2777" text-anchor="middle">锚点 · 行区间 · rule_lint</text>
+  <text x="664" y="150" font-size="10" fill="#db2777" text-anchor="middle">锚点 · 按钮门禁 · rule_lint</text>
 
   <line x1="740" y1="136" x2="768" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
 
@@ -73,7 +73,7 @@
   <!-- Stage 2 Card -->
   <rect x="136" y="292" width="216" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
   <text x="244" y="321" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">顺序 Stage 2 用例生成</text>
-  <text x="244" y="340" font-size="10" fill="#7c3aed" text-anchor="middle">S4 跨单元合并 · 复用前缀缓存</text>
+  <text x="244" y="340" font-size="10" fill="#7c3aed" text-anchor="middle">复用前缀缓存 · 渐进页经 S4 合并</text>
 
   <line x1="352" y1="326" x2="404" y2="326" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
 

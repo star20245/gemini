@@ -2,7 +2,7 @@
 
 基于 **CodeGraph 代码拓扑图谱** 与 **单轨实证智能体** 的自动化需求规格说明书（SRS）与端到端测试用例构建系统。
 
-系统从前端业务菜单与页面入口出发，结合 **PathNormalizer 路由归一化** 与 **CodeGraph 跨层拓扑边 (`client→server`)** 双通道切片；复杂大页自动走 **S0 事实索引 → S1 动作单元拆解 → 并行调查 → S4 确定性合并** 渐进式披露，并通过单轨 ReAct 调查循环及 **Tier-1 确定性锚点校验 + Tier-2 零历史语义盲审**，沉淀可追溯的需求规格资产与端到端测试用例库，实现**“代码即文档、代码即测试资产”**。
+系统从前端业务菜单、页面入口或声明式清单（`.casebuilder/entries.json`，直连非 Web / 非标路由真实源码）出发，结合 **PathNormalizer 路由归一化**、**CodeGraph 跨层拓扑边 (`client→server`)** 与 **跨栈无截断 UI 按钮实证提取** 构建全链路上下文；复杂大页自动走 **S0 事实索引 → S1 动作单元拆解 → 并行调查 → S4 确定性合并** 渐进式披露，并通过单轨 ReAct 调查循环及 **Tier-1 确定性门禁（锚点/按钮/规则对齐）+ Tier-2 零历史语义盲审**，沉淀可追溯的需求规格资产与端到端测试用例库，实现**“代码即文档、代码即测试资产”**。
 
 ---
 
@@ -17,9 +17,9 @@
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
    阐述 v3.0 极简设计原则、5 层单向依赖 DAG（42 个生产模块）、双通道跨层对齐（路由 CTE + CodeGraph 跨层边）、跨栈 UI 操作按钮实证骨架、`ProgressivePolicy`、`GenericClientAdapter` / `VueAdapter` / `ManifestClientAdapter` 边界、CLI 5 子命令与交付物生命周期。
 2. **[单轨实证智能体与双层门禁 (`docs/02-agent-and-gates.md`)](docs/02-agent-and-gates.md)**  
-   阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
+   阐述单轨 ReAct 状态机（`EXPLORE` → `DRAFT`/`PATCH` → `GATE` → 串行 `STAGE2` KV-Cache 复用）、`SourceLedger` 源码观察账本、4 个只读调查工具、Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"` + UI 按钮实证校验 + 3 条语言无关 `rule_lint`）与 Tier-2 零历史语义盲审。
 3. **[跨栈接入、工程配置与便携规则 (`docs/03-customization-and-dialects.md`)](docs/03-customization-and-dialects.md)**  
-   阐述零改源码接入 React / Next.js / Tauri / Rust / Go / Python 等多技术栈工程、`.casebuilder.yml` 四段声明式配置、`DictCatalog` 轻量字典/菜单/角色目录，以及 `.casebuilder/rules.yml` 4 字段便携规则层。
+   阐述零改源码接入 React / Next.js / Vue / Tauri / JavaFX / Qt / WPF 等多端工程（含 `.casebuilder/entries.json` 声明式清单）、`.casebuilder.yml` 五段声明式配置、`DictCatalog` 轻量字典/菜单/角色目录，以及 `.casebuilder/rules.yml` 4 字段便携规则层。
 4. **[离线体检、黄金基准与发布评测 (`docs/04-audit-and-benchmarks.md`)](docs/04-audit-and-benchmarks.md)**  
    阐述 0-Token `code2req audit` 守恒探针（`INV-00/01/02/04/05`）与根因聚类、4 套黄金基准防回归门禁、`run_summary.json` 质量/账单/慢页诊断及 `docs/benchmarks/` 基准归档索引。
 5. **[页面粒度上限与渐进式演进分析 (`docs/05-granularity-limits-and-evolution.md`)](docs/05-granularity-limits-and-evolution.md)**  
@@ -47,8 +47,8 @@ case_builder/
 │   └── vue.py         #   Vue 2/3 存量加速适配器 (路由边界隔离、死导入裁剪、全局复用组件按钮提取、薄壳穿透)
 ├── context/           # Layer 2b: 轻量先验目录与静态上下文装配
 │   ├── models.py      #   EntryContext 与 AnomalySignal 结构化上下文契约
-│   ├── formatter.py   #   SliceFormatter 切片排序/共享去重/三轮预算渲染与 is_write_slice
-│   ├── progressive.py #   ProgressiveProjector S0 轻量事实索引与 S2 单元隔离上下文投影
+│   ├── formatter.py   #   SliceFormatter 切片排序/共享去重/三轮预算渲染、UI 按钮骨架（区分整页/单单元防串味）与 is_write_slice
+│   ├── progressive.py #   ProgressiveProjector S0 轻量事实索引（含活跃按钮入口）与 S2 单元隔离上下文投影
 │   ├── rules.py       #   4 字段便携规则层 (.casebuilder/rules.yml: id/role/when/text)
 │   ├── catalog.py     #   轻量字典/菜单/角色目录 (仓库静态枚举 + --dict-file/--context-file)
 │   └── builder.py     #   ContextBuilder 双通道切片提取编排与兼容 Facade
@@ -59,11 +59,11 @@ case_builder/
 ├── agent/             # Layer 3b: 单轨实证智能体内核
 │   ├── loop.py        #   通用 ReAct 状态机内核 (AgentLoop / GateResult / LoopResult，零业务耦合)
 │   ├── prompts.py     #   系统提示词与 Stage 1/2/S1 阶段提示词模板 (动态注入 max_routes_per_unit)
-│   ├── planner.py     #   ProgressivePlanner S1 route_ids 强绑定拆解与三元组容量重平衡
+│   ├── planner.py     #   ProgressivePlanner S1 route_ids 强绑定拆解、三元组容量重平衡与遗漏按钮确定性归位
 │   ├── merger.py      #   AssetMerger S4 确定性合并、静态真源锚定表去重与 critic_history/rule_lint 聚合
 │   ├── ledger.py      #   SourceLedger (from_entry_context 工厂、观察文件/行区间账本、注解上溯与未观察区间诚实报告)
 │   ├── tools.py       #   4 个只读工具 (codegraph_explore / read_code_lines / search_code / outline_file)
-│   ├── critic.py      #   Tier-1 确定性门禁 (v5) + 3 条语言无关 rule_lint
+│   ├── critic.py      #   Tier-1 确定性门禁 (v5，含注释/遗漏 UI 按钮门禁) + 3 条语言无关 rule_lint
 │   ├── verifier.py    #   Tier-2 零历史预算装箱语义盲审器 (strict / warn / off)
 │   └── runner.py      #   FeatureInvestigator (S0→S1→并行单元+单轨容错→S4 合并 + Explore -> Draft/Patch -> Gate -> Stage2)
 ├── store/             # Layer 4a: 交付隔离仓储与多格式导出
@@ -107,6 +107,8 @@ python run_builder.py all --project /path/to/repo --workers 4 --resume
 python run_builder.py export --project /path/to/repo
 ```
 
+> **跨栈接入提示**：前端位于仓库根目录或非标准子目录时，显式传入 `--client-dir <dir>`（React/Next/Tauri 等加 `--framework generic`）；JavaFX / Qt / WPF 等非 Web 工程只需在仓库根目录提供 `.casebuilder/entries.json` 即可自动启用 `manifest` 适配器，详见 [`docs/03-customization-and-dialects.md`](docs/03-customization-and-dialects.md)。
+>
 > **AI 编程助手驱动**：仓库内置标准 Skill [skills/code2req/SKILL.md](skills/code2req/SKILL.md)，可引导 AI 编码助手自动执行上述索引、体检、生成与续跑闭环。
 
 ### 3. 运行测试与黄金基准门禁

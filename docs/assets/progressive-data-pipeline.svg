@@ -47,7 +47,7 @@
   <!-- Node 1.1: Source & CodeGraph -->
   <rect x="36" y="110" width="308" height="66" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="50" y="130" font-size="12.5" font-weight="700" fill="#0f172a">1. 全仓源码 &amp; CodeGraph 图谱</text>
-  <text x="50" y="148" font-size="10.5" fill="#475569">• 前端：页面视图、子组件、交互事件与 API 调用</text>
+  <text x="50" y="148" font-size="10.5" fill="#475569">• 前端：视图/Manifest、死导入剪枝、按钮骨架与 API</text>
   <text x="50" y="165" font-size="10.5" fill="#475569">• 后端：CTE 调用链 (depth=6 · ≤40节点 · 拓扑安全过滤)</text>
 
   <!-- Arrow 1.1 -> 1.2 -->
@@ -58,7 +58,7 @@
   <!-- Node 1.2: S0 Fact Index -->
   <rect x="416" y="110" width="334" height="66" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
   <text x="430" y="130" font-size="12.5" font-weight="700" fill="#1e3a8a">2. S0 轻量事实索引 (压缩至 ~3–8KB)</text>
-  <text x="430" y="148" font-size="10.5" fill="#1d4ed8">• 前端符号大纲 + 共享状态/字典引用</text>
+  <text x="430" y="148" font-size="10.5" fill="#1d4ed8">• 前端符号大纲 + 活跃交互按钮清单 + 字典/权限引用</text>
   <text x="430" y="165" font-size="10.5" fill="#1d4ed8">• 按 (组件 × 后端模块路径) 确定性预聚簇，输出模块簇拓扑</text>
 
   <!-- Arrow 1.2 -> 1.3 -->
@@ -123,8 +123,8 @@
   <text x="294" y="350" font-size="10.5" fill="#475569">• 仅读 S0 轻量索引，不灌入全量源码</text>
   <text x="294" y="368" font-size="10.5" fill="#475569">• 按独立功能闭环划分为互斥单元</text>
   <text x="294" y="384" font-size="10" fill="#64748b">  (如：列表查询 / 表单提交 / 状态流转 / 批量操作)</text>
-  <text x="294" y="404" font-size="10.5" fill="#475569">• 严格保留 METHOD + PATH 联合键</text>
-  <text x="294" y="420" font-size="10" fill="#64748b">  (杜绝 POST/PUT 同路径冲突)</text>
+  <text x="294" y="404" font-size="10.5" fill="#475569">• 强绑定 S0 路由编号 route_ids</text>
+  <text x="294" y="420" font-size="10" fill="#64748b">  (漏路由与活跃按钮按容器确定性归位)</text>
   <text x="294" y="440" font-size="10.5" fill="#475569">• 提炼页面级共享上下文</text>
   <text x="294" y="456" font-size="10" fill="#64748b">  (全局参数 / 跨组件联动 / 权限与字典)</text>
 
@@ -145,8 +145,8 @@
   <!-- Unit Step 1: Isolation & Dynamic Budget -->
   <rect x="580" y="316" width="256" height="92" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
   <text x="592" y="335" font-size="11.5" font-weight="700" fill="#1e3a8a">① 精确隔离 &amp; 动态区间预算</text>
-  <text x="592" y="353" font-size="10" fill="#1e40af">• (METHOD, PathNormalizer) 精确路由切片</text>
-  <text x="592" y="369" font-size="10" fill="#1e40af">• 仅加载本单元前端组件 + 后端调用树 + 共享上下文</text>
+  <text x="592" y="353" font-size="10" fill="#1e40af">• 按 route_ids 取切片 + SourceBlockSpec 隔离</text>
+  <text x="592" y="369" font-size="10" fill="#1e40af">• 按钮骨架 unit_scope 隔离，严防兄弟单元串味</text>
   <text x="592" y="385" font-size="10" fill="#1d4ed8">• 按真实代码行区间估算后端预算 (18K ~ 32K)</text>
   <text x="592" y="400" font-size="9.5" fill="#3b82f6">  打破固定 18K 截断，深层业务实现与校验逻辑不再被砍</text>
 
@@ -157,7 +157,7 @@
   <rect x="866" y="316" width="242" height="92" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
   <text x="878" y="335" font-size="11.5" font-weight="700" fill="#4c1d95">② 缺口驱动按需取证 (ReAct)</text>
   <text x="878" y="353" font-size="10" fill="#5b21b6">• 读取 unread_index_count 结构化未内联缺口</text>
-  <text x="878" y="369" font-size="10" fill="#5b21b6">• 缺口 ≥2 时由 clamp_budget 约束在 min(max_steps-1, 4)</text>
+  <text x="878" y="369" font-size="10" fill="#5b21b6">• 缺口 ≥2 时按 min(max_steps-1, 4) 硬顶约束</text>
   <text x="878" y="385" font-size="10" fill="#6d28d9">• 跳过 DTO 样板，直奔深层校验与状态流转</text>
   <text x="878" y="400" font-size="9.5" fill="#7c3aed">  证据充分即止损，避免多轮空转</text>
 
@@ -169,7 +169,7 @@
   <text x="592" y="447" font-size="11.5" font-weight="700" fill="#831843">③ 规则账本提取 + 双层 Critic 门禁</text>
   <text x="592" y="465" font-size="10" fill="#9d174d">• 沉淀带 file:line 锚点的 SUCs / BR_xxx / API / 表</text>
   <text x="592" y="481" font-size="10" fill="#9d174d">• 取消 4~12 压条上限，按真实代码逻辑如实提取</text>
-  <text x="592" y="497" font-size="10" fill="#be185d">• Tier-1 确定性守卫 (禁 "-" 占位/错链) + Tier-2 语义核验</text>
+  <text x="592" y="497" font-size="10" fill="#be185d">• Tier-1 门禁 (锚点/禁注释按钮/错链) + Tier-2 盲审</text>
   <text x="592" y="512" font-size="9.5" fill="#db2777">  未过门禁 → 携带错误诊断定向重试</text>
 
   <!-- Arrow Step 3 -> Step 4 -->
@@ -207,7 +207,7 @@
   <!-- S4 Sub-card 2 -->
   <rect x="566" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
   <text x="578" y="633" font-size="11" font-weight="700" fill="#831843">库表规范化去重 (Table Dedup)</text>
-  <text x="578" y="649" font-size="9.5" fill="#be185d">无序规范打分 + 白名单/实体/列重叠守卫，防误并</text>
+  <text x="578" y="649" font-size="9.5" fill="#be185d">以静态切片 (table, entity) 真源锚定并查集去重</text>
 
   <!-- S4 Sub-card 3 -->
   <rect x="850" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
