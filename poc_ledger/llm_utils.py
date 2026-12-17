@@ -46,6 +46,7 @@ def run_toolless_structured_call(
     max_semantic_retries: int = 0,
     shared_retry_budget: bool = False,
     max_tokens: int = 16384,
+    default_reasoning_effort: Optional[str] = None,
     truncation_hint: Optional[str] = None,
     post_validate: Optional[Callable[[TModel], TModel]] = None,
     best_candidate_key: Optional[Callable[[TModel], Any]] = None,
@@ -99,7 +100,7 @@ def run_toolless_structured_call(
 
     with llm_call_stage(stage_name):
         for attempt in range(1, max_attempts + 1):
-            effort = "none" if disable_reasoning_next else None
+            effort = "none" if disable_reasoning_next else default_reasoning_effort
             disable_reasoning_next = False
             try:
                 turn = provider.chat_turn(

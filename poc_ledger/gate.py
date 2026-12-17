@@ -247,6 +247,26 @@ def validate_ledger(
             act_canon[ck] = merge_ranges([*act_canon.get(ck, []), *spans])
         canon_observed_by_action[aid] = act_canon
 
+    # Strict UI observation isolation: UI_xx anchors validate ONLY against ui_observed_ranges
+    # (never borrowing S2 backend ranges from page-level observed_ranges).
+    canon_ui_observed: Dict[str, List[Tuple[int, int]]] = {}
+    for fp, spans in ledger.ui_observed_ranges.items():
+        ck = get_canon_key(fp)
+        canon_ui_observed[ck] = merge_ranges([*canon_ui_observed.get(ck, []), *spans])
+
+    # Canonicalized backend endpoint entry spans for deterministic CROSS_ENDPOINT_ANCHOR guard.
+    endpoint_entry_spans: List[Tuple[str, int, int, str]] = []
+    for ep in fact_index.endpoints:
+        if ep.entry_file and ep.entry_start_line >= 1:
+            ep_end = (
+                ep.entry_end_line
+                if ep.entry_end_line >= ep.entry_start_line
+                else ep.entry_start_line
+            )
+            endpoint_entry_spans.append(
+                (get_canon_key(ep.entry_file), ep.entry_start_line, ep_end, f"{ep.method} {ep.path}")
+            )
+
     ctx_ids: Set[str] = {c.context_id for c in ledger.shared_contexts}
     behavior_map = {b.action_id: b for b in ledger.behaviors}
     rules_by_action: Dict[str, List[RuleAtom]] = {aid: [] for aid in behavior_map}
@@ -435,6 +455,36 @@ def validate_ledger(
                         )
                         _mark_rule_reflow(rule)
                         continue
+            if anc.tier != "frontend" and endpoint_entry_spans and valid_rule_aids:
+                allowed_eps: Set[str] = set()
+                for aid in valid_rule_aids:
+                    allowed_eps.update(behavior_map[aid].api_endpoints)
+                if allowed_eps:
+                    anc_ck = get_canon_key(anc.file_path)
+                    hit_own_ep = False
+                    hit_other_eps: List[str] = []
+                    for ef_ck, est, een, ep_key in endpoint_entry_spans:
+                        if ef_ck == anc_ck and not (anc.end_line < est or anc.start_line > een):
+                            if ep_key in allowed_eps:
+                                hit_own_ep = True
+                            else:
+                                hit_other_eps.append(ep_key)
+                    if hit_other_eps and not hit_own_ep:
+                        other_str = ", ".join(dict.fromkeys(hit_other_eps))
+                        findings.append(
+                            GateFinding(
+                                gate="G2",
+                                severity="ERROR",
+                                code="CROSS_ENDPOINT_ANCHOR",
+                                target_id=rule.rule_id,
+                                message=(
+                                    f"后端规则锚点跨接口越界：{anc.file_path}:{anc.start_line}-{anc.end_line} "
+                                    f"落在其他接口 [{other_str}] 入口区间内，不属于当前动作允许接口 {sorted(allowed_eps)}"
+                                ),
+                            )
+                        )
+                        _mark_rule_reflow(rule)
+                        continue
             if anc.symbol and anc.symbol.strip():
                 if not _anchor_matches_symbol(
                     anc,
@@ -602,6 +652,183 @@ def validate_ledger(
             )
         )
 
+    # --- Page-level UI Surfaces verification (strictly isolated canon_ui_observed) ---
+    reflow_ui = False
+    seen_surface_ids: Set[str] = set()
+    total_ui_anchors = 0
+    valid_ui_anchors = 0
+    total_ui_items = 0
+
+    def _validate_ui_anchor(anc: EvidenceAnchor, target_id: str) -> bool:
+        nonlocal reflow_ui
+        if anc.start_line < 1 or anc.end_line < anc.start_line:
+            findings.append(
+                GateFinding(
+                    gate="G1",
+                    severity="ERROR",
+                    code="INVALID_LINE_RANGE",
+                    target_id=target_id,
+                    message=f"UI 锚点非法行区间: {anc.file_path}:{anc.start_line}-{anc.end_line}",
+                )
+            )
+            reflow_ui = True
+            return False
+        lines = get_lines(anc.file_path)
+        if lines is None:
+            findings.append(
+                GateFinding(
+                    gate="G1",
+                    severity="ERROR",
+                    code="ANCHOR_FILE_NOT_FOUND",
+                    target_id=target_id,
+                    message=f"UI 锚点文件不存在: {anc.file_path}",
+                )
+            )
+            reflow_ui = True
+            return False
+        if anc.end_line > len(lines):
+            findings.append(
+                GateFinding(
+                    gate="G1",
+                    severity="ERROR",
+                    code="ANCHOR_LINE_OUT_OF_BOUNDS",
+                    target_id=target_id,
+                    message=(
+                        f"UI 锚点行号越界: {anc.file_path}:{anc.start_line}-{anc.end_line} "
+                        f"(总行数 {len(lines)})"
+                    ),
+                )
+            )
+            reflow_ui = True
+            return False
+        if enforce_observed:
+            norm_fp = anc.file_path.replace("\\", "/").lstrip("./")
+            anc_ck = get_canon_key(anc.file_path)
+            if not is_range_covered(
+                canon_ui_observed.get(anc_ck, []),
+                anc.start_line,
+                anc.end_line,
+            ):
+                findings.append(
+                    GateFinding(
+                        gate="G1",
+                        severity="ERROR",
+                        code="ANCHOR_LINE_UNOBSERVED",
+                        target_id=target_id,
+                        message=(
+                            f"UI 锚点区间未经 S1c 实际读取: "
+                            f"{norm_fp}:{anc.start_line}-{anc.end_line}"
+                        ),
+                    )
+                )
+                reflow_ui = True
+                return False
+        if anc.symbol and anc.symbol.strip():
+            if not _anchor_matches_symbol(
+                anc,
+                lines,
+                roots=roots,
+                repo_root=repo_root,
+                client_root=client_root,
+                graph_store=active_graph,
+                file_symbols_cache=file_symbols_cache,
+            ):
+                sym = anc.symbol.strip().split(".")[-1]
+                findings.append(
+                    GateFinding(
+                        gate="G1",
+                        severity="WARNING",
+                        code="ANCHOR_SYMBOL_MISMATCH",
+                        target_id=target_id,
+                        message=(
+                            f"UI 锚点区间及所属外层方法均未匹配到符号 {sym}: "
+                            f"{anc.file_path}:{anc.start_line}-{anc.end_line}"
+                        ),
+                    )
+                )
+        return True
+
+    for surface in ledger.ui_surfaces:
+        sid = surface.surface_id
+        if sid in seen_surface_ids:
+            findings.append(
+                GateFinding(
+                    gate="G4",
+                    severity="ERROR",
+                    code="DUPLICATE_SURFACE_ID",
+                    target_id=sid,
+                    message=f"重复的 surface_id: {sid}",
+                )
+            )
+            reflow_ui = True
+        seen_surface_ids.add(sid)
+
+        if _is_blank_or_placeholder(surface.name):
+            findings.append(
+                GateFinding(
+                    gate="G3",
+                    severity="ERROR",
+                    code="INCOMPLETE_UI_FIELD",
+                    target_id=sid,
+                    message="界面结构缺少有效名称 name",
+                )
+            )
+            patch_targets.append({"target_id": sid, "reason": "补全界面区域名称 name"})
+            reflow_ui = True
+
+        for aid in surface.action_ids:
+            if aid not in behavior_map:
+                findings.append(
+                    GateFinding(
+                        gate="G3",
+                        severity="ERROR",
+                        code="DANGLING_ACTION_REF",
+                        target_id=sid,
+                        message=f"界面结构引用了不存在的 action_id: {aid}",
+                    )
+                )
+                patch_targets.append({"target_id": sid, "reason": f"移除或修正不存在的 action_id {aid}"})
+                reflow_ui = True
+
+        surface_valid_anchors = 0
+        for anc in surface.anchors:
+            total_ui_anchors += 1
+            if _validate_ui_anchor(anc, sid):
+                surface_valid_anchors += 1
+                valid_ui_anchors += 1
+
+        if surface_valid_anchors == 0:
+            findings.append(
+                GateFinding(
+                    gate="G1",
+                    severity="ERROR",
+                    code="MISSING_VALID_EVIDENCE",
+                    target_id=sid,
+                    message="界面结构缺少有效的源码/配置证据锚点（surface.anchors 不能为空）",
+                )
+            )
+            patch_targets.append({"target_id": sid, "reason": "为界面结构补齐有效文件与行号锚点"})
+            reflow_ui = True
+
+        for idx_it, item in enumerate(surface.items, start=1):
+            total_ui_items += 1
+            item_tid = f"{sid}#{item.label.strip() or idx_it}"
+            if _is_blank_or_placeholder(item.label):
+                findings.append(
+                    GateFinding(
+                        gate="G3",
+                        severity="ERROR",
+                        code="INCOMPLETE_UI_FIELD",
+                        target_id=item_tid,
+                        message="界面子项缺少有效显示文案 label",
+                    )
+                )
+                reflow_ui = True
+            for anc in item.anchors:
+                total_ui_anchors += 1
+                if _validate_ui_anchor(anc, item_tid):
+                    valid_ui_anchors += 1
+
     has_error = any(f.severity == "ERROR" for f in findings)
     metrics = {
         "behavior_count": float(len(ledger.behaviors)),
@@ -611,6 +838,13 @@ def validate_ledger(
         "write_action_rule_coverage": round(
             write_covered / max(len(write_actions), 1), 3
         ),
+        "ui_surface_count": float(len(ledger.ui_surfaces)),
+        "ui_item_count": float(total_ui_items),
+        "valid_ui_anchor_ratio": (
+            round(valid_ui_anchors / max(total_ui_anchors, 1), 3)
+            if ledger.ui_surfaces
+            else 1.0
+        ),
     }
 
     return GateReport(
@@ -618,5 +852,6 @@ def validate_ledger(
         findings=findings,
         metrics=metrics,
         reflow_action_ids=sorted(reflow_action_ids),
+        reflow_ui=reflow_ui,
         patch_targets=patch_targets,
     )

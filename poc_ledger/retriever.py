@@ -35,6 +35,8 @@ from .schema import (
     RuleAtom,
     SharedContextAtom,
     ToolCallRecord,
+    UiSurfaceAtom,
+    UiSurfacePullResult,
 )
 
 
@@ -189,6 +191,8 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "4. `search_code`：按关键字或正则检索字段声明/调用点（支持 `path_glob` 与 `context_lines`；"
         "**注意：若 keyword 含 `|` 等正则多词匹配语法，必须显式传 `regex=true`**；请传 `scope='backend'` 聚焦后端源码）。\n\n"
         f"取证与止损纪律（最多 {max_tool_turns} 轮工具调用）：\n"
+        "- **严格单接口聚焦**：仅沿本动作 `api_endpoints` 给定的起始后端入口向下追链，严禁顺着同文件相邻的其他接口方法越界取证或抽取不属于本动作接口的规则。\n"
+        "- **严禁凭 `search_code` 截断残片脑补逻辑**：`search_code` 仅用于定位文件行号或核对 1~5 行常量/配置；一旦看到方法体被截断或未闭合，必须用 `read_code_lines` 精读完整方法体后再写规则，未读到的分支宁可不写、严禁推断。\n"
         "- 遇到通用接口或委托方法（如 `handler.execute(...)` / `service.process(...)`）时，优先用 `search_code(keyword='字段名', scope='backend', path_glob='*当前文件名*')` 或 `outline_file` 确定真实类型，再直接调用 `codegraph_explore('真实类名')` 一步直达目标实现，避免误入同名无关类。\n"
         "- 一旦后端核心校验/分支/状态/写库/异常与源码锚点已齐备，立即停止工具调用并严格按下方 JSON 模板输出结案 JSON：\n"
         f"```json\n{template}\n```\n"
@@ -914,10 +918,12 @@ def merge_frontend_and_backend_results(
 def assemble_ledger(
     plan: BehaviorPlan,
     action_results: List[ActionEvidenceResult],
+    *,
+    ui_result: Optional[UiSurfacePullResult] = None,
 ) -> PageRuleLedger:
     """S3 Assembly: merge per-action evidence with collision-free CTX renumbering,
     anchor-overlap S2 context deduplication, per-action observed_ranges isolation,
-    full-condition rule deduplication, and BR_xxx numbering."""
+    full-condition rule deduplication, BR_xxx numbering, and page-level UI surfaces."""
     results_by_id = {res.action_id: res for res in action_results}
 
     merged_behaviors: List[BehaviorUnit] = []
@@ -1056,12 +1062,86 @@ def assemble_ledger(
         for idx, r in enumerate(dedup_rules, start=1)
     ]
 
+    assembled_surfaces: List[UiSurfaceAtom] = []
+    ui_observed_ranges: Dict[str, List[Tuple[int, int]]] = {}
+    if ui_result is not None:
+        action_to_group: Dict[str, str] = {
+            b.action_id: (b.module_group or "默认功能块") for b in merged_behaviors
+        }
+        logic_only_aids: Set[str] = {
+            b.action_id for b in merged_behaviors if b.trigger_type == "logic_only"
+        }
+        valid_groups = list(dict.fromkeys(action_to_group.values()))
+        valid_group_set = set(valid_groups)
+
+        for s_idx, surf in enumerate(ui_result.ui_surfaces, start=1):
+            clean_action_ids = [
+                aid for aid in surf.action_ids if aid not in logic_only_aids
+            ]
+            grp = (surf.module_group or "").strip()
+            if valid_group_set and grp not in valid_group_set:
+                aligned = next(
+                    (action_to_group[aid] for aid in clean_action_ids if aid in action_to_group),
+                    None,
+                ) or next(
+                    (action_to_group[aid] for aid in surf.action_ids if aid in action_to_group),
+                    None,
+                )
+                grp = aligned or valid_groups[0]
+            elif not grp:
+                grp = valid_groups[0] if valid_groups else "默认功能块"
+
+            norm_s_anchors = [
+                a.model_copy(
+                    update={"file_path": _norm_rel_path(a.file_path), "tier": "frontend"}
+                )
+                for a in surf.anchors
+            ]
+            norm_items = [
+                it.model_copy(
+                    update={
+                        "anchors": [
+                            a.model_copy(
+                                update={
+                                    "file_path": _norm_rel_path(a.file_path),
+                                    "tier": "frontend",
+                                }
+                            )
+                            for a in it.anchors
+                        ]
+                    }
+                )
+                for it in surf.items
+            ]
+            assembled_surfaces.append(
+                surf.model_copy(
+                    update={
+                        "surface_id": f"UI_{s_idx:02d}",
+                        "module_group": grp,
+                        "action_ids": clean_action_ids,
+                        "anchors": norm_s_anchors,
+                        "items": norm_items,
+                    }
+                )
+            )
+
+        for fp, rlist in ui_result.trace.observed_ranges.items():
+            norm_fp = _norm_rel_path(fp)
+            ui_observed_ranges[norm_fp] = merge_ranges(
+                [*ui_observed_ranges.get(norm_fp, []), *rlist]
+            )
+            observed_ranges[norm_fp] = merge_ranges(
+                [*observed_ranges.get(norm_fp, []), *rlist]
+            )
+
     return PageRuleLedger(
         entry_id=plan.entry_id,
         page_title=plan.page_title,
         shared_contexts=ctx_list,
         behaviors=merged_behaviors,
         rules=numbered_rules,
+        ui_surfaces=assembled_surfaces,
         observed_ranges=observed_ranges,
         observed_ranges_by_action=observed_ranges_by_action,
+        ui_observed_ranges=ui_observed_ranges,
     )

@@ -7,11 +7,12 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
-from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS
+from ..languages import ALL_CODEGRAPH_TEXT_EXTS, BACKEND_CODE_EXTS, CLIENT_CODE_EXTS, CONFIG_DATA_EXTS
 from ..utils import render_numbered_lines
 from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
@@ -121,6 +122,7 @@ class LocalCodeGraphToolkit:
         graph_store: GraphStore,
         ledger: SourceLedger,
         focus_dir: str = "",
+        client_index: Optional[RepoIndex] = None,
     ) -> None:
         self.project_root = os.path.abspath(project_root)
         self.client_root = os.path.abspath(client_root)
@@ -128,19 +130,39 @@ class LocalCodeGraphToolkit:
         self.graph_store = graph_store
         self.ledger = ledger
         self.focus_dir = (focus_dir or "").strip().replace("\\", "/").strip("/")
+        if (
+            os.path.normcase(self.client_root) != os.path.normcase(self.project_root)
+            and os.path.isdir(self.client_root)
+        ):
+            self.client_index: Optional[RepoIndex] = (
+                client_index if client_index is not None else RepoIndex(self.client_root)
+            )
+        else:
+            self.client_index = None
+
+    def _format_rel_path(self, abs_p: str) -> str:
+        resolved = Path(abs_p).resolve()
+        for base in (self.project_root, self.client_root):
+            if not base:
+                continue
+            try:
+                return resolved.relative_to(Path(base).resolve()).as_posix()
+            except ValueError:
+                continue
+        return os.path.relpath(abs_p, self.project_root).replace("\\", "/")
 
     def read_code_lines(self, file_path: str, start: int = 1, end: int = 120) -> str:
         abs_p = self.ledger.safe_resolve(file_path)
         if not abs_p:
             return f"[read_code_lines] 未找到工程内文件或路径受限: {file_path}"
-        rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        rel = self._format_rel_path(abs_p)
         lines = self.repo_index.read_lines(abs_p)
         if lines is None:
             return f"[read_code_lines] 读取失败: {file_path}"
         total = len(lines)
         s = max(1, int(start))
         e = min(total, max(s, int(end)), s + 199)
-        if not self.ledger.claim_tool_range(file_path, s, e):
+        if not self.ledger.claim_tool_range(abs_p, s, e):
             return f"[read_code_lines] {rel} L{s}-L{e} 已读取过，请直接复用前文源码或读取其他行区间。"
         block = f"=== {rel} (L{s}-L{e} / total {total}) ===\n" + "\n".join(f"{i}: {lines[i - 1].rstrip()}" for i in range(s, e + 1))
         self.ledger.record_corpus(block)
@@ -150,7 +172,7 @@ class LocalCodeGraphToolkit:
         abs_p = self.ledger.safe_resolve(file_path)
         if not abs_p:
             return f"[outline_file] 未找到工程内文件: {file_path}"
-        rel = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+        rel = self._format_rel_path(abs_p)
         lines = self.repo_index.read_lines(abs_p)
         if lines is None:
             return f"[outline_file] 读取失败: {file_path}"
@@ -222,34 +244,138 @@ class LocalCodeGraphToolkit:
 
         sc = (scope or "all").strip().lower()
         exts = CLIENT_CODE_EXTS if sc == "client" else (BACKEND_CODE_EXTS + (".xml", ".sql") if sc == "backend" else ALL_CODEGRAPH_TEXT_EXTS)
-        ctx_n = max(0, min(5, int(context_lines or 0)))
+        req_ctx = int(context_lines or 0)
+        ctx_n = max(0, min(5, req_ctx))
         glob_p = (path_glob or "").strip().replace("\\", "/")
+        # Exclude prose .md documents by default so survey/README notes cannot pollute code evidence;
+        # callers that explicitly target markdown via path_glob (e.g. '*.md') still work.
+        if ".md" not in glob_p.lower():
+            exts = tuple(e for e in exts if e != ".md")
 
         hits: List[str] = []
-        files = self.repo_index.all_files(exts=exts)
+        candidates: List[Tuple[RepoIndex, Any, str]] = []
+        seen_abs: set[str] = set()
+        index_owners: List[RepoIndex] = [self.repo_index]
+        if self.client_index is not None:
+            index_owners.append(self.client_index)
+        for owner in index_owners:
+            for item in owner.all_files(exts=exts):
+                canon_abs = os.path.normcase(os.path.abspath(item.abs_path))
+                if canon_abs in seen_abs:
+                    continue
+                seen_abs.add(canon_abs)
+                rel = self._format_rel_path(item.abs_path)
+                candidates.append((owner, item, rel))
         if self.focus_dir:
-            files = sorted(files, key=lambda f: (0 if self.focus_dir in f.rel_path else 1, f.rel_path))
+            candidates.sort(key=lambda t: (0 if self.focus_dir in t[2] else 1, t[2]))
 
-        for item in files:
-            if self.graph_store.is_ignored_path(item.rel_path):
+        # When searching across all files without an explicit path_glob, reserve balanced
+        # quota for runtime structured configs (excluding prose .md docs) so high-frequency
+        # source imports or markdown docs cannot starve out external config/schema files.
+        balanced_cfg = sc == "all" and not glob_p
+        cfg_ext_set = set(CONFIG_DATA_EXTS) - {".md"}
+        if balanced_cfg:
+            candidates.sort(
+                key=lambda t: (
+                    1 if t[1].ext == ".md" else 0,
+                    0 if (self.focus_dir and self.focus_dir in t[2]) else 1,
+                    t[2],
+                )
+            )
+        code_hits: List[str] = []
+        cfg_hits: List[str] = []
+        max_total = 20
+        reserved_cfg = 6
+        client_root_resolved = (
+            Path(self.client_root).resolve()
+            if (glob_p and self.client_index is not None)
+            else None
+        )
+
+        for owner, item, rel in candidates:
+            if self.graph_store.is_ignored_path(rel):
                 continue
-            if glob_p and not (fnmatch.fnmatch(item.rel_path, glob_p) or fnmatch.fnmatch(item.name_lower, glob_p.lower())):
-                continue
-            lines = self.repo_index.read_lines(item.abs_path)
+            if glob_p:
+                matched_glob = (
+                    fnmatch.fnmatch(rel, glob_p)
+                    or fnmatch.fnmatch(item.rel_path, glob_p)
+                    or fnmatch.fnmatch(item.name_lower, glob_p.lower())
+                )
+                if not matched_glob and client_root_resolved is not None:
+                    try:
+                        crel = (
+                            Path(item.abs_path)
+                            .resolve()
+                            .relative_to(client_root_resolved)
+                            .as_posix()
+                        )
+                        matched_glob = fnmatch.fnmatch(crel, glob_p)
+                    except ValueError:
+                        pass
+                if not matched_glob:
+                    continue
+            is_cfg = item.ext in cfg_ext_set
+            if balanced_cfg:
+                if is_cfg and len(cfg_hits) >= max_total:
+                    continue
+                if (not is_cfg) and len(code_hits) >= max_total:
+                    continue
+                if len(code_hits) >= (max_total - reserved_cfg) and len(cfg_hits) >= reserved_cfg:
+                    break
+            elif len(hits) >= max_total:
+                break
+
+            lines = owner.read_lines(item.abs_path)
             if not lines:
                 continue
             file_hits = 0
             for idx, ln in enumerate(lines, 1):
                 if pat.search(ln):
                     s_ln, e_ln = max(1, idx - ctx_n), min(len(lines), idx + ctx_n)
-                    self.ledger.register(item.rel_path, start_line=s_ln, end_line=e_ln, origin="tool")
+                    self.ledger.register(item.abs_path, start_line=s_ln, end_line=e_ln, origin="tool")
                     excerpt = "\n".join(f"  {i}: {lines[i - 1].rstrip()[:200]}" for i in range(s_ln, e_ln + 1))
-                    hits.append(f"- `{item.rel_path}:{idx}`\n{excerpt}")
+                    last_line_stripped = lines[e_ln - 1].rstrip() if e_ln <= len(lines) else ""
+                    if e_ln < len(lines) and (
+                        req_ctx > ctx_n
+                        or (ctx_n > 0 and last_line_stripped.endswith(("{", ":")))
+                    ):
+                        read_end = min(len(lines), e_ln + 40)
+                        excerpt += (
+                            f"\n  // ... (search_code 仅展示前后 {ctx_n} 行窗口，已截断；"
+                            f"勿凭残片推断完整逻辑，请用 read_code_lines('{rel}', {s_ln}, {read_end}) 精读)"
+                        )
+                    entry_txt = f"- `{rel}:{idx}`\n{excerpt}"
+                    if balanced_cfg:
+                        if is_cfg:
+                            cfg_hits.append(entry_txt)
+                        else:
+                            code_hits.append(entry_txt)
+                    else:
+                        hits.append(entry_txt)
                     file_hits += 1
-                    if file_hits >= 3 or len(hits) >= 20:
+                    if file_hits >= 3:
                         break
-            if len(hits) >= 20:
-                break
+                    if (not balanced_cfg) and len(hits) >= max_total:
+                        break
+                    if balanced_cfg:
+                        if is_cfg and len(cfg_hits) >= max_total:
+                            break
+                        if (not is_cfg) and len(code_hits) >= max_total:
+                            break
+
+        if balanced_cfg:
+            take_cfg = min(len(cfg_hits), max(reserved_cfg, max_total - len(code_hits)))
+            take_code = min(len(code_hits), max_total - take_cfg)
+            sel_cfg = cfg_hits[:take_cfg]
+            sel_code = code_hits[:take_code]
+            # Interleave config and code hits so downstream char-cap truncation never drops
+            # config/schema definitions hidden behind 10+ source imports.
+            hits = []
+            for idx_m in range(max(len(sel_cfg), len(sel_code))):
+                if idx_m < len(sel_cfg):
+                    hits.append(sel_cfg[idx_m])
+                if idx_m < len(sel_code):
+                    hits.append(sel_code[idx_m])
 
         if not hits:
             return f"[search_code] 未在 scope={sc} 中匹配到 `{kw}`。"

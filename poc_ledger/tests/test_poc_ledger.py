@@ -25,8 +25,11 @@ from poc_ledger import (
     PageRuleLedger,
     RuleAtom,
     SharedContextAtom,
+    UiItemAtom,
+    UiSurfaceAtom,
     assemble_ledger,
     build_test_scenarios,
+    build_ui_glossary,
     convert_to_fact_index,
     decompose_behaviors,
     merge_reflow_result,
@@ -87,7 +90,7 @@ def test_schema_template_renders_nested_literal_enums_automatically():
     rendered = json.loads(render_pydantic_prompt_template(BehaviorPlan))
     assert rendered["shared_contexts"][0]["kind"] == "state_var | dict_enum | permission | shared_guard"
     assert rendered["shared_contexts"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | data_access"
-    assert rendered["behaviors"][0]["trigger_type"] == "user_action | form_submit | query_filter | auto_load | ui_event"
+    assert rendered["behaviors"][0]["trigger_type"] == "user_action | form_submit | query_filter | auto_load | ui_event | logic_only"
     assert rendered["behaviors"][0]["anchors"][0]["tier"] == "frontend | backend_entry | backend_domain | data_access"
 
 
@@ -1955,60 +1958,87 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
             ),
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "文件启停控制。",
                     "folded_boilerplate_rule_ids": ["BR_003"],
-                    "rules": [
+                    "scenarios": [
                         {
-                            "spec_id": "SPEC_01",
-                            "title": "启停切换",
-                            "category": "state_transition",
-                            "is_negative_branch": False,
+                            "scenario_id": "SC_01",
+                            "module_group": "切片管理",
+                            "title": "知识文件启停切换",
                             "action_ids": ["ACT_01"],
-                            "description": "支持启用与停用切换",
-                            "source_rule_ids": ["BR_001", "BR_999"],
+                            "trigger_and_precondition": "在知识文件列表点击操作列「开始/停止处理」",
+                            "main_flow": ["1. 用户点击启停按钮", "2. 系统更新文件与切片生效状态"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01",
+                                    "title": "启停切换",
+                                    "category": "state_transition",
+                                    "is_negative_branch": False,
+                                    "action_ids": ["ACT_01"],
+                                    "description": "支持启用与停用切换",
+                                    "source_rule_ids": ["BR_001", "BR_999"],
+                                }
+                            ],
                         }
                     ],
                 }
             ),
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "文件启停控制。",
                     "folded_boilerplate_rule_ids": ["BR_003"],
-                    "rules": [
+                    "scenarios": [
                         {
-                            "spec_id": "SPEC_01",
-                            "title": "启用文件与切片",
-                            "category": "state_transition",
-                            "is_negative_branch": False,
+                            "scenario_id": "SC_01",
+                            "module_group": "切片管理",
+                            "title": "知识文件启停切换",
                             "action_ids": ["ACT_01"],
-                            "description": "启用后文件及关联切片同步生效",
-                            "source_rule_ids": ["BR_001"],
-                        },
-                        {
-                            "spec_id": "SPEC_02",
-                            "title": "停用文件与切片",
-                            "category": "state_transition",
-                            "is_negative_branch": False,
-                            "action_ids": ["ACT_01"],
-                            "description": "停用后文件及关联切片不再参与检索",
-                            "source_rule_ids": ["BR_002"],
-                        },
+                            "trigger_and_precondition": "在知识文件列表点击操作列「开始/停止处理」",
+                            "main_flow": ["1. 用户点击启停按钮", "2. 系统更新文件与切片生效状态"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01",
+                                    "title": "启用文件与切片",
+                                    "category": "state_transition",
+                                    "is_negative_branch": False,
+                                    "action_ids": ["ACT_01"],
+                                    "description": "启用后文件及关联切片同步生效",
+                                    "source_rule_ids": ["BR_001"],
+                                },
+                                {
+                                    "spec_id": "SPEC_02",
+                                    "title": "停用文件与切片",
+                                    "category": "state_transition",
+                                    "is_negative_branch": False,
+                                    "action_ids": ["ACT_01"],
+                                    "description": "停用后文件及关联切片不再参与检索",
+                                    "source_rule_ids": ["BR_002"],
+                                },
+                            ],
+                        }
                     ],
                 }
             ),
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "切片重建控制。",
                     "folded_boilerplate_rule_ids": [],
-                    "rules": [
+                    "scenarios": [
                         {
-                            "spec_id": "SPEC_01",
-                            "title": "重新切片主流程与拦截",
-                            "category": "state_transition",
-                            "is_negative_branch": False,
+                            "scenario_id": "SC_01",
+                            "module_group": "切片管理",
+                            "title": "知识文件重新切片",
                             "action_ids": ["ACT_02"],
-                            "description": "校验文档存在且非处理中后重建切片",
-                            "source_rule_ids": ["BR_004", "BR_005", "BR_006"],
+                            "trigger_and_precondition": "选中已完成解析文件并点击「重新切片」",
+                            "main_flow": ["1. 用户触发重新切片", "2. 系统校验状态后清理旧切片并重新入队"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01",
+                                    "title": "重新切片主流程与拦截",
+                                    "category": "state_transition",
+                                    "is_negative_branch": False,
+                                    "action_ids": ["ACT_02"],
+                                    "description": "校验文档存在且非处理中后重建切片",
+                                    "source_rule_ids": ["BR_004", "BR_005", "BR_006"],
+                                }
+                            ],
                         }
                     ],
                 }
@@ -2085,20 +2115,38 @@ def test_s4_toolless_llm_map_reduce_projector_validates_provenance_and_renumbers
     )
     assert bundle.report.passed is True
     assert bundle.report.metrics["srs_rule_accountability"] == 1.0
+    assert bundle.report.metrics["srs_action_coverage"] == 1.0
     assert bundle.report.metrics["test_rule_accountability"] == 1.0
     assert bundle.report.metrics["test_action_coverage"] == 1.0
     assert all(not c["has_tools"] for c in provider.calls)
-    assert len(bundle.srs.modules) == 1
-    assert [r.spec_id for r in bundle.srs.modules[0].rules] == ["SPEC_001", "SPEC_002", "SPEC_003"]
+    assert [sc.scenario_id for sc in bundle.srs.scenarios] == ["SC_01", "SC_02"]
+    assert [
+        r.spec_id for sc in bundle.srs.scenarios for r in sc.rules
+    ] == ["SPEC_001", "SPEC_002", "SPEC_003"]
     assert [c.case_id for c in bundle.tests.cases] == ["TC_001", "TC_002", "TC_003", "TC_004"]
     srs_sys_prompt = provider.calls[1]["messages"][0]["content"]
     assert "validation | permission_guard | state_transition | calculation | ui_interaction" in srs_sys_prompt
     assert "branch_type" not in srs_sys_prompt
     assert "BR_999" in provider.calls[2]["messages"][-1]["content"]
-    assert "。；" not in bundle.srs.modules[0].summary
-    assert "文件启停控制。\n\n切片重建控制。" == bundle.srs.modules[0].summary
-    assert "[主流程 · 状态流转]" in bundle.srs_markdown
-    assert "`src/Start.java:10-20`" in bundle.srs_markdown
+    # Clean edition (07_srs_view.md) has zero trace IDs / source paths / appendix
+    assert "## 1. 页面概述与功能全景" in bundle.srs_markdown
+    assert "## 2. 全局规则：权限、状态与共享口径" in bundle.srs_markdown
+    assert "## 3. 核心业务场景与规则" in bundle.srs_markdown
+    assert "### 3.1 知识文件启停切换" in bundle.srs_markdown
+    assert "**主流程**：" in bundle.srs_markdown
+    assert "SPEC_001" not in bundle.srs_markdown
+    assert "BR_001" not in bundle.srs_markdown
+    assert "src/Start.java" not in bundle.srs_markdown
+    assert "<!-- trace -->" not in bundle.srs_markdown
+    # Verified edition (07_srs_verified.md) preserves full collapsible trace & appendix
+    assert "<!-- trace -->" in bundle.srs_verified_markdown
+    assert "`src/Start.java:10-20`" in bundle.srs_verified_markdown
+    assert "附录：接口与数据实体索引" in bundle.srs_verified_markdown
+    # Self-contained JSON contract binds entry_id/page_title/anchors/api_index
+    assert bundle.srs.entry_id == "kn_file"
+    assert bundle.srs.page_title == "知识文件库"
+    assert bundle.srs.scenarios[0].rules[0].anchors[0].file_path == "src/Start.java"
+    assert bundle.tests.entry_id == "kn_file"
     assert "<details>" in bundle.tests_markdown
     assert "- **切片管理**：将启用与停用拆为独立正向用例。" in bundle.tests_markdown
 
@@ -2808,7 +2856,22 @@ def test_s2_draft_schema_mode_fallback_and_no_private_case_builder_monkey_patche
     assert "_is_write_slice" not in bridge_src
     assert "_find_frontend_callsites" not in bridge_src
 
-    forbidden_tokens = ("Qoder-dsf", "RuoYi", "dict_code", "row_action", "tree_event", "filter_query", "other_ui")
+    forbidden_tokens = (
+        "Qoder-dsf",
+        "RuoYi",
+        "dict_code",
+        "row_action",
+        "tree_event",
+        "filter_query",
+        "other_ui",
+        "ColumnConfig",
+        "JavaFX",
+        "TableViewUtil",
+        "el-table",
+        "ItemController",
+        "ItemTableCell",
+        "qh-wz-yjbid",
+    )
     for py_file in sorted(poc_root.glob("*.py")):
         src = py_file.read_text(encoding="utf-8")
         for tok in forbidden_tokens:
@@ -2857,13 +2920,22 @@ def test_s4_missing_rule_accountability_retry_gate_and_single_behavior_chunk_spl
             # SRS attempt 1 omits BR_002 -> triggers provenance retry
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "摘要",
                     "folded_boilerplate_rule_ids": [],
-                    "rules": [
+                    "scenarios": [
                         {
-                            "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
-                            "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
-                            "source_rule_ids": ["BR_001"],
+                            "scenario_id": "SC_01",
+                            "module_group": "重模块",
+                            "title": "大表单保存",
+                            "action_ids": ["ACT_01"],
+                            "trigger_and_precondition": "点击保存",
+                            "main_flow": ["1. 提交表单"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
+                                    "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
+                                    "source_rule_ids": ["BR_001"],
+                                }
+                            ],
                         }
                     ],
                 }
@@ -2871,13 +2943,22 @@ def test_s4_missing_rule_accountability_retry_gate_and_single_behavior_chunk_spl
             # SRS attempt 2 still omits BR_002 -> exhausted, returns partial model, gate MUST fail
             TurnResponse(
                 parsed_dict={
-                    "module_summary": "摘要",
                     "folded_boilerplate_rule_ids": [],
-                    "rules": [
+                    "scenarios": [
                         {
-                            "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
-                            "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
-                            "source_rule_ids": ["BR_001"],
+                            "scenario_id": "SC_01",
+                            "module_group": "重模块",
+                            "title": "大表单保存",
+                            "action_ids": ["ACT_01"],
+                            "trigger_and_precondition": "点击保存",
+                            "main_flow": ["1. 提交表单"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "规则1", "category": "validation",
+                                    "is_negative_branch": True, "action_ids": ["ACT_01"], "description": "仅覆盖1",
+                                    "source_rule_ids": ["BR_001"],
+                                }
+                            ],
                         }
                     ],
                 }
@@ -2943,3 +3024,693 @@ def test_dual_root_sibling_paths_and_traversal_guard(tmp_path: Path):
     )
     report = validate_ledger(ledger, fact_index, server_root, client_root=web_root, enforce_observed=True)
     assert report.passed is True, f"Sibling dual-root failed: {report.findings}"
+
+
+def test_s4_scenario_srs_renders_ui_surfaces_appendix_injects_glossary_and_groups_chunks():
+    """S4 deterministically renders Section 2 (ui_surfaces) & Section 4 (API/table appendix with optional
+    fact_index), injects read-only ui_glossary into both SRS & Test prompts, stably groups read/init/nav
+    behaviors before writes on oversized modules, and enforces scenario action coverage."""
+    behaviors = [
+        BehaviorUnit(
+            action_id="ACT_01",
+            module_group="单据明细",
+            name="加载明细视图",
+            trigger_type="ui_event",
+            ui_label="进入",
+            is_write_op=False,
+            inputs=["recordId"],
+            outputs=["明细头部信息"],
+            api_endpoints=["POST /api/doc/detail"],
+            affected_tables=["t_doc_main"],
+        ),
+        BehaviorUnit(
+            action_id="ACT_02",
+            module_group="单据明细",
+            name="提交审核操作",
+            trigger_type="user_action",
+            ui_label="提交审核",
+            is_write_op=True,
+            inputs=["recordIds"],
+            outputs=["审核结果提示"],
+            api_endpoints=["POST /api/doc/submit"],
+            affected_tables=["t_doc_main", "t_doc_log"],
+        ),
+        BehaviorUnit(
+            action_id="ACT_03",
+            module_group="单据明细",
+            name="返回上级列表",
+            trigger_type="ui_event",
+            ui_label="返回",
+            is_write_op=False,
+        ),
+    ]
+    rules = [
+        RuleAtom(
+            rule_id=f"BR_{i:03d}",
+            action_ids=["ACT_01"],
+            category="calculation",
+            condition=f"加载条件{i}",
+            constraint_or_logic=f"逻辑{i}",
+            outcome=f"输出{i}",
+            is_negative_branch=False,
+            anchors=[EvidenceAnchor(file_path="src/DocSvc.java", start_line=i, end_line=i + 1)],
+        )
+        for i in range(1, 5)
+    ] + [
+        RuleAtom(
+            rule_id=f"BR_{i:03d}",
+            action_ids=["ACT_02"],
+            category="validation",
+            condition=f"提交校验{i}",
+            constraint_or_logic=f"拦截{i}",
+            outcome=f"提示{i}",
+            is_negative_branch=True,
+            anchors=[EvidenceAnchor(file_path="src/DocSvc.java", start_line=20 + i, end_line=21 + i)],
+        )
+        for i in range(5, 8)
+    ] + [
+        RuleAtom(
+            rule_id="BR_008",
+            action_ids=["ACT_03"],
+            category="ui_interaction",
+            condition="点击返回按钮",
+            constraint_or_logic="切回上级列表视图",
+            outcome="返回上级页面",
+            is_negative_branch=False,
+            anchors=[EvidenceAnchor(file_path="src/DocView.xml", start_line=10, end_line=12, tier="frontend")],
+        )
+    ]
+    ui_surfaces = [
+        UiSurfaceAtom(
+            surface_id="UI_01",
+            module_group="单据明细",
+            kind="table",
+            name="明细清单表格",
+            action_ids=["ACT_01"],
+            items=[
+                UiItemAtom(label="单据编号", field_key="docNo", widget_type="文本列", note="宽120只读"),
+                UiItemAtom(label="所属大区", field_key="regionName", widget_type="文本列", note="只读"),
+            ],
+            anchors=[EvidenceAnchor(file_path="src/DocCols.xml", start_line=1, end_line=10, tier="frontend")],
+        ),
+        UiSurfaceAtom(
+            surface_id="UI_02",
+            module_group="单据明细",
+            kind="toolbar",
+            name="明细顶部按钮栏",
+            action_ids=["ACT_02", "ACT_03"],
+            items=[
+                UiItemAtom(label="提交审核", widget_type="主按钮"),
+                UiItemAtom(
+                    label="返回",
+                    widget_type="按钮",
+                    anchors=[EvidenceAnchor(file_path="src/DocView.xml", start_line=10, end_line=12, tier="frontend")],
+                ),
+            ],
+            anchors=[EvidenceAnchor(file_path="src/DocView.xml", start_line=5, end_line=15, tier="frontend")],
+        ),
+    ]
+    ledger = PageRuleLedger(
+        entry_id="doc_page",
+        page_title="单据管理",
+        behaviors=behaviors,
+        rules=rules,
+        ui_surfaces=ui_surfaces,
+    )
+    fact_index = FactIndex(
+        entry_id="doc_page",
+        page_title="单据管理",
+        endpoints=[
+            EndpointEntry(
+                method="POST",
+                path="/api/doc/detail",
+                is_write_op=False,
+                entry_symbol="getDetail",
+                entry_file="src/DocCtrl.java",
+                entry_start_line=12,
+                entry_end_line=25,
+                frontend_call_sites=["`src/DocVm.ts:40` (`loadDetail`)"],
+            ),
+            EndpointEntry(
+                method="POST",
+                path="/api/doc/submit",
+                is_write_op=True,
+                entry_symbol="submitDoc",
+                entry_file="src/DocCtrl.java",
+                entry_start_line=30,
+                entry_end_line=50,
+            ),
+        ],
+    )
+
+    # Oversized multi-behavior group (8 rules > cap=5) stably groups ACT_01 (ui_event, 4r) + ACT_03 (ui_event, 1r) = 5
+    # ahead of ACT_02 (write user_action, 3r) -> 2 cohesive chunks instead of 3!
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=5)
+    assert len(chunks) == 2
+    assert [b.action_id for b in chunks[0].behaviors] == ["ACT_01", "ACT_03"]
+    assert [b.action_id for b in chunks[1].behaviors] == ["ACT_02"]
+
+    glossary = build_ui_glossary(ledger, chunks[0])
+    assert len(glossary) == 2
+    assert any("所属大区（文本列 / regionName）" in it for g in glossary for it in g["items"])
+
+    provider = FakeProvider(
+        [
+            # Header
+            TurnResponse(parsed_dict={"page_summary": "单据明细查看与审核提交。", "shared_contexts": [], "common_error_handling": "统一异常提示。"}),
+            # Chunk 1 SRS attempt 1 omits ACT_03 -> triggers action-coverage retry
+            TurnResponse(
+                parsed_dict={
+                    "folded_boilerplate_rule_ids": [],
+                    "scenarios": [
+                        {
+                            "scenario_id": "SC_01",
+                            "module_group": "单据明细",
+                            "title": "查看单据明细",
+                            "action_ids": ["ACT_01"],
+                            "trigger_and_precondition": "点击「进入」打开明细视图",
+                            "main_flow": ["1. 打开单据明细", "2. 展示单据编号与所属大区"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "加载口径", "category": "calculation",
+                                    "is_negative_branch": False, "action_ids": ["ACT_01"], "description": "按单据编号加载明细",
+                                    "source_rule_ids": ["BR_001", "BR_002", "BR_003", "BR_004", "BR_008"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            # Chunk 1 SRS attempt 2 groups ACT_01 + ACT_03 together; also accidentally duplicates BR_001 in folded -> stripped cleanly
+            TurnResponse(
+                parsed_dict={
+                    "folded_boilerplate_rule_ids": ["BR_001"],
+                    "scenarios": [
+                        {
+                            "scenario_id": "SC_01",
+                            "module_group": "单据明细",
+                            "title": "查看单据明细与返回导航",
+                            "action_ids": ["ACT_01", "ACT_03"],
+                            "trigger_and_precondition": "点击「进入」查看明细，点击「返回」回到上级列表",
+                            "main_flow": ["1. 进入单据明细并加载所属大区等字段", "2. 点击「返回」切回上级列表"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "明细加载与返回导航", "category": "calculation",
+                                    "is_negative_branch": False, "action_ids": ["ACT_01", "ACT_03"],
+                                    "description": "展示单据编号与所属大区，支持返回上级页面",
+                                    "source_rule_ids": ["BR_001", "BR_002", "BR_003", "BR_004", "BR_008"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            # Chunk 2 SRS (ACT_02)
+            TurnResponse(
+                parsed_dict={
+                    "folded_boilerplate_rule_ids": [],
+                    "scenarios": [
+                        {
+                            "scenario_id": "SC_01",
+                            "module_group": "单据明细",
+                            "title": "提交单据审核",
+                            "action_ids": ["ACT_02"],
+                            "trigger_and_precondition": "勾选单据后点击「提交审核」",
+                            "main_flow": ["1. 点击「提交审核」", "2. 系统校验并写入审核日志"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "审核前校验", "category": "validation",
+                                    "is_negative_branch": True, "action_ids": ["ACT_02"], "description": "不满足审核条件时拦截并提示",
+                                    "source_rule_ids": ["BR_005", "BR_006", "BR_007"],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            # Chunk 1 Tests
+            TurnResponse(
+                parsed_dict={
+                    "design_notes": "覆盖明细查看与返回。",
+                    "excluded_non_testable_rule_ids": [],
+                    "cases": [
+                        {
+                            "case_id": "TC_01", "module_group": "单据明细", "title": "查看单据明细并验证列展示",
+                            "case_type": "positive", "priority": "P0", "action_ids": ["ACT_01", "ACT_03"],
+                            "precondition": "存在有效单据", "steps": ["点击「进入」", "核对「单据编号」「所属大区」", "点击「返回」"],
+                            "expected_results": ["正常展示明细并成功返回上级列表"],
+                            "source_rule_ids": ["BR_001", "BR_002", "BR_003", "BR_004", "BR_008"],
+                        }
+                    ],
+                }
+            ),
+            # Chunk 2 Tests
+            TurnResponse(
+                parsed_dict={
+                    "design_notes": "覆盖提交审核拦截。",
+                    "excluded_non_testable_rule_ids": [],
+                    "cases": [
+                        {
+                            "case_id": "TC_01", "module_group": "单据明细", "title": "提交审核异常拦截",
+                            "case_type": "negative", "priority": "P1", "action_ids": ["ACT_02"],
+                            "precondition": "存在不合规单据", "steps": ["点击「提交审核」"],
+                            "expected_results": ["拦截并弹出错误提示"],
+                            "source_rule_ids": ["BR_005", "BR_006", "BR_007"],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+
+    bundle = project_ledger_with_llm(
+        ledger, provider, max_rules_per_chunk=5, concurrent=False, fact_index=fact_index
+    )
+    assert bundle.report.passed is True
+    assert bundle.report.metrics["srs_action_coverage"] == 1.0
+    assert bundle.report.metrics["projected_srs_scenario_count"] == 2.0
+    assert bundle.srs.folded_boilerplate_rule_ids == []  # duplicate BR_001 stripped cleanly
+    assert "ACT_03" in provider.calls[2]["messages"][-1]["content"]  # action-coverage retry worked
+
+    # Verify read-only ui_glossary was injected into BOTH SRS and Test chunk user prompts
+    assert '"ui_glossary"' in provider.calls[1]["messages"][1]["content"]
+    assert '"ui_glossary"' in provider.calls[4]["messages"][1]["content"]
+    assert "所属大区" in provider.calls[4]["messages"][1]["content"]
+
+    # Verify self-contained SRS JSON contract & dual-edition rendering (clean vs verified)
+    assert bundle.srs.schema_version == "1.0"
+    assert bundle.srs.entry_id == "doc_page"
+    assert bundle.srs.page_title == "单据管理"
+    assert len(bundle.srs.ui_surfaces) == 2
+    assert bundle.srs.scenarios[0].api_endpoints == ["POST /api/doc/detail"]
+    assert bundle.srs.scenarios[1].affected_tables == ["t_doc_main", "t_doc_log"]
+    assert any(a.file_path == "src/DocSvc.java" for a in bundle.srs.scenarios[0].rules[0].anchors)
+    assert any(e.backend_entry == "src/DocCtrl.java:12-25 (getDetail)" for e in bundle.srs.api_index)
+    assert any(t.table_name == "t_doc_main" and t.access_mode == "read_write" for t in bundle.srs.table_index)
+
+    # Clean edition (07_srs_view.md) strips all trace markers, source paths, SPEC/BR/ACT IDs & appendix
+    clean_md = bundle.srs_markdown
+    assert "## 1. 页面概述与功能全景" in clean_md
+    assert "功能场景一览表" in clean_md
+    assert "## 2. 全局规则：权限、状态与共享口径" in clean_md
+    assert "## 3. 页面界面与数据要素" in clean_md
+    assert "## 4. 核心业务场景与规则" in clean_md
+    assert "明细清单表格" in clean_md and "所属大区" in clean_md
+    assert "校验与异常拦截" in clean_md
+    assert "<!-- trace -->" not in clean_md
+    assert "SPEC_001" not in clean_md
+    assert "BR_001" not in clean_md
+    assert "ACT_01" not in clean_md
+    assert "src/DocCols.xml" not in clean_md
+    assert "src/DocCtrl.java" not in clean_md
+    assert "附录：接口与数据实体索引" not in clean_md
+
+    # Verified edition (07_srs_verified.md) keeps block-level <!-- trace --> collapsible evidence & appendix
+    ver_md = bundle.srs_verified_markdown
+    assert "<!-- trace -->" in ver_md and "<!-- /trace -->" in ver_md
+    assert "`src/DocCols.xml:1-10`" in ver_md
+    assert "`src/DocView.xml:10-12`" in ver_md
+    assert "`src/DocCtrl.java:12-25 (getDetail)`" in ver_md
+    assert "`src/DocVm.ts:40` (`loadDetail`)" in ver_md
+    assert "| `t_doc_main` | 读写 |" in ver_md
+
+    # Strict self-containment & strip equivalence: renderer takes ONLY ProjectedSrsDocument!
+    from poc_ledger import (
+        SRS_RENDER_STRATEGIES,
+        export_contract_schemas,
+        render_projected_srs_markdown,
+        strip_srs_trace_markers,
+    )
+
+    assert set(SRS_RENDER_STRATEGIES.keys()) == {"clean", "verified"}
+    assert render_projected_srs_markdown(bundle.srs, strategy="verified") == ver_md
+    assert render_projected_srs_markdown(bundle.srs, strategy="clean") == clean_md
+    assert strip_srs_trace_markers(ver_md) == clean_md
+
+    # Graceful degradation when fact_index=None (api_index/table_index still populated purely from ledger)
+    srs_no_fact = bundle.srs.model_copy(
+        update={
+            "api_index": [
+                e.model_copy(update={"backend_entry": "", "frontend_call_sites": []})
+                for e in bundle.srs.api_index
+            ]
+        }
+    )
+    ver_no_fact = render_projected_srs_markdown(srs_no_fact, strategy="verified")
+    assert "附录：接口与数据实体索引" in ver_no_fact
+    assert "后端入口坐标" not in ver_no_fact
+    assert "`POST /api/doc/submit`" in ver_no_fact
+    assert "| `t_doc_log` | 写 |" in ver_no_fact
+
+
+def test_s4_self_contained_as_is_contract_schemas_open_issues_and_colocation(tmp_path: Path):
+    """Verify As-Is header elements (layout/permissions/states), logic_only auto open_issue,
+    write-modal auto_load co-location in chunking, entry_id fact_index guard, JSON Schema export,
+    and S4 default reasoning_effort='none' with env override."""
+    from poc_ledger import (
+        export_contract_schemas,
+        render_projected_srs_markdown,
+    )
+    from poc_ledger.projector import build_ui_glossary
+    from poc_ledger.run_poc import load_matching_fact_index
+
+    # 1. Verify write-modal auto_load helper co-locates next to its host write action via shared UiSurfaceAtom
+    beh_query = BehaviorUnit(
+        action_id="ACT_01", module_group="文件", name="查询列表", trigger_type="query_filter", is_write_op=False
+    )
+    beh_move = BehaviorUnit(
+        action_id="ACT_02", module_group="文件", name="移动文件", trigger_type="user_action", is_write_op=True
+    )
+    beh_sort_hidden = BehaviorUnit(
+        action_id="ACT_03", module_group="文件", name="排序置顶", trigger_type="logic_only", ui_label=None, is_write_op=True
+    )
+    beh_move_tree = BehaviorUnit(
+        action_id="ACT_04", module_group="文件", name="加载移动目标目录树", trigger_type="auto_load", is_write_op=False
+    )
+    rules = [
+        RuleAtom(
+            rule_id=f"BR_{i:03d}",
+            action_ids=[aid],
+            category="state_transition" if i == 1 else "validation",
+            condition=f"条件{i}",
+            constraint_or_logic=f"逻辑{i}",
+            outcome=f"结果{i}",
+            is_negative_branch=(i > 2),
+            anchors=[EvidenceAnchor(file_path="src/Svc.java", start_line=i, end_line=i)],
+        )
+        for i, aid in enumerate(
+            ["ACT_01", "ACT_01", "ACT_01", "ACT_01", "ACT_02", "ACT_02", "ACT_03", "ACT_03", "ACT_04", "ACT_04"],
+            start=1,
+        )
+    ]
+    ui_move_modal = UiSurfaceAtom(
+        surface_id="UI_01",
+        module_group="文件",
+        kind="tree",
+        name="移动到目录弹窗",
+        action_ids=["ACT_02", "ACT_04"],
+        items=[UiItemAtom(label="目标目录", widget_type="树选择")],
+        anchors=[EvidenceAnchor(file_path="src/View.vue", start_line=1, end_line=10, tier="frontend")],
+    )
+    ui_table = UiSurfaceAtom(
+        surface_id="UI_02",
+        module_group="文件",
+        kind="table",
+        name="文件列表表格",
+        action_ids=["ACT_01"],
+        items=[UiItemAtom(label="文件名", widget_type="文本列")],
+        anchors=[EvidenceAnchor(file_path="src/View.vue", start_line=11, end_line=20, tier="frontend")],
+    )
+    ui_move_toolbar = UiSurfaceAtom(
+        surface_id="UI_03",
+        module_group="文件",
+        kind="toolbar",
+        name="移动操作工具栏",
+        action_ids=["ACT_02"],
+        items=[UiItemAtom(label="移动到", widget_type="按钮")],
+        anchors=[EvidenceAnchor(file_path="src/View.vue", start_line=21, end_line=25, tier="frontend")],
+    )
+    ledger = PageRuleLedger(
+        entry_id="file_mgr",
+        page_title="文件管理",
+        shared_contexts=[
+            SharedContextAtom(context_id="CTX_01", name="文件权限", kind="permission", summary="管理员全量")
+        ],
+        behaviors=[beh_query, beh_move, beh_sort_hidden, beh_move_tree],
+        rules=rules,
+        ui_surfaces=[ui_move_modal, ui_table, ui_move_toolbar],
+    )
+    # Cap=5: Chunk 1 = ACT_01 (4r); Chunk 2 = ACT_02 (2r) + ACT_04 (2r, co-located!) = 4r; Chunk 3 = ACT_03 (2r)
+    chunks = plan_s4_module_chunks(ledger, max_rules_per_chunk=5)
+    assert [b.action_id for b in chunks[0].behaviors] == ["ACT_01"]
+    assert [b.action_id for b in chunks[1].behaviors] == ["ACT_02", "ACT_04"]
+    assert [b.action_id for b in chunks[2].behaviors] == ["ACT_03"]
+    # Multi-chunk UI glossary scoping: chunk 0 (ACT_01) must NOT see chunk 1's interactive toolbar UI_03,
+    # while shared display containers (table/tree) stay available across sibling chunks.
+    g0_ids = {item["surface_id"] for item in build_ui_glossary(ledger, chunks[0])}
+    g1_ids = {item["surface_id"] for item in build_ui_glossary(ledger, chunks[1])}
+    assert "UI_02" in g0_ids and "UI_03" not in g0_ids
+    assert {"UI_01", "UI_02", "UI_03"} <= g1_ids
+
+    # 2. Verify assemble_ledger strips logic_only actions from ui_surfaces, S4 derives entry_mode & unmounted_ui
+    # deterministically, permission_guard cannot be folded, excluded_non_testable deduplicates covered rules,
+    # and default reasoning_effort='none'.
+    from poc_ledger.schema import ActionPullTrace, UiSurfacePullResult
+    from poc_ledger.retriever import assemble_ledger
+
+    ui_with_stray_logic_only = ui_move_modal.model_copy(update={"action_ids": ["ACT_02", "ACT_03"]})
+    assembled_small = assemble_ledger(
+        BehaviorPlan(
+            entry_id="file_mgr",
+            page_title="文件管理",
+            shared_contexts=ledger.shared_contexts,
+            behaviors=[beh_sort_hidden],
+        ),
+        [],
+        ui_result=UiSurfacePullResult(
+            entry_id="file_mgr",
+            ui_surfaces=[ui_with_stray_logic_only],
+            trace=ActionPullTrace(action_id="UI_SURFACES"),
+        ),
+    )
+    assert "ACT_03" not in assembled_small.ui_surfaces[0].action_ids
+
+    perm_rule = rules[6].model_copy(update={"category": "permission_guard"})
+    small_ledger = assembled_small.model_copy(update={"rules": [perm_rule, rules[7]]})
+    provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "page_summary": "管理文件目录与排序。",
+                    "page_layout_and_navigation": "主视图为文件列表，操作弹出目录选择弹窗。",
+                    "role_permissions": [
+                        {
+                            "role_or_permission": "管理员",
+                            "data_scope": "全量文件",
+                            "allowed_actions": ["排序置顶"],
+                            "guard_summary": "非管理员禁止操作",
+                            "source_ctx_ids": ["CTX_01"],
+                            "source_rule_ids": ["BR_007"],
+                        }
+                    ],
+                    "state_lifecycles": [
+                        {
+                            "subject": "文件排序态",
+                            "states": ["默认排序", "置顶"],
+                            "transitions": "触发置顶后排到列表首位",
+                            "source_ctx_ids": [],
+                            "source_rule_ids": ["BR_007"],
+                        }
+                    ],
+                    "shared_contexts": [],
+                    "common_error_handling": "异常回滚并提示。",
+                }
+            ),
+            # Attempt 1 wrongly folds permission_guard BR_007 -> rejected by _check_srs_chunk_provenance!
+            TurnResponse(
+                parsed_dict={
+                    "folded_boilerplate_rule_ids": ["BR_007"],
+                    "scenarios": [
+                        {
+                            "scenario_id": "SC_01",
+                            "module_group": "文件",
+                            "title": "排序置顶",
+                            "action_ids": ["ACT_03"],
+                            "trigger_and_precondition": "界面未显式挂载操作按钮，仅接口层支持置顶。",
+                            "main_flow": ["1. 调用置顶接口", "2. 重排顺序"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "置顶校验", "category": "validation",
+                                    "is_negative_branch": True, "action_ids": ["ACT_03"],
+                                    "description": "主键为空时拦截", "source_rule_ids": ["BR_008"],
+                                }
+                            ],
+                        }
+                    ],
+                    "open_issues": [],
+                }
+            ),
+            # Attempt 2 keeps BR_007 as a real rule (and note: NO entry_mode / NO open_issues from LLM!)
+            TurnResponse(
+                parsed_dict={
+                    "folded_boilerplate_rule_ids": [],
+                    "scenarios": [
+                        {
+                            "scenario_id": "SC_01",
+                            "module_group": "文件",
+                            "title": "排序置顶",
+                            "action_ids": ["ACT_03"],
+                            "trigger_and_precondition": "界面未显式挂载操作按钮，仅接口层支持置顶。",
+                            "main_flow": ["1. 调用置顶接口", "2. 重排顺序"],
+                            "rules": [
+                                {
+                                    "spec_id": "SPEC_01", "title": "置顶权限与校验", "category": "permission_guard",
+                                    "is_negative_branch": True, "action_ids": ["ACT_03"],
+                                    "description": "非管理员或主键为空时拦截", "source_rule_ids": ["BR_007", "BR_008"],
+                                }
+                            ],
+                        }
+                    ],
+                    "open_issues": [],
+                }
+            ),
+            TurnResponse(
+                parsed_dict={
+                    "design_notes": "覆盖排序置顶。",
+                    # Intentionally include already-covered BR_007 to verify deterministic dedup!
+                    "excluded_non_testable_rule_ids": ["BR_007"],
+                    "cases": [
+                        {
+                            "case_id": "TC_01", "module_group": "文件", "title": "排序置顶校验",
+                            "case_type": "negative", "priority": "P1", "action_ids": ["ACT_03"],
+                            "precondition": "无界面按钮，直接接口触发", "steps": ["通过后端接口调用置顶"],
+                            "expected_results": ["拦截并提示"], "source_rule_ids": ["BR_007", "BR_008"],
+                        }
+                    ],
+                }
+            ),
+        ]
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("CODEGRAPH_LLM_REASONING_EFFORT", raising=False)
+        bundle = project_ledger_with_llm(small_ledger, provider, concurrent=False)
+
+    assert bundle.report.passed is True
+    assert all(c["reasoning_effort"] == "none" for c in provider.calls)
+    # Header received compact item_labels in ui_surface_outlines
+    assert "item_labels" in provider.calls[0]["messages"][1]["content"]
+    # Permission guard folding triggered semantic retry on SRS chunk
+    assert any("permission_guard" in w for w in bundle.report.warnings)
+    # entry_mode and unmounted_ui derived 0-LLM from trigger_type='logic_only'
+    assert bundle.srs.scenarios[0].entry_mode == "logic_only"
+    assert len(bundle.srs.open_issues) == 1
+    assert bundle.srs.open_issues[0].kind == "unmounted_ui"
+    # Covered BR_007 stripped from excluded_non_testable_rule_ids
+    assert bundle.tests.excluded_non_testable_rule_ids == []
+    assert "## 5. 现存实现差异与待产品确认项" in bundle.srs_markdown
+    assert "角色与权限矩阵" in bundle.srs_markdown
+    assert "核心业务状态与流转" in bundle.srs_markdown
+    assert "页面结构与视图流转" in bundle.srs_markdown
+    assert "`[仅接口/逻辑层，界面未挂载]`" in bundle.srs_markdown
+    assert "BR_007" not in bundle.srs_markdown
+    assert "BR_007" in bundle.srs_verified_markdown
+
+    # 3. Verify export_contract_schemas writes valid JSON Schema documents for all 3 contracts
+    schema_dir = tmp_path / "schemas"
+    written = export_contract_schemas(schema_dir)
+    assert set(written.keys()) == {"fact_index", "srs_output", "tests_output"}
+    for path in written.values():
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        assert "properties" in doc and "title" in doc
+    srs_schema = json.loads(written["srs_output"].read_text(encoding="utf-8"))
+    for req_key in ("entry_id", "ui_surfaces", "scenarios", "role_permissions", "state_lifecycles", "open_issues", "api_index", "table_index"):
+        assert req_key in srs_schema["properties"]
+
+    # 4. Verify load_matching_fact_index rejects mismatched entry_id cleanly
+    fi_bad = FactIndex(entry_id="other_page", page_title="另一页")
+    (tmp_path / "01_fact_index.json").write_text(fi_bad.model_dump_json(), encoding="utf-8")
+    loaded, warn = load_matching_fact_index(tmp_path, "file_mgr")
+    assert loaded is None and warn is not None and "mismatch" in warn
+
+    fi_ok = FactIndex(entry_id="file_mgr", page_title="文件管理")
+    (tmp_path / "01_fact_index.json").write_text(fi_ok.model_dump_json(), encoding="utf-8")
+    loaded_ok, warn_ok = load_matching_fact_index(tmp_path, "file_mgr")
+    assert loaded_ok is not None and loaded_ok.entry_id == "file_mgr" and warn_ok is None
+
+
+def test_s3_gate_rejects_cross_endpoint_anchor_and_allows_own_endpoint(tmp_path: Path):
+    """S3 G2 must reject a backend rule anchor that lands inside a sibling FactIndex endpoint's
+    entry line span (not belonging to the rule's action), and pass when anchored in its own endpoint."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True)
+    ctrl_lines = [
+        "class OrderController {",
+        "  // ep1: lines 3-9",
+        "  public Object getOrder(String id) {",
+        "    if (id == null) throw new RuntimeException();",
+        "    return repo.findById(id);",
+        "  }",
+        "  // ep2: lines 8-13",
+        "  public boolean checkClosed(String id) {",
+        "    Order o = repo.findById(id);",
+        "    if (o == null) return false;",
+        "    return o.isClosed();",
+        "  }",
+        "}",
+    ]
+    (src_dir / "OrderController.java").write_text("\n".join(ctrl_lines) + "\n", encoding="utf-8")
+
+    ep_get = EndpointEntry(
+        method="POST",
+        path="/order/get",
+        is_write_op=False,
+        entry_symbol="getOrder",
+        entry_file="src/OrderController.java",
+        entry_start_line=3,
+        entry_end_line=6,
+    )
+    ep_check = EndpointEntry(
+        method="POST",
+        path="/order/check",
+        is_write_op=False,
+        entry_symbol="checkClosed",
+        entry_file="src/OrderController.java",
+        entry_start_line=8,
+        entry_end_line=12,
+    )
+    fact_index = FactIndex(entry_id="order_page", page_title="订单", endpoints=[ep_get, ep_check])
+    b_get = BehaviorUnit(
+        action_id="ACT_01", module_group="订单", name="查询订单", trigger_type="user_action",
+        is_write_op=False, api_endpoints=["POST /order/get"],
+    )
+    b_check = BehaviorUnit(
+        action_id="ACT_02", module_group="订单", name="校验关闭", trigger_type="auto_load",
+        is_write_op=False, api_endpoints=["POST /order/check"],
+    )
+    obs = {"src/OrderController.java": [(1, 13)]}
+
+    # ACT_01 drifts into ep_check (lines 8-12) -> must trigger CROSS_ENDPOINT_ANCHOR & reflow ACT_01
+    bad_ledger = PageRuleLedger(
+        entry_id="order_page",
+        page_title="订单",
+        behaviors=[b_get, b_check],
+        rules=[
+            RuleAtom(
+                rule_id="BR_001", action_ids=["ACT_01"], category="validation",
+                condition="订单为空", constraint_or_logic="校验关闭状态", outcome="返回未关闭",
+                is_negative_branch=True,
+                anchors=[EvidenceAnchor(file_path="src/OrderController.java", start_line=8, end_line=10, tier="backend_entry")],
+            ),
+            RuleAtom(
+                rule_id="BR_002", action_ids=["ACT_02"], category="calculation",
+                condition="订单存在", constraint_or_logic="按关闭字段判断", outcome="返回状态",
+                is_negative_branch=False,
+                anchors=[EvidenceAnchor(file_path="src/OrderController.java", start_line=8, end_line=11, tier="backend_entry")],
+            ),
+        ],
+        observed_ranges=obs,
+        observed_ranges_by_action={"ACT_01": obs, "ACT_02": obs},
+    )
+    rep_bad = validate_ledger(bad_ledger, fact_index, tmp_path, enforce_observed=True)
+    assert rep_bad.passed is False
+    cross_errs = [f for f in rep_bad.findings if f.code == "CROSS_ENDPOINT_ANCHOR"]
+    assert len(cross_errs) == 1 and cross_errs[0].target_id == "BR_001"
+    assert rep_bad.reflow_action_ids == ["ACT_01"]
+
+    # Fixing BR_001 back to ACT_01's own endpoint (lines 3-5) passes cleanly
+    good_ledger = bad_ledger.model_copy(
+        update={
+            "rules": [
+                bad_ledger.rules[0].model_copy(
+                    update={"anchors": [EvidenceAnchor(file_path="src/OrderController.java", start_line=3, end_line=5, tier="backend_entry")]}
+                ),
+                bad_ledger.rules[1],
+            ]
+        }
+    )
+    rep_good = validate_ledger(good_ledger, fact_index, tmp_path, enforce_observed=True)
+    assert rep_good.passed is True
+    assert not any(f.code == "CROSS_ENDPOINT_ANCHOR" for f in rep_good.findings)
+
+
+

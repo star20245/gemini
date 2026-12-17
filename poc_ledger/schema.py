@@ -12,6 +12,15 @@ RuleCategory = Literal[
     "ui_interaction",
 ]
 
+UiSurfaceKind = Literal[
+    "table",
+    "filter_bar",
+    "form",
+    "toolbar",
+    "tree",
+    "detail_panel",
+]
+
 
 # --- S0: 轻量事实索引 (0-LLM 入口坐标，不预展开 call_tree) ---
 
@@ -73,6 +82,7 @@ class BehaviorUnit(BaseModel):
         "query_filter",
         "auto_load",
         "ui_event",
+        "logic_only",
     ]
     ui_label: Optional[str] = None
     covered_ui_labels: List[str] = Field(default_factory=list)
@@ -150,6 +160,45 @@ class ActionEvidenceResult(BaseModel):
     trace: ActionPullTrace
 
 
+# --- S1c: 受控按需界面结构取证 (UI Surfaces: 表格列/筛选栏/表单/工具栏/详情面板) ---
+
+
+class UiItemAtom(BaseModel):
+    """Single source-verified static UI display item or interactive control."""
+
+    label: str
+    field_key: Optional[str] = None
+    widget_type: Optional[str] = None
+    note: str = ""
+    anchors: List[EvidenceAnchor] = Field(default_factory=list)
+
+
+class UiSurfaceAtom(BaseModel):
+    """Page-level cohesive static UI structure region."""
+
+    surface_id: str
+    module_group: str
+    kind: UiSurfaceKind
+    name: str
+    action_ids: List[str] = Field(default_factory=list)
+    items: List[UiItemAtom] = Field(default_factory=list)
+    anchors: List[EvidenceAnchor] = Field(default_factory=list)
+
+
+class UiSurfaceExtractionOutput(BaseModel):
+    """Structured output schema for S1c DRAFT phase (tools XOR response_format)."""
+
+    ui_surfaces: List[UiSurfaceAtom] = Field(default_factory=list)
+
+
+class UiSurfacePullResult(BaseModel):
+    """Persisted S1c artifact (03_ui_surfaces.json) reusing ActionPullTrace."""
+
+    entry_id: str
+    ui_surfaces: List[UiSurfaceAtom] = Field(default_factory=list)
+    trace: ActionPullTrace
+
+
 # --- S3: 规则账本与门禁回流 ---
 
 
@@ -159,10 +208,12 @@ class PageRuleLedger(BaseModel):
     shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
     behaviors: List[BehaviorUnit] = Field(default_factory=list)
     rules: List[RuleAtom] = Field(default_factory=list)
+    ui_surfaces: List[UiSurfaceAtom] = Field(default_factory=list)
     observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
     observed_ranges_by_action: Dict[str, Dict[str, List[Tuple[int, int]]]] = Field(
         default_factory=dict
     )
+    ui_observed_ranges: Dict[str, List[Tuple[int, int]]] = Field(default_factory=dict)
 
 
 class GateFinding(BaseModel):
@@ -178,4 +229,5 @@ class GateReport(BaseModel):
     findings: List[GateFinding] = Field(default_factory=list)
     metrics: Dict[str, float] = Field(default_factory=dict)
     reflow_action_ids: List[str] = Field(default_factory=list)
+    reflow_ui: bool = False
     patch_targets: List[Dict[str, str]] = Field(default_factory=list)

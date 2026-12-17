@@ -27,6 +27,7 @@ from .decomposer import (
 )
 from .gate import validate_ledger
 from .projector import (
+    export_contract_schemas,
     plan_s4_module_chunks,
     project_ledger_with_llm,
     render_srs_markdown,
@@ -48,6 +49,13 @@ from .schema import (
     GateReport,
     PageRuleLedger,
     RuleAtom,
+    UiSurfacePullResult,
+)
+from .ui_retriever import (
+    DemandDrivenUiRetriever,
+    UiPullBudget,
+    load_matching_ui_surfaces,
+    merge_ui_reflow_result,
 )
 
 
@@ -449,30 +457,60 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         diag_payload = diag.model_dump()
 
     fe_warns: List[str] = []
+    ui_res: Optional[UiSurfacePullResult] = None
     if not args.skip_frontend_rules:
         if provider is None:
             provider = _build_provider(args)
-        plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
-            plan,
-            fact_index,
-            repo_root,
-            provider,
-            client_root=client_dir,
-            max_frontend_chars=max_fe_chars,
-            max_actions_per_batch=int(getattr(args, "fe_batch_size", 8)),
-            workers=int(getattr(args, "workers", 4)),
-            prefix_bundle=prefix_bundle,
+        ui_budget = UiPullBudget(
+            max_tool_turns=int(getattr(args, "ui_max_steps", 4)),
+            entry_view_char_budget=int(getattr(args, "ui_char_budget", 36_000)),
         )
+        ui_retriever = DemandDrivenUiRetriever(
+            repo_root,
+            client_root=client_dir,
+            budget=ui_budget,
+        )
+        with ThreadPoolExecutor(max_workers=2) as s1_pool:
+            fut_fe = s1_pool.submit(
+                extract_frontend_rules_with_shared_prefix,
+                plan,
+                fact_index,
+                repo_root,
+                provider,
+                client_root=client_dir,
+                max_frontend_chars=max_fe_chars,
+                max_actions_per_batch=int(getattr(args, "fe_batch_size", 8)),
+                workers=int(getattr(args, "workers", 4)),
+                prefix_bundle=prefix_bundle,
+            )
+            fut_ui = s1_pool.submit(
+                ui_retriever.pull_ui_surfaces,
+                fact_index,
+                plan,
+                provider,
+            )
+            plan, fe_results, fe_warns = fut_fe.result()
+            ui_res = fut_ui.result()
+
         fe_dir = work_dir / "03_fe_traces"
         fe_dir.mkdir(parents=True, exist_ok=True)
         for res in fe_results:
             (fe_dir / f"{res.action_id}.json").write_text(
                 res.model_dump_json(indent=2), encoding="utf-8"
             )
+        ui_file = work_dir / "03_ui_surfaces.json"
+        ui_file.write_text(ui_res.model_dump_json(indent=2), encoding="utf-8")
         fe_rule_total = sum(len(r.rules) for r in fe_results)
+        ui_item_total = sum(len(s.items) for s in ui_res.ui_surfaces)
         print(f"[S1b FE] Extracted {fe_rule_total} frontend rules across {len(fe_results)} behaviors -> {fe_dir}")
         for w in fe_warns:
             print(f"  [S1b warn] {w}")
+        print(
+            f"[S1c UI] surfaces={len(ui_res.ui_surfaces)} items={ui_item_total} "
+            f"tool_turns={ui_res.trace.tool_turns} llm_turns={ui_res.trace.total_llm_turns} "
+            f"chars={ui_res.trace.chars_read} elapsed={ui_res.trace.elapsed_ms}ms "
+            f"stop={ui_res.trace.stop_reason} -> {ui_file}"
+        )
 
     out_file = work_dir / "02_behavior_plan.json"
     out_file.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
@@ -520,6 +558,61 @@ def _cmd_s1_decompose(args: argparse.Namespace) -> None:
         )
     if provider is not None:
         print(f"[S1 usage] {provider.get_usage_stats()}")
+
+
+def _cmd_s1_ui(args: argparse.Namespace) -> None:
+    """S1c: Standalone bounded on-demand UI structure pull -> 03_ui_surfaces.json (+ optional 04_ledger_raw.json re-assembly)."""
+    work_dir = Path(args.dir)
+    fact_index = FactIndex.model_validate_json(
+        (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
+    )
+    plan = BehaviorPlan.model_validate_json(
+        (work_dir / "02_behavior_plan.json").read_text(encoding="utf-8")
+    )
+    repo_root = Path(args.repo_root)
+    client_dir = _resolve_client_dir(args)
+    budget = UiPullBudget(
+        max_tool_turns=int(getattr(args, "ui_max_steps", 4)),
+        entry_view_char_budget=int(getattr(args, "ui_char_budget", 36_000)),
+    )
+    ui_retriever = DemandDrivenUiRetriever(
+        repo_root,
+        client_root=client_dir,
+        budget=budget,
+    )
+    provider = _build_provider(args)
+    try:
+        ui_res = ui_retriever.pull_ui_surfaces(fact_index, plan, provider)
+    finally:
+        print(f"[S1c usage] {provider.get_usage_stats()}")
+
+    ui_file = work_dir / "03_ui_surfaces.json"
+    ui_file.write_text(ui_res.model_dump_json(indent=2), encoding="utf-8")
+    ui_item_total = sum(len(s.items) for s in ui_res.ui_surfaces)
+    print(
+        f"[S1c UI] Wrote {ui_file} | surfaces={len(ui_res.ui_surfaces)} items={ui_item_total} "
+        f"tool_turns={ui_res.trace.tool_turns} llm_turns={ui_res.trace.total_llm_turns} "
+        f"chars={ui_res.trace.chars_read} elapsed={ui_res.trace.elapsed_ms}ms "
+        f"stop={ui_res.trace.stop_reason}"
+    )
+
+    fe_dir = work_dir / "03_fe_traces"
+    traces_dir = work_dir / "03_action_traces"
+    if fe_dir.is_dir() or traces_dir.is_dir():
+        matched_fe, _ = load_matching_traces(fe_dir, plan)
+        matched_be, skipped_be = load_matching_traces(traces_dir, plan)
+        for msg in skipped_be:
+            print(f"[S1c->S3 stale trace skipped] {msg}")
+        merged = merge_frontend_and_backend_results(
+            list(matched_fe.values()), list(matched_be.values())
+        )
+        ledger = assemble_ledger(plan, merged, ui_result=ui_res)
+        out_ledger = work_dir / "04_ledger_raw.json"
+        out_ledger.write_text(ledger.model_dump_json(indent=2), encoding="utf-8")
+        print(
+            f"[S1c->S3] Re-assembled {out_ledger} | rules={len(ledger.rules)} "
+            f"ui_surfaces={len(ledger.ui_surfaces)} ui_observed_files={len(ledger.ui_observed_ranges)}"
+        )
 
 
 def _cmd_s2_pull(args: argparse.Namespace) -> None:
@@ -609,12 +702,17 @@ def _cmd_s2_pull(args: argparse.Namespace) -> None:
         list(matched_be_traces.values()),
     )
 
-    ledger = assemble_ledger(plan, merged_results)
+    ui_res, stale_ui = load_matching_ui_surfaces(work_dir / "03_ui_surfaces.json", plan)
+    if stale_ui:
+        print(f"[S2->S3 stale ui_surfaces skipped] {stale_ui}")
+
+    ledger = assemble_ledger(plan, merged_results, ui_result=ui_res)
     out_ledger = work_dir / "04_ledger_raw.json"
     out_ledger.write_text(ledger.model_dump_json(indent=2), encoding="utf-8")
     print(
         f"[S2->S3] Assembled {out_ledger} | matched_be={len(matched_be_traces)}/{len(plan.behaviors)} "
         f"fe_traces={len(matched_fe_traces)} rules={len(ledger.rules)} "
+        f"ui_surfaces={len(ledger.ui_surfaces)} "
         f"shared_contexts={len(ledger.shared_contexts)} observed_files={len(ledger.observed_ranges)}"
     )
     print(f"[S2 usage] {provider.get_usage_stats()}")
@@ -681,8 +779,11 @@ def execute_s3_reflow(
     traces_dir: Optional[Path] = None,
     prefix_bundle: Optional[FrontendPrefixBundle] = None,
     max_frontend_chars: int = 200_000,
+    ui_result: Optional[UiSurfacePullResult] = None,
+    ui_retriever: Optional[DemandDrivenUiRetriever] = None,
+    ui_file: Optional[Path] = None,
 ) -> Tuple[PageRuleLedger, GateReport]:
-    """Execute bounded 1-round tier-routed S3 reflow: frontend errors -> S1b, backend errors -> S2."""
+    """Execute bounded 1-round tier-routed S3 reflow: FE -> S1b, BE -> S2, UI -> S1c."""
     ep_map = {f"{ep.method} {ep.path}": ep for ep in fact_index.endpoints}
     plan_ctx_ids = {c.context_id for c in plan.shared_contexts}
     ledger_behavior_map = {b.action_id: b for b in ledger.behaviors}
@@ -797,10 +898,34 @@ def execute_s3_reflow(
                 f"tool_turns={merged_be.trace.tool_turns} elapsed={merged_be.trace.elapsed_ms}ms"
             )
 
+    updated_ui = ui_result
+    if r1_report.reflow_ui and ui_retriever is not None:
+        ui_findings = [
+            f
+            for f in r1_report.findings
+            if f.severity == "ERROR" and f.target_id.startswith("UI_")
+        ]
+        if ui_findings:
+            ui_reflow_res = ui_retriever.pull_ui_surfaces(
+                fact_index,
+                plan,
+                provider,
+                reflow_findings=ui_findings,
+                previous_surfaces=ui_result.ui_surfaces if ui_result else None,
+            )
+            updated_ui = merge_ui_reflow_result(ui_result, ui_reflow_res)
+            if ui_file is not None:
+                ui_file.write_text(updated_ui.model_dump_json(indent=2), encoding="utf-8")
+            print(
+                f"[S3->S1c UI Reflow] surfaces={len(updated_ui.ui_surfaces)} "
+                f"observed_files={len(updated_ui.trace.observed_ranges)} "
+                f"tool_turns={ui_reflow_res.trace.tool_turns} elapsed={ui_reflow_res.trace.elapsed_ms}ms"
+            )
+
     combined_for_s3 = merge_frontend_and_backend_results(
         list(fe_by_id.values()), list(be_by_id.values())
     )
-    final_ledger = assemble_ledger(plan, combined_for_s3)
+    final_ledger = assemble_ledger(plan, combined_for_s3, ui_result=updated_ui)
     r2_report = validate_ledger(
         final_ledger, fact_index, repo_root, client_root=client_dir
     )
@@ -808,7 +933,7 @@ def execute_s3_reflow(
 
 
 def _cmd_s3_gate(args: argparse.Namespace) -> None:
-    """S3: Run deterministic G1-G5 gate and optional single-action tier-routed reflow."""
+    """S3: Run deterministic G1-G5 gate and optional tier-routed reflow (S1b / S2 / S1c)."""
     work_dir = Path(args.dir)
     fact_index = FactIndex.model_validate_json(
         (work_dir / "01_fact_index.json").read_text(encoding="utf-8")
@@ -828,12 +953,13 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
     )
     print(
         f"[S3 R1] passed={r1.passed} | findings={len(r1.findings)} "
-        f"| reflow_actions={r1.reflow_action_ids} | metrics={r1.metrics}"
+        f"| reflow_actions={r1.reflow_action_ids} | reflow_ui={r1.reflow_ui} | metrics={r1.metrics}"
     )
 
     final_ledger = ledger
-    if not r1.passed and args.reflow and r1.reflow_action_ids:
+    if not r1.passed and args.reflow and (r1.reflow_action_ids or r1.reflow_ui):
         retriever = DemandDrivenActionRetriever(repo_root, client_root=client_dir)
+        ui_retriever = DemandDrivenUiRetriever(repo_root, client_root=client_dir)
         provider = _build_provider(args)
         traces_dir = work_dir / "03_action_traces"
         existing, skipped_traces = load_matching_traces(traces_dir, plan)
@@ -842,6 +968,11 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
 
         fe_dir = work_dir / "03_fe_traces"
         fe_traces, _ = load_matching_traces(fe_dir, plan)
+
+        ui_file = work_dir / "03_ui_surfaces.json"
+        ui_res, stale_ui = load_matching_ui_surfaces(ui_file, plan)
+        if stale_ui:
+            print(f"[S3 stale ui_surfaces skipped] {stale_ui}")
 
         final_ledger, r2 = execute_s3_reflow(
             plan=plan,
@@ -856,13 +987,16 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
             provider=provider,
             fe_dir=fe_dir,
             traces_dir=traces_dir,
+            ui_result=ui_res,
+            ui_retriever=ui_retriever,
+            ui_file=ui_file,
         )
         (work_dir / "05_gate_report_r2.json").write_text(
             r2.model_dump_json(indent=2), encoding="utf-8"
         )
         print(
             f"[S3 R2] passed={r2.passed} | findings={len(r2.findings)} "
-            f"| reflow_actions={r2.reflow_action_ids} | metrics={r2.metrics}"
+            f"| reflow_actions={r2.reflow_action_ids} | reflow_ui={r2.reflow_ui} | metrics={r2.metrics}"
         )
         print(f"[S3 usage] {provider.get_usage_stats()}")
 
@@ -872,14 +1006,41 @@ def _cmd_s3_gate(args: argparse.Namespace) -> None:
     print(f"[S3] Wrote {work_dir / '06_ledger_final.json'}")
 
 
+def load_matching_fact_index(
+    work_dir: Path,
+    expected_entry_id: str,
+) -> Tuple[Optional[FactIndex], Optional[str]]:
+    """Load 01_fact_index.json only when its entry_id matches the ledger's entry_id."""
+    fact_file = work_dir / "01_fact_index.json"
+    if not fact_file.is_file():
+        return None, None
+    fi = FactIndex.model_validate_json(fact_file.read_text(encoding="utf-8"))
+    if expected_entry_id and fi.entry_id != expected_entry_id:
+        return None, (
+            f"01_fact_index.json entry_id mismatch ({fi.entry_id!r} != {expected_entry_id!r}); skipped"
+        )
+    return fi, None
+
+
+def _cmd_export_schemas(args: argparse.Namespace) -> None:
+    """Export canonical JSON Schema contract files (FactIndex, ProjectedSrsDocument, ProjectedTestSuite)."""
+    out_dir = Path(args.out)
+    written = export_contract_schemas(out_dir)
+    for name, path in written.items():
+        print(f"[SCHEMA] {name} -> {path}")
+
+
 def _cmd_s4_project(args: argparse.Namespace) -> None:
-    """S4: Project 06_ledger_final.json into SRS and Test Markdown (0-LLM audit or bounded Map-Reduce LLM)."""
+    """S4: Project 06_ledger_final.json into self-contained JSON contracts and clean/verified Markdown."""
     work_dir = Path(args.dir)
     ledger = PageRuleLedger.model_validate_json(
         (work_dir / args.ledger_file).read_text(encoding="utf-8")
     )
+    fact_index, fact_warn = load_matching_fact_index(work_dir, ledger.entry_id)
+    if fact_warn:
+        print(f"[S4 warn] {fact_warn}")
 
-    audit_srs = render_srs_markdown(ledger)
+    audit_srs = render_srs_markdown(ledger, fact_index=fact_index)
     audit_tests = render_tests_markdown(ledger)
 
     if not args.llm:
@@ -906,6 +1067,7 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
             max_rules_per_chunk=args.max_rules_per_chunk,
             workers=args.workers,
             concurrent=not args.sequential,
+            fact_index=fact_index,
         )
     finally:
         print(f"[S4 usage] {provider.get_usage_stats()}")
@@ -920,11 +1082,12 @@ def _cmd_s4_project(args: argparse.Namespace) -> None:
         bundle.report.model_dump_json(indent=2), encoding="utf-8"
     )
     (work_dir / "07_srs_view.md").write_text(bundle.srs_markdown, encoding="utf-8")
+    (work_dir / "07_srs_verified.md").write_text(bundle.srs_verified_markdown, encoding="utf-8")
     (work_dir / "08_tests_view.md").write_text(bundle.tests_markdown, encoding="utf-8")
 
     print(
         f"[S4 LLM] passed={bundle.report.passed} | metrics={bundle.report.metrics} "
-        f"| audit_baseline=07_ledger_audit_*.md"
+        f"| outputs=07_srs_view.md,07_srs_verified.md,07_srs_projected.json"
     )
     for w in bundle.report.warnings:
         print(f"  [S4 warn] {w}")
@@ -970,21 +1133,51 @@ def _run_entry_end_to_end(
         f"fmt_retries={diag.format_retries}",
         flush=True,
     )
-    plan, fe_results, fe_warns = extract_frontend_rules_with_shared_prefix(
-        plan,
-        fact_index,
-        repo_root,
-        provider,
-        client_root=client_dir,
-        max_frontend_chars=max_fe_chars,
-        max_actions_per_batch=int(args.fe_batch_size),
-        workers=workers,
-        prefix_bundle=prefix_bundle,
+    ui_budget = UiPullBudget(
+        max_tool_turns=int(getattr(args, "ui_max_steps", 4)),
+        entry_view_char_budget=int(getattr(args, "ui_char_budget", 36_000)),
     )
+    ui_retriever = DemandDrivenUiRetriever(
+        repo_root,
+        client_root=client_dir,
+        repo_index=repo_index,
+        graph_store=graph_store,
+        budget=ui_budget,
+    )
+    with ThreadPoolExecutor(max_workers=2) as s1_pool:
+        fut_fe = s1_pool.submit(
+            extract_frontend_rules_with_shared_prefix,
+            plan,
+            fact_index,
+            repo_root,
+            provider,
+            client_root=client_dir,
+            max_frontend_chars=max_fe_chars,
+            max_actions_per_batch=int(args.fe_batch_size),
+            workers=workers,
+            prefix_bundle=prefix_bundle,
+        )
+        fut_ui = s1_pool.submit(
+            ui_retriever.pull_ui_surfaces,
+            fact_index,
+            plan,
+            provider,
+        )
+        plan, fe_results, fe_warns = fut_fe.result()
+        ui_res = fut_ui.result()
+
     fe_rule_total = sum(len(r.rules) for r in fe_results)
+    ui_item_total = sum(len(s.items) for s in ui_res.ui_surfaces)
     print(
         f"[S1b FE] rules={fe_rule_total} across {len(fe_results)} behaviors "
         f"(prefix_chars={prefix_bundle.total_chars}, warnings={len(fe_warns)})",
+        flush=True,
+    )
+    print(
+        f"[S1c UI] surfaces={len(ui_res.ui_surfaces)} items={ui_item_total} "
+        f"tool_turns={ui_res.trace.tool_turns} llm_turns={ui_res.trace.total_llm_turns} "
+        f"chars={ui_res.trace.chars_read} elapsed={ui_res.trace.elapsed_ms}ms "
+        f"stop={ui_res.trace.stop_reason}",
         flush=True,
     )
     fe_dir = entry_dir / "03_fe_traces"
@@ -993,6 +1186,8 @@ def _run_entry_end_to_end(
         (fe_dir / f"{res.action_id}.json").write_text(
             res.model_dump_json(indent=2), encoding="utf-8"
         )
+    ui_file = entry_dir / "03_ui_surfaces.json"
+    ui_file.write_text(ui_res.model_dump_json(indent=2), encoding="utf-8")
     (entry_dir / "02_behavior_plan.json").write_text(
         plan.model_dump_json(indent=2), encoding="utf-8"
     )
@@ -1066,7 +1261,7 @@ def _run_entry_end_to_end(
     merged_results = merge_frontend_and_backend_results(
         fe_results, list(be_results_by_id.values())
     )
-    ledger = assemble_ledger(plan, merged_results)
+    ledger = assemble_ledger(plan, merged_results, ui_result=ui_res)
     (entry_dir / "04_ledger_raw.json").write_text(
         ledger.model_dump_json(indent=2), encoding="utf-8"
     )
@@ -1077,15 +1272,15 @@ def _run_entry_end_to_end(
         r1.model_dump_json(indent=2), encoding="utf-8"
     )
     print(
-        f"[S3 R1] passed={r1.passed} | rules={len(ledger.rules)} "
-        f"| findings={len(r1.findings)} | reflow_actions={r1.reflow_action_ids}",
+        f"[S3 R1] passed={r1.passed} | rules={len(ledger.rules)} ui_surfaces={len(ledger.ui_surfaces)} "
+        f"| findings={len(r1.findings)} | reflow_actions={r1.reflow_action_ids} | reflow_ui={r1.reflow_ui}",
         flush=True,
     )
     final_ledger = ledger
     final_report = r1
     reflow_used = False
 
-    if not r1.passed and (not args.no_reflow) and r1.reflow_action_ids:
+    if not r1.passed and (not args.no_reflow) and (r1.reflow_action_ids or r1.reflow_ui):
         reflow_used = True
         fe_by_id = {r.action_id: r for r in fe_results}
         final_ledger, final_report = execute_s3_reflow(
@@ -1103,13 +1298,17 @@ def _run_entry_end_to_end(
             traces_dir=traces_dir,
             prefix_bundle=prefix_bundle,
             max_frontend_chars=max_fe_chars,
+            ui_result=ui_res,
+            ui_retriever=ui_retriever,
+            ui_file=ui_file,
         )
         (entry_dir / "05_gate_report_r2.json").write_text(
             final_report.model_dump_json(indent=2), encoding="utf-8"
         )
         print(
             f"[S3 R2] passed={final_report.passed} | rules={len(final_ledger.rules)} "
-            f"| findings={len(final_report.findings)} | reflow_actions={final_report.reflow_action_ids}",
+            f"ui_surfaces={len(final_ledger.ui_surfaces)} | findings={len(final_report.findings)} "
+            f"| reflow_actions={final_report.reflow_action_ids} | reflow_ui={final_report.reflow_ui}",
             flush=True,
         )
 
@@ -1118,7 +1317,7 @@ def _run_entry_end_to_end(
     )
 
     # --- S4 (Dual-view Projection) ---
-    audit_srs = render_srs_markdown(final_ledger)
+    audit_srs = render_srs_markdown(final_ledger, fact_index=fact_index)
     audit_tests = render_tests_markdown(final_ledger)
     s4_passed = True
     s4_metrics: Dict[str, float] = {}
@@ -1141,6 +1340,7 @@ def _run_entry_end_to_end(
             max_rules_per_chunk=args.max_rules_per_chunk,
             workers=workers,
             concurrent=workers > 1,
+            fact_index=fact_index,
         )
         (entry_dir / "07_srs_projected.json").write_text(
             bundle.srs.model_dump_json(indent=2), encoding="utf-8"
@@ -1152,11 +1352,15 @@ def _run_entry_end_to_end(
             bundle.report.model_dump_json(indent=2), encoding="utf-8"
         )
         (entry_dir / "07_srs_view.md").write_text(bundle.srs_markdown, encoding="utf-8")
+        (entry_dir / "07_srs_verified.md").write_text(
+            bundle.srs_verified_markdown, encoding="utf-8"
+        )
         (entry_dir / "08_tests_view.md").write_text(bundle.tests_markdown, encoding="utf-8")
         s4_passed = bundle.report.passed
         s4_metrics = dict(bundle.report.metrics)
         print(
-            f"[S4 LLM] passed={s4_passed} | srs={int(s4_metrics.get('projected_srs_rule_count', 0))} "
+            f"[S4 LLM] passed={s4_passed} | sc={int(s4_metrics.get('projected_srs_scenario_count', 0))} "
+            f"srs={int(s4_metrics.get('projected_srs_rule_count', 0))} "
             f"tc={int(s4_metrics.get('projected_test_case_count', 0))} "
             f"srs_acct={s4_metrics.get('srs_rule_accountability', 0.0):.3f} "
             f"test_acct={s4_metrics.get('test_rule_accountability', 0.0):.3f}",
@@ -1348,18 +1552,29 @@ def main() -> None:
     p_s0.add_argument("-q", "--quiet", action="store_true", help="Suppress INFO logs")
     p_s0.set_defaults(func=_cmd_s0_index)
 
-    p_s1 = sub.add_parser("s1-decompose", help="S1: Full-frontend S1a plan + S1b shared-prefix FE rule extraction")
+    p_s1 = sub.add_parser("s1-decompose", help="S1: Full-frontend S1a plan + concurrent S1b FE rules & S1c UI surfaces")
     p_s1.add_argument("--dir", required=True)
     p_s1.add_argument("--repo-root", required=True)
     _add_client_args(p_s1)
     p_s1.add_argument("--max-frontend-chars", type=int, default=200_000)
     p_s1.add_argument("--fe-batch-size", type=int, default=8, help="Max behaviors per S1b frontend extraction batch")
+    p_s1.add_argument("--ui-max-steps", type=int, default=4, help="Max tool turns for S1c UI surface pull")
+    p_s1.add_argument("--ui-char-budget", type=int, default=36_000, help="Turn 0 inline char budget for S1c UI surface pull")
     p_s1.add_argument("--workers", type=int, default=4, help="Concurrent workers for S1b frontend batches")
     p_s1.add_argument("--skip-frontend-rules", action="store_true", help="Only run S1a behavior decomposition")
     p_s1.add_argument("--fallback-by-endpoint", action="store_true", help="0-LLM 1-endpoint-per-action plan")
     p_s1.add_argument("--dry-run", action="store_true", help="Only measure S1 prompt size")
     _add_llm_args(p_s1)
     p_s1.set_defaults(func=_cmd_s1_decompose)
+
+    p_s1_ui = sub.add_parser("s1-ui", help="S1c: Standalone on-demand UI structure pull -> 03_ui_surfaces.json")
+    p_s1_ui.add_argument("--dir", required=True)
+    p_s1_ui.add_argument("--repo-root", required=True)
+    _add_client_args(p_s1_ui)
+    p_s1_ui.add_argument("--ui-max-steps", type=int, default=4, help="Max tool turns for S1c UI surface pull")
+    p_s1_ui.add_argument("--ui-char-budget", type=int, default=36_000, help="Turn 0 inline char budget for S1c UI surface pull")
+    _add_llm_args(p_s1_ui)
+    p_s1_ui.set_defaults(func=_cmd_s1_ui)
 
     p_s2 = sub.add_parser("s2-pull", help="S2: Pure backend progressive pull per BehaviorUnit + FE/BE ledger assembly")
     p_s2.add_argument("--dir", required=True)
@@ -1402,6 +1617,13 @@ def main() -> None:
     _add_llm_args(p_s4)
     p_s4.set_defaults(func=_cmd_s4_project)
 
+    p_schema = sub.add_parser(
+        "export-schemas",
+        help="Export canonical input/output JSON Schema files (fact_index, srs_output, tests_output)",
+    )
+    p_schema.add_argument("--out", default="poc_schemas", help="Target directory for .schema.json files")
+    p_schema.set_defaults(func=_cmd_export_schemas)
+
     p_batch = sub.add_parser(
         "batch-run",
         help="Batch benchmark runner: S0 -> S1 -> S2 -> S3 -> S4 across pages with --resume and run_summary.json",
@@ -1425,6 +1647,8 @@ def main() -> None:
     p_batch.add_argument("--no-s4-llm", action="store_true", help="Use 0-LLM S4 audit views instead of LLM projection")
     p_batch.add_argument("--max-frontend-chars", type=int, default=200_000)
     p_batch.add_argument("--fe-batch-size", type=int, default=8)
+    p_batch.add_argument("--ui-max-steps", type=int, default=4)
+    p_batch.add_argument("--ui-char-budget", type=int, default=36_000)
     p_batch.add_argument("--write-max-steps", type=int, default=8)
     p_batch.add_argument("--read-max-steps", type=int, default=4)
     p_batch.add_argument("--action-char-budget", type=int, default=16_000)
