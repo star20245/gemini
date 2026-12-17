@@ -183,14 +183,7 @@ def _build_api_and_table_indices(
         if k not in ep_order:
             ep_order.append(k)
         ep_write[k] = ep_write.get(k, False) or fep.is_write_op
-        for t in normalize_table_names(fep.tables):
-            if t not in ep_tables[k]:
-                ep_tables[k].append(t)
-            if t not in table_order:
-                table_order.append(t)
-            if k not in table_apis[t]:
-                table_apis[t].append(k)
-            table_modes[t].add("write" if fep.is_write_op else "read")
+        # Do NOT merge fep.tables: S2-grounded ledger.behaviors[].affected_tables is the sole source of truth.
 
     api_index: List[ProjectedApiIndexEntry] = []
     for k in ep_order:

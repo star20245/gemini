@@ -3872,7 +3872,7 @@ def test_affected_tables_isolated_from_s1a_grounded_in_s2_and_deduped_case_insen
     assert beh_by_id["ACT_01"].affected_tables == ["t_order_main", "t_order_log"]
     assert beh_by_id["ACT_NO_RES"].affected_tables == []
 
-    # 4. Projector index deduplicates mixed-case tables cleanly.
+    # 4. Projector index deduplicates mixed-case tables and ignores unverified S0 fact_index.endpoints[].tables.
     mixed_ledger = ledger.model_copy(
         update={
             "behaviors": [
@@ -3880,9 +3880,20 @@ def test_affected_tables_isolated_from_s1a_grounded_in_s2_and_deduped_case_insen
             ]
         }
     )
-    api_idx, table_idx = _build_api_and_table_indices(mixed_ledger, fact_index=None)
+    api_idx, table_idx = _build_api_and_table_indices(mixed_ledger, fact_index=fact_index)
     assert [t.table_name for t in table_idx] == ["t_order_main"]
+    assert all("unverified_s0_table" not in e.affected_tables for e in api_idx)
     assert api_idx[0].affected_tables == ["t_order_main"]
+
+    # 5. Fully-qualified quoted/bracketed table names normalize and ground cleanly.
+    (tmp_path / "src" / "Qualified.sql").write_text(
+        "SELECT * FROM `db`.`T_ORDER` JOIN [dbo].[t_item] ON 1=1;\n", encoding="utf-8"
+    )
+    q_ledger = SourceLedger(str(tmp_path), str(tmp_path))
+    q_ledger.register("src/Qualified.sql", start_line=1, end_line=1, origin="tool")
+    kept_q, dropped_q = filter_observed_tables(["db.t_order", "[dbo].[T_ITEM]", "db.missing"], q_ledger)
+    assert kept_q == ["db.t_order", "dbo.t_item"]
+    assert dropped_q == ["db.missing"]
 
 
 

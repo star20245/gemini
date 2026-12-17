@@ -95,6 +95,9 @@ def filter_observed_tables(
     if not candidates:
         return [], []
 
+    # Intentionally scan whole observed files rather than narrow line spans: class-level ORM
+    # table mappings sit in file headers while S2 reads methods below, so span-only slicing
+    # drops real tables with zero false-positive reduction across benchmarks.
     chunks: List[str] = []
     for p_obj in ledger.export_observed_spans():
         if p_obj.suffix.lower() in _NON_CODE_TABLE_SUFFIXES:
@@ -109,7 +112,8 @@ def filter_observed_tables(
     kept: List[str] = []
     dropped: List[str] = []
     for tbl in candidates:
-        if re.search(rf"(?<![a-z0-9_]){re.escape(tbl)}(?![a-z0-9_])", corpus):
+        parts_re = r"[`\"'\[\]]*\.[`\"'\[\]]*".join(re.escape(p) for p in tbl.split("."))
+        if re.search(rf"(?<![a-z0-9_]){parts_re}(?![a-z0-9_])", corpus):
             kept.append(tbl)
         else:
             dropped.append(tbl)
@@ -240,7 +244,7 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "  3) **面向业务语言表述**：规则正文应聚焦业务条件、业务约束与执行结果（精确的文件路径、符号名和行号保留在 `anchors` 中即可，无需在正文堆砌内部实现标识）。\n"
         "- 共享上下文纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；**仅当某状态、枚举字典、权限守卫或联动契约确实跨多个业务动作共享时**，才写入 `new_shared_contexts`（并使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名）。\n"
         "- `affected_tables` 仅填写你在本动作已读取的 SQL / ORM / 实体映射 / DDL 等源码中**亲眼看到原文字面名**的物理表名（统一小写即可）；"
-        "若调用链止步于外部依赖/二进制包且未读到任何真实表名定义，必须返回 `[]`，严禁根据类名、DTO、接口路径或前缀惯例推断表名（未在已读源码中出现的表名会被后置核验自动剔除）。"
+        "若调用链止步于外部依赖/二进制包且未读到任何真实表名定义，必须返回 `[]`，严禁根据类名、DTO、接口路径或前缀惯例推断表名（未在已读源码文件中出现的表名会被后置核验自动剔除）。"
     )
 
 

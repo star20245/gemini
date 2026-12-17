@@ -33,13 +33,14 @@ BehaviorTriggerType = Literal[
 
 
 def normalize_table_names(tables: Sequence[str]) -> List[str]:
-    """Canonicalize physical table names (strip whitespace/quotes, lowercase, order-preserving dedup)."""
+    """Canonicalize physical table names (strip whitespace/quotes/brackets per segment, lowercase, dedup)."""
     out: List[str] = []
     seen = set()
     for raw in tables:
         if not raw:
             continue
-        t = str(raw).strip().strip("`\"'").strip().lower()
+        parts = [seg.strip().strip("`\"'[]").strip().lower() for seg in str(raw).split(".")]
+        t = ".".join(p for p in parts if p)
         if t and t not in seen:
             seen.add(t)
             out.append(t)
