@@ -273,7 +273,7 @@ def test_s1_decompose_and_coverage_guard(tmp_path: Path):
     assert diag.auto_filled_count == 1
     assert diag.format_retries == 0
     assert diag.coverage_retries == 0
-    assert provider.calls[0]["schema"] == "BehaviorPlan"
+    assert provider.calls[0]["schema"] == "S1aBehaviorPlan"
 
 
 def test_s1_missing_endpoint_self_correction_loop(tmp_path: Path):
@@ -1042,7 +1042,10 @@ def test_s2_read_code_lines_not_post_truncated_while_search_is_soft_trimmed_and_
 def test_s2_resilient_list_salvages_valid_rules_and_records_draft_errors(tmp_path: Path):
     """One malformed RuleAtom enum must NOT discard valid RuleAtoms or silently yield rules=[]."""
     (tmp_path / "src").mkdir(parents=True)
-    (tmp_path / "src" / "Entry.java").write_text("public class Entry {\n  void run() {}\n}\n", encoding="utf-8")
+    (tmp_path / "src" / "Entry.java").write_text(
+        'public class Entry {\n  static final String T = "kb_knowledge_file"; void run() {}\n}\n',
+        encoding="utf-8",
+    )
 
     ep = EndpointEntry(
         method="POST",
@@ -3711,6 +3714,175 @@ def test_s3_gate_rejects_cross_endpoint_anchor_and_allows_own_endpoint(tmp_path:
     rep_good = validate_ledger(good_ledger, fact_index, tmp_path, enforce_observed=True)
     assert rep_good.passed is True
     assert not any(f.code == "CROSS_ENDPOINT_ANCHOR" for f in rep_good.findings)
+
+
+def test_affected_tables_isolated_from_s1a_grounded_in_s2_and_deduped_case_insensitively(tmp_path: Path):
+    """S1a never emits affected_tables; S2 omits prior affected_tables from prompt, grounds emitted
+    tables against observed non-markdown source files, and S3/projector ignore S1a/FE guesses with
+    case-insensitive lowercase deduplication."""
+    from poc_ledger.decomposer import S1aBehaviorPlan, build_decompose_prompts
+    from poc_ledger.projector import _build_api_and_table_indices
+    from poc_ledger.retriever import merge_frontend_and_backend_results
+
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "Order.vue").write_text(
+        "<template><button @click='save'>保存</button></template>\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "OrderRepo.java").write_text(
+        "class OrderRepo {\n"
+        "  // DTO only: OrderDraftDto (no snake-case table literal)\n"
+        '  String sql = "INSERT INTO T_ORDER_MAIN(id) SELECT id FROM t_order_main";\n'
+        "  void save(OrderDraftDto dto) {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "README.md").write_text("Mentions fake_doc_table in prose.\n", encoding="utf-8")
+
+    ep = EndpointEntry(
+        method="POST",
+        path="/api/order/save",
+        is_write_op=True,
+        entry_symbol="save",
+        entry_file="src/OrderRepo.java",
+        entry_start_line=1,
+        entry_end_line=5,
+        tables=["UNVERIFIED_S0_TABLE"],
+    )
+    ep_extra = EndpointEntry(
+        method="GET",
+        path="/api/order/list",
+        is_write_op=False,
+        entry_symbol="list",
+        entry_file="src/OrderRepo.java",
+        entry_start_line=1,
+        entry_end_line=5,
+        tables=["UNVERIFIED_S0_TABLE"],
+    )
+    fact_index = FactIndex(
+        entry_id="order_page",
+        page_title="订单页",
+        frontend_files=[FrontendSourceRef(file_path="src/views/Order.vue", role="entry")],
+        frontend_actions=[{"ui_label": "保存", "trigger_type": "user_action", "site": "Order.vue:1"}],
+        endpoints=[ep, ep_extra],
+    )
+
+    # 1. S1a prompt & schema hide affected_tables; even if LLM injects it, it is stripped to [].
+    assert "affected_tables" not in json.dumps(S1aBehaviorPlan.model_json_schema())
+    sys_p, _ = build_decompose_prompts(fact_index, tmp_path)
+    assert "affected_tables" not in sys_p
+
+    s1_provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "entry_id": "order_page",
+                    "page_title": "订单页",
+                    "shared_contexts": [],
+                    "behaviors": [
+                        {
+                            "action_id": "ACT_01",
+                            "module_group": "订单管理",
+                            "name": "保存订单",
+                            "trigger_type": "user_action",
+                            "ui_label": "保存",
+                            "is_write_op": True,
+                            "api_endpoints": ["POST /api/order/save"],
+                            "affected_tables": ["s1a_guessed_table"],
+                        }
+                    ],
+                }
+            )
+        ]
+    )
+    plan, _ = decompose_behaviors_with_diagnostics(
+        fact_index, tmp_path, s1_provider, max_coverage_retries=0
+    )
+    assert s1_provider.calls[0]["schema"] == "S1aBehaviorPlan"
+    assert all(b.affected_tables == [] for b in plan.behaviors)
+
+    # 2. S2 hides stale behavior.affected_tables from prompt, drops ungrounded/CamelCase-only tables,
+    #    and canonicalizes mixed-case + backticked observed tables to lowercase.
+    stale_behavior = plan.behaviors[0].model_copy(update={"affected_tables": ["stale_s1a_anchor"]})
+    s2_provider = FakeProvider(
+        [
+            TurnResponse(
+                parsed_dict={
+                    "affected_tables": [
+                        "T_ORDER_MAIN",
+                        "`t_order_main`",
+                        "order_draft_dto",
+                        "tb_invented_file",
+                        "fake_doc_table",
+                    ],
+                    "rules": [],
+                }
+            )
+        ]
+    )
+    retriever = DemandDrivenActionRetriever(tmp_path)
+    s2_res = retriever.pull_action(stale_behavior, {"POST /api/order/save": ep}, [], s2_provider)
+    s2_user_msg = s2_provider.calls[0]["messages"][1]["content"]
+    assert "stale_s1a_anchor" not in s2_user_msg
+    assert '"affected_tables"' not in s2_user_msg
+    assert s2_res.affected_tables == ["t_order_main"]
+
+    # Markdown files are ignored even when explicitly registered as observed in SourceLedger.
+    from case_builder.agent.ledger import SourceLedger
+    from poc_ledger.retriever import filter_observed_tables
+
+    md_ledger = SourceLedger(str(tmp_path), str(tmp_path))
+    md_ledger.register("README.md", start_line=1, end_line=1, origin="tool")
+    kept_md, dropped_md = filter_observed_tables(["fake_doc_table"], md_ledger)
+    assert kept_md == [] and dropped_md == ["fake_doc_table"]
+
+    # 3. FE/BE merge & assemble_ledger ignore FE/S1a guesses and deduplicate case-insensitively.
+    fe_res = ActionEvidenceResult(
+        action_id="ACT_01",
+        affected_tables=["fe_leaked_table"],
+        trace=ActionPullTrace(action_id="ACT_01"),
+    )
+    fe_only = ActionEvidenceResult(
+        action_id="ACT_UI",
+        affected_tables=["fe_only_leaked"],
+        trace=ActionPullTrace(action_id="ACT_UI"),
+    )
+    be_mixed = s2_res.model_copy(update={"affected_tables": ["T_ORDER_MAIN", "t_order_main", "T_ORDER_LOG"]})
+    combined = merge_frontend_and_backend_results([fe_res, fe_only], [be_mixed])
+    by_id = {r.action_id: r for r in combined}
+    assert by_id["ACT_01"].affected_tables == ["t_order_main", "t_order_log"]
+    assert by_id["ACT_UI"].affected_tables == []
+
+    stale_plan = BehaviorPlan(
+        entry_id="order_page",
+        page_title="订单页",
+        behaviors=[
+            stale_behavior,
+            BehaviorUnit(
+                action_id="ACT_NO_RES",
+                module_group="订单管理",
+                name="仅前端动作",
+                trigger_type="ui_event",
+                is_write_op=False,
+                affected_tables=["stale_unmatched_table"],
+            ),
+        ],
+    )
+    ledger = assemble_ledger(stale_plan, combined)
+    beh_by_id = {b.action_id: b for b in ledger.behaviors}
+    assert beh_by_id["ACT_01"].affected_tables == ["t_order_main", "t_order_log"]
+    assert beh_by_id["ACT_NO_RES"].affected_tables == []
+
+    # 4. Projector index deduplicates mixed-case tables cleanly.
+    mixed_ledger = ledger.model_copy(
+        update={
+            "behaviors": [
+                beh_by_id["ACT_01"].model_copy(update={"affected_tables": ["T_ORDER_MAIN", "t_order_main"]}),
+            ]
+        }
+    )
+    api_idx, table_idx = _build_api_and_table_indices(mixed_ledger, fact_index=None)
+    assert [t.table_name for t in table_idx] == ["t_order_main"]
+    assert api_idx[0].affected_tables == ["t_order_main"]
 
 
 

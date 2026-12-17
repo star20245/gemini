@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -20,6 +20,30 @@ UiSurfaceKind = Literal[
     "tree",
     "detail_panel",
 ]
+
+
+BehaviorTriggerType = Literal[
+    "user_action",
+    "form_submit",
+    "query_filter",
+    "auto_load",
+    "ui_event",
+    "logic_only",
+]
+
+
+def normalize_table_names(tables: Sequence[str]) -> List[str]:
+    """Canonicalize physical table names (strip whitespace/quotes, lowercase, order-preserving dedup)."""
+    out: List[str] = []
+    seen = set()
+    for raw in tables:
+        if not raw:
+            continue
+        t = str(raw).strip().strip("`\"'").strip().lower()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
 
 
 # --- S0: 轻量事实索引 (0-LLM 入口坐标，不预展开 call_tree) ---
@@ -76,14 +100,7 @@ class BehaviorUnit(BaseModel):
     action_id: str
     module_group: str
     name: str
-    trigger_type: Literal[
-        "user_action",
-        "form_submit",
-        "query_filter",
-        "auto_load",
-        "ui_event",
-        "logic_only",
-    ]
+    trigger_type: BehaviorTriggerType
     ui_label: Optional[str] = None
     covered_ui_labels: List[str] = Field(default_factory=list)
     is_write_op: bool

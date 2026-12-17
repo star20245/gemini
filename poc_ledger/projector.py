@@ -25,6 +25,7 @@ from .schema import (
     RuleCategory,
     SharedContextAtom,
     UiSurfaceAtom,
+    normalize_table_names,
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -164,15 +165,11 @@ def _build_api_and_table_indices(
             if b.action_id not in ep_actions[k]:
                 ep_actions[k].append(b.action_id)
             ep_write[k] = ep_write.get(k, False) or b.is_write_op
-            for tbl in b.affected_tables:
-                t = tbl.strip()
-                if t and t not in ep_tables[k]:
+            for t in normalize_table_names(b.affected_tables):
+                if t not in ep_tables[k]:
                     ep_tables[k].append(t)
 
-        for tbl in b.affected_tables:
-            t = tbl.strip()
-            if not t:
-                continue
+        for t in normalize_table_names(b.affected_tables):
             if t not in table_order:
                 table_order.append(t)
             if b.action_id not in table_actions[t]:
@@ -186,10 +183,7 @@ def _build_api_and_table_indices(
         if k not in ep_order:
             ep_order.append(k)
         ep_write[k] = ep_write.get(k, False) or fep.is_write_op
-        for tbl in fep.tables:
-            t = tbl.strip()
-            if not t:
-                continue
+        for t in normalize_table_names(fep.tables):
             if t not in ep_tables[k]:
                 ep_tables[k].append(t)
             if t not in table_order:
@@ -2234,8 +2228,8 @@ def _assemble_projected_srs(
                 if ep.strip()
             )
         )
-        sc_tables = list(
-            dict.fromkeys(t.strip() for b in sc_behaviors for t in b.affected_tables if t.strip())
+        sc_tables = normalize_table_names(
+            [t for b in sc_behaviors for t in b.affected_tables]
         )
         assembled_scenarios.append(
             ProjectedBusinessScenario(

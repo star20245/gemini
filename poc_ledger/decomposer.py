@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,7 @@ from .schema import (
     ActionEvidenceResult,
     ActionPullTrace,
     BehaviorPlan,
+    BehaviorTriggerType,
     BehaviorUnit,
     EndpointEntry,
     EvidenceAnchor,
@@ -50,6 +51,47 @@ _PLAN_TEMPLATE_EXAMPLES: Dict[str, Any] = {
     "behaviors[].api_endpoints": ["POST /path/to/api"],
     "behaviors[].shared_context_refs": ["CTX_01"],
 }
+
+
+class S1aBehaviorUnit(BaseModel):
+    """S1a-only BehaviorUnit contract excluding backend-owned database table fields.
+
+    S1a inspects only frontend source and lightweight endpoint paths (no backend/SQL/ORM);
+    S2 is the sole owner of database table facts.
+    """
+
+    action_id: str
+    module_group: str
+    name: str
+    trigger_type: BehaviorTriggerType
+    ui_label: Optional[str] = None
+    covered_ui_labels: List[str] = Field(default_factory=list)
+    is_write_op: bool
+    inputs: List[str] = Field(default_factory=list)
+    outputs: List[str] = Field(default_factory=list)
+    api_endpoints: List[str] = Field(default_factory=list)
+    shared_context_refs: List[str] = Field(default_factory=list)
+    anchors: List[EvidenceAnchor] = Field(default_factory=list)
+
+    def to_behavior_unit(self) -> BehaviorUnit:
+        return BehaviorUnit(**self.model_dump(), affected_tables=[])
+
+
+class S1aBehaviorPlan(BaseModel):
+    """Structured output schema for Step S1a (frontend behavior plan without backend table fields)."""
+
+    entry_id: str
+    page_title: str
+    shared_contexts: List[SharedContextAtom] = Field(default_factory=list)
+    behaviors: List[S1aBehaviorUnit] = Field(default_factory=list)
+
+    def to_behavior_plan(self, entry_id: str, fallback_title: str) -> BehaviorPlan:
+        return BehaviorPlan(
+            entry_id=entry_id,
+            page_title=self.page_title or fallback_title,
+            shared_contexts=list(self.shared_contexts),
+            behaviors=[b.to_behavior_unit() for b in self.behaviors],
+        )
 
 
 class FrontendRuleBatchOutput(BaseModel):
@@ -282,7 +324,7 @@ def build_decompose_prompts(
     )
     ep_lines = _format_endpoint_lines(fact_index)
     template = render_pydantic_prompt_template(
-        BehaviorPlan,
+        S1aBehaviorPlan,
         field_examples=_PLAN_TEMPLATE_EXAMPLES,
         indent=2,
     )
@@ -458,7 +500,7 @@ def _salvage_plan_items(
     if not isinstance(raw_behaviors, list) or not raw_behaviors:
         return None
     parsed_b = parse_model_list_resilient(
-        raw_behaviors, BehaviorUnit, field_name="behaviors", max_errors=6
+        raw_behaviors, S1aBehaviorUnit, field_name="behaviors", max_errors=6
     )
     if not parsed_b.valid_items:
         return None
@@ -476,7 +518,7 @@ def _salvage_plan_items(
         entry_id=fact_index.entry_id,
         page_title=str(raw_dict.get("page_title") or fact_index.page_title),
         shared_contexts=valid_ctxs,
-        behaviors=parsed_b.valid_items,
+        behaviors=[b.to_behavior_unit() for b in parsed_b.valid_items],
     )
 
 
@@ -509,7 +551,7 @@ def ensure_behavior_coverage(
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[key],
-                affected_tables=list(ep.tables),
+                affected_tables=[],
             )
         )
         covered_apis.add(key)
@@ -538,7 +580,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
                 ui_label=None,
                 is_write_op=ep.is_write_op,
                 api_endpoints=[f"{ep.method} {ep.path}"],
-                affected_tables=list(ep.tables),
+                affected_tables=[],
             )
         )
     return BehaviorPlan(
@@ -549,7 +591,7 @@ def build_fallback_behavior_plan(fact_index: FactIndex) -> BehaviorPlan:
     )
 
 
-def _collect_covered_ui_labels(plan: BehaviorPlan) -> Set[str]:
+def _collect_covered_ui_labels(plan: Union[BehaviorPlan, S1aBehaviorPlan]) -> Set[str]:
     covered: Set[str] = set()
     for b in plan.behaviors:
         if b.ui_label and b.ui_label.strip():
@@ -587,7 +629,7 @@ def decompose_behaviors_with_diagnostics(
         prefix_bundle=bundle,
     )
     template = render_pydantic_prompt_template(
-        BehaviorPlan, field_examples=_PLAN_TEMPLATE_EXAMPLES, indent=2
+        S1aBehaviorPlan, field_examples=_PLAN_TEMPLATE_EXAMPLES, indent=2
     )
 
     diag = DecomposeDiagnostics(total_endpoints=len(fact_index.endpoints))
@@ -607,7 +649,7 @@ def decompose_behaviors_with_diagnostics(
     )
     fe_label_set = set(expected_fe_labels)
 
-    def _missing_items(candidate: BehaviorPlan) -> Tuple[List[str], List[str]]:
+    def _missing_items(candidate: S1aBehaviorPlan) -> Tuple[List[str], List[str]]:
         cand_eps = {
             ep.strip()
             for b in candidate.behaviors
@@ -623,7 +665,7 @@ def decompose_behaviors_with_diagnostics(
         miss_labels = [lbl for lbl in expected_fe_labels if lbl not in cand_labels]
         return miss_eps, miss_labels
 
-    def _coverage_checker(candidate: BehaviorPlan) -> List[str]:
+    def _coverage_checker(candidate: S1aBehaviorPlan) -> List[str]:
         miss_eps, miss_labels = _missing_items(candidate)
         errs: List[str] = []
         if miss_eps:
@@ -632,7 +674,7 @@ def decompose_behaviors_with_diagnostics(
             errs.append(f"missing {len(miss_labels)} frontend_actions: {miss_labels[:8]}")
         return errs
 
-    def _coverage_feedback(candidate: BehaviorPlan, _errs: List[str]) -> str:
+    def _coverage_feedback(candidate: S1aBehaviorPlan, _errs: List[str]) -> str:
         miss_eps, miss_labels = _missing_items(candidate)
         parts: List[str] = []
         if miss_eps:
@@ -663,7 +705,7 @@ def decompose_behaviors_with_diagnostics(
         )
         return "\n\n".join(parts)
 
-    def _best_key(candidate: BehaviorPlan) -> Tuple[int, int]:
+    def _best_key(candidate: S1aBehaviorPlan) -> Tuple[int, int]:
         cand_eps = {
             ep.strip()
             for b in candidate.behaviors
@@ -677,7 +719,7 @@ def decompose_behaviors_with_diagnostics(
         stage_name="POC_S1A_DECOMPOSE",
         sys_prompt=sys_p,
         user_prompt=usr_p,
-        model_cls=BehaviorPlan,
+        model_cls=S1aBehaviorPlan,
         provider=provider,
         template_json=template,
         max_format_retries=max_format_retries,
@@ -700,7 +742,11 @@ def decompose_behaviors_with_diagnostics(
     diag.coverage_retries = call_res.semantic_retries
     diag.warnings.extend(call_res.warnings)
 
-    parsed_plan = call_res.model
+    parsed_plan: Optional[BehaviorPlan] = (
+        call_res.model.to_behavior_plan(fact_index.entry_id, fact_index.page_title)
+        if call_res.model is not None
+        else None
+    )
     if parsed_plan is None and call_res.last_raw_dict is not None:
         salvaged = _salvage_plan_items(call_res.last_raw_dict, fact_index)
         if salvaged is not None:

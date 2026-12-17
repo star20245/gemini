@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel
 
@@ -37,7 +38,10 @@ from .schema import (
     ToolCallRecord,
     UiSurfaceAtom,
     UiSurfacePullResult,
+    normalize_table_names,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Literal enums (category / anchors[].tier / kind) are rendered natively from Pydantic.
@@ -77,6 +81,39 @@ def _norm_text(text: str) -> str:
 
 def _norm_rel_path(fp: str) -> str:
     return (fp or "").replace("\\", "/").lstrip("./")
+
+
+_NON_CODE_TABLE_SUFFIXES = frozenset({".md", ".markdown"})
+
+
+def filter_observed_tables(
+    tables: Sequence[str],
+    ledger: SourceLedger,
+) -> Tuple[List[str], List[str]]:
+    """Keep only canonical table names literally appearing as whole identifiers in observed source files."""
+    candidates = normalize_table_names(tables)
+    if not candidates:
+        return [], []
+
+    chunks: List[str] = []
+    for p_obj in ledger.export_observed_spans():
+        if p_obj.suffix.lower() in _NON_CODE_TABLE_SUFFIXES:
+            continue
+        lines = ledger.read_lines(p_obj)
+        if lines:
+            chunks.append("\n".join(lines).lower())
+    if not chunks:
+        return [], candidates
+
+    corpus = "\n".join(chunks)
+    kept: List[str] = []
+    dropped: List[str] = []
+    for tbl in candidates:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(tbl)}(?![a-z0-9_])", corpus):
+            kept.append(tbl)
+        else:
+            dropped.append(tbl)
+    return kept, dropped
 
 
 def _parse_action_output_resilient(
@@ -202,7 +239,8 @@ def _build_action_system_prompt(max_tool_turns: int, is_write_op: bool) -> str:
         "  2) **排除纯框架样板**：不要为通用的入口异常包装（如统一的 try/catch 捕获异常并返回通用失败提示）或纯切面/审计日志注解单独产出业务规则，除非存在特定业务分支或差异化拦截。\n"
         "  3) **面向业务语言表述**：规则正文应聚焦业务条件、业务约束与执行结果（精确的文件路径、符号名和行号保留在 `anchors` 中即可，无需在正文堆砌内部实现标识）。\n"
         "- 共享上下文纪律：已知页面共享上下文请直接复用其 `CTX_xx` 编号填入 `shared_context_refs`；**仅当某状态、枚举字典、权限守卫或联动契约确实跨多个业务动作共享时**，才写入 `new_shared_contexts`（并使用 `NEW_CTX_01`、`NEW_CTX_02`... 命名）。\n"
-        "- `affected_tables` 仅填写本动作实证源码中实际涉及的表名，严禁猜测或抄写无关表。"
+        "- `affected_tables` 仅填写你在本动作已读取的 SQL / ORM / 实体映射 / DDL 等源码中**亲眼看到原文字面名**的物理表名（统一小写即可）；"
+        "若调用链止步于外部依赖/二进制包且未读到任何真实表名定义，必须返回 `[]`，严禁根据类名、DTO、接口路径或前缀惯例推断表名（未在已读源码中出现的表名会被后置核验自动剔除）。"
     )
 
 
@@ -342,8 +380,9 @@ class DemandDrivenActionRetriever:
             {"context_id": c.context_id, "name": c.name, "summary": c.summary}
             for c in shared_contexts
         ]
+        behavior_prompt_json = behavior.model_dump_json(indent=2, exclude={"affected_tables"})
         user_sections = [
-            f"## 目标业务动作（单动作后端聚焦）\n{behavior.model_dump_json(indent=2)}",
+            f"## 目标业务动作（单动作后端聚焦）\n{behavior_prompt_json}",
             f"## 已知页面共享上下文\n{json.dumps(ctx_summary, ensure_ascii=False, indent=2)}",
             "## 起始后端入口源码（未预展开调用树，请使用 CodeGraph 工具按需逐跳取证）\n"
             + (
@@ -607,7 +646,15 @@ class DemandDrivenActionRetriever:
         if extracted is not None:
             updated_inputs = [x.strip() for x in extracted.updated_inputs if x.strip()]
             updated_outputs = [x.strip() for x in extracted.updated_outputs if x.strip()]
-            affected_tables = [x.strip() for x in extracted.affected_tables if x.strip()]
+            affected_tables, dropped_tables = filter_observed_tables(
+                extracted.affected_tables, ledger
+            )
+            if dropped_tables:
+                logger.info(
+                    "[S2 BE] %s dropped ungrounded affected_tables: %s",
+                    behavior.action_id,
+                    dropped_tables,
+                )
             new_ctxs = list(extracted.new_shared_contexts)
             for idx, r in enumerate(extracted.rules, start=1):
                 rid = r.rule_id.strip() if r.rule_id else f"{behavior.action_id}_R{idx}"
@@ -682,15 +729,12 @@ def merge_reflow_result(
             ]
         )
     )
-    merged_tables = list(
-        dict.fromkeys(
-            [
-                *(prev_res.affected_tables if prev_res else []),
-                *(prev_behavior.affected_tables if prev_behavior else []),
-                *reflow_res.affected_tables,
-            ]
-        )
+    base_tables = (
+        prev_res.affected_tables
+        if prev_res is not None
+        else (prev_behavior.affected_tables if prev_behavior is not None else [])
     )
+    merged_tables = normalize_table_names([*base_tables, *reflow_res.affected_tables])
 
     final_rules = list(reflow_res.rules) if reflow_res.rules else list(prev_res.rules if prev_res else [])
     referenced_cids: Set[str] = {
@@ -816,10 +860,12 @@ def merge_frontend_and_backend_results(
         fe = fe_by_id.get(aid)
         be = be_by_id.get(aid)
         if fe is None and be is not None:
-            combined.append(be)
+            combined.append(
+                be.model_copy(update={"affected_tables": normalize_table_names(be.affected_tables)})
+            )
             continue
         if be is None and fe is not None:
-            combined.append(fe)
+            combined.append(fe.model_copy(update={"affected_tables": []}))
             continue
         assert fe is not None and be is not None
 
@@ -907,7 +953,7 @@ def merge_frontend_and_backend_results(
                 rules=merged_rules,
                 updated_inputs=list(dict.fromkeys([*fe.updated_inputs, *be.updated_inputs])),
                 updated_outputs=list(dict.fromkeys([*fe.updated_outputs, *be.updated_outputs])),
-                affected_tables=list(dict.fromkeys([*fe.affected_tables, *be.affected_tables])),
+                affected_tables=normalize_table_names(be.affected_tables),
                 new_shared_contexts=merged_ctxs,
                 trace=merged_trace,
             )
@@ -961,7 +1007,7 @@ def assemble_ledger(
     for b in plan.behaviors:
         res = results_by_id.get(b.action_id)
         if res is None:
-            merged_behaviors.append(b)
+            merged_behaviors.append(b.model_copy(update={"affected_tables": []}))
             continue
 
         merged_behaviors.append(
@@ -969,9 +1015,7 @@ def assemble_ledger(
                 update={
                     "inputs": list(dict.fromkeys([*b.inputs, *res.updated_inputs])),
                     "outputs": list(dict.fromkeys([*b.outputs, *res.updated_outputs])),
-                    "affected_tables": list(
-                        dict.fromkeys([*b.affected_tables, *res.affected_tables])
-                    ),
+                    "affected_tables": normalize_table_names(res.affected_tables),
                 }
             )
         )
