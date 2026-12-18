@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
+_IMPLICIT_DIALOG_BTNS = frozenset({"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"})
+_S0_MAX_ACTIVE_BUTTONS = 60
 
 
 class ProgressiveProjector:
@@ -171,18 +173,23 @@ class ProgressiveProjector:
         if ctx.ui_rules.permissions:
             lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
         if active_btns := [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]:
+            ordered_btns = sorted(
+                active_btns,
+                key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
+            )
             seen_b: Set[Tuple[str, str, str]] = set()
             btn_items: List[str] = []
-            for a in active_btns:
+            for a in ordered_btns:
                 bk = (a.name.strip(), a.container.strip(), a.widget_tag.strip())
                 if bk in seen_b:
                     continue
                 seen_b.add(bk)
                 ctx_tag = a.container or (f"<{a.widget_tag}>" if a.widget_tag else "")
                 btn_items.append(f"「{a.name.strip()}」" + (f"({ctx_tag})" if ctx_tag else ""))
-                if len(btn_items) >= 35:
-                    break
-            lines.append(f"\n### 前端活跃交互入口清单 (纯跳转与弹窗入口按钮也须归属到对应动作单元)\n- {', '.join(btn_items)}")
+            overflow_b = max(0, len(btn_items) - _S0_MAX_ACTIVE_BUTTONS)
+            shown_btns = btn_items[:_S0_MAX_ACTIVE_BUTTONS]
+            suffix_b = f"（另有 {overflow_b} 个未展开）" if overflow_b else ""
+            lines.append(f"\n### 前端活跃交互入口清单 (纯跳转与弹窗入口按钮也须归属到对应动作单元)\n- {', '.join(shown_btns)}{suffix_b}")
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
 
@@ -252,6 +259,7 @@ class ProgressiveProjector:
         frontend_focus: str = "",
         shared_context: str = "",
         sibling_units_summary: str = "",
+        assigned_actions: Optional[List[str]] = None,
     ) -> EntryContext:
         """Build a self-contained EntryContext for one Behavior Unit via exact S0 route_ids and SourceBlockSpec."""
         builder = self._builder
@@ -331,12 +339,33 @@ class ProgressiveProjector:
             for sb in unit_blocks
             if sb.rel_path
         } | wanted_fe
-        unit_actions = [
-            a for a in ctx.ui_rules.actions
-            if a.origin == "widget"
-            or not unit_fe_set
-            or (a.source_file or "").replace("\\", "/").strip().lower() in unit_fe_set
-        ]
+
+        assigned_action_list = [n.strip() for n in (assigned_actions or []) if n and n.strip()]
+        assigned_action_norms = {re.sub(r"\s+", "", n).lower() for n in assigned_action_list}
+
+        def _action_in_unit(act: Any) -> bool:
+            api_ref = (act.api_ref or "").strip()
+            if act.status == "active" and api_ref and unit_slices:
+                if any(
+                    normalizer.routes_match(api_ref, s.route_path or s.route_name or "", method_b=s.route_method)
+                    for s in unit_slices
+                ):
+                    return True
+                if any(
+                    normalizer.routes_match(api_ref, s.route_path or s.route_name or "", method_b=s.route_method)
+                    for s in ctx.backend_slices
+                ):
+                    return False
+            if act.status == "active" and re.sub(r"\s+", "", (act.name or "").strip()).lower() in assigned_action_norms:
+                return True
+            return (
+                act.origin in ("widget", "runtime")
+                or not (act.source_file or "").strip()
+                or not unit_fe_set
+                or norm_rel_path(act.source_file).lower() in unit_fe_set
+            )
+
+        unit_actions = [a for a in ctx.ui_rules.actions if _action_in_unit(a)]
         unit_ui_rules = ctx.ui_rules.model_copy(update={
             "raw_snippets": unit_snips,
             "source_blocks": unit_blocks,
@@ -407,6 +436,10 @@ class ProgressiveProjector:
             scope_banner_parts.append(
                 f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）"
             )
+        if assigned_action_list:
+            scope_banner_parts.append(
+                f"- **本单元必须覆盖的确定性操作按钮**（须全部列入本单元子用例 `buttons` 表，严格沿用原名）：{'、'.join(f'「{n}」' for n in assigned_action_list)}"
+            )
         if shared_context:
             scope_banner_parts.append(f"- 页面级共享状态与上下文：\n{shared_context}")
         if sibling_units_summary:
@@ -459,4 +492,6 @@ class ProgressiveProjector:
             supplemental_context=builder.client_adapter.extract_verification_context(corpus),
             unread_index_count=unread_index_count,
             truncated_snippet_count=truncated_snippet_count,
+            assigned_action_names=assigned_action_list,
+            route_normalizer=normalizer,
         )

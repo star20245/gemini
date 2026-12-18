@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from ..context.models import EntryContext
 from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from ..languages import BACKEND_LINE_REF_PATTERN
+from ..workspace import PathNormalizer
 from .ledger import SourceLedger
 
 PSEUDO_INPUT_RE = re.compile(
@@ -113,6 +114,12 @@ def run_rule_lint(asset: FeatureAsset, ledger: SourceLedger) -> Tuple[List[Criti
     return findings, {"total_warnings": len(findings), "by_code": {k: {"count": len(v), "rule_ids": v} for k, v in by_code.items()}}
 
 
+_IMPLICIT_DIALOG_BTNS = frozenset({"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"})
+_PAREN_SUFFIX_RE = re.compile(r"[（(][^（）()]*[）)]$")
+_ROUTE_NORMALIZER = PathNormalizer()
+_MAX_REQUIRED_UI_BUTTONS = 60
+
+
 def _norm_btn(txt: str) -> str:
     return re.sub(r"\s+", "", (txt or "").strip()).lower()
 
@@ -121,9 +128,13 @@ def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
     en = _norm_btn(expected)
     if not en:
         return True
+    en_stem = _PAREN_SUFFIX_RE.sub("", en).strip()
     parts = [p for p in en.split("/") if p]
     for an in actual_norms:
-        if en == an or en in an or an in en:
+        if en == an or en in an:
+            return True
+        an_stem = _PAREN_SUFFIX_RE.sub("", an).strip()
+        if en_stem and an_stem and (en_stem == an_stem or en_stem in an_stem):
             return True
         if len(parts) >= 2 and all(p in an for p in parts):
             return True
@@ -132,9 +143,15 @@ def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
     return False
 
 
-def check_missing_ui_buttons(asset: FeatureAsset, ctx: EntryContext) -> List[CriticFinding]:
-    """Enforce full-page coverage of statically confirmed unconditional active UI buttons."""
-    active_actions = [a for a in (ctx.ui_rules.actions or []) if a.status == "active" and (a.name or "").strip()]
+def check_missing_ui_buttons(
+    asset: FeatureAsset,
+    ctx: EntryContext,
+    *,
+    actions: Optional[Sequence[Any]] = None,
+) -> List[CriticFinding]:
+    """Enforce coverage of statically confirmed unconditional business UI buttons."""
+    src_actions = ctx.ui_rules.actions if actions is None else actions
+    active_actions = [a for a in (src_actions or []) if a.status == "active" and (a.name or "").strip()]
     if not active_actions:
         return []
     required_btns: List[Any] = []
@@ -143,10 +160,11 @@ def check_missing_ui_buttons(asset: FeatureAsset, ctx: EntryContext) -> List[Cri
         if "{{" in a.name or "}}" in a.name or a.trigger_condition:
             continue
         rn = _norm_btn(a.name)
-        if rn and rn not in seen_req:
-            seen_req.add(rn)
-            required_btns.append(a)
-    if not (0 < len(required_btns) <= 25):
+        if not rn or rn in _IMPLICIT_DIALOG_BTNS or rn in seen_req:
+            continue
+        seen_req.add(rn)
+        required_btns.append(a)
+    if not (0 < len(required_btns) <= _MAX_REQUIRED_UI_BUTTONS):
         return []
     output_norms = [
         _norm_btn(b.name)
@@ -195,6 +213,19 @@ def verify_asset(
                     code="EMPTY_SUB_USE_CASE_FIELD",
                     message=f"子用例 `{uc.use_case_name}` 的 `{fname}` 为无效占位符 `{fval!r}`，请基于源码补全真实语义。",
                 ))
+        if (
+            uc.flow_steps
+            and (uc.scene_type or "").strip().upper() != "BACKGROUND"
+            and not uc.buttons
+            and not uc.form_fields
+            and not uc.list_columns
+            and not uc.page_elements
+            and not (uc.case_business_rules or "").strip()
+        ):
+            findings.append(CriticFinding(
+                code="EMPTY_SUB_USE_CASE_STRUCTURE",
+                message=f"子用例 `{uc.use_case_name}` 缺失结构化详情（`buttons` / `case_business_rules` / `page_elements` / `form_fields` / `list_columns` 全为空），请补全该子用例对应的操作按钮、权限及用例级规则。",
+            ))
         if rule_ids:
             for st in uc.flow_steps:
                 step_refs = re.findall(r"\bBR_[A-Za-z0-9_]+\b", st.business_rule or "", flags=re.IGNORECASE)
@@ -360,16 +391,36 @@ def verify_asset(
                     message=f"操作按钮 `{hit}` 对应源码 `{ca.source_file}:{ca.source_line}` 中已被注释隐藏的按钮，请从 `buttons` 表中移除（如需说明可写入备注）。",
                 ))
 
-        # Full-page mode: enforce coverage of statically confirmed unconditional active buttons
+        # Full-page mode enforces all unconditional business buttons; unit mode enforces S1-assigned + api_ref-matched buttons
         if not is_unit_scope and active_actions:
             findings.extend(check_missing_ui_buttons(asset, ctx))
+        elif is_unit_scope and active_actions:
+            route_norm = ctx.route_normalizer or _ROUTE_NORMALIZER
+            assigned_norms = {_norm_btn(n) for n in (ctx.assigned_action_names or []) if (n or "").strip()}
+            unit_bound_actions = [
+                a for a in active_actions
+                if (_norm_btn(a.name) in assigned_norms)
+                or (
+                    ctx.backend_slices
+                    and (a.api_ref or "").strip()
+                    and any(
+                        route_norm.routes_match(
+                            a.api_ref,
+                            s.route_path or s.route_name or "",
+                            method_b=s.route_method,
+                        )
+                        for s in ctx.backend_slices
+                    )
+                )
+            ]
+            if unit_bound_actions:
+                findings.extend(check_missing_ui_buttons(asset, ctx, actions=unit_bound_actions))
 
         # Warn on buttons in output not backed by any statically extracted active button
         if active_actions and not ctx.ui_rules.unresolved_shells and output_btn_names:
-            _implicit_dialog_btns = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
             unverified_btns: List[str] = []
             for raw, rn in zip(output_btn_names, output_norms):
-                if rn in _implicit_dialog_btns:
+                if rn in _IMPLICIT_DIALOG_BTNS:
                     continue
                 if not any(_btn_matches(a.name, [rn]) for a in active_actions):
                     if raw not in unverified_btns:

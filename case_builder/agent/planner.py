@@ -9,11 +9,12 @@ from ..config import ProgressivePolicy
 from ..context.models import EntryContext
 from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
-from ..workspace import BackendSlice
+from ..workspace import BackendSlice, PathNormalizer
 from .prompts import build_s1_decompose_prompt
 
 logger = logging.getLogger(__name__)
 _ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
+_ROUTE_NORMALIZER = PathNormalizer()
 
 
 def _format_display_route(s: BackendSlice) -> str:
@@ -120,8 +121,10 @@ class ProgressivePlanner:
         *,
         route_index: Optional[Dict[str, BackendSlice]] = None,
         policy: Optional[ProgressivePolicy] = None,
+        normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping S0 route_id assignment and balanced non-empty units."""
+        route_norm = normalizer or ctx.route_normalizer or _ROUTE_NORMALIZER
         effective_index: Dict[str, BackendSlice] = (
             dict(route_index)
             if route_index is not None
@@ -233,20 +236,72 @@ class ProgressivePlanner:
                 break
             hu.route_ids = left_ids
             orig_name = hu.unit_name
+            orig_focus = hu.frontend_focus
+
+            def _split_focus_for_routes(
+                focus_text: str,
+                own_rids: List[str],
+                other_rids: List[str],
+            ) -> str:
+                own_routes = [_format_display_route(effective_index[r]) for r in own_rids]
+                other_routes = [_format_display_route(effective_index[r]) for r in other_rids]
+
+                def _static_tail(rp: str) -> str:
+                    segs = [seg for seg in rp.split("/") if seg and not seg.startswith((":", "{", "$"))]
+                    raw_t = segs[-1] if segs else rp.rsplit("/", 1)[-1]
+                    return raw_t.split(".")[0].strip().lower()
+
+                def _tok_hits(tok: str, text_low: str) -> bool:
+                    if tok.isascii():
+                        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", text_low))
+                    return tok in text_low
+
+                def _tokens_for(rids: List[str], rpaths: List[str]) -> Set[str]:
+                    toks: Set[str] = {r.lower() for r in rids}
+                    for rp in rpaths:
+                        tail = _static_tail(rp)
+                        if len(tail) >= 3:
+                            toks.add(tail)
+                    for a in (ctx.ui_rules.actions or []):
+                        if a.status == "active" and (a.api_ref or "").strip():
+                            if any(route_norm.routes_match(a.api_ref, rp) for rp in rpaths):
+                                nm = re.sub(r"\s+", "", (a.name or "").strip()).lower()
+                                if len(nm) >= 2:
+                                    toks.add(nm)
+                    return toks
+
+                own_toks = _tokens_for(own_rids, own_routes)
+                other_toks = _tokens_for(other_rids, other_routes) - own_toks
+                kept_clauses: List[str] = []
+                for clause in re.split(r"[；;]+", focus_text or ""):
+                    c = clause.strip()
+                    if not c:
+                        continue
+                    cl = c.lower()
+                    hit_own = any(_tok_hits(t, cl) for t in own_toks)
+                    hit_other = any(_tok_hits(t, cl) for t in other_toks)
+                    if hit_other and not hit_own:
+                        continue
+                    kept_clauses.append(c)
+                own_tails = [rp.rsplit("/", 1)[-1] for rp in own_routes]
+                scope_note = f"仅覆盖本分片归属路由（{', '.join(own_tails)}）对应交互，严禁重复编写兄弟分片路由及弹窗"
+                return "；".join([*kept_clauses, scope_note]) if kept_clauses else scope_note
+
             hu.unit_name = f"{orig_name}（A）"
+            hu.frontend_focus = _split_focus_for_routes(orig_focus, left_ids, right_ids)
             clean_units.insert(heavy_idx + 1, BehaviorUnitPlan(
                 unit_id="",
                 unit_name=f"{orig_name}（B）",
                 route_ids=right_ids,
                 frontend_files=list(hu.frontend_files),
-                frontend_focus=hu.frontend_focus,
+                frontend_focus=_split_focus_for_routes(orig_focus, right_ids, left_ids),
             ))
 
         for idx, u in enumerate(clean_units, 1):
             u.unit_id = f"U{idx}"
             u.route_paths = [_format_display_route(effective_index[rid]) for rid in u.route_ids]
 
-        # Deterministically assign any omitted active non-dialog UI buttons so pure-navigation / widget-mounted buttons never slip between route-based units
+        # Deterministically assign all unconditional business UI buttons to units so both pure-navigation and api-bound buttons are structurally owned and enforced inside each unit
         active_actions = [a for a in (ctx.ui_rules.actions or []) if a.status == "active" and (a.name or "").strip()]
         if active_actions:
             generic_dlg = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
@@ -255,23 +310,50 @@ class ProgressivePlanner:
                 for u in clean_units
             )
             extra_by_unit: Dict[int, List[str]] = {}
-            seen_omitted: Set[str] = set()
+            seen_assigned: Set[Tuple[str, str]] = set()
             for a in active_actions:
                 raw_name = a.name.strip()
                 norm_name = re.sub(r"\s+", "", raw_name).lower()
-                if not norm_name or norm_name in generic_dlg or norm_name in seen_omitted or "{{" in raw_name:
+                api_ref = (a.api_ref or "").strip()
+                assign_key = (norm_name, api_ref.lower())
+                if not norm_name or norm_name in generic_dlg or assign_key in seen_assigned or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
                     continue
-                parts = [p for p in norm_name.split("/") if p]
-                if norm_name in all_focus_norm or (len(parts) >= 2 and any(p in all_focus_norm for p in parts)):
-                    continue
-                seen_omitted.add(norm_name)
-                c_clean = re.sub(r"^插槽:", "", (a.container or "").split(">")[0]).strip()
-                c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", c_clean)]
+                seen_assigned.add(assign_key)
+                c_full = re.sub(r"^插槽:", "", (a.container or "")).strip()
+                c_clean = c_full.split(">")[0].strip()
+                c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", c_full)]
+                name_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", raw_name)]
+                name_bigrams = list(dict.fromkeys(
+                    raw_name[k : k + 2]
+                    for k in range(max(0, len(raw_name) - 1))
+                    if all("\u4e00" <= ch <= "\u9fff" for ch in raw_name[k : k + 2])
+                ))
+                sym_stems: List[str] = []
+                if a.handler:
+                    h0 = re.split(r"[\s(]", a.handler, maxsplit=1)[0].strip().split(".")[-1]
+                    h_stem = re.sub(r"(?:Handler|Fn|Click|Action)$", "", h0, flags=re.IGNORECASE).lower()
+                    if len(h_stem) >= 4:
+                        sym_stems.append(h_stem)
+                if a.permission:
+                    p_tail = re.split(r"[:_./-]", a.permission.strip())[-1].lower()
+                    if len(p_tail) >= 4 and p_tail not in sym_stems:
+                        sym_stems.append(p_tail)
                 src_l = (a.source_file or "").replace("\\", "/").lower()
 
-                def _btn_unit_score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int]:
+                def _btn_unit_score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int, int, int]:
                     uidx, u = pair
+                    api_hit = 1 if (
+                        api_ref
+                        and any(route_norm.routes_match(api_ref, rp) for rp in (u.route_paths or []))
+                    ) else 0
+                    route_tails = " ".join(
+                        rp.rsplit("/", 1)[-1].lower() for rp in (u.route_paths or [])
+                    )
                     utxt = f"{u.unit_name} {u.frontend_focus}".lower()
+                    sym_hit = 1 if (
+                        sym_stems
+                        and any(st in route_tails or st in utxt for st in sym_stems)
+                    ) else 0
                     container_hit = sum(1 for tok in c_tokens if tok.lower() in utxt) if c_tokens else 0
                     # Match 2-char Chinese bi-grams of container title (e.g. '导入工程数据' <-> '导入')
                     if not container_hit and len(c_clean) >= 2:
@@ -279,19 +361,22 @@ class ProgressivePlanner:
                             1 for bi in (c_clean[k : k + 2] for k in range(len(c_clean) - 1))
                             if bi in utxt
                         )
-                    name_hit = 1 if any(
-                        tok.lower() in utxt
-                        for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", raw_name)
-                    ) else 0
+                    name_hit = sum(2 for tok in name_tokens if tok.lower() in utxt)
+                    if name_bigrams:
+                        name_hit += sum(1 for bi in name_bigrams if bi in utxt)
                     file_hit = 1 if (src_l and any(f.replace("\\", "/").lower() == src_l for f in u.frontend_files)) else 0
-                    return (container_hit, name_hit, file_hit, -uidx)
+                    return (api_hit, sym_hit, container_hit, name_hit, file_hit, -uidx)
 
                 best_idx, _ = max(enumerate(clean_units), key=_btn_unit_score)
-                label = f"{raw_name}({c_clean})" if c_clean else raw_name
-                extra_by_unit.setdefault(best_idx, []).append(label)
+                if raw_name not in clean_units[best_idx].assigned_actions:
+                    clean_units[best_idx].assigned_actions.append(raw_name)
+                parts = [p for p in norm_name.split("/") if p]
+                if not (norm_name in all_focus_norm or (len(parts) >= 2 and any(p in all_focus_norm for p in parts))):
+                    label = f"{raw_name}({c_clean})" if c_clean else raw_name
+                    extra_by_unit.setdefault(best_idx, []).append(label)
             for uidx, labels in extra_by_unit.items():
                 u = clean_units[uidx]
-                note = f"须覆盖前端按钮：{'、'.join(labels[:8])}"
+                note = f"须覆盖前端按钮：{'、'.join(labels)}"
                 u.frontend_focus = f"{u.frontend_focus}；{note}" if u.frontend_focus else note
 
         return PageBehaviorPlan(
@@ -348,6 +433,7 @@ class ProgressivePlanner:
                 ctx,
                 route_index=route_index,
                 policy=self.policy,
+                normalizer=getattr(context_builder, "normalizer", None),
             ), fact_index
         except GatewayRequestError:
             raise

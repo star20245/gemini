@@ -156,6 +156,7 @@ class FeatureInvestigator:
                 frontend_focus=u.frontend_focus,
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
+                assigned_actions=u.assigned_actions,
             )
             u_ledger = SourceLedger.from_entry_context(
                 u_ctx,
@@ -543,6 +544,7 @@ class FeatureInvestigator:
             patch_schema=FeaturePatchOutput,
             patch_merger=patch_merger,
             can_use_patch=lambda out: bool(state["asset"] and state["asset"].business_rules),
+            is_empty_output=lambda out: not getattr(out, "sub_use_cases", None) and not getattr(out, "business_rules", None),
         )
         loop_res = loop.run(SRS_SYSTEM_PROMPT, init_prompt)
         asset: FeatureAsset = state["asset"] or loop_res.output.to_feature_asset()  # type: ignore[union-attr]
