@@ -566,6 +566,11 @@ _SFC_SCRIPT_EXTS = (".vue", ".svelte", ".astro")
 _HTTP_CLIENT_HINT_RE = re.compile(r"(?:\$http|\b(?:request|axios|http|fetch|defHttp|service)\b)", re.I)
 
 
+def has_http_client_hint(content: str) -> bool:
+    """Return True when JS/TS source references a common HTTP client identifier."""
+    return bool(content and _HTTP_CLIENT_HINT_RE.search(content))
+
+
 def extract_sfc_script_text(content: str, file_path: str = "") -> str:
     """Extract concatenated <script> blocks for SFC files (.vue/.svelte/.astro); return JS/TS as-is."""
     text = content or ""
@@ -614,7 +619,7 @@ def resolve_api_module_calls(
         for _, u in parsed_map.values()
     ):
         return parsed_map, []
-    if require_http_hint_for_unresolved and not _HTTP_CLIENT_HINT_RE.search(api_content):
+    if require_http_hint_for_unresolved and not has_http_client_hint(api_content):
         return parsed_map, []
     val_exports = extract_value_exports_ast(api_content)
     unresolved = [fn for fn in missing if fn in val_exports]

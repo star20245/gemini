@@ -181,8 +181,8 @@ class VueAdapter(IClientAdapter):
     def _build_usage_corpus(self, src_text: str) -> Tuple[str, str, str, str]:
         """Return (script_src, script_body, template_src, usage_corpus) with imports and comments stripped."""
         script_src = self._extract_script_block(src_text)
-        script_body = self._IMPORT_STMT_RE.sub("", script_src)
-        script_body = re.sub(r"//[^\n]*|/\*.*?\*/", "", script_body, flags=re.S)
+        script_body = re.sub(r"//[^\n]*|/\*.*?\*/", "", script_src, flags=re.S)
+        script_body = self._IMPORT_STMT_RE.sub("", script_body)
         tpl_blocks = self._extract_tag_blocks_with_lines(src_text, "template")
         template_src = (
             re.sub(r"<!--.*?-->", "", "\n".join(ln for _, lines in tpl_blocks for ln in lines), flags=re.S)
@@ -207,7 +207,7 @@ class VueAdapter(IClientAdapter):
             return True
         if parts and self._API_STEM_RE.search(os.path.splitext(parts[-1])[0]):
             return True
-        if not content or not js_ast._HTTP_CLIENT_HINT_RE.search(content):
+        if not js_ast.has_http_client_hint(content):
             return False
         if js_ast.extract_object_arrays_ast(content) or self._VUE_OPTIONS_RE.search(content):
             return False
@@ -647,12 +647,12 @@ class VueAdapter(IClientAdapter):
             companion_scripts = list(
                 dict.fromkeys(
                     [
-                        *self._collect_local_script_imports(client_root, vdir, comp_content),
                         *(
                             os.path.normpath(os.path.join(vdir, ename))
                             for ename in configured_cfgs
                             if os.path.isfile(os.path.join(vdir, ename))
                         ),
+                        *self._collect_local_script_imports(client_root, vdir, comp_content),
                     ]
                 )
             )

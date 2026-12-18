@@ -227,7 +227,7 @@ def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: P
         "import { svcCols } from './serviceColumns'\n"
         "import { reqRules } from './requestFormRules'\n"
         "import { capCfg } from './capitalConfig'\n"
-        "import {\n  neverUsed,\n} from './deadConfig'\n"
+        "import {\n  // }\n  neverUsed,\n} from './deadConfig'\n"
         "import { ping } from './localApi'\n"
         "import { fetchRemote } from './remote'\n"
         "import { sharedUtil } from '../shared'\n"
@@ -293,3 +293,15 @@ def test_vue_adapter_default_import_member_refs_and_ast_local_config(tmp_path: P
     cfg_blocks = [b for b in big_ui.source_blocks if b.title == "配置文件"]
     assert 1 <= len(cfg_blocks) <= 4
     assert sum(len(s) for s in big_ui.raw_snippets if "配置文件" in s) <= 18000
+
+    # Explicit field_config_files takes priority over large imported scripts when rem_cfg is tight.
+    from case_builder.config import ProjectConfig, UIExtractionSection
+
+    (big_dir / "explicit.js").write_text("export const pinned = [{ label: '显式配置' }];\n", encoding="utf-8")
+    prio_adapter = VueAdapter()
+    prio_adapter.dialect_profile = ProjectConfig(
+        ui_extraction=UIExtractionSection(field_config_files=["explicit.js"])
+    )
+    prio_ui = prio_adapter.extract_ui_rules(str(tmp_path), "src/views/many/index.vue")
+    prio_cfgs = [b.rel_path for b in prio_ui.source_blocks if b.title == "配置文件"]
+    assert prio_cfgs[0] == "src/views/many/explicit.js"
