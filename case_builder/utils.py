@@ -19,7 +19,6 @@ DEFAULT_IGNORE_DIRS = frozenset({
     ".idea",
     ".vscode",
     "output_cases",
-    "heal_reports",
 })
 
 

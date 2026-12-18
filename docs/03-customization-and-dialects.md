@@ -100,7 +100,7 @@ progressive:
      }
    }
    ```
-3. **外部综合先验包（`--context-file <context.json>`）**：除 `dictionaries` 外，还支持注入 `menus`（多级菜单树，生成完整菜单面包屑并支撑 `--only-menu` 过滤）、`roles`（角色-菜单绑定，约束 `actors` 引用实证角色）与 `runtime_configs`（外部部署开关）。
+3. **外部综合先验包（`--context-file <context.json>`）**：除 `dictionaries` 外，还支持注入 `menus`（多级菜单树，生成完整菜单面包屑并支撑 `--only-menu` 过滤）与 `roles`（角色-菜单绑定，约束 `actors` 引用实证角色）。
 4. **渲染与防幻觉闭环**：
    * 已解析字典在 Prompt 与 Markdown 表单/列表/筛选说明中自动内联展开（`<= 8` 项展开全部 `值=标签`，`> 8` 项生成指向 `DATA_DICTIONARY.md#<slug>` 的跳转链接）；
    * 未解析字典码在 Prompt 中明确标注 `[未解析，严禁臆造枚举值]`，若模型仍在同条字段或规则中猜测枚举示例，Tier-1 门禁会发出 `UNRESOLVED_DICT_ENUM_HINT` 告警。

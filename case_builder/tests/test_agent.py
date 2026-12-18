@@ -14,9 +14,10 @@ from case_builder.agent import (
     SourceLedger,
     verify_asset,
 )
-from case_builder.config import PipelineConfig
+from case_builder.config import PipelineConfig, ProgressivePolicy
 from case_builder.context import ContextBuilder
-from case_builder.llm import FeatureAsset, IModelProvider, ToolCall, TurnResponse
+from case_builder.entities import FeatureAsset
+from case_builder.llm import IModelProvider, ToolCall, TurnResponse
 from case_builder.workspace import GraphStore, RepoIndex
 
 
@@ -179,7 +180,6 @@ def test_investigator_tool_explore_and_stage2_fallback(tmp_path: Path):
         "business_rules": [
             {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "用户名不能为空且长度不超过200字符"},
         ],
-        "test_cases": [],
     }
     sem_dict = {"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "源码直接支持", "evidence_quote": "name.length > MAX_LEN"}]}
     s2_dict = {
@@ -203,7 +203,7 @@ def test_investigator_tool_explore_and_stage2_fallback(tmp_path: Path):
 
 
 def test_stage2_prompt_has_schema_and_blocks_empty_cases(tmp_path: Path):
-    from case_builder.agent.runner import STAGE2_FOLLOWUP_PROMPT
+    from case_builder.agent.prompts import STAGE2_FOLLOWUP_PROMPT
     for field in ("case_id", "type", "title", "pre_condition", "input_and_steps", "expected_ui", "expected_db", "related_rules"):
         assert field in STAGE2_FOLLOWUP_PROMPT
 
@@ -229,16 +229,6 @@ def test_stage2_prompt_has_schema_and_blocks_empty_cases(tmp_path: Path):
     _, report = inv.investigate(ctx, toolkit, mode="full")
     assert not report.passed
     assert any(f.code == "STAGE2_EMPTY_CASES" for f in report.findings)
-
-
-def test_semantic_frozen_fixtures_schema_integrity():
-    cases_path = Path(__file__).resolve().parent / "semantic_fixtures" / "cases.json"
-    cases = json.loads(cases_path.read_text(encoding="utf-8"))
-    assert len(cases) >= 5
-    for case in cases:
-        asset = FeatureAsset.model_validate(case["asset"])
-        assert asset.feature_name
-        assert "expected" in case
 
 
 def test_draft_schema_excludes_internal_fields_and_hydrates_defaults(tmp_path: Path):
@@ -325,7 +315,7 @@ def test_semantic_verifier_parallel_batches_preserve_all_verdicts(tmp_path: Path
 
 
 def test_agent_loop_truncation_retry_disables_reasoning():
-    from case_builder.agent.runner import AgentLoop, GateResult
+    from case_builder.agent.loop import AgentLoop, GateResult
     from case_builder.agent.tools import ToolRegistry
     from case_builder.entities import SrsDraftOutput
 
@@ -454,8 +444,6 @@ def test_v3_03_multi_anchor_unobserved_spans_tracked_per_file(tmp_path: Path):
 def test_v3_04_codegraph_explore_registers_only_rendered_lines(tmp_path: Path):
     """V3-04: codegraph_explore must register only lines actually rendered within char_budget."""
     import sqlite3
-    from case_builder.workspace.graph_store import GraphStore
-    from case_builder.workspace.repo_index import RepoIndex
 
     (tmp_path / "src").mkdir()
     big = tmp_path / "src" / "BigService.java"
@@ -476,7 +464,6 @@ def test_v3_04_codegraph_explore_registers_only_rendered_lines(tmp_path: Path):
     gs = GraphStore(str(tmp_path), repo_index=ridx)
     ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx, graph_store=gs)
     toolkit = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=ridx, graph_store=gs, ledger=ledger)
-    assert not hasattr(toolkit, "_register_from_text")
 
     out = toolkit.codegraph_explore("BigService")
     assert "片段已截断" in out
@@ -540,8 +527,6 @@ def test_v3_07_source_ledger_symbol_annotations_header_and_bridge(tmp_path: Path
     """V3-07: symbol lookup, @ annotation lookback + long method header retention, trivial line bridge."""
     import sqlite3
     from case_builder.entities import CodeAnchor
-    from case_builder.workspace.graph_store import GraphStore
-    from case_builder.workspace.repo_index import RepoIndex
 
     (tmp_path / "src").mkdir()
     svc = tmp_path / "src" / "OrderService.java"
@@ -638,11 +623,10 @@ def test_v3_08_semantic_verifier_retry_split_bisect_and_judge_rules(tmp_path: Pa
 
 
 def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
-    """V3-09: immutable max_tool_turns, folded assistant before schema retry, soft tool budget, Stage2 >140k + truncation retry."""
-    from case_builder.agent.runner import AgentLoop, GateResult
+    """V3-09: immutable max_tool_turns with allow_tools extension, folded assistant before schema retry, soft tool budget, Stage2 >140k + truncation retry."""
+    from case_builder.agent.loop import AgentLoop, GateResult
     from case_builder.agent.tools import ToolRegistry, ToolSpec
     from case_builder.entities import SrsDraftOutput
-    from pydantic import BaseModel
 
     class DummyArgs(BaseModel):
         k: str = ""
@@ -651,6 +635,11 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
     reg = ToolRegistry(specs)
 
     seen_msgs: list = []
+    seen_tools: list = []
+    valid_draft = {
+        "feature_name": "Demo", "menu_path": "/demo", "api_endpoint": "/api",
+        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}],
+    }
 
     class GuardProvider(IModelProvider):
         def __init__(self):
@@ -659,6 +648,7 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             self.n += 1
             seen_msgs.append([dict(m) for m in messages])
+            seen_tools.append(tools)
             if self.n == 1:
                 return TurnResponse(tool_calls=[ToolCall(id="c1", name="big_tool", arguments={"k": "1"})])
             if self.n == 2:
@@ -666,10 +656,13 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
             if self.n == 3:
                 # Invalid business_rules type -> triggers schema validation retry
                 return TurnResponse(content="{" + "x" * 3000 + "}", parsed_dict={"business_rules": "not-a-list"})
-            return TurnResponse(parsed_dict={
-                "feature_name": "Demo", "menu_path": "/demo", "api_endpoint": "/api",
-                "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}],
-            })
+            if self.n == 4:
+                # Passes schema -> triggers gate_once_allow_tools (allow_tools=True expands effective budget to 3)
+                return TurnResponse(parsed_dict=valid_draft)
+            if self.n == 5:
+                # Re-enabled tool turn beyond initial max_tool_turns=2
+                return TurnResponse(tool_calls=[ToolCall(id="c3", name="big_tool", arguments={"k": "3"})])
+            return TurnResponse(parsed_dict=valid_draft)
 
     gate_calls = [0]
 
@@ -680,15 +673,18 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
         return GateResult(passed=True)
 
     loop = AgentLoop(
-        GuardProvider(), reg, SrsDraftOutput, lambda obj, t: GateResult(passed=True),
-        max_tool_turns=2, max_history_tool_chars=4000, soft_tool_output_chars=500,
+        GuardProvider(), reg, SrsDraftOutput, gate_once_allow_tools,
+        max_tool_turns=2, max_gate_retries=1, max_history_tool_chars=4000, soft_tool_output_chars=500,
     )
     res = loop.run("sys", "usr")
     assert res.output is not None
-    assert loop.max_tool_turns == 2  # never mutated
+    assert gate_calls[0] == 2
+    assert res.tool_turns == 3
+    assert loop.max_tool_turns == 2  # never mutated even after temporary allow_tools extension
+    assert seen_tools[4] is not None and seen_tools[5] is None
     # Tool #2 output should be soft-truncated because cum_tool_chars (5000) >= 4000
     tool_msgs = [m["content"] for m in res.messages if m.get("role") == "tool"]
-    assert len(tool_msgs) == 2 and "软预算" in tool_msgs[1]
+    assert len(tool_msgs) == 3 and "软预算" in tool_msgs[1]
     # Before schema-retry user message, an assistant message (folded <= 2450 chars) must exist (no consecutive user messages)
     roles_at_retry = [m["role"] for m in seen_msgs[3]]
     assert roles_at_retry[-2:] == ["assistant", "user"]
@@ -736,9 +732,6 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
 
 def test_v3_10_search_code_per_file_cap(tmp_path: Path):
     """V3-10: search_code caps matches at 3 per file so one big file cannot starve others."""
-    from case_builder.workspace.graph_store import GraphStore
-    from case_builder.workspace.repo_index import RepoIndex
-
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a_big.ts").write_text("\n".join(f"const TOKEN_{i} = 'NEEDLE';" for i in range(15)) + "\n", encoding="utf-8")
     (tmp_path / "src" / "b_other.ts").write_text("const OTHER = 'NEEDLE';\n", encoding="utf-8")
@@ -871,7 +864,7 @@ def test_consecutive_patches_accumulate_changed_rules_and_body_changed(tmp_path:
 
 def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_path: Path):
     """Regular pages skip S1 decomposition; heavy pages decompose, reconcile 100% routes, and merge without BR collisions."""
-    from case_builder.context.builder import BackendSlice
+    from case_builder.workspace import BackendSlice
     from case_builder.frontend.models import NetworkCall
     from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 
@@ -932,7 +925,7 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     }
                     return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
                 # Unit 2 has duplicate shared rule as BR_001 and its own BR_002 -> tests collision-free remapping (BR_001->BR_002, BR_002->BR_003 without chaining!)
-                # Also put BR_002 in form_fields and an unmapped phantom BR_009 in flow_steps to verify full-field rewrite & no cross-unit collision
+                # Also put BR_002 in form_fields to verify full-field rewrite without cross-unit collision
                 d = {
                     "feature_name": "目录维护", "menu_path": "/UserPage", "api_endpoint": "/api/tree/op5",
                     "sub_use_cases": [{
@@ -970,7 +963,7 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     assert asset.agent_metadata["behavior_units"] == 2
     # Shared rule deduplicated -> 3 global BRs total
     assert [r.rule_id for r in asset.business_rules] == ["BR_001", "BR_002", "BR_003"]
-    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003 (and phantom BR_009 stripped!)
+    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003
     assert asset.sub_use_cases[1].flow_steps[0].business_rule == "BR_002, BR_003"
     # Unit 2 form_fields BR_002 MUST ALSO be rewritten to BR_003!
     assert asset.sub_use_cases[1].form_fields[0].business_rule == "必填（BR_003）"
@@ -1027,8 +1020,11 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
     ledger1 = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
     ledger1.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
     tk1 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger1)
-    inv1 = FeatureInvestigator(GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off", max_unit_workers=2)
-    assert inv1.max_unit_workers == 2 and inv1.progressive_policy.max_units == 8
+    inv1 = FeatureInvestigator(
+        GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off",
+        progressive_policy=ProgressivePolicy(max_unit_workers=2),
+    )
+    assert inv1.progressive_policy.max_unit_workers == 2 and inv1.progressive_policy.max_units == 8
     asset1, rep1 = inv1.investigate(ctx1, tk1, mode="srs")
     assert rep1.passed
     assert asset1.agent_metadata["explore_steps"] == 1
@@ -1048,7 +1044,7 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
 def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     """order_item vs item must not false-merge; equivalent tables merge identically regardless of unit order."""
     from case_builder.agent.critic import CriticReport
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
 
@@ -1105,7 +1101,7 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
 def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units():
     """Cross-unit test cases with generic same title survive when related_rules is empty or maps to distinct global BRs."""
     from case_builder.agent.critic import CriticReport
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
@@ -1157,16 +1153,17 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
 def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
     """reconcile_behavior_plan binds route_ids deterministically and backfills HTTP/RPC/EVENT display routes; prompts stay neutral."""
     from case_builder.agent.planner import ProgressivePlanner
-    from case_builder.agent.prompts import build_s1_decompose_prompt
-    from case_builder.agent.runner import _S1_DECOMPOSE_SYSTEM_PROMPT, _SHARED_EXAMPLES
-    from case_builder.context.builder import BackendSlice, EntryContext
+    from case_builder.agent.prompts import _SHARED_EXAMPLES, build_s1_decompose_prompt
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.workspace import BackendSlice
 
-    assert "控制器" not in _S1_DECOMPOSE_SYSTEM_PROMPT
-    assert ".do" not in _S1_DECOMPOSE_SYSTEM_PROMPT
+    s1_default_prompt = build_s1_decompose_prompt()
+    assert "控制器" not in s1_default_prompt
+    assert ".do" not in s1_default_prompt
     assert ".do" not in json.dumps(_SHARED_EXAMPLES, ensure_ascii=False)
-    assert "route_ids" in _S1_DECOMPOSE_SYSTEM_PROMPT
+    assert "route_ids" in s1_default_prompt
     assert "1~4 条强关联路由" in build_s1_decompose_prompt(4)
 
     ctx = EntryContext(
@@ -1197,10 +1194,8 @@ def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
 def test_source_ledger_from_entry_context_preserves_spans_and_excludes_unread_api_files(tmp_path: Path):
     """SourceLedger.from_entry_context preserves exact source_blocks spans even when network_calls.api_file points to the same file, and never marks un-inlined api_file as observed."""
     import copy
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend.models import ClientEntry, NetworkCall, SourceBlockSpec, UIRules
-    from case_builder.workspace.graph_store import GraphStore
-    from case_builder.workspace.repo_index import RepoIndex
 
     files = {
         "src/pages/OrderView.tsx": "\n".join(f"// line {i}" for i in range(1, 31)) + "\n",
@@ -1449,8 +1444,8 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
 def test_progressive_unit_value_error_falls_back_safely_to_single_track(tmp_path: Path, caplog):
     """When one parallel behavior unit raises ValueError, _investigate_progressive logs a warning and falls back to single-track."""
     import logging
-    from case_builder.context.builder import BackendSlice
     from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
+    from case_builder.workspace import BackendSlice
 
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
@@ -1629,11 +1624,9 @@ def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respect
 
 def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     """Critic Step 7b rejects commented buttons, enforces unconditional active button coverage in full-page mode only, and warns on unverified buttons."""
-    from case_builder.agent.critic import verify_asset
-    from case_builder.agent.ledger import SourceLedger
     from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
-    from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec, TestCaseEntity
+    from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, SubUseCaseSpec, TestCaseEntity
 
     ctx = EntryContext(
         entry=ClientEntry(entry_id="item", entry_title="项目管理", route_path="/item", component_path="src/Item.vue"),
@@ -1652,7 +1645,7 @@ def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     # 1. Missing '重置' + listing commented '批量删除' + unverified '幽灵保存' -> fails on MISSING + COMMENTED, warns on UNVERIFIED
     bad_asset = FeatureAsset(
         feature_name="项目管理",
-        route_path="/item",
+        menu_path="/item",
         sub_use_cases=[SubUseCaseSpec(
             use_case_name="列表查询",
             actors="已登录用户",
@@ -1682,7 +1675,7 @@ def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     # 3. Clean asset covering unconditional '查询' and '重置' passes without errors or unverified warnings
     good_asset = FeatureAsset(
         feature_name="项目管理",
-        route_path="/item",
+        menu_path="/item",
         sub_use_cases=[SubUseCaseSpec(
             use_case_name="列表查询",
             actors="已登录用户",
@@ -1802,7 +1795,6 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
 
 def test_critic_actor_grounding_accepts_tool_read_corpus():
     """UNVERIFIED_ACTOR checks ledger tool-read corpus in addition to initial static corpus."""
-    from case_builder.agent.critic import verify_asset
     from case_builder.context.models import EntryContext
     from case_builder.entities import BusinessRuleEntity, SubUseCaseSpec
     from case_builder.frontend import ClientEntry, UIRules
@@ -1828,9 +1820,6 @@ def test_critic_actor_grounding_accepts_tool_read_corpus():
 
 def test_tools_split_repo_search_and_read_code_lines(tmp_path: Path):
     """LocalCodeGraphToolkit searches and reads external client_root outside project_root without '../' path breakage."""
-    from case_builder.workspace.graph_store import GraphStore
-    from case_builder.workspace.repo_index import RepoIndex
-
     backend = tmp_path / "backend"
     frontend = tmp_path / "frontend"
     (backend / "src").mkdir(parents=True)

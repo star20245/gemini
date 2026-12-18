@@ -11,16 +11,13 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import json_repair
 import requests
 from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
 
-from .schema import format_validation_error
-
-Schema = TypeVar("Schema", bound=BaseModel)
 logger = logging.getLogger(__name__)
 _SCHEMA_CACHE: Dict[type[BaseModel], Dict[str, Any]] = {}
 
@@ -138,7 +135,6 @@ class TurnResponse:
     tool_calls: List[ToolCall] = field(default_factory=list)
     parsed_dict: Optional[Dict[str, Any]] = None
     raw_assistant_msg: Dict[str, Any] = field(default_factory=dict)
-    protocol: str = "native"
     truncated: bool = False
 
 
@@ -158,42 +154,6 @@ class IModelProvider(ABC):
         response_schema: Optional[type[BaseModel]] = None,
     ) -> TurnResponse:
         pass
-
-    def generate_structured_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        schema_model: type[Schema],
-        temperature: float = 0.2,
-        max_tokens: int = 16384,
-        reasoning_effort: Optional[str] = None,
-        *,
-        max_attempts: int = 2,
-    ) -> Schema:
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        for attempt in range(1, max(1, max_attempts) + 1):
-            turn = self.chat_turn(
-                messages, temperature=temperature, max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort, response_schema=schema_model,
-            )
-            try:
-                if turn.truncated:
-                    raise ValueError("输出因长度限制截断，请精简后重新输出完整 JSON")
-                if turn.tool_calls or turn.parsed_dict is None:
-                    raise ValueError("此步骤需要一个合法 JSON 对象")
-                return schema_model.model_validate(turn.parsed_dict)
-            except ValueError as exc:
-                if attempt == max_attempts:
-                    raise
-                self._record_retry()
-                if turn.content and not turn.tool_calls:
-                    messages.append({"role": "assistant", "content": turn.content})
-                err = format_validation_error(exc, raw_data=turn.parsed_dict, root_model=schema_model, max_groups=5, max_chars=600)
-                messages.append({"role": "user", "content": f"请根据以下校验反馈修正字段后重新输出 JSON：\n{err}"})
-        raise RuntimeError("unreachable")
 
     def _record_retry(self) -> None:
         pass
@@ -289,7 +249,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         return headers, payload
 
     def _request_with_retries(
-        self, headers: Dict[str, str], payload: Dict[str, Any], max_tokens: int
+        self, headers: Dict[str, str], payload: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], bool, Dict[str, int]]:
         effective_retries = self.max_retries
         attempt = 0
@@ -354,7 +314,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     ) -> TurnResponse:
         headers, payload = self._build_payload(messages, tools, tool_choice, temperature, max_tokens, reasoning_effort, response_schema)
         t0 = time.monotonic()
-        msg, truncated, usage = self._request_with_retries(headers, payload, max_tokens)
+        msg, truncated, usage = self._request_with_retries(headers, payload)
         c_tok = usage["completion_tokens"]
         turn = self._parse_message(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -409,7 +369,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
             with self._usage_lock:
                 self.total_length_truncations += 1
             return TurnResponse(content=content, parsed_dict=None, raw_assistant_msg=raw_msg, truncated=True)
-        if parsed is not None and ("tool_calls" in parsed or str(parsed.get("status", "")).upper() == "NEED_CONTEXT"):
+        if parsed is not None and "tool_calls" in parsed:
             parsed = None
         if repaired:
             with self._usage_lock:

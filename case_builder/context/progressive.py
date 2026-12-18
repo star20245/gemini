@@ -331,8 +331,6 @@ class ProgressiveProjector:
         unit_snips = list(dict.fromkeys(
             sb.rendered_snippet for sb in unit_blocks if sb.rendered_snippet
         ))
-        if not unit_snips and ctx.ui_rules.raw_snippets and not any(sb.rendered_snippet for sb in ctx.ui_rules.source_blocks):
-            unit_snips = list(ctx.ui_rules.raw_snippets)
 
         unit_fe_set = {
             (sb.rel_path or "").replace("\\", "/").strip().lower()

@@ -19,19 +19,6 @@ class ClientEntry(BaseModel):
     meta: Dict[str, Any] = Field(default_factory=dict, description="附加元数据")
 
 
-class FieldSpec(BaseModel):
-    label: str = ""
-    prop: str = ""
-    widget_type: str = ""
-    source_section: str = ""
-    required: bool = False
-    constraints: str = ""
-    options: List[str] = Field(default_factory=list)
-    dict_code: str = ""
-    show_if: str = ""
-    disabled: str = ""
-
-
 class UIActionSpec(BaseModel):
     name: str
     handler: str = ""
@@ -42,7 +29,7 @@ class UIActionSpec(BaseModel):
     source_line: int = 0
     container: str = ""
     status: str = "active"  # active | commented
-    origin: str = "local"  # local | widget
+    origin: str = "local"  # local | widget | runtime
     widget_tag: str = ""
 
 
@@ -59,12 +46,8 @@ class SourceBlockSpec(BaseModel):
 
 
 class UIRules(BaseModel):
-    validation_rules: List[str] = Field(default_factory=list)
-    state_controls: List[str] = Field(default_factory=list)
-    data_mappings: List[str] = Field(default_factory=list)
     raw_snippets: List[str] = Field(default_factory=list)
     source_blocks: List[SourceBlockSpec] = Field(default_factory=list)
-    fields: List[FieldSpec] = Field(default_factory=list)
     actions: List[UIActionSpec] = Field(default_factory=list)
     permissions: List[str] = Field(default_factory=list)
     aggregated_components: List[str] = Field(default_factory=list)
@@ -80,7 +63,6 @@ class NetworkCall(BaseModel):
     callee_name: str = Field(default="")
     api_file: Optional[str] = Field(default="")
     source_line: int = Field(default=0)
-    params: List[str] = Field(default_factory=list)
     source: str = Field(default="static")
 
 
@@ -88,7 +70,7 @@ class IClientAdapter(ABC):
     """Minimal 3-method SPI for frontend scanners."""
 
     @abstractmethod
-    def discover_entries(self, client_root: str) -> List[ClientEntry]:
+    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
         pass
 
     @abstractmethod
@@ -96,21 +78,15 @@ class IClientAdapter(ABC):
         pass
 
     @abstractmethod
-    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
-        pass
-
     def extract_network_calls_with_unresolved(
         self, client_root: str, component_path: str
     ) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
-        return self.extract_network_calls(client_root, component_path), {}
+        pass
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         return self
 
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
-        return self
-
-    def with_routed_components(self, routed_components: Optional[Dict[str, Tuple[str, str]]]) -> "IClientAdapter":
         return self
 
     def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:

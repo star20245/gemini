@@ -6,6 +6,7 @@
     "entries_with_tables": 1,
     "total_unique_tables": 1,
     "unique_dict_codes": 3,
+    "active_ui_actions": 1,
     "controller_survival_rate": 1.0,
     "anomaly_counts": {}
   },

@@ -62,7 +62,6 @@ class ToolSpec:
     args_model: Type[BaseModel]
     handler: Callable[[Any], str]
     max_output_chars: int = 6000
-    parallel_safe: bool = True
 
     def to_openai_tool(self) -> Dict[str, Any]:
         schema = self.args_model.model_json_schema()
@@ -78,9 +77,6 @@ class ToolRegistry:
 
     def __len__(self) -> int:
         return len(self._specs)
-
-    def get(self, name: str) -> Optional[ToolSpec]:
-        return self._specs.get(name)
 
     def to_openai_tools(self) -> List[Dict[str, Any]]:
         return [s.to_openai_tool() for s in self._specs.values()]

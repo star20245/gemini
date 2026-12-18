@@ -52,7 +52,7 @@ case_builder/
 │   ├── progressive.py #   ProgressiveProjector S0 轻量事实索引（含活跃按钮入口）与 S2 单元隔离上下文投影
 │   ├── rules.py       #   4 字段便携规则层 (.casebuilder/rules.yml: id/role/when/text)
 │   ├── catalog.py     #   轻量字典/菜单/角色目录 (仓库静态枚举 + --dict-file/--context-file)
-│   └── builder.py     #   ContextBuilder 双通道切片提取编排与兼容 Facade
+│   └── builder.py     #   ContextBuilder 双通道切片提取编排与入口上下文装配
 ├── llm/               # Layer 3a: 模型网关与 Schema 编解码工具
 │   ├── schema.py      #   Pydantic Prompt 示例模板生成、紧凑校验错误压缩与弹性列表解析
 │   └── provider.py    #   OpenAI 兼容同步连接池网关 (tools XOR json_schema + RunTelemetry)

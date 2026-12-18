@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from ..context.catalog import DictCatalog
 from ..entities import FeatureAsset
@@ -167,7 +167,7 @@ class MarkdownExporter:
         atomic_write_text(output_path, "\n".join(lines) + "\n")
 
     @staticmethod
-    def export_catalog(assets: List[FeatureAsset], output_path: str, dict_catalog: Optional[DictCatalog] = None) -> None:
+    def export_catalog(assets: List[FeatureAsset], output_path: str) -> None:
         total_rules = sum(len(a.business_rules) for a in assets)
         total_cases = sum(len(a.test_cases) for a in assets)
         lines: List[str] = [

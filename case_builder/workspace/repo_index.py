@@ -57,11 +57,6 @@ class RepoIndex:
             self._by_rel = by_rel
             return entries
 
-    def invalidate(self) -> None:
-        with self._lock:
-            self._files = None
-            self._by_rel.clear()
-
     def all_files(self, *, subdir: Optional[str] = None, exts: Sequence[str] = ()) -> List[IndexedFile]:
         files = self._ensure_walked()
         prefix = (subdir or "").replace("\\", "/").strip("/")

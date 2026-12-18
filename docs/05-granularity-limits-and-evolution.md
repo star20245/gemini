@@ -24,7 +24,7 @@ flowchart TD
 
 ### 核心设计特征
 1. **调度粒度**：以 `ClientEntry`（一个菜单路由入口）为最小并发与生成单元，不拆分页面内部子资源。
-2. **上下文组装**：`ContextBuilder.format_backend_slices_with_ranges` 将该页面匹配到的全部后端路由按“写接口优先”排序，提取跨链路共享片段（4.9 节），再用 3 轮 Round-Robin 塞入 `18,000` 字符预算。
+2. **上下文组装**：`SliceFormatter.format_backend_slices_detailed` 将该页面匹配到的全部后端路由按“写接口优先”排序，提取跨链路共享片段（4.9 节），再用 3 轮 Round-Robin 塞入 `18,000` 字符预算。
 3. **Stage 1（SRS + 业务规则）**：单次 `AgentLoop` 一次性产出整页的 `sub_use_cases` + `api_contracts` + `table_schemas` + `business_rules`，随后经过确定性 Critic 与并发分批的 `SemanticEvidenceVerifier`。
 4. **Stage 2（端到端测试用例）**：Stage 1 通过后，顺序追加 **1 次** LLM 请求，Prompt 与 Pydantic Schema 均写死 **`6~10 条`**。
 

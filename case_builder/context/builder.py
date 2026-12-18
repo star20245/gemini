@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import logging
 import os
 import re
@@ -257,11 +256,7 @@ class ContextBuilder:
         return raw
 
     def scan_entries(self) -> List[ClientEntry]:
-        sig = inspect.signature(self.client_adapter.discover_entries)
-        if "include_standalone" in sig.parameters:
-            entries = self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
-        else:
-            entries = self.client_adapter.discover_entries(self.client_root)
+        entries = self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
         if self.include_patterns:
             entries = [e for e in entries if any(p in e.route_path or p in e.entry_title for p in self.include_patterns)]
         if self.exclude_patterns:
@@ -470,54 +465,11 @@ class ContextBuilder:
         )
         return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
 
-    # --- Public Facade delegations to SliceFormatter & ProgressiveProjector ---
-    def format_backend_slices_with_ranges(
-        self, slices: List[BackendSlice], *, network_calls: Optional[List[NetworkCall]] = None,
-        ui_rules: Optional[UIRules] = None, max_slice_chars: Optional[int] = None,
-    ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
-        return self.formatter.format_backend_slices_with_ranges(
-            slices, network_calls=network_calls, ui_rules=ui_rules, max_slice_chars=max_slice_chars,
-        )
-
-    def build_evidence_manifest(
-        self, entry: ClientEntry, ui_rules: UIRules, network_calls: List[NetworkCall],
-        backend_slices: List[BackendSlice], unresolved_api_imports: Dict[str, List[str]],
-        observed_backend_files: Set[str],
-    ) -> str:
-        return self.formatter.build_evidence_manifest(
-            entry, ui_rules, network_calls, backend_slices, unresolved_api_imports, observed_backend_files,
-        )
-
-    def format_locked_skeleton(self, network_calls: List[NetworkCall], backend_slices: List[BackendSlice]) -> str:
-        return self.formatter.format_locked_skeleton(network_calls, backend_slices)
-
-    def format_ui_action_skeleton(self, ui_rules: UIRules) -> str:
-        return self.formatter.format_ui_action_skeleton(ui_rules)
-
-    def compute_fact_clusters(
-        self, ctx: EntryContext,
-    ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
-        return self.progressive.compute_fact_clusters(ctx)
-
-    def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
-        return self.progressive.build_lightweight_fact_index(ctx)
-
-    def build_unit_context(
-        self, ctx: EntryContext, *, unit_id: str, unit_name: str, route_ids: List[str],
-        frontend_files: List[str], frontend_focus: str = "", shared_context: str = "",
-        sibling_units_summary: str = "", assigned_actions: Optional[List[str]] = None,
-    ) -> EntryContext:
-        return self.progressive.build_unit_context(
-            ctx, unit_id=unit_id, unit_name=unit_name, route_ids=route_ids,
-            frontend_files=frontend_files, frontend_focus=frontend_focus, shared_context=shared_context,
-            sibling_units_summary=sibling_units_summary, assigned_actions=assigned_actions,
-        )
-
     @staticmethod
     def collect_dict_codes(ui_rules: UIRules) -> List[str]:
         seen: Set[str] = set()
         out: List[str] = []
-        for raw in [*(f.dict_code for f in ui_rules.fields), *ui_rules.referenced_dict_codes]:
+        for raw in ui_rules.referenced_dict_codes:
             code = (raw or "").strip()
             if code and code.upper() not in seen:
                 seen.add(code.upper())

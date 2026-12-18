@@ -46,7 +46,7 @@ Layer 0  (公共底座与领域契约)                       └──▶ config
 | **Layer 0** | `config.py` / `entities.py` / `languages.py` / `utils.py` | 强类型配置（`PipelineConfig`、`ProjectConfig`、`ProgressivePolicy` 收敛为 5 个公开字段并挂载至 `.casebuilder.yml`）、领域实体单一真源（SRS/规则/用例/库表/`BehaviorUnitPlan(route_ids)`/增量补丁）、多语言扩展名与行锚点正则、Pydantic `null` 容错基座（`LLMBaseModel`）、`norm_rel_path`、原子写盘、预算裁剪与路径沙箱 | 零框架与运行期依赖 |
 | **Layer 1** | `workspace/` | `RepoIndex` 单次遍历文件/行/SHA256[:12] 缓存；`PathNormalizer` 路由与代理前缀归一化；`GraphStore` SQLite 只读连接池、路由递归 CTE、跨层边与 FTS5 检索 | 线程安全，只读查询 |
 | **Layer 2a** | `frontend/` | 3 方法 `IClientAdapter` SPI（含 `validate_entry_integrity` / `content_fingerprint` 扩展钩子）：`GenericClientAdapter` 覆盖通用 Web 与 `tsconfig.json` 路径别名；`VueAdapter` 保留为 Vue 2/3 存量加速层（含死导入剪枝与全局复用组件按钮提取）；`ManifestClientAdapter` 读取声明式 `.casebuilder/entries.json` 直连真实源码；`ui_markup.py` 与 `js_ast.py` 提供跨栈无截断 `UIActionSpec` 按钮/注释/权限指令提取与死导入剪枝；`SourceBlockSpec.rendered_snippet` 结构化承载前端渲染片段 | 严禁反向泄露至 `context/` 或 `agent/`；严禁有损转译壳与 UI 库硬编码 |
-| **Layer 2b** | `context/` | `models.py` 定义 `EntryContext` 与 `AnomalySignal`；`formatter.py`（`SliceFormatter` / `is_write_slice`，噪声过滤收口至 `noise_backend_symbols`）负责切片排序、共享去重与动态预算渲染；`progressive.py`（`ProgressiveProjector`，持有 `ContextBuilder` 引用）负责 S0 轻量事实索引与 S2 按 `route_ids` + `SourceBlockSpec` 的结构化投影；`builder.py`（`ContextBuilder`）作为轻量化提取与公开 Facade；`rules.py` 与 `catalog.py` 装配便携规则及轻量字典/菜单/角色先验目录 | 零 LLM 调用，纯确定性 |
+| **Layer 2b** | `context/` | `models.py` 定义 `EntryContext` 与 `AnomalySignal`；`formatter.py`（`SliceFormatter` / `is_write_slice`，噪声过滤收口至 `noise_backend_symbols`）负责切片排序、共享去重与动态预算渲染；`progressive.py`（`ProgressiveProjector`，持有 `ContextBuilder` 引用）负责 S0 轻量事实索引与 S2 按 `route_ids` + `SourceBlockSpec` 的结构化投影；`builder.py`（`ContextBuilder`）负责双通道静态提取与整页上下文装配；`rules.py` 与 `catalog.py` 装配便携规则及轻量字典/菜单/角色先验目录 | 零 LLM 调用，纯确定性 |
 | **Layer 3a** | `llm/` | `schema.py` 生成紧凑 JSON 模板与校验错误摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 唯一模型通信与账单真源 |
 | **Layer 3b** | `agent/` | `loop.py`（`AgentLoop` / `GateResult` / `LoopResult`）封装零业务耦合的 ReAct 状态机；`prompts.py` 集中维护系统/阶段提示词（S1 动态注入 `max_routes_per_unit`）；`planner.py`（`ProgressivePlanner`）负责 S1 `route_ids` 强绑定拆解与容量重平衡；`merger.py`（`AssetMerger`）执行 S4 确定性合并、静态切片真源锚定表去重与 `critic_history`/`rule_lint` 聚合；`ledger.py`（`SourceLedger`，含 `from_entry_context()` 工厂）统一观察区间记账；`tools.py` 提供 4 个只读工具；`critic.py` 执行 Tier-1 门禁 + `rule_lint`；`verifier.py` 执行 Tier-2 语义盲审；`runner.py`（`FeatureInvestigator`）驱动单轨调查、并行单元调度（含单单元异常安全回退）与顺序 Stage 2 | 严格只读工作区；严禁跨层调用 `context` 私有方法 |
 | **Layer 4a** | `store/` | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
@@ -64,7 +64,7 @@ Layer 0  (公共底座与领域契约)                       └──▶ config
 2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
    * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层调用边（原生覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道）。
    * 从入口组件及其聚合子组件出发沿前端调用图向下遍历最多 4 跳，命中跨层边后直接切片目标后端路由（`max_depth=6`）或目标函数符号（`max_depth=4`），并自动消解前端 API 封装文件中的未解析导出符号。
-3. **按接口链路分组、共享去重与三轮轮询预算（`SliceFormatter.format_backend_slices_with_ranges`）**
+3. **按接口链路分组、共享去重与三轮轮询预算（`SliceFormatter.format_backend_slices_detailed`）**
    * 后端切片由 `context/formatter.py`（`SliceFormatter` + 公开 `is_write_slice`）按接口拆分为独立链路区块，稳定排序为 **写操作/状态变更接口 > 只读查询接口 > 外部未匹配接口**，并自动回标前端调用点（通道 B 跨层边 `source_file:source_line`，或通道 A 在已加载前端源码块中跳过 `import`/`export` 行的词边界定位）。
    * 跨链路复用（引用数 `>= 2`）的共享片段（如公共 Service / XML Mapper）抽离至末尾 `4.9` 节仅内联一次，各链路仅保留短指针；独占片段**仅在单条链路内部**执行同文件间距 `<= 30` 行的相邻合并，避免跨接口误并相邻入口方法。
    * 单片段上限 `4,000` 字符（按换行符边界截断并同步收缩 `kept_end`），单页基础预算 `18,000` 字符（渐进式动作单元通过 `ProgressiveProjector` 按可执行代码 `[start_line, end_line]` 行区间动态估算至 `ProgressivePolicy.unit_backend_budget_ceiling`，默认 `32,000` 字符），按三轮 Round-Robin 分配：**Round 1 入口层保底（`depth=0` 非 XML）→ Round 2 核心业务层（`depth=1` 非 XML 及深层可执行方法）→ Round 3 共享层与 XML 补充**；仅实际内联的精确行区间 `[start_line, kept_end]` 写入 `SourceLedger`。
@@ -77,7 +77,7 @@ Layer 0  (公共底座与领域契约)                       └──▶ config
 
 ## 四、前端适配器边界（`frontend/`）
 
-`IClientAdapter` 定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls`）及可选扩展钩子：
+`IClientAdapter` 定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls_with_unresolved`）及可选扩展钩子：
 
 * **`GenericClientAdapter`（默认 Web 跨栈底座）**：支持 React、Next.js、Vue、Svelte、Astro 及任意 JS/TS 工程；自动解析 `tsconfig.json` / `jsconfig.json`（含 JSONC 注释与尾逗号）中的 `baseUrl` 与 `paths` 别名，按目录层级生成唯一路由（`pages/`、`views/`、`screens/`），并通过 `js_ast` 执行死导入剪枝、JSX/TSX 按钮 AST 提取及共享 API 封装调用追踪。
 * **`VueAdapter`（存量加速层）**：针对 Vue 2/3 企业存量项目保留路由树展开、路由边界隔离（嵌套独立子路由不混入父页）、双 `<script>` + `<script setup>` 合并、同级 `custom.js` 配置聚合、`x-page` / `<component :is="...">` 动态薄壳穿透、按活跃模板执行死 `.vue` 导入剪枝，并通过 `ui_markup.py` 对完整未截断模板与全局复用组件提取 `UIActionSpec`（透传外层弹窗/容器标题，不内联千行复用组件源码）。

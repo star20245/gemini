@@ -54,11 +54,6 @@ def resolve_manifest_paths(client_root: str, manifest_path: Optional[str] = None
     return paths
 
 
-def resolve_manifest_path(client_root: str, manifest_path: Optional[str] = None) -> Optional[str]:
-    paths = resolve_manifest_paths(client_root, manifest_path=manifest_path)
-    return paths[0] if paths else None
-
-
 def has_client_manifest(client_root: str, manifest_path: Optional[str] = None) -> bool:
     return bool(resolve_manifest_paths(client_root, manifest_path=manifest_path))
 
@@ -71,7 +66,6 @@ class ManifestEndpointSpec(LLMBaseModel):
     callee_name: str = Field(default="")
     api_file: str = Field(default="")
     source_line: int = Field(default=0, ge=0)
-    params: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _normalize_fields(self) -> "ManifestEndpointSpec":
@@ -267,7 +261,8 @@ class ManifestClientAdapter(IClientAdapter):
         _, fp = self._load_manifest(client_root)
         return fp
 
-    def discover_entries(self, client_root: str) -> List[ClientEntry]:
+    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
+        _ = include_standalone
         manifest, _ = self._load_manifest(client_root)
         if manifest is None:
             logger.warning("[ManifestClientAdapter] 未找到清单文件 %s (root=%s)", self._effective_manifest_rel(), os.path.abspath(client_root))
@@ -353,9 +348,6 @@ class ManifestClientAdapter(IClientAdapter):
             )
         return rules
 
-    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
-        return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
-
     def extract_network_calls_with_unresolved(self, client_root: str, component_path: str) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
         entry = self._find_entry(client_root, component_path)
         if entry is None:
@@ -368,7 +360,7 @@ class ManifestClientAdapter(IClientAdapter):
             if key in seen:
                 continue
             seen.add(key)
-            calls.append(NetworkCall(method=ep.method, path=ep.path, callee_name=ep.callee_name, api_file=api_file, source_line=ep.source_line, params=list(ep.params), source="manifest"))
+            calls.append(NetworkCall(method=ep.method, path=ep.path, callee_name=ep.callee_name, api_file=api_file, source_line=ep.source_line, source="manifest"))
         return calls, {}
 
     @staticmethod

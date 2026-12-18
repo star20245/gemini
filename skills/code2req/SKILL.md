@@ -26,7 +26,7 @@ python run_builder.py audit --project "<目标工程>" --framework generic --cli
 python run_builder.py scan --project "<目标工程>"
 python run_builder.py audit --project "<目标工程>" --fail-on-regression
 
-# 4 套黄金基准防回归体检
+# 6 套黄金基准防回归体检
 python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression
 ```
 - 根据 `scan` 输出区分**核心业务模块**与通用系统底座页，并核对 `--include` / `--exclude` / `--only-menu` 精确匹配的页面清单。

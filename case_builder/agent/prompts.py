@@ -18,7 +18,7 @@ _SHARED_EXAMPLES = {
 }
 
 _SRS_TPL = render_pydantic_prompt_template(
-    SrsDraftOutput, exclude_fields=("anchor", "dict_code", "verification_tier"),
+    SrsDraftOutput, exclude_fields=("dict_code",),
     field_examples=_SHARED_EXAMPLES, indent=None,
 )
 _STAGE2_TPL = render_pydantic_prompt_template(
@@ -83,9 +83,6 @@ def build_s1_decompose_prompt(max_routes_per_unit: int = 6) -> str:
 4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；若 S0 列出了前端活跃交互入口清单，须确保每个可见按钮（含无直连后端路由的纯跳转与弹窗打开按钮）都明确分配到至少一个单元的 `frontend_focus` 中；
 5. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
 {_S1_PLAN_TPL}"""
-
-
-_S1_DECOMPOSE_SYSTEM_PROMPT = build_s1_decompose_prompt()
 
 
 def serialize_srs_for_stage2(asset: FeatureAsset) -> str:
