@@ -344,8 +344,6 @@ class ProgressiveProjector:
         assigned_action_norms = {re.sub(r"\s+", "", n).lower() for n in assigned_action_list}
 
         def _action_in_unit(act: Any) -> bool:
-            if act.status == "active" and re.sub(r"\s+", "", (act.name or "").strip()).lower() in assigned_action_norms:
-                return True
             api_ref = (act.api_ref or "").strip()
             if act.status == "active" and api_ref and unit_slices:
                 if any(
@@ -358,6 +356,8 @@ class ProgressiveProjector:
                     for s in ctx.backend_slices
                 ):
                     return False
+            if act.status == "active" and re.sub(r"\s+", "", (act.name or "").strip()).lower() in assigned_action_norms:
+                return True
             return (
                 act.origin in ("widget", "runtime")
                 or not (act.source_file or "").strip()
@@ -493,4 +493,5 @@ class ProgressiveProjector:
             unread_index_count=unread_index_count,
             truncated_snippet_count=truncated_snippet_count,
             assigned_action_names=assigned_action_list,
+            route_normalizer=normalizer,
         )

@@ -569,6 +569,7 @@ class ContextBuilder:
             known_roles=known_roles, menu_breadcrumb=breadcrumb, menu_code=menu_code,
             net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
             unread_index_count=unread_index_count, truncated_snippet_count=truncated_snippet_count,
+            route_normalizer=self.normalizer,
         )
 
     def enrich_deterministic_appendix(self, asset: FeatureAsset, ctx: EntryContext) -> None:

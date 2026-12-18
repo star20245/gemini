@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Tuple
 from pydantic import BaseModel
 
 from ..frontend import ClientEntry, NetworkCall, UIRules
-from ..workspace import BackendSlice
+from ..workspace import BackendSlice, PathNormalizer
 
 USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
 
@@ -58,3 +58,4 @@ class EntryContext:
     unread_index_count: int = 0
     truncated_snippet_count: int = 0
     assigned_action_names: List[str] = field(default_factory=list)
+    route_normalizer: Optional[PathNormalizer] = None

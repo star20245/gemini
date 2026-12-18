@@ -184,7 +184,7 @@ def test_apply_feature_patch_merges_sub_use_case_fields_without_wiping():
 
     base = FeatureAsset(
         feature_name="项目概况",
-        menu_path="/xmgl/detail",
+        menu_path="/proj/detail",
         sub_use_cases=[SubUseCaseSpec(
             use_case_name="文件管理弹窗",
             description="查看并维护单阶段附件清单",
@@ -194,7 +194,7 @@ def test_apply_feature_patch_merges_sub_use_case_fields_without_wiping():
             page_elements=[PageElementSpec(element="附件表格", description="展示附件名称与上传时间")],
             buttons=[ButtonLogicSpec(name="下载", logic="按 attId 下载"), ButtonLogicSpec(name="删除", logic="删除附件")],
             case_business_rules="删除前须二次确认",
-            permissions="xmglItem_delFileById",
+            permissions="proj_delFileById",
             flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="打开弹窗", business_rule="BR_999")],
         )],
     )
@@ -215,7 +215,7 @@ def test_apply_feature_patch_merges_sub_use_case_fields_without_wiping():
     assert uc.scene_type == "LIST"
     assert [b.name for b in uc.buttons] == ["下载", "删除"]
     assert uc.case_business_rules == "删除前须二次确认"
-    assert uc.permissions == "xmglItem_delFileById"
+    assert uc.permissions == "proj_delFileById"
     assert len(uc.page_elements) == 1
 
     # Explicit empty strings / default sentinels must not wipe existing rich string fields
@@ -230,7 +230,7 @@ def test_apply_feature_patch_merges_sub_use_case_fields_without_wiping():
     merged2, _, _ = apply_feature_patch(merged, patch2)
     uc2 = merged2.sub_use_cases[0]
     assert uc2.description == "查看并维护单阶段附件清单"
-    assert uc2.permissions == "xmglItem_delFileById"
+    assert uc2.permissions == "proj_delFileById"
     assert [b.name for b in uc2.buttons] == ["下载"]
 
 
@@ -468,79 +468,134 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
     assert btns[1].logic == "关闭弹窗"
 
 
-def test_manifest_sharded_entries_directory_and_mustache_action_gate(tmp_path: Path):
-    """ManifestClientAdapter merges `.casebuilder/entries/*.json` shards, enforces cross-file uniqueness, and blocks `{{...}}` action names."""
-    from case_builder.frontend.manifest import has_client_manifest, resolve_manifest_paths
+def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons_stay_isolated(tmp_path: Path):
+    """Configured PathNormalizer (prefixes/suffixes) works in planner/critic, and sibling api_ref beats same-name assigned_actions."""
+    from case_builder.agent.critic import verify_asset
+    from case_builder.agent.ledger import SourceLedger
+    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.entities import BehaviorUnitPlan, BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
+    from case_builder.workspace import PathNormalizer
 
-    (tmp_path / ".casebuilder" / "entries").mkdir(parents=True)
-    (tmp_path / "src" / "views").mkdir(parents=True)
-    (tmp_path / "src" / "views" / "PageA.vue").write_text(
-        "<template>\n  <span @click='openFiles'>{{ row.num }}</span>\n</template>\n", encoding="utf-8"
+    norm = PathNormalizer(gateway_prefixes=["/api/biz"], strip_suffixes=[".do"])
+    s_proj = BackendSlice(route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete", matched=True, controller_file="ProjCtrl.java", controller_line=10)
+    s_file = BackendSlice(route_id="r2", route_method="POST", route_path="/file/delete", route_name="POST /file/delete", matched=True, controller_file="FileCtrl.java", controller_line=10)
+    ui = UIRules(actions=[
+        UIActionSpec(name="删除", container="工程列表", api_ref="POST /api/biz/proj/delete.do", handler="this.deleteProj(row)", source_file="src/View.vue", source_line=10),
+        UIActionSpec(name="删除", container="附件弹窗", api_ref="POST /api/biz/file/delete.do", handler="this.deleteFile(row)", source_file="src/View.vue", source_line=20),
+    ])
+    entry = ClientEntry(entry_id="e1", entry_title="详情", route_path="/detail", component_path="src/View.vue")
+    ctx = EntryContext(
+        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_proj, s_file],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        route_normalizer=norm,
     )
-    (tmp_path / "src" / "views" / "PageB.vue").write_text(
-        "<template>\n  <button @click='doSave'>保存</button>\n</template>\n", encoding="utf-8"
+    plan = PageBehaviorPlan(
+        page_summary="详情",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="工程维护", route_ids=["R01"], frontend_files=["src/View.vue"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=["R02"], frontend_files=["src/View.vue"]),
+        ],
+    )
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    assert rec is not None
+    assert "删除" in rec.units[0].assigned_actions
+    assert "删除" in rec.units[1].assigned_actions
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.normalizer = norm
+    u1_ctx = builder.progressive.build_unit_context(
+        ctx, unit_id="U1", unit_name="工程维护", route_ids=["R01"],
+        frontend_files=["src/View.vue"], assigned_actions=rec.units[0].assigned_actions,
+    )
+    # Sibling /file/delete action MUST be excluded even though both actions share the name '删除'
+    assert [a.api_ref for a in u1_ctx.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
+
+    # Unit-scope critic enforces prefixed/suffixed api_ref match via ctx.route_normalizer even when assigned_action_names is empty
+    u1_ctx_no_assign = EntryContext(
+        entry=entry, ui_rules=u1_ctx.ui_rules, network_calls=[], backend_slices=[s_proj],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        route_normalizer=norm,
+    )
+    ledger = SourceLedger()
+    ledger.register("src/View.vue", start_line=1, end_line=30)
+    asset_miss = FeatureAsset(
+        feature_name="工程维护", menu_path="/detail",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="工程删除", description="删除工程", actors="已登录用户", buttons=[ButtonLogicSpec(name="刷新", logic="刷新")])],
+        business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/View.vue:10", description="删除前确认")],
+    )
+    rep = verify_asset(asset_miss, u1_ctx_no_assign, ledger, require_test_cases=False, is_unit_scope=True)
+    assert any(f.code == "MISSING_UI_BUTTON" and "删除" in f.message for f in rep.findings)
+
+
+def test_apply_feature_patch_preserves_existing_lists_against_empty_schema_defaults():
+    """Empty lists emitted by JSON-schema patches do not wipe existing sub-use-case lists unless explicitly clearing buttons."""
+    from case_builder.entities import (
+        ButtonLogicSpec,
+        FeatureAsset,
+        FeaturePatchOutput,
+        PageElementSpec,
+        SubUseCaseSpec,
+        UseCaseFlowStep,
+        apply_feature_patch,
     )
 
-    shard_a = tmp_path / ".casebuilder" / "entries" / "mod_a.json"
-    shard_b = tmp_path / ".casebuilder" / "entries" / "mod_b.json"
-    shard_a.write_text(json.dumps({
-        "version": 1,
-        "entries": [{
-            "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
-            "component_path": "src/views/PageA.vue",
-            "actions": [
-                {"name": "{{ row.num }}", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
-            ],
-        }],
-    }, ensure_ascii=False), encoding="utf-8")
-    shard_b.write_text(json.dumps({
-        "version": 1,
-        "entries": [{
-            "entry_id": "page_b", "entry_title": "模块B", "route_path": "/b",
-            "component_path": "src/views/PageB.vue",
-            "actions": [
-                {"name": "保存", "handler": "doSave", "source_file": "src/views/PageB.vue", "source_line": 2},
-            ],
-        }],
-    }, ensure_ascii=False), encoding="utf-8")
+    base = FeatureAsset(
+        feature_name="详情", menu_path="/detail",
+        sub_use_cases=[SubUseCaseSpec(
+            use_case_name="列表查询", description="查询列表", actors="已登录用户",
+            page_elements=[PageElementSpec(element="数据表", description="分页展示")],
+            buttons=[ButtonLogicSpec(name="查询", logic="查数据")],
+            flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="点击查询", business_rule="BR_001")],
+        )],
+    )
+    patch = FeaturePatchOutput.model_validate({
+        "upsert_sub_use_cases": [{
+            "use_case_name": "列表查询",
+            "page_elements": [],
+            "buttons": [],
+            "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "点击查询刷新", "business_rule": "BR_001"}],
+        }]
+    })
+    merged, _, _ = apply_feature_patch(base, patch)
+    uc = merged.sub_use_cases[0]
+    assert uc.flow_steps[0].system_behavior == "点击查询刷新"
+    assert len(uc.page_elements) == 1
+    assert [b.name for b in uc.buttons] == ["查询"]
 
-    assert has_client_manifest(str(tmp_path)) is True
-    assert len(resolve_manifest_paths(str(tmp_path))) == 2
+    # Explicit buttons-only clear patch is still honored
+    clear_btns = FeaturePatchOutput.model_validate({
+        "upsert_sub_use_cases": [{"use_case_name": "列表查询", "buttons": []}]
+    })
+    merged2, _, _ = apply_feature_patch(merged, clear_btns)
+    assert merged2.sub_use_cases[0].buttons == []
+
+
+def test_manifest_fallback_permissions_and_this_handler_anchor(tmp_path: Path):
+    """Fallback ui_markup permissions merge into UIRules.permissions, and `this.fn()` handler passes drift gate."""
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Fallback.vue").write_text(
+        "<template>\n  <x-button v-auth=\"'fb_export'\" @click=\"exportCsv\">导出</x-button>\n</template>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "Declared.vue").write_text(
+        "<template>\n  <x-button @click=\"doVoid(row)\">{{ dynamicLabel }}</x-button>\n</template>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 1,
+            "entries": [
+                {"entry_id": "fb", "entry_title": "回退页", "route_path": "/fb", "component_path": "src/Fallback.vue"},
+                {
+                    "entry_id": "dec", "entry_title": "声明页", "route_path": "/dec", "component_path": "src/Declared.vue",
+                    "actions": [{"name": "动态作废", "handler": "this.doVoid(row)", "source_file": "src/Declared.vue", "source_line": 2}],
+                },
+            ],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
     adapter = ManifestClientAdapter()
-    entries = adapter.discover_entries(str(tmp_path))
-    assert [e.entry_id for e in entries] == ["page_a", "page_b"]
-
-    # Mustache template interpolation in active action name is blocked by drift gate
-    issues_a = adapter.validate_entry_integrity(str(tmp_path), "src/views/PageA.vue")
-    assert any("模板插值占位符" in m for m in issues_a)
-    assert adapter.validate_entry_integrity(str(tmp_path), "src/views/PageB.vue") == []
-
-    # Replacing mustache with semantic name + real handler passes drift gate cleanly
-    shard_a.write_text(json.dumps({
-        "version": 1,
-        "entries": [{
-            "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
-            "component_path": "src/views/PageA.vue",
-            "actions": [
-                {"name": "文件数量弹窗", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
-            ],
-        }],
-    }, ensure_ascii=False), encoding="utf-8")
-    assert adapter.validate_entry_integrity(str(tmp_path), "src/views/PageA.vue") == []
-
-    # Cross-file duplicate route_path is rejected on load
-    shard_b.write_text(json.dumps({
-        "version": 1,
-        "entries": [{
-            "entry_id": "page_b", "entry_title": "模块B", "route_path": "/a",
-            "component_path": "src/views/PageB.vue",
-        }],
-    }, ensure_ascii=False), encoding="utf-8")
-    try:
-        adapter.discover_entries(str(tmp_path))
-        assert False, "Expected ValueError on duplicate route_path across shards"
-    except ValueError as exc:
-        assert "重复 route_path" in str(exc)
-
-
-
+    fb_ui = adapter.extract_ui_rules(str(tmp_path), "src/Fallback.vue")
+    assert "fb_export" in fb_ui.permissions
+    assert adapter.validate_entry_integrity(str(tmp_path), "src/Declared.vue") == []

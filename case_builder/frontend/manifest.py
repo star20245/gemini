@@ -19,48 +19,25 @@ from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, U
 
 logger = logging.getLogger(__name__)
 DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
-DEFAULT_MANIFEST_DIR_REL_PATH = ".casebuilder/entries"
 _ALNUM_RE = re.compile(r"[^a-z0-9]")
 _VALID_ACTION_STATUSES = frozenset({"active", "commented"})
 _VALID_ACTION_ORIGINS = frozenset({"local", "widget", "runtime"})
 _norm_rel = norm_rel_path
 
 
-def _collect_json_files_under(dir_path: str, client_abs: str) -> List[str]:
-    return [
-        fp
-        for root, dirs, files in os.walk(dir_path)
-        for _ in (dirs.sort(),)
-        for fname in sorted(files)
-        if fname.lower().endswith(".json")
-        and is_path_within(client_abs, (fp := os.path.normpath(os.path.join(root, fname))))
-        and os.path.isfile(fp)
-    ]
-
-
-def resolve_manifest_paths(client_root: str, manifest_path: Optional[str] = None) -> List[str]:
-    """Resolve and sandbox-check manifest file(s) inside `client_root` (single file and/or `.casebuilder/entries/*.json`)."""
-    client_abs = os.path.abspath(client_root)
-    explicit = (manifest_path or "").strip()
-    rel = explicit or DEFAULT_MANIFEST_REL_PATH
-    cand = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(client_abs, rel))
-    paths: List[str] = []
-    if is_path_within(client_abs, cand):
-        paths = [cand] if os.path.isfile(cand) else (_collect_json_files_under(cand, client_abs) if os.path.isdir(cand) else [])
-    if not explicit or _norm_rel(explicit) == DEFAULT_MANIFEST_REL_PATH:
-        sdir = os.path.normpath(os.path.join(client_abs, DEFAULT_MANIFEST_DIR_REL_PATH))
-        if is_path_within(client_abs, sdir) and os.path.isdir(sdir):
-            paths.extend(fp for fp in _collect_json_files_under(sdir, client_abs) if fp not in paths)
-    return paths
-
-
 def resolve_manifest_path(client_root: str, manifest_path: Optional[str] = None) -> Optional[str]:
-    paths = resolve_manifest_paths(client_root, manifest_path=manifest_path)
-    return paths[0] if paths else None
+    """Resolve and sandbox-check the declarative manifest file inside `client_root`."""
+    client_abs = os.path.abspath(client_root)
+    rel = (manifest_path or DEFAULT_MANIFEST_REL_PATH).strip()
+    if not rel:
+        return None
+    cand = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(client_abs, rel))
+    return cand if is_path_within(client_abs, cand) and os.path.isfile(cand) else None
 
 
 def has_client_manifest(client_root: str, manifest_path: Optional[str] = None) -> bool:
-    return bool(resolve_manifest_paths(client_root, manifest_path=manifest_path))
+    """Return True when a valid-location client manifest file exists under `client_root`."""
+    return resolve_manifest_path(client_root, manifest_path=manifest_path) is not None
 
 
 class ManifestEndpointSpec(LLMBaseModel):
@@ -148,8 +125,11 @@ class ManifestEntrySpec(LLMBaseModel):
 
     @model_validator(mode="after")
     def _normalize_fields(self) -> "ManifestEntrySpec":
-        self.entry_id, self.entry_title, self.route_path = (self.entry_id or "").strip(), (self.entry_title or "").strip(), (self.route_path or "").strip()
-        self.component_path, self.module = _norm_rel(self.component_path), (self.module or "manifest").strip() or "manifest"
+        self.entry_id = (self.entry_id or "").strip()
+        self.entry_title = (self.entry_title or "").strip()
+        self.route_path = (self.route_path or "").strip()
+        self.component_path = _norm_rel(self.component_path)
+        self.module = (self.module or "manifest").strip() or "manifest"
         if not (self.entry_id and self.entry_title and self.route_path and self.component_path):
             raise ValueError("manifest entry 必须提供非空的 entry_id / entry_title / route_path / component_path")
         self.files = [nf for nf in dict.fromkeys(_norm_rel(f) for f in self.files) if nf and nf != self.component_path]
@@ -158,7 +138,7 @@ class ManifestEntrySpec(LLMBaseModel):
 
 
 class ClientManifest(LLMBaseModel):
-    """Root schema for `.casebuilder/entries.json` and `.casebuilder/entries/*.json`."""
+    """Root schema for `.casebuilder/entries.json`."""
 
     version: int = Field(default=1)
     entries: List[ManifestEntrySpec] = Field(default_factory=list)
@@ -167,13 +147,17 @@ class ClientManifest(LLMBaseModel):
     def _validate_manifest(self) -> "ClientManifest":
         if self.version != 1:
             raise ValueError(f"不支持的 manifest version={self.version} (当前仅支持 version=1)")
-        seen: Dict[str, Set[str]] = {"entry_id": set(), "route_path": set(), "component_path": set()}
+        seen_ids, seen_routes, seen_comps = set(), set(), set()
         for e in self.entries:
-            for field, bucket in seen.items():
-                val = getattr(e, field)
-                if val in bucket:
-                    raise ValueError(f"manifest 存在重复 {field}: {val}")
-                bucket.add(val)
+            if e.entry_id in seen_ids:
+                raise ValueError(f"manifest 存在重复 entry_id: {e.entry_id}")
+            if e.route_path in seen_routes:
+                raise ValueError(f"manifest 存在重复 route_path: {e.route_path}")
+            if e.component_path in seen_comps:
+                raise ValueError(f"manifest 存在重复 component_path: {e.component_path}")
+            seen_ids.add(e.entry_id)
+            seen_routes.add(e.route_path)
+            seen_comps.add(e.component_path)
         return self
 
 
@@ -186,9 +170,11 @@ class ManifestClientAdapter(IClientAdapter):
     CALLSITE_LINE_WINDOW = 3
 
     def __init__(self, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None, manifest_path: Optional[str] = None) -> None:
-        self.dialect_profile, self._injected_index, self._explicit_manifest_path = dialect_profile, repo_index, manifest_path
+        self.dialect_profile = dialect_profile
+        self._injected_index = repo_index
+        self._explicit_manifest_path = manifest_path
         self._lock = threading.RLock()
-        self._manifest_cache: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], ClientManifest, str]] = {}
+        self._manifest_cache: Dict[str, Tuple[str, int, int, ClientManifest, str]] = {}
 
     def with_dialect_profile(self, dialect_profile: Optional[Any]) -> "IClientAdapter":
         return type(self)(dialect_profile=dialect_profile, repo_index=self._injected_index, manifest_path=self._explicit_manifest_path)
@@ -197,12 +183,17 @@ class ManifestClientAdapter(IClientAdapter):
         return type(self)(dialect_profile=self.dialect_profile, repo_index=repo_index, manifest_path=self._explicit_manifest_path)
 
     def _effective_manifest_rel(self) -> str:
-        cfg_mp = getattr(getattr(self.dialect_profile, "project", None), "manifest_path", None) if self.dialect_profile else None
-        return (self._explicit_manifest_path or cfg_mp or DEFAULT_MANIFEST_REL_PATH).strip() or DEFAULT_MANIFEST_REL_PATH
+        if self._explicit_manifest_path:
+            return self._explicit_manifest_path
+        proj_sec = getattr(self.dialect_profile, "project", None) if self.dialect_profile else None
+        cfg_mp = getattr(proj_sec, "manifest_path", None) if proj_sec else None
+        return (cfg_mp or DEFAULT_MANIFEST_REL_PATH).strip() or DEFAULT_MANIFEST_REL_PATH
 
     def _read_lines(self, full_path: str) -> Optional[List[str]]:
-        if self._injected_index is not None and (lines := self._injected_index.read_lines(full_path)) is not None:
-            return lines
+        if self._injected_index is not None:
+            lines = self._injected_index.read_lines(full_path)
+            if lines is not None:
+                return lines
         try:
             with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                 return f.read().splitlines()
@@ -210,40 +201,36 @@ class ManifestClientAdapter(IClientAdapter):
             return None
 
     def _load_manifest(self, client_root: str) -> Tuple[Optional[ClientManifest], str]:
-        client_abs, rel = os.path.abspath(client_root), self._effective_manifest_rel()
-        paths = resolve_manifest_paths(client_abs, manifest_path=rel)
-        if not paths:
+        client_abs = os.path.abspath(client_root)
+        rel = self._effective_manifest_rel()
+        full = resolve_manifest_path(client_abs, manifest_path=rel)
+        if not full:
             return None, ""
         try:
-            sig = tuple((p, (st := os.stat(p)).st_mtime_ns, st.st_size) for p in paths)
+            st = os.stat(full)
+            mtime_ns, fsize = st.st_mtime_ns, st.st_size
         except OSError:
             return None, ""
 
         cache_key = f"{client_abs}|{rel}"
         with self._lock:
             cached = self._manifest_cache.get(cache_key)
-            if cached is not None and cached[0] == sig:
-                return cached[1], cached[2]
+            if cached is not None and cached[0] == full and cached[1] == mtime_ns and cached[2] == fsize:
+                return cached[3], cached[4]
 
-        merged_entries: List[Any] = []
-        hasher = hashlib.sha256()
-        for full in paths:
-            try:
-                with open(full, "r", encoding="utf-8") as f:
-                    raw_text = f.read()
-                data = json.loads(raw_text)
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ValueError(f"无法读取或解析清单文件 {full}: {exc}") from exc
-            if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-                raise ValueError(f"清单文件 {full} 顶层必须是含 entries 数组的 JSON 对象")
-            if data.get("version", 1) != 1:
-                raise ValueError(f"清单文件 {full} 不支持的 manifest version={data.get('version')} (当前仅支持 version=1)")
-            merged_entries.extend(data["entries"])
-            hasher.update(raw_text.encode("utf-8"))
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+            data = json.loads(raw_text)
+        except OSError as exc:
+            raise ValueError(f"无法读取清单文件 {full}: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"清单文件 {full} 不是合法 JSON: {exc}") from exc
 
-        manifest, fp = ClientManifest.model_validate({"version": 1, "entries": merged_entries}), hasher.hexdigest()[:12]
+        manifest = ClientManifest.model_validate(data)
+        fp = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
         with self._lock:
-            self._manifest_cache[cache_key] = (sig, manifest, fp)
+            self._manifest_cache[cache_key] = (full, mtime_ns, fsize, manifest, fp)
         return manifest, fp
 
     def _find_entry(self, client_root: str, component_path: str) -> Optional[ManifestEntrySpec]:
@@ -304,12 +291,6 @@ class ManifestClientAdapter(IClientAdapter):
                 "rel_path": wr.rel_path, "lines": str(lc or ""), "summary": wr.summary,
             })
 
-        perms = list(entry.permissions)
-        for act in entry.actions:
-            if act.status == "active" and act.permission and act.permission not in perms:
-                perms.append(act.permission)
-        rules.permissions = perms
-
         has_declared_actions = bool(entry.actions)
         if has_declared_actions:
             rules.actions = [UIActionSpec(**act.model_dump()) for act in entry.actions]
@@ -345,6 +326,12 @@ class ManifestClientAdapter(IClientAdapter):
                 rel_path=rel, title=title, lang=lang, start_line=1, end_line=actual_end,
                 truncated=truncated, rendered_snippet=rendered,
             ))
+
+        perms = list(entry.permissions)
+        for act in rules.actions:
+            if act.status == "active" and act.permission and act.permission not in perms:
+                perms.append(act.permission)
+        rules.permissions = perms
 
         if len(ordered_files) > self.MAX_INLINE_FILES:
             omitted = [rel for rel, _ in ordered_files[self.MAX_INLINE_FILES:]]
@@ -440,9 +427,7 @@ class ManifestClientAdapter(IClientAdapter):
             _check_anchor(f"端点 `{ep.method} {ep.path}` ", "api_file", ep.api_file, ep.source_line, tokens, "调用点", "符号或路径片段")
 
         for act in entry.actions:
-            if act.status == "active" and ("{{" in act.name or "}}" in act.name):
-                issues.append(f"操作按钮 `{act.name}` 保留了模板插值占位符（会导致下游按钮门禁跳过），请改为可读业务名称并保留真实 handler/source_line")
-            handler_sym = re.split(r"[\s(]", act.handler, maxsplit=1)[0].strip() if act.handler else ""
+            handler_sym = re.split(r"[\s(]", act.handler, maxsplit=1)[0].strip().split(".")[-1] if act.handler else ""
             name_parts = [p.strip() for p in act.name.split("/") if p.strip()]
             tokens = [t.lower() for t in dict.fromkeys((act.name, *name_parts, handler_sym, act.permission, act.widget_tag)) if t and len(t) >= 2]
             _check_anchor(f"操作按钮 `{act.name}` ", "source_file", act.source_file, act.source_line, tokens, "位置", "文案或句柄")

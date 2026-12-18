@@ -373,6 +373,9 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
                         default_sentinel = _SUB_USE_CASE_DEFAULT_STRS.get(fname)
                         if default_sentinel is not None and ns == default_sentinel and es and es != ns:
                             continue
+                    elif isinstance(nval, list) and not nval and isinstance(old_val, list) and old_val:
+                        if not (fname == "buttons" and nu.model_fields_set <= {"use_case_name", "buttons"}):
+                            continue
                     updates[fname] = copy.deepcopy(nval)
                 if updates:
                     merged.sub_use_cases[u_map[uk]] = existing.model_copy(update=updates)

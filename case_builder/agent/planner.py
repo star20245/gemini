@@ -121,8 +121,10 @@ class ProgressivePlanner:
         *,
         route_index: Optional[Dict[str, BackendSlice]] = None,
         policy: Optional[ProgressivePolicy] = None,
+        normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping S0 route_id assignment and balanced non-empty units."""
+        route_norm = normalizer or ctx.route_normalizer or _ROUTE_NORMALIZER
         effective_index: Dict[str, BackendSlice] = (
             dict(route_index)
             if route_index is not None
@@ -244,15 +246,25 @@ class ProgressivePlanner:
                 own_routes = [_format_display_route(effective_index[r]) for r in own_rids]
                 other_routes = [_format_display_route(effective_index[r]) for r in other_rids]
 
+                def _static_tail(rp: str) -> str:
+                    segs = [seg for seg in rp.split("/") if seg and not seg.startswith((":", "{", "$"))]
+                    raw_t = segs[-1] if segs else rp.rsplit("/", 1)[-1]
+                    return raw_t.split(".")[0].strip().lower()
+
+                def _tok_hits(tok: str, text_low: str) -> bool:
+                    if tok.isascii():
+                        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", text_low))
+                    return tok in text_low
+
                 def _tokens_for(rids: List[str], rpaths: List[str]) -> Set[str]:
                     toks: Set[str] = {r.lower() for r in rids}
                     for rp in rpaths:
-                        tail = rp.rsplit("/", 1)[-1].split(".")[0].strip().lower()
+                        tail = _static_tail(rp)
                         if len(tail) >= 3:
                             toks.add(tail)
                     for a in (ctx.ui_rules.actions or []):
                         if a.status == "active" and (a.api_ref or "").strip():
-                            if any(_ROUTE_NORMALIZER.routes_match(a.api_ref, rp) for rp in rpaths):
+                            if any(route_norm.routes_match(a.api_ref, rp) for rp in rpaths):
                                 nm = re.sub(r"\s+", "", (a.name or "").strip()).lower()
                                 if len(nm) >= 2:
                                     toks.add(nm)
@@ -266,8 +278,8 @@ class ProgressivePlanner:
                     if not c:
                         continue
                     cl = c.lower()
-                    hit_own = any(t in cl for t in own_toks)
-                    hit_other = any(t in cl for t in other_toks)
+                    hit_own = any(_tok_hits(t, cl) for t in own_toks)
+                    hit_other = any(_tok_hits(t, cl) for t in other_toks)
                     if hit_other and not hit_own:
                         continue
                     kept_clauses.append(c)
@@ -298,13 +310,15 @@ class ProgressivePlanner:
                 for u in clean_units
             )
             extra_by_unit: Dict[int, List[str]] = {}
-            seen_assigned: Set[str] = set()
+            seen_assigned: Set[Tuple[str, str]] = set()
             for a in active_actions:
                 raw_name = a.name.strip()
                 norm_name = re.sub(r"\s+", "", raw_name).lower()
-                if not norm_name or norm_name in generic_dlg or norm_name in seen_assigned or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
+                api_ref = (a.api_ref or "").strip()
+                assign_key = (norm_name, api_ref.lower())
+                if not norm_name or norm_name in generic_dlg or assign_key in seen_assigned or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
                     continue
-                seen_assigned.add(norm_name)
+                seen_assigned.add(assign_key)
                 c_full = re.sub(r"^插槽:", "", (a.container or "")).strip()
                 c_clean = c_full.split(">")[0].strip()
                 c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", c_full)]
@@ -314,10 +328,9 @@ class ProgressivePlanner:
                     for k in range(max(0, len(raw_name) - 1))
                     if all("\u4e00" <= ch <= "\u9fff" for ch in raw_name[k : k + 2])
                 ))
-                api_ref = (a.api_ref or "").strip()
                 sym_stems: List[str] = []
                 if a.handler:
-                    h0 = re.split(r"[\s(]", a.handler, maxsplit=1)[0].strip()
+                    h0 = re.split(r"[\s(]", a.handler, maxsplit=1)[0].strip().split(".")[-1]
                     h_stem = re.sub(r"(?:Handler|Fn|Click|Action)$", "", h0, flags=re.IGNORECASE).lower()
                     if len(h_stem) >= 4:
                         sym_stems.append(h_stem)
@@ -331,7 +344,7 @@ class ProgressivePlanner:
                     uidx, u = pair
                     api_hit = 1 if (
                         api_ref
-                        and any(_ROUTE_NORMALIZER.routes_match(api_ref, rp) for rp in (u.route_paths or []))
+                        and any(route_norm.routes_match(api_ref, rp) for rp in (u.route_paths or []))
                     ) else 0
                     route_tails = " ".join(
                         rp.rsplit("/", 1)[-1].lower() for rp in (u.route_paths or [])
@@ -420,6 +433,7 @@ class ProgressivePlanner:
                 ctx,
                 route_index=route_index,
                 policy=self.policy,
+                normalizer=getattr(context_builder, "normalizer", None),
             ), fact_index
         except GatewayRequestError:
             raise

@@ -395,6 +395,7 @@ def verify_asset(
         if not is_unit_scope and active_actions:
             findings.extend(check_missing_ui_buttons(asset, ctx))
         elif is_unit_scope and active_actions:
+            route_norm = ctx.route_normalizer or _ROUTE_NORMALIZER
             assigned_norms = {_norm_btn(n) for n in (ctx.assigned_action_names or []) if (n or "").strip()}
             unit_bound_actions = [
                 a for a in active_actions
@@ -403,7 +404,7 @@ def verify_asset(
                     ctx.backend_slices
                     and (a.api_ref or "").strip()
                     and any(
-                        _ROUTE_NORMALIZER.routes_match(
+                        route_norm.routes_match(
                             a.api_ref,
                             s.route_path or s.route_name or "",
                             method_b=s.route_method,
