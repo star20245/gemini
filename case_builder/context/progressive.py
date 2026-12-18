@@ -333,9 +333,10 @@ class ProgressiveProjector:
         } | wanted_fe
         unit_actions = [
             a for a in ctx.ui_rules.actions
-            if a.origin == "widget"
+            if a.origin in ("widget", "runtime")
+            or not (a.source_file or "").strip()
             or not unit_fe_set
-            or (a.source_file or "").replace("\\", "/").strip().lower() in unit_fe_set
+            or norm_rel_path(a.source_file).lower() in unit_fe_set
         ]
         unit_ui_rules = ctx.ui_rules.model_copy(update={
             "raw_snippets": unit_snips,

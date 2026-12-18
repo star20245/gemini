@@ -527,10 +527,11 @@ class SliceFormatter:
                 lines.append(f"  * `{fp}` ({f'{lc} 行' if lc is not None else '未知行数'} | 符号: {', '.join(syms[:6])})")
 
         if ui_rules.widget_refs:
-            lines.append("- 引用全局复用组件（默认按钮已静态提取，深层细节可按需用 `read_code_lines` 精读）:")
-            for wr in ui_rules.widget_refs[:10]:
+            lines.append("- 引用共用组件（默认按钮已提取或声明，深层细节可按需用 `read_code_lines` 精读）:")
+            for wr in ui_rules.widget_refs[:15]:
                 lc_txt = f" ({wr['lines']} 行)" if wr.get("lines") else ""
-                lines.append(f"  * `<{wr.get('tag', '')}>` -> `{wr.get('rel_path', '')}`{lc_txt}")
+                sum_txt = f" | {wr['summary']}" if wr.get("summary") else ""
+                lines.append(f"  * `<{wr.get('tag', '')}>` -> `{wr.get('rel_path', '')}`{lc_txt}{sum_txt}")
 
         if ui_rules.permissions:
             lines.append(f"- 权限标识: {', '.join(f'`{p}`' for p in ui_rules.permissions[:15])}")
@@ -603,7 +604,9 @@ class SliceFormatter:
                     f"复用组件=<{a.widget_tag}>" if a.widget_tag else "",
                     f"权限={a.permission}" if a.permission else "",
                     f"事件={a.handler}" if a.handler else "",
+                    f"接口={a.api_ref}" if a.api_ref else "",
                     f"条件={a.trigger_condition}" if a.trigger_condition else "",
+                    "来源=运行时实测" if a.origin == "runtime" else "",
                     loc,
                 ]
                 meta_str = " | ".join(p for p in meta_parts if p)

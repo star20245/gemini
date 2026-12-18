@@ -15,13 +15,13 @@ from ..languages import UI_MARKUP_EXTS, fence_language_for_path
 from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, norm_rel_path, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
 from . import ui_markup
-from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
+from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIActionSpec, UIRules
 
 logger = logging.getLogger(__name__)
 DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
 _ALNUM_RE = re.compile(r"[^a-z0-9]")
-
-
+_VALID_ACTION_STATUSES = frozenset({"active", "commented"})
+_VALID_ACTION_ORIGINS = frozenset({"local", "widget", "runtime"})
 _norm_rel = norm_rel_path
 
 
@@ -61,8 +61,55 @@ class ManifestEndpointSpec(LLMBaseModel):
         return self
 
 
+class ManifestWidgetRefSpec(LLMBaseModel):
+    """Shared reusable component pointer (never inlined into raw_snippets; read on demand)."""
+
+    tag: str = Field(default="")
+    rel_path: str
+    summary: str = Field(default="")
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "ManifestWidgetRefSpec":
+        self.tag, self.rel_path, self.summary = (self.tag or "").strip(), _norm_rel(self.rel_path), (self.summary or "").strip()
+        if not self.rel_path:
+            raise ValueError("manifest widget_ref rel_path 不能为空")
+        return self
+
+
+class ManifestActionSpec(LLMBaseModel):
+    """Declarative UI action from repo pre-compilation or runtime observation."""
+
+    name: str
+    handler: str = Field(default="")
+    permission: str = Field(default="")
+    trigger_condition: str = Field(default="")
+    api_ref: str = Field(default="")
+    source_file: str = Field(default="")
+    source_line: int = Field(default=0, ge=0)
+    container: str = Field(default="")
+    status: str = Field(default="active")
+    origin: str = Field(default="local")
+    widget_tag: str = Field(default="")
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "ManifestActionSpec":
+        self.name = (self.name or "").strip()
+        if not self.name:
+            raise ValueError("manifest action name 不能为空")
+        for attr in ("handler", "permission", "trigger_condition", "api_ref", "container", "widget_tag"):
+            setattr(self, attr, (getattr(self, attr) or "").strip())
+        self.source_file = _norm_rel(self.source_file)
+        self.status = (self.status or "active").strip().lower()
+        if self.status not in _VALID_ACTION_STATUSES:
+            raise ValueError(f"不支持的 action status={self.status!r} (仅支持 active | commented)")
+        self.origin = (self.origin or "local").strip().lower()
+        if self.origin not in _VALID_ACTION_ORIGINS:
+            raise ValueError(f"不支持的 action origin={self.origin!r} (仅支持 local | widget | runtime)")
+        return self
+
+
 class ManifestEntrySpec(LLMBaseModel):
-    """One business entry declaring its real primary view, companion files, and optional endpoints."""
+    """One business entry declaring its real primary view, companion files, widgets, actions, and endpoints."""
 
     entry_id: str
     entry_title: str
@@ -70,6 +117,9 @@ class ManifestEntrySpec(LLMBaseModel):
     component_path: str
     module: str = Field(default="manifest")
     files: List[str] = Field(default_factory=list)
+    widget_refs: List[ManifestWidgetRefSpec] = Field(default_factory=list)
+    actions: List[ManifestActionSpec] = Field(default_factory=list)
+    permissions: List[str] = Field(default_factory=list)
     endpoints: List[ManifestEndpointSpec] = Field(default_factory=list)
     meta: Dict[str, Any] = Field(default_factory=dict)
 
@@ -83,6 +133,7 @@ class ManifestEntrySpec(LLMBaseModel):
         if not (self.entry_id and self.entry_title and self.route_path and self.component_path):
             raise ValueError("manifest entry 必须提供非空的 entry_id / entry_title / route_path / component_path")
         self.files = [nf for nf in dict.fromkeys(_norm_rel(f) for f in self.files) if nf and nf != self.component_path]
+        self.permissions = [p for p in dict.fromkeys((x or "").strip() for x in self.permissions) if p]
         return self
 
 
@@ -225,8 +276,32 @@ class ManifestClientAdapter(IClientAdapter):
 
         valid_extra = [rel for rel in entry.files if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)]
         rules.aggregated_components = valid_extra
-        ordered_files = [(entry.component_path, "主入口源码"), *((rel, "关联源码") for rel in valid_extra)]
+        seen_wr: Set[str] = set()
+        for wr in entry.widget_refs:
+            full_w = self._safe_abs(client_root, wr.rel_path)
+            if not full_w or not os.path.isfile(full_w) or wr.rel_path in seen_wr:
+                continue
+            seen_wr.add(wr.rel_path)
+            lc = self._injected_index.line_count(wr.rel_path) if self._injected_index is not None else None
+            if lc is None:
+                w_lines = self._read_lines(full_w)
+                lc = len(w_lines) if w_lines is not None else 0
+            rules.widget_refs.append({
+                "tag": wr.tag or os.path.splitext(os.path.basename(wr.rel_path))[0],
+                "rel_path": wr.rel_path, "lines": str(lc or ""), "summary": wr.summary,
+            })
 
+        perms = list(entry.permissions)
+        for act in entry.actions:
+            if act.status == "active" and act.permission and act.permission not in perms:
+                perms.append(act.permission)
+        rules.permissions = perms
+
+        has_declared_actions = bool(entry.actions)
+        if has_declared_actions:
+            rules.actions = [UIActionSpec(**act.model_dump()) for act in entry.actions]
+
+        ordered_files = [(entry.component_path, "主入口源码"), *((rel, "关联源码") for rel in valid_extra)]
         loaded: List[Tuple[str, str, List[str]]] = []
         needs: Dict[str, int] = {}
         for rel, title in ordered_files[: self.MAX_INLINE_FILES]:
@@ -241,7 +316,7 @@ class ManifestClientAdapter(IClientAdapter):
         _markup_exts = (*UI_MARKUP_EXTS, ".html", ".vue", ".svelte", ".astro")
         perm_dirs = list(getattr(getattr(self.dialect_profile, "ui_extraction", None), "permission_directives", None) or [])
         for rel, title, lines in loaded:
-            if rel.lower().endswith(_markup_exts):
+            if not has_declared_actions and rel.lower().endswith(_markup_exts):
                 rules.actions.extend(ui_markup.extract_markup_actions(
                     "\n".join(lines), rel_path=rel, line_offset=1, permission_directives=perm_dirs, origin="local",
                 ))
@@ -285,6 +360,8 @@ class ManifestClientAdapter(IClientAdapter):
 
     @staticmethod
     def _token_matches_window(tok: str, window_low: str, window_compact: str) -> bool:
+        if not tok.isascii():
+            return re.sub(r"\s+", "", tok) in re.sub(r"\s+", "", window_low)
         if len(tok) < 4:
             return bool(re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", window_low))
         if tok in window_low:
@@ -314,35 +391,44 @@ class ManifestClientAdapter(IClientAdapter):
                 return None
             return full
 
+        def _check_anchor(label: str, file_field: str, rel_file: str, line_no: int, tokens: List[str], loc_desc: str, tok_desc: str) -> None:
+            if not rel_file:
+                if line_no > 0:
+                    issues.append(f"{label}声明了 source_line={line_no} 但缺少 {file_field}")
+                return
+            full = _check_file(rel_file, f"{label}的 {file_field} " if file_field == "api_file" else f"{label}的 ")
+            if full is None or line_no <= 0:
+                return
+            lines = self._read_lines(full)
+            if lines is None:
+                issues.append(f"{label}无法读取 `{rel_file}`")
+                return
+            if line_no > len(lines):
+                issues.append(f"{label}行号越界: `{rel_file}:{line_no}` (文件共 {len(lines)} 行)")
+                return
+            if not tokens:
+                return
+            lo, hi = max(0, line_no - 1 - self.CALLSITE_LINE_WINDOW), min(len(lines), line_no + self.CALLSITE_LINE_WINDOW)
+            window_low = "\n".join(lines[lo:hi]).lower()
+            window_compact = _ALNUM_RE.sub("", window_low)
+            if not any(self._token_matches_window(tok, window_low, window_compact) for tok in tokens):
+                issues.append(f"{label}声明{loc_desc} `{rel_file}:{line_no}` 附近未匹配到{tok_desc} ({', '.join(tokens[:2])})")
+
         _check_file(entry.component_path, "主入口")
         for rel in entry.files:
             _check_file(rel, "关联")
+        for wr in entry.widget_refs:
+            _check_file(wr.rel_path, f"共用组件 `{wr.tag or wr.rel_path}` 的 ")
 
         for ep in entry.endpoints:
-            if not ep.api_file:
-                if ep.source_line > 0:
-                    issues.append(f"端点 `{ep.method} {ep.path}` 声明了 source_line={ep.source_line} 但缺少 api_file")
-                continue
-            full = _check_file(ep.api_file, f"端点 `{ep.method} {ep.path}` 的 api_file ")
-            if full is None or ep.source_line <= 0:
-                continue
-            lines = self._read_lines(full)
-            if lines is None:
-                issues.append(f"端点 `{ep.method} {ep.path}` 无法读取 `{ep.api_file}`")
-                continue
-            if ep.source_line > len(lines):
-                issues.append(f"端点 `{ep.method} {ep.path}` 行号越界: `{ep.api_file}:{ep.source_line}` (文件共 {len(lines)} 行)")
-                continue
             non_param = [s for s in ep.path.strip("/").split("/") if s and not s.startswith((":", "{", "$"))]
             tail = non_param[-1] if non_param else ""
             tokens = [tok.lower() for tok in (ep.callee_name, ep.path, tail) if tok and len(tok) >= 2]
-            if tokens:
-                lo = max(0, ep.source_line - 1 - self.CALLSITE_LINE_WINDOW)
-                hi = min(len(lines), ep.source_line + self.CALLSITE_LINE_WINDOW)
-                window_low = "\n".join(lines[lo:hi]).lower()
-                window_compact = _ALNUM_RE.sub("", window_low)
-                if not any(self._token_matches_window(tok, window_low, window_compact) for tok in tokens):
-                    issues.append(
-                        f"端点 `{ep.method} {ep.path}` 声明调用点 `{ep.api_file}:{ep.source_line}` 附近未匹配到符号或路径片段 ({', '.join(tokens[:2])})"
-                    )
+            _check_anchor(f"端点 `{ep.method} {ep.path}` ", "api_file", ep.api_file, ep.source_line, tokens, "调用点", "符号或路径片段")
+
+        for act in entry.actions:
+            handler_sym = re.split(r"[\s(]", act.handler, maxsplit=1)[0].strip() if act.handler else ""
+            name_parts = [p.strip() for p in act.name.split("/") if p.strip()]
+            tokens = [t.lower() for t in dict.fromkeys((act.name, *name_parts, handler_sym, act.permission, act.widget_tag)) if t and len(t) >= 2]
+            _check_anchor(f"操作按钮 `{act.name}` ", "source_file", act.source_file, act.source_line, tokens, "位置", "文案或句柄")
         return issues
