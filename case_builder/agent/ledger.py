@@ -244,6 +244,7 @@ class SourceLedger:
         if not raw:
             return False, []
         merged = self.merge_spans(raw, gap=max(1, tolerance))
+        lines: Optional[List[str]] = None
         if self.on_disk and len(merged) > 1:
             lines = self.read_lines(source)
             if lines:
@@ -261,6 +262,15 @@ class SourceLedger:
         for rs, re_ln in merged:
             if start >= rs - tolerance and end <= re_ln + tolerance:
                 return True, None
+        if self.on_disk and start >= 1:
+            for rs, re_ln in merged:
+                if start < rs <= end <= re_ln + tolerance and (rs - start) <= 12:
+                    if lines is None:
+                        lines = self.read_lines(source)
+                    if lines and rs - 1 <= len(lines) and all(
+                        self._is_trivial_bridge_line(lines[ln - 1]) for ln in range(start, rs)
+                    ):
+                        return True, None
         return False, merged
 
     def extract_excerpt(

@@ -1892,6 +1892,118 @@ def test_agent_loop_preserves_role_alternation_on_chat_turn_exception():
     assert seen_roles[1] == ["system", "user", "assistant", "user"]
 
 
+def test_agent_loop_empty_shell_retries_without_schema_and_preserves_gate_budget():
+    """Empty-shell JSON under json_schema must retry once with schema=None without burning evidence_retries."""
+    from case_builder.agent.loop import AgentLoop, GateResult
+    from case_builder.agent.tools import ToolRegistry
+    from case_builder.entities import SrsDraftOutput
+
+    schemas_seen: list = []
+    gate_calls: list = []
+
+    class _EmptyThenFixableProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            schemas_seen.append(response_schema)
+            idx = len(schemas_seen)
+            if idx == 1:
+                return TurnResponse(content='{"feature_name":"U6","sub_use_cases":[],"business_rules":[]}', parsed_dict={"feature_name": "U6", "sub_use_cases": [], "business_rules": []})
+            if idx == 2:
+                return TurnResponse(parsed_dict={
+                    "feature_name": "U6",
+                    "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "SERVER_API", "code_anchor": "【契约推演】", "description": "bad_ref"}],
+                })
+            return TurnResponse(parsed_dict={
+                "feature_name": "U6",
+                "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "SERVER_API", "code_anchor": "【契约推演】", "description": "fixed"}],
+            })
+
+    def _gate(draft, turn_no):
+        gate_calls.append((turn_no, draft.business_rules[0].description if draft.business_rules else ""))
+        if len(gate_calls) == 1:
+            return GateResult(passed=False, feedback="fix ref", retry_kind="evidence")
+        return GateResult(passed=True)
+
+    loop = AgentLoop(
+        _EmptyThenFixableProvider(),
+        ToolRegistry([]),
+        SrsDraftOutput,
+        _gate,
+        max_tool_turns=0,
+        max_gate_retries=1,
+        is_empty_output=lambda out: not out.sub_use_cases and not out.business_rules,
+    )
+    res = loop.run("sys", "usr")
+    assert res.gate_result is not None and res.gate_result.passed is True
+    assert schemas_seen == [SrsDraftOutput, None, SrsDraftOutput]
+    assert gate_calls == [(2, "bad_ref"), (3, "fixed")]
+    assert res.evidence_retries == 1
+
+    # Guard: repeated empty shells still fall through to gate rather than looping forever
+    class _AlwaysEmptyProvider(IModelProvider):
+        def __init__(self):
+            self.calls = 0
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.calls += 1
+            return TurnResponse(content="{}", parsed_dict={"feature_name": "U6", "sub_use_cases": [], "business_rules": []})
+
+    empty_prov = _AlwaysEmptyProvider()
+    gate_seen = []
+    loop2 = AgentLoop(
+        empty_prov,
+        ToolRegistry([]),
+        SrsDraftOutput,
+        lambda d, t: (gate_seen.append(t) or GateResult(passed=False, feedback="empty", retry_kind="evidence")),
+        max_tool_turns=0,
+        max_gate_retries=0,
+        is_empty_output=lambda out: not out.sub_use_cases and not out.business_rules,
+    )
+    res2 = loop2.run("sys", "usr")
+    assert res2.gate_result is not None and res2.gate_result.passed is False
+    assert empty_prov.calls == 2
+    assert gate_seen == [2]
+
+
+def test_source_ledger_leading_doc_comment_and_annotation_bridge(tmp_path: Path):
+    """Anchors extending upward into leading Javadoc/annotations immediately above an observed method must pass, while real code lines or non-overlapping comments fail."""
+    svc = tmp_path / "src" / "ItemService.java"
+    svc.parent.mkdir(parents=True, exist_ok=True)
+    svc.write_text(
+        "\n".join([
+            "void prevMethod() {",            # L1
+            "    doOther();",                 # L2
+            "}",                              # L3
+            "",                               # L4
+            "/**",                            # L5
+            " * 构建工程信息excel表格数据",      # L6
+            " * @param projects 工程列表",     # L7
+            " * @param path 文件路径",         # L8
+            " */",                            # L9
+            "@Transactional",                 # L10
+            "public void buildExcel() {",     # L11
+            "    writeSheet();",              # L12
+            "}",                              # L13
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ridx = RepoIndex(str(tmp_path))
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx)
+    ledger.register("src/ItemService.java", start_line=11, end_line=13, origin="initial")
+    matched = ledger.match("src/ItemService.java")
+    assert matched is not None
+
+    # Extending 4..6 lines upward through pure Javadoc + annotation into observed L11-13 passes
+    assert ledger.is_range_observed(matched, 7, 13)[0] is True
+    assert ledger.is_range_observed(matched, 5, 13)[0] is True
+    # Extending across real code line L3 ('}') fails
+    assert ledger.is_range_observed(matched, 3, 13)[0] is False
+    # Pure comment span L5-9 with zero overlap against observed L11-13 fails
+    assert ledger.is_range_observed(matched, 5, 9)[0] is False
+    # Extending past the bottom end beyond tolerance fails
+    assert ledger.is_range_observed(matched, 11, 17)[0] is False
+
+
+
 
 
 

@@ -61,6 +61,7 @@ class AgentLoop:
         patch_schema: Optional[Type[BaseModel]] = None,
         patch_merger: Optional[Callable[[Any, Any], Any]] = None,
         can_use_patch: Optional[Callable[[Any], bool]] = None,
+        is_empty_output: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         self.provider = provider
         self.tools = tools
@@ -76,6 +77,7 @@ class AgentLoop:
         self.patch_schema = patch_schema
         self.patch_merger = patch_merger
         self.can_use_patch = can_use_patch
+        self.is_empty_output = is_empty_output
 
     @staticmethod
     def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
@@ -130,6 +132,8 @@ class AgentLoop:
         format_retries = 0
         patch_active = False
         disable_reasoning_next = False
+        skip_schema_next = False
+        empty_output_retried = False
 
         for turn_no in range(1, max_total_turns + 1):
             result.steps_taken = turn_no
@@ -147,6 +151,8 @@ class AgentLoop:
             stage = "EXPLORE" if can_tools else ("PATCH" if use_patch else "SYNTHESIZE")
             effort_override = "none" if disable_reasoning_next else None
             disable_reasoning_next = False
+            use_schema = (not can_tools) and (not skip_schema_next)
+            skip_schema_next = False
 
             try:
                 with llm_call_stage(stage):
@@ -155,7 +161,7 @@ class AgentLoop:
                         tools=openai_tools if can_tools else None,
                         tool_choice="auto" if can_tools else None,
                         reasoning_effort=effort_override,
-                        response_schema=None if can_tools else active_schema,
+                        response_schema=active_schema if use_schema else None,
                     )
             except GatewayRequestError:
                 raise
@@ -371,6 +377,29 @@ class AgentLoop:
                         "content": f"### [JSON Schema 校验失败 - 请仅修正以下字段后重新输出合法 JSON]\n{err}",
                     },
                 ])
+                phase = "DRAFT"
+                continue
+
+            if (
+                not is_patch_payload
+                and self.is_empty_output is not None
+                and self.is_empty_output(draft_obj)
+                and not empty_output_retried
+                and turn_no < max_total_turns
+            ):
+                empty_output_retried = True
+                logger.warning("[AgentLoop] Step %s %s 产出空壳 JSON，降级关闭 json_schema 重试", turn_no, stage)
+                messages.extend([
+                    self._compact_assistant_msg(turn.content),
+                    {
+                        "role": "user",
+                        "content": (
+                            "上轮结构化输出核心列表为空（空壳 JSON），严禁返回空数组。"
+                            "请直接输出包含完整业务细节的单个以 `{` 开头、`}` 结尾的合法 JSON 对象。"
+                        ),
+                    },
+                ])
+                skip_schema_next = True
                 phase = "DRAFT"
                 continue
 
