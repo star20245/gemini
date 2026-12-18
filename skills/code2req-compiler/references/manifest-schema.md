@@ -1,4 +1,6 @@
-# `.casebuilder/entries.json` 预编译协议规范 (`version = 1`)
+# `.casebuilder/entries.json` 与 `.casebuilder/entries/*.json` 预编译协议规范 (`version = 1`)
+
+> 支持单文件 `.casebuilder/entries.json` 或按菜单/模块分片的 `.casebuilder/entries/<module>.json` 目录（引擎自动合并所有分片文件并全局校验 `entry_id` / `route_path` / `component_path` 唯一性）。
 
 ## 1. 完整 JSON 结构示例
 
@@ -109,8 +111,8 @@
 - **锚点校验规则**：
   - `source_file` 为空且 `source_line == 0`：合法（适用于 `origin: "runtime"` 动态下发按钮）。
   - `source_line > 0` 但 `source_file` 为空：**报错**（`ANOMALY_MANIFEST_DRIFT`）。
-  - `source_file` 非空且 `source_line > 0`：校验文件存在、行号不越界，且该行 `±3` 行窗口内至少命中 `name`（含 `/` 拆词）、`handler` 首个标识符、`permission` 或 `widget_tag` 之一。
-  - 若按钮文案在源码里是动态插值（如 `{{ btnText }}`）且无句柄/权限词，将 `source_line` 置 `0`（仅校验 `source_file` 存在）。
+  - `source_file` 非空且 `source_line > 0`：校验文件存在、行号不越界，且该行 `±3` 行窗口内至少命中 `name`（含 `/` 拆词）、`handler` 首个标识符、`permission` 或 `widget_tag` 之一（多行标签优先锚到 `@click`/`@command` 行）。
+  - **禁止在 `active` 按钮 `name` 中保留 `{{...}}` 模板插值**：门禁会直接报 `ANOMALY_MANIFEST_DRIFT`，请改为可读业务名称并填写真实 `handler` 或 `widget_tag` 供行号锚点校验。
 
 ---
 

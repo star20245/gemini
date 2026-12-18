@@ -32,22 +32,25 @@ description: 将任意新仓库（Vue 2/3、React、JavaFX、Qt/WPF、混合端�
   2. 拿到运行时按钮列表后，逐项回源码反查 `source_file`、`source_line`、`handler`、`permission`、`trigger_condition` 和 `api_ref`；确实由后端动态下发、源码无固定行的按钮，保留 `origin: "runtime"` 且 `source_file` 留空。
   3. 顺手从源码补齐测试环境当前数据状态未触发的条件按钮（标注 `trigger_condition`），以及源码中已注释掉的按钮（标为 `status: "commented"`）。
 - **路径 B（纯离线仓 / JavaFX / 桌面端 / 批量全仓编译）**：
-  1. 针对少量试点页面：直接用只读工具精读主视图、私有子组件、同级配置脚本与共用组件契约，人工核对行号后写入协议。
-  2. 针对几十个页面的批量编译：可在 `/tmp` 写一个针对当前仓库方言的一次性 Python 扫描脚本批量提取草稿，再抽检修正并**删除临时脚本**（不污染目标仓）。
+  1. **按菜单树/业务模块分批推进（推荐）**：不要一把梭哈把全仓几十页堆进单个巨型 JSON；按菜单模块逐批采集与人工复核，每批 3~8 页即跑一次 `audit` 验收。
+  2. **复杂页精读校准**：简单 CRUD 页可在 `/tmp` 写一次性 Python 脚本出初稿后抽检（用完即删，不污染目标仓）；含多弹窗、多表格或自定义插槽的复杂页，必须逐页精读源码并核查公共组件 Props 中的 URL 接口属性（如 `queryFileInfo` / `action` / `url`），避免脚本盲区。
 
 ---
 
-## 阶段 3：落盘 `.casebuilder/entries.json`（严格 5 条红线）
+## 阶段 3：落盘清单（`.casebuilder/entries.json` 或 `.casebuilder/entries/<module>.json`，严格 5 条红线）
 
-在目标仓根目录写入 `.casebuilder/entries.json`（`version: 1`），严格遵守以下边界：
+- 单页试点直接写入 `.casebuilder/entries.json`；多页大仓推荐按菜单/模块拆分为 `.casebuilder/entries/<module>.json`（每个文件保持相同 `{"version": 1, "entries": [...]}` 结构，引擎自动合并加载并校验跨文件主键唯一）。
+
+严格遵守以下 5 条边界：
 
 1. **私有进 `files[]`，共用进 `widget_refs[]`**：
    - `files[]` 只放本页私有组件、同级配置脚本、桌面端 Controller/ViewModel。
    - 跨页复用的大组件只写进 `widget_refs[]`（填 `tag`、`rel_path` 和 1 句话 `summary` 说明 Props/事件/按钮机制），**绝不内联进 `files[]`**，彻底杜绝上下文爆炸。
 2. **真源直连，严禁假文件**：
    - `component_path`、`files[]`、`widget_refs[].rel_path`、`endpoints[].api_file`、`actions[].source_file` 必须全部是相对仓库根目录的正斜杠真实路径，**严禁生成假 `.vue` 等有损转译壳**。
-3. **行号必须实证，严禁猜测**：
-   - 凡填写 `source_line > 0`，必须核实目标文件该行 `±3` 行内真实包含对应接口片段、按钮文案、事件句柄或权限码；动态插值文案（如 `{{ btnText }}`）须填真实 `handler` / `widget_tag` 或将 `source_line` 置 `0`。
+3. **行号必须实证，严禁保留模板插值名**：
+   - 凡填写 `source_line > 0`，必须核实目标文件该行 `±3` 行内真实包含对应接口片段、按钮文案、事件句柄或权限码（多行标签优先锚到 `@click`/`@command` 事件绑定行，避免属性过多超出行窗）。
+   - 动态插值文案（如 `{{ row.num }}`）**严禁**原样写入 `actions[].name`（`audit` 门禁会直接拦截），须改写为可读业务名称（如「可研估算文件列表」）并填写真实 `handler` 或 `widget_tag`；同页多个同构单元格按钮（如多阶段列的「查看」）建议带列/阶段语义区分命名。
 4. **覆盖策略知情**：
    - 一旦某条 entry 填写了非空 `actions[]`，引擎将直接信任该清单作为按钮真源（不再跑启发式模板扫描）；若留空 `actions[]`，引擎自动回退到内置标记提取。
 5. **只录可达真源，剔除孤儿弹窗与未触发占位接口**：

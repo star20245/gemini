@@ -468,3 +468,79 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
     assert btns[1].logic == "关闭弹窗"
 
 
+def test_manifest_sharded_entries_directory_and_mustache_action_gate(tmp_path: Path):
+    """ManifestClientAdapter merges `.casebuilder/entries/*.json` shards, enforces cross-file uniqueness, and blocks `{{...}}` action names."""
+    from case_builder.frontend.manifest import has_client_manifest, resolve_manifest_paths
+
+    (tmp_path / ".casebuilder" / "entries").mkdir(parents=True)
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "views" / "PageA.vue").write_text(
+        "<template>\n  <span @click='openFiles'>{{ row.num }}</span>\n</template>\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "views" / "PageB.vue").write_text(
+        "<template>\n  <button @click='doSave'>保存</button>\n</template>\n", encoding="utf-8"
+    )
+
+    shard_a = tmp_path / ".casebuilder" / "entries" / "mod_a.json"
+    shard_b = tmp_path / ".casebuilder" / "entries" / "mod_b.json"
+    shard_a.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
+            "component_path": "src/views/PageA.vue",
+            "actions": [
+                {"name": "{{ row.num }}", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
+            ],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    shard_b.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "entry_id": "page_b", "entry_title": "模块B", "route_path": "/b",
+            "component_path": "src/views/PageB.vue",
+            "actions": [
+                {"name": "保存", "handler": "doSave", "source_file": "src/views/PageB.vue", "source_line": 2},
+            ],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    assert has_client_manifest(str(tmp_path)) is True
+    assert len(resolve_manifest_paths(str(tmp_path))) == 2
+    adapter = ManifestClientAdapter()
+    entries = adapter.discover_entries(str(tmp_path))
+    assert [e.entry_id for e in entries] == ["page_a", "page_b"]
+
+    # Mustache template interpolation in active action name is blocked by drift gate
+    issues_a = adapter.validate_entry_integrity(str(tmp_path), "src/views/PageA.vue")
+    assert any("模板插值占位符" in m for m in issues_a)
+    assert adapter.validate_entry_integrity(str(tmp_path), "src/views/PageB.vue") == []
+
+    # Replacing mustache with semantic name + real handler passes drift gate cleanly
+    shard_a.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
+            "component_path": "src/views/PageA.vue",
+            "actions": [
+                {"name": "文件数量弹窗", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
+            ],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    assert adapter.validate_entry_integrity(str(tmp_path), "src/views/PageA.vue") == []
+
+    # Cross-file duplicate route_path is rejected on load
+    shard_b.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "entry_id": "page_b", "entry_title": "模块B", "route_path": "/a",
+            "component_path": "src/views/PageB.vue",
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    try:
+        adapter.discover_entries(str(tmp_path))
+        assert False, "Expected ValueError on duplicate route_path across shards"
+    except ValueError as exc:
+        assert "重复 route_path" in str(exc)
+
+
+
