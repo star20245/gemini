@@ -102,12 +102,16 @@
 | `widget_refs[]` | 否 | **共用组件指针**（`tag` / `rel_path` / 1 句 `summary`），**绝不内联源码**，仅写入 Evidence Manifest 供 Agent 按需 `read_code_lines` | 校验 `rel_path` 沙箱与文件存在 |
 | `permissions[]` | 否 | 页面级权限标识列表（会自动合并 `actions[]` 中活跃按钮的 `permission`） | 自动去重 |
 | `actions[]` | 否 | 按钮真源清单。**非空时引擎跳过启发式标记扫描直用此清单**；为空时回退内置 `ui_markup` 扫描 | 见下方动作校验细则 |
-| `endpoints[]` | 否 | 前端显式调用的后端端点（`method` / `path` / `callee_name` / `api_file` / `source_line`） | 有 `source_line > 0` 时必检 `api_file` 存在、行号不越界、且 `±3` 行内匹配 `callee_name` 或路径尾段 |
+| `endpoints[]` | 否 | 前端显式调用的后端端点（`method` / `path` / `callee_name` / `api_file` / `source_line`）。`api_file` / `source_line` 优先锚定视图或业务组件内的调用行（跨文件封装无直接调用行时退回 API 定义文件），`path` 优先剥离纯前端代理前缀以对齐后端路由 | 有 `source_line > 0` 时必检 `api_file` 存在、行号不越界、且 `±3` 行内匹配 `callee_name` 或路径尾段 |
 
 ### `actions[]` 字段与校验细则
 - `status`：`active`（可见且实际可达操作）或 `commented`（源码已注释不可达，含弹窗底部注释按钮，用于防幻觉拦截）。**严禁**将模板中存在但页面无任何活跃入口可打开的孤儿弹窗内部按钮标为 `active`。
 - `origin`：`local`（本页源码）、`widget`（共用组件展开）、`runtime`（测试环境实测发现）。
-- **确定性单元归属字段**：强烈建议填写 `container`（完整层级，如 `工程列表 > 阶段单元格`）、`api_ref`（有直连后端接口时）、`handler` 与 `permission`（无直连接口的弹窗打开或路由跳转按钮），引擎将据此自动完成多单元按钮分流与门禁校验。
+- **确定性单元归属与字段口径**：
+  - `container`：使用可读业务层级（如 `工程列表 > 阶段单元格`、`文件管理弹窗 > 操作列`），不要裸写无上下文的 `操作列` 或字段变量名；
+  - `handler`：建议保留关键字面量参数（如 `toDetail(row,'可研估算')`），便于下游区分同函数多入口，门禁锚点校验会自动截取 `(` 前符号名；
+  - `api_ref`：支持顺着本地辅助方法追 2 跳（如 `openDialog` → `loadList` → `POST /...`）或读取组件 URL 属性（如 `queryFileInfo`）；若同一句柄按条件分支调多个不同接口（如新增/编辑共用 `saveOrUpdate`），`api_ref` **保持留空**，严禁二选一硬猜；
+  - `permission`：无直连接口的弹窗打开或纯跳转按钮务必补齐权限码与 `handler`，便于 S1 确定性单元分流。
 - **锚点校验规则**：
   - `source_file` 为空且 `source_line == 0`：合法（适用于 `origin: "runtime"` 动态下发按钮）。
   - `source_line > 0` 但 `source_file` 为空：**报错**（`ANOMALY_MANIFEST_DRIFT`）。
