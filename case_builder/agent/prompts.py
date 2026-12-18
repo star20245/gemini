@@ -63,7 +63,7 @@ STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
 
 _S1_PLAN_TPL = render_pydantic_prompt_template(
     PageBehaviorPlan,
-    exclude_fields=("route_paths",),
+    exclude_fields=("route_paths", "assigned_actions"),
     field_examples={"units[].route_ids": ["R01", "R02"]},
     indent=None,
 )

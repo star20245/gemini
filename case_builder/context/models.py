@@ -57,3 +57,4 @@ class EntryContext:
     supplemental_context: str = ""
     unread_index_count: int = 0
     truncated_snippet_count: int = 0
+    assigned_action_names: List[str] = field(default_factory=list)

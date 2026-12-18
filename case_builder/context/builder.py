@@ -505,12 +505,12 @@ class ContextBuilder:
     def build_unit_context(
         self, ctx: EntryContext, *, unit_id: str, unit_name: str, route_ids: List[str],
         frontend_files: List[str], frontend_focus: str = "", shared_context: str = "",
-        sibling_units_summary: str = "",
+        sibling_units_summary: str = "", assigned_actions: Optional[List[str]] = None,
     ) -> EntryContext:
         return self.progressive.build_unit_context(
             ctx, unit_id=unit_id, unit_name=unit_name, route_ids=route_ids,
             frontend_files=frontend_files, frontend_focus=frontend_focus, shared_context=shared_context,
-            sibling_units_summary=sibling_units_summary,
+            sibling_units_summary=sibling_units_summary, assigned_actions=assigned_actions,
         )
 
     @staticmethod

@@ -164,7 +164,7 @@ class ClientManifest(LLMBaseModel):
 class ManifestClientAdapter(IClientAdapter):
     """Framework-agnostic client adapter backed by declarative `.casebuilder/entries.json`."""
 
-    MAX_SNIPPET_CHARS = 4000
+    MAX_SNIPPET_CHARS = 24000
     MAX_TOTAL_SNIPPET_CHARS = 24000
     MAX_INLINE_FILES = 16
     CALLSITE_LINE_WINDOW = 3
@@ -310,7 +310,7 @@ class ManifestClientAdapter(IClientAdapter):
             if not lines:
                 continue
             loaded.append((rel, title, lines))
-            needs[rel] = min(self.MAX_SNIPPET_CHARS, sum(len(ln) + 1 for ln in lines))
+            needs[rel] = min(self.MAX_SNIPPET_CHARS, sum(len(ln) + 7 for ln in lines))
 
         budgets = allocate_fair_budget(needs, self.MAX_TOTAL_SNIPPET_CHARS)
         _markup_exts = (*UI_MARKUP_EXTS, ".html", ".vue", ".svelte", ".astro")

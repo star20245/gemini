@@ -1,6 +1,7 @@
 """Canonical domain asset models for SRS specifications, business rules, and test cases."""
 from __future__ import annotations
 
+import copy
 import posixpath
 import re
 from typing import Any, Dict, List, Literal, Optional
@@ -191,6 +192,7 @@ class BehaviorUnitPlan(LLMBaseModel):
     route_paths: List[str] = Field(default_factory=list, description="展示用路由路径清单 (由系统按 route_ids 确定性回填)")
     frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
     frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
+    assigned_actions: List[str] = Field(default_factory=list, description="归属本单元的确定性前端按钮名称清单 (由系统在 S1 确定性分配)")
 
 
 class PageBehaviorPlan(LLMBaseModel):
@@ -308,6 +310,15 @@ class FeaturePatchOutput(LLMBaseModel):
     remove_use_case_names: List[str] = Field(default_factory=list, description="需删除的旧子用例名称")
 
 
+_SUB_USE_CASE_DEFAULT_STRS = {
+    "priority": "中",
+    "pre_condition": "用户已登录并具备对应功能权限",
+    "scene_type": "FORM",
+    "permissions": "无",
+    "non_functional_reqs": "无",
+}
+
+
 def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
     """Apply incremental patch onto base asset; returns (merged_asset, changed_rule_ids, body_changed)."""
     merged = base.model_copy(deep=True)
@@ -328,6 +339,11 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
             if rk:
                 changed_rules.add(rk)
             if rk and rk in idx_map:
+                old_r = merged.business_rules[idx_map[rk]]
+                if not (copy_r.related_action or "").strip() and (old_r.related_action or "").strip():
+                    copy_r = copy_r.model_copy(update={"related_action": old_r.related_action})
+                if not (copy_r.code_anchor or "").strip() and (old_r.code_anchor or "").strip():
+                    copy_r = copy_r.model_copy(update={"code_anchor": old_r.code_anchor, "anchor": old_r.anchor})
                 merged.business_rules[idx_map[rk]] = copy_r
             else:
                 if rk:
@@ -340,11 +356,28 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
     if patch.upsert_sub_use_cases:
         u_map = {(u.use_case_name or "").strip(): i for i, u in enumerate(merged.sub_use_cases) if (u.use_case_name or "").strip()}
         for nu in patch.upsert_sub_use_cases:
-            copy_u = nu.model_copy(deep=True)
-            uk = (copy_u.use_case_name or "").strip()
+            uk = (nu.use_case_name or "").strip()
             if uk and uk in u_map:
-                merged.sub_use_cases[u_map[uk]] = copy_u
+                existing = merged.sub_use_cases[u_map[uk]]
+                updates: Dict[str, Any] = {}
+                for fname in nu.model_fields_set:
+                    if fname == "use_case_name":
+                        continue
+                    nval = getattr(nu, fname)
+                    old_val = getattr(existing, fname)
+                    if isinstance(nval, str):
+                        ns = nval.strip()
+                        es = (old_val or "").strip() if isinstance(old_val, str) else ""
+                        if not ns and es:
+                            continue
+                        default_sentinel = _SUB_USE_CASE_DEFAULT_STRS.get(fname)
+                        if default_sentinel is not None and ns == default_sentinel and es and es != ns:
+                            continue
+                    updates[fname] = copy.deepcopy(nval)
+                if updates:
+                    merged.sub_use_cases[u_map[uk]] = existing.model_copy(update=updates)
             else:
+                copy_u = nu.model_copy(deep=True)
                 if uk:
                     u_map[uk] = len(merged.sub_use_cases)
                 merged.sub_use_cases.append(copy_u)

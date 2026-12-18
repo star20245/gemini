@@ -103,8 +103,9 @@
 | `endpoints[]` | 否 | 前端显式调用的后端端点（`method` / `path` / `callee_name` / `api_file` / `source_line`） | 有 `source_line > 0` 时必检 `api_file` 存在、行号不越界、且 `±3` 行内匹配 `callee_name` 或路径尾段 |
 
 ### `actions[]` 字段与校验细则
-- `status`：`active`（可见操作）或 `commented`（源码已注释不可达，用于防幻觉拦截）。
+- `status`：`active`（可见且实际可达操作）或 `commented`（源码已注释不可达，含弹窗底部注释按钮，用于防幻觉拦截）。**严禁**将模板中存在但页面无任何活跃入口可打开的孤儿弹窗内部按钮标为 `active`。
 - `origin`：`local`（本页源码）、`widget`（共用组件展开）、`runtime`（测试环境实测发现）。
+- **确定性单元归属字段**：强烈建议填写 `container`（完整层级，如 `工程列表 > 阶段单元格`）、`api_ref`（有直连后端接口时）、`handler` 与 `permission`（无直连接口的弹窗打开或路由跳转按钮），引擎将据此自动完成多单元按钮分流与门禁校验。
 - **锚点校验规则**：
   - `source_file` 为空且 `source_line == 0`：合法（适用于 `origin: "runtime"` 动态下发按钮）。
   - `source_line > 0` 但 `source_file` 为空：**报错**（`ANOMALY_MANIFEST_DRIFT`）。

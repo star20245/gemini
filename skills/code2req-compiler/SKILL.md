@@ -37,7 +37,7 @@ description: 将任意新仓库（Vue 2/3、React、JavaFX、Qt/WPF、混合端�
 
 ---
 
-## 阶段 3：落盘 `.casebuilder/entries.json`（严格 4 条红线）
+## 阶段 3：落盘 `.casebuilder/entries.json`（严格 5 条红线）
 
 在目标仓根目录写入 `.casebuilder/entries.json`（`version: 1`），严格遵守以下边界：
 
@@ -50,6 +50,10 @@ description: 将任意新仓库（Vue 2/3、React、JavaFX、Qt/WPF、混合端�
    - 凡填写 `source_line > 0`，必须核实目标文件该行 `±3` 行内真实包含对应接口片段、按钮文案、事件句柄或权限码；动态插值文案（如 `{{ btnText }}`）须填真实 `handler` / `widget_tag` 或将 `source_line` 置 `0`。
 4. **覆盖策略知情**：
    - 一旦某条 entry 填写了非空 `actions[]`，引擎将直接信任该清单作为按钮真源（不再跑启发式模板扫描）；若留空 `actions[]`，引擎自动回退到内置标记提取。
+5. **只录可达真源，剔除孤儿弹窗与未触发占位接口**：
+   - 模板中虽有定义、但页面脚本/模板中**没有任何活跃入口将其打开的孤儿弹窗/抽屉**，其内部按钮严禁标为 `status: "active"`；所有已注释按钮（含弹窗底部注释按钮）须按 `status: "commented"` 录入以供防幻觉门禁拦截。
+   - 仅作为组件属性占位传入、实际由其他接口静态填充数据而不会主动触发的回调方法，不要盲目录入 `endpoints[]`。
+   - 尽量为 `actions[]` 补齐 `container`、`api_ref`（有直连后端接口时）、`handler` 与 `permission`（无直连接口的弹窗打开/纯跳转按钮），以便引擎在渐进式拆解阶段做确定性单元归属。
 
 ---
 

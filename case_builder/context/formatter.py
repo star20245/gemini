@@ -591,13 +591,20 @@ class SliceFormatter:
                 lines.append("- 本页/相关组件前端可见操作按钮参考清单（仅将归属本单元职责与前端聚焦范围的按钮列入本单元子用例 `buttons` 表，严禁把兄弟单元按钮塞入本单元；按钮名称严格沿用源码文案）:")
             else:
                 lines.append("- 已锁定前端可见操作按钮（须全部归入对应子用例 `buttons` 表，按钮名称严格沿用源码文案）:")
+            _dialog_btns = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
+            ordered_active = sorted(
+                active,
+                key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _dialog_btns else 0,
+            )
             seen_a: Set[Tuple[str, str, str, str]] = set()
-            shown = 0
-            for a in active:
+            deduped_active: List[Any] = []
+            for a in ordered_active:
                 key = (a.name.strip(), a.container.strip(), a.permission.strip(), a.widget_tag.strip())
                 if key in seen_a:
                     continue
                 seen_a.add(key)
+                deduped_active.append(a)
+            for a in deduped_active[:60]:
                 loc = f"{a.source_file}:{a.source_line}" if (a.source_file and a.source_line) else a.source_file
                 meta_parts = [
                     f"容器={a.container}" if a.container else "",
@@ -611,9 +618,8 @@ class SliceFormatter:
                 ]
                 meta_str = " | ".join(p for p in meta_parts if p)
                 lines.append(f"  * 「{a.name.strip()}」" + (f" ({meta_str})" if meta_str else ""))
-                shown += 1
-                if shown >= 40:
-                    break
+            if len(deduped_active) > 60:
+                lines.append(f"  * ... (另有 {len(deduped_active) - 60} 个可见操作按钮未展开)")
             lines.append("  * [严格约束] 仅在脚本中定义而未在上方可见按钮清单或模板中挂载的孤儿方法，严禁编造为 `buttons` 表项（仅可在规则/接口备注说明未挂载）。")
         if commented:
             seen_c: Set[Tuple[str, int]] = set()

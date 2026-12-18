@@ -351,6 +351,30 @@ class AssetMerger:
         for (_, u_asset, _), u_map in zip(unit_results, unit_id_maps):
             for uc in u_asset.sub_use_cases:
                 uc_data = cls.rewrite_br_refs_recursive(uc.model_dump(), u_map)
+                raw_btns = uc_data.get("buttons") or []
+                if len(raw_btns) >= 2:
+                    dedup_btns: List[Dict[str, Any]] = []
+                    btn_idx: Dict[str, int] = {}
+                    for b in raw_btns:
+                        if not isinstance(b, dict):
+                            continue
+                        bname = (b.get("name") or "").strip()
+                        blogic = (b.get("logic") or "").strip()
+                        if not bname:
+                            continue
+                        bk = re.sub(r"\s+", "", bname).lower()
+                        if bk not in btn_idx:
+                            btn_idx[bk] = len(dedup_btns)
+                            dedup_btns.append({"name": bname, "logic": blogic})
+                        elif blogic:
+                            cur_l = dedup_btns[btn_idx[bk]]["logic"]
+                            if not cur_l:
+                                dedup_btns[btn_idx[bk]]["logic"] = blogic
+                            elif blogic not in cur_l and cur_l not in blogic:
+                                dedup_btns[btn_idx[bk]]["logic"] = f"{cur_l}；{blogic}"
+                            elif len(blogic) > len(cur_l):
+                                dedup_btns[btn_idx[bk]]["logic"] = blogic
+                    uc_data["buttons"] = dedup_btns
                 merged_ucs.append(SubUseCaseSpec.model_validate(uc_data))
 
             for tc in u_asset.test_cases:

@@ -156,6 +156,7 @@ class FeatureInvestigator:
                 frontend_focus=u.frontend_focus,
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
+                assigned_actions=u.assigned_actions,
             )
             u_ledger = SourceLedger.from_entry_context(
                 u_ctx,
