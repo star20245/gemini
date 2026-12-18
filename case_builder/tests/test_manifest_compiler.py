@@ -476,7 +476,7 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
     from case_builder.entities import BehaviorUnitPlan, BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
     from case_builder.workspace import PathNormalizer
 
-    norm = PathNormalizer(gateway_prefixes=["/api/biz"], strip_suffixes=[".do"])
+    norm = PathNormalizer(global_prefixes=["/api/biz"], strip_suffixes=[".do"])
     s_proj = BackendSlice(route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete", matched=True, controller_file="ProjCtrl.java", controller_line=10)
     s_file = BackendSlice(route_id="r2", route_method="POST", route_path="/file/delete", route_name="POST /file/delete", matched=True, controller_file="FileCtrl.java", controller_line=10)
     ui = UIRules(actions=[
@@ -489,11 +489,16 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
         anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
         route_normalizer=norm,
     )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    builder.normalizer = norm
+    rindex = builder.progressive.build_route_index(ctx)
+    proj_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/proj/delete")
+    file_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/file/delete")
     plan = PageBehaviorPlan(
         page_summary="详情",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="工程维护", route_ids=["R01"], frontend_files=["src/View.vue"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=["R02"], frontend_files=["src/View.vue"]),
+            BehaviorUnitPlan(unit_id="U1", unit_name="工程维护", route_ids=[proj_rid], frontend_files=["src/View.vue"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=[file_rid], frontend_files=["src/View.vue"]),
         ],
     )
     rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
@@ -501,10 +506,8 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
     assert "删除" in rec.units[0].assigned_actions
     assert "删除" in rec.units[1].assigned_actions
 
-    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    builder.normalizer = norm
     u1_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="工程维护", route_ids=["R01"],
+        ctx, unit_id="U1", unit_name="工程维护", route_ids=[proj_rid],
         frontend_files=["src/View.vue"], assigned_actions=rec.units[0].assigned_actions,
     )
     # Sibling /file/delete action MUST be excluded even though both actions share the name '删除'
