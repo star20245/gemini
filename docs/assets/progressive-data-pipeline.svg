@@ -47,7 +47,7 @@
   <!-- Node 1.1: Source & CodeGraph -->
   <rect x="36" y="110" width="308" height="66" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
   <text x="50" y="130" font-size="12.5" font-weight="700" fill="#0f172a">1. 全仓源码 &amp; CodeGraph 图谱</text>
-  <text x="50" y="148" font-size="10.5" fill="#475569">• 前端：视图/Manifest、死导入剪枝、按钮骨架与 API</text>
+  <text x="50" y="148" font-size="10.5" fill="#475569">• 前端：视图 / Manifest 分片、死导入剪枝、按钮骨架与 API</text>
   <text x="50" y="165" font-size="10.5" fill="#475569">• 后端：CTE 调用链 (depth=6 · ≤40节点 · 拓扑安全过滤)</text>
 
   <!-- Arrow 1.1 -> 1.2 -->
@@ -124,7 +124,7 @@
   <text x="294" y="368" font-size="10.5" fill="#475569">• 按独立功能闭环划分为互斥单元</text>
   <text x="294" y="384" font-size="10" fill="#64748b">  (如：列表查询 / 表单提交 / 状态流转 / 批量操作)</text>
   <text x="294" y="404" font-size="10.5" fill="#475569">• 强绑定 S0 路由编号 route_ids</text>
-  <text x="294" y="420" font-size="10" fill="#64748b">  (漏路由与活跃按钮按容器确定性归位)</text>
+  <text x="294" y="420" font-size="9.5" fill="#64748b">  (漏路由与按钮按 api_ref/容器强归位，不漏不重)</text>
   <text x="294" y="440" font-size="10.5" fill="#475569">• 提炼页面级共享上下文</text>
   <text x="294" y="456" font-size="10" fill="#64748b">  (全局参数 / 跨组件联动 / 权限与字典)</text>
 
@@ -169,7 +169,7 @@
   <text x="592" y="447" font-size="11.5" font-weight="700" fill="#831843">③ 规则账本提取 + 双层 Critic 门禁</text>
   <text x="592" y="465" font-size="10" fill="#9d174d">• 沉淀带 file:line 锚点的 SUCs / BR_xxx / API / 表</text>
   <text x="592" y="481" font-size="10" fill="#9d174d">• 取消 4~12 压条上限，按真实代码逻辑如实提取</text>
-  <text x="592" y="497" font-size="10" fill="#be185d">• Tier-1 门禁 (锚点/禁注释按钮/错链) + Tier-2 盲审</text>
+  <text x="592" y="497" font-size="10" fill="#be185d">• Tier-1 门禁 (锚点/单元按钮/空尾结构) + Tier-2 盲审</text>
   <text x="592" y="512" font-size="9.5" fill="#db2777">  未过门禁 → 携带错误诊断定向重试</text>
 
   <!-- Arrow Step 3 -> Step 4 -->
@@ -212,7 +212,7 @@
   <!-- S4 Sub-card 3 -->
   <rect x="850" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
   <text x="862" y="633" font-size="11" font-weight="700" fill="#831843">子用例、契约与用例全局组装</text>
-  <text x="862" y="649" font-size="9.5" fill="#be185d">消除编号冲突与语义矛盾，输出全局一致资产</text>
+  <text x="862" y="649" font-size="9.5" fill="#be185d">子用例同名按钮去重、消编号冲突，输出一致资产</text>
 
   <!-- Arrow S4 -> Deliverables -->
   <line x1="705" y1="668" x2="705" y2="694" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-emerald)"/>
