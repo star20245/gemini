@@ -677,3 +677,60 @@ def test_manifest_fallback_permissions_and_this_handler_anchor(tmp_path: Path):
     fb_ui = adapter.extract_ui_rules(str(tmp_path), "src/Fallback.vue")
     assert "fb_export" in fb_ui.permissions
     assert adapter.validate_entry_integrity(str(tmp_path), "src/Declared.vue") == []
+
+
+def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_noise(tmp_path: Path):
+    """S0 route lines annotate matched/external routes with api_ref-bound buttons+containers (capped at 3) and add zero noise without api_ref."""
+    from case_builder.workspace import PathNormalizer
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    norm = PathNormalizer(global_prefixes=["/api/biz"], strip_suffixes=[".do"])
+    entry = ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue")
+
+    s_del = BackendSlice(
+        route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete",
+        matched=True, controller_file="ProjCtrl.java", controller_line=10,
+    )
+    s_files = BackendSlice(
+        route_id="r2", route_method="POST", route_path="/proj/queryFiles", route_name="POST /proj/queryFiles",
+        matched=True, controller_file="ProjCtrl.java", controller_line=30,
+    )
+    s_ext = BackendSlice(
+        route_id="r3", route_method="POST", route_path="/ext/export", route_name="POST /ext/export",
+        matched=False,
+    )
+    ui = UIRules(actions=[
+        UIActionSpec(name="删除", container="工程列表 > 操作列", api_ref="POST /api/biz/proj/delete.do", source_file="src/Detail.vue", source_line=10),
+        UIActionSpec(name="阶段1文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
+        UIActionSpec(name="阶段2文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=21),
+        UIActionSpec(name="阶段3文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=22),
+        UIActionSpec(name="阶段4文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=23),
+        UIActionSpec(name="导出报表", container="顶部工具栏", api_ref="POST /ext/export", source_file="src/Detail.vue", source_line=5),
+        UIActionSpec(name="已注释删除", container="旧工具栏", api_ref="POST /proj/delete", status="commented", source_file="src/Detail.vue", source_line=11),
+        UIActionSpec(name="返回", container="顶部工具栏", source_file="src/Detail.vue", source_line=4),
+    ])
+    ctx = EntryContext(
+        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_del, s_files, s_ext],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        route_normalizer=norm,
+    )
+    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    del_line = next(ln for ln in s0.splitlines() if "`POST /proj/delete`" in ln)
+    files_line = next(ln for ln in s0.splitlines() if "`POST /proj/queryFiles`" in ln)
+    ext_line = next(ln for ln in s0.splitlines() if "`POST /ext/export`" in ln)
+
+    assert " | 绑定按钮: 「删除」(工程列表 > 操作列)" in del_line
+    assert "已注释删除" not in del_line
+    assert "阶段1文件" in files_line and "阶段3文件" in files_line and "阶段4文件" not in files_line and "等4项" in files_line
+    assert " | 绑定按钮: 「导出报表」(顶部工具栏)" in ext_line
+
+    # Non-Manifest / no-api_ref entries emit zero '| 绑定按钮:' noise
+    ctx_plain = EntryContext(
+        entry=entry,
+        ui_rules=UIRules(actions=[UIActionSpec(name="保存", container="底部", source_file="src/Detail.vue", source_line=9)]),
+        network_calls=[], backend_slices=[s_del], anomalies=[], unresolved_api_imports={},
+        user_prompt="", source_corpus="",
+    )
+    s0_plain = builder.progressive.build_lightweight_fact_index(ctx_plain)
+    assert "绑定按钮:" not in s0_plain
+
