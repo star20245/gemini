@@ -213,6 +213,23 @@ def test_no_compat_reexports_or_builder_facades():
     for node in ast.walk(llm_init_tree):
         if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("entities"):
             raise AssertionError("llm/__init__.py must not re-export symbols from entities")
+    llm_exports: set[str] = set()
+    for node in llm_init_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                    llm_exports = {
+                        elt.value for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+    entities_tree = ast.parse((ROOT / "entities.py").read_text(encoding="utf-8"))
+    entity_defs = {
+        n.name for n in entities_tree.body
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef))
+    }
+    assert not (llm_exports & entity_defs), (
+        f"llm/__init__.py __all__ must not list entities symbols: {sorted(llm_exports & entity_defs)}"
+    )
     entity_names = {"FeatureAsset", "SrsDraftOutput", "CRITIC_GATE_VERSION", "BusinessRuleEntity", "TestCaseEntity"}
     for py in sorted(ROOT.rglob("*.py")):
         if "tests" in py.parts or "__pycache__" in py.parts:
@@ -285,3 +302,27 @@ def test_no_compat_reexports_or_builder_facades():
         assert dead_tok not in entities_text, f"Deleted entity symbol {dead_tok!r} regressed into entities.py"
 
 
+def test_all_exports_are_bound_in_production_modules():
+    """Every symbol listed in a production module's __all__ must be actually bound (no dangling re-exports)."""
+    import importlib
+
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        has_all = any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+            for node in tree.body
+        )
+        if not has_all:
+            continue
+        rel = py.relative_to(ROOT.parent).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        mod_name = ".".join(parts)
+        mod = importlib.import_module(mod_name)
+        exports = getattr(mod, "__all__", ())
+        missing = [name for name in exports if not hasattr(mod, name)]
+        assert not missing, f"{mod_name}.__all__ contains unbound symbol(s): {missing}"

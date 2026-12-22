@@ -173,11 +173,15 @@ class ProgressiveProjector:
         if ctx.ui_rules.permissions:
             lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
         active_btns = [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
-        if active_btns:
-            ordered_btns = sorted(
+        ordered_btns = (
+            sorted(
                 active_btns,
                 key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
             )
+            if active_btns
+            else []
+        )
+        if ordered_btns:
             seen_b: Set[Tuple[str, str, str]] = set()
             btn_items: List[str] = []
             for a in ordered_btns:
@@ -194,7 +198,7 @@ class ProgressiveProjector:
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
 
-        api_bound_actions = [a for a in active_btns if (a.api_ref or "").strip()]
+        api_bound_actions = [a for a in ordered_btns if (a.api_ref or "").strip()]
         route_norm = ctx.route_normalizer or builder.normalizer
 
         def _bound_actions_suffix(slice_obj: BackendSlice, route_path: str) -> str:
@@ -287,7 +291,7 @@ class ProgressiveProjector:
         """Build a self-contained EntryContext for one Behavior Unit via exact S0 route_ids and SourceBlockSpec."""
         builder = self._builder
         formatter = builder.formatter
-        normalizer = builder.normalizer
+        normalizer = ctx.route_normalizer or builder.normalizer
 
         route_index = self.build_route_index(ctx)
         unit_slices: List[BackendSlice] = []
