@@ -6,7 +6,6 @@ from .catalog import (
     DictItem,
     MenuNode,
     RoleBinding,
-    RuntimeConfigSpec,
     load_catalog,
 )
 from .formatter import (
@@ -40,7 +39,6 @@ __all__ = [
     "ProjectRule",
     "RoleBinding",
     "RuleCondition",
-    "RuntimeConfigSpec",
     "SliceFormatter",
     "detect_anomalies",
     "format_rules_prompt",

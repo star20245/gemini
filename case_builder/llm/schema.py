@@ -188,10 +188,6 @@ class PartialListParseResult(Generic[T]):
     errors: List[str] = field(default_factory=list)
     invalid_count: int = 0
 
-    @property
-    def has_errors(self) -> bool:
-        return self.invalid_count > 0
-
 
 def parse_model_list_resilient(
     raw_items: Sequence[Any],

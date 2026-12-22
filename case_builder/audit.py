@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .config import PipelineConfig
 from .context.builder import ContextBuilder
 from .utils import atomic_write_json
-from .workspace import BackendSlice, RepoIndex
+from .workspace import BackendSlice
 
 _CTRL_RE = re.compile(r"controller\.(?:java|kt|cs|py|go|ts|js)$", re.I)
 _WEIGHT = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
@@ -256,10 +256,9 @@ class AuditRunner:
                 mslices = [s for s in slices if s.matched]
                 if mslices:
                     matched_be += 1
-                etables, emax = set(), 0
+                etables = set()
                 for s in mslices:
                     matched_routes.add(s.route_id or s.route_name)
-                    emax = max(emax, len(s.call_tree))
                     max_nodes = max(max_nodes, len(s.call_tree))
                     for t in s.table_schemas:
                         if t.table_name:
@@ -268,7 +267,7 @@ class AuditRunner:
                 if etables:
                     with_tables += 1
 
-                fmt, _ = builder.format_backend_slices_with_ranges(slices)
+                fmt, _, _, _ = builder.formatter.format_backend_slices_detailed(slices)
                 max_chars = max(max_chars, len(fmt))
                 has_cb, surv_cb = _evaluate_controller_survival(mslices, fmt)
                 if has_cb:

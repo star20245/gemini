@@ -181,19 +181,6 @@ class SliceFormatter:
                     merged_cands[k] = (depth, kind, name, code, {k})
         return sorted(merged_cands.items(), key=lambda kv: (kv[1][0], 1 if is_xml_snippet(kv[0][0], kv[1][1]) else 0, kv[0][0], kv[0][1]))
 
-    def format_backend_slices_with_ranges(
-        self,
-        slices: List[BackendSlice],
-        *,
-        network_calls: Optional[List[NetworkCall]] = None,
-        ui_rules: Optional[UIRules] = None,
-        max_slice_chars: Optional[int] = None,
-    ) -> Tuple[str, Dict[str, Optional[List[Tuple[int, int]]]]]:
-        text, included_ranges, _, _ = self.format_backend_slices_detailed(
-            slices, network_calls=network_calls, ui_rules=ui_rules, max_slice_chars=max_slice_chars
-        )
-        return text, included_ranges
-
     def format_backend_slices_detailed(
         self,
         slices: List[BackendSlice],

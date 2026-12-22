@@ -238,7 +238,8 @@ class GenericClientAdapter(IClientAdapter):
             list(getattr(rd, "ignore_unmatched_prefixes", None) or []),
         )
 
-    def discover_entries(self, client_root: str) -> List[ClientEntry]:
+    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
+        _ = include_standalone
         idx = self._injected_index if (self._injected_index and os.path.abspath(self._injected_index.root) == os.path.abspath(client_root)) else RepoIndex(client_root)
         subdir = "src" if os.path.isdir(os.path.join(client_root, "src")) else None
         entries: List[ClientEntry] = []
@@ -277,8 +278,6 @@ class GenericClientAdapter(IClientAdapter):
         if not os.path.isfile(full):
             return rules
         text = self._read(full)
-        if re.search(r"\brequired\s*[:=]\s*true\b", text):
-            rules.validation_rules.append(f"[{os.path.basename(component_path)}] 存在必填约束 (required=true)")
         rules.aggregated_components, _ = self._resolve_local_imports(
             client_root, component_path, text, alias_cache=self._ts_alias_cache, alias_lock=self._alias_lock
         )
@@ -340,9 +339,6 @@ class GenericClientAdapter(IClientAdapter):
                     if len(funcs) >= 18:
                         break
         return ("函数: " + ", ".join(funcs)) if funcs else ""
-
-    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
-        return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
 
     def extract_network_calls_with_unresolved(self, client_root: str, component_path: str) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
         full = os.path.join(client_root, component_path)

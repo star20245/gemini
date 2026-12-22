@@ -13,11 +13,10 @@ from .manifest import (
     DEFAULT_MANIFEST_REL_PATH,
     ManifestClientAdapter,
     has_client_manifest,
-    resolve_manifest_path,
+    resolve_manifest_paths,
 )
 from .models import (
     ClientEntry,
-    FieldSpec,
     IClientAdapter,
     NetworkCall,
     SourceBlockSpec,
@@ -44,16 +43,11 @@ class ClientAdapterRegistry:
             raise ValueError(f"未注册的客户端技术栈插件: {framework_name} (支持: {supported})")
         return adapter
 
-    @classmethod
-    def list_supported(cls) -> List[str]:
-        return sorted(cls._adapters.keys())
-
 
 _vue = VueAdapter()
 _generic = GenericClientAdapter()
 _manifest = ManifestClientAdapter()
-for _name in ("vue", "vue2", "vue3"):
-    ClientAdapterRegistry.register(_name, _vue)
+ClientAdapterRegistry.register("vue", _vue)
 ClientAdapterRegistry.register("generic", _generic)
 ClientAdapterRegistry.register("manifest", _manifest)
 
@@ -222,7 +216,6 @@ __all__ = [
     "ClientAdapterRegistry",
     "ClientEntry",
     "DEFAULT_MANIFEST_REL_PATH",
-    "FieldSpec",
     "GenericClientAdapter",
     "IClientAdapter",
     "ManifestClientAdapter",
@@ -234,6 +227,6 @@ __all__ = [
     "detect_client_framework",
     "has_client_manifest",
     "resolve_client_root",
-    "resolve_manifest_path",
+    "resolve_manifest_paths",
     "resolve_project_root",
 ]

@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..context.catalog import DictCatalog
-from ..frontend.models import ClientEntry
 from ..entities import FeatureAsset
 from .exporters import CsvExporter, JsonExporter, MarkdownExporter
 
@@ -61,7 +60,7 @@ class AssetRepository:
         return "_".join(filter(None, safe.split("_"))) or "feature"
 
     @classmethod
-    def allocate_unique_feature_file(cls, title: str, route_path: str, entry_id: str, used_files: set) -> str:
+    def allocate_unique_feature_file(cls, title: str, route_path: str, used_files: set) -> str:
         base = cls.safe_filename(title)
         cand = f"features/{base}.md"
         if cand not in used_files:
@@ -165,7 +164,7 @@ class AssetRepository:
             self._withdraw_feature(rel_md, key)
         return cumulative
 
-    def persist_incremental(self, entry: ClientEntry, asset: FeatureAsset, cumulative: Dict[str, FeatureAsset]) -> None:
+    def persist_incremental(self, asset: FeatureAsset, cumulative: Dict[str, FeatureAsset]) -> None:
         with self._lock:
             key = asset.menu_path or asset.feature_name
             used_files = {
@@ -181,7 +180,7 @@ class AssetRepository:
                 raise err
 
             rel_md = prev_self if (prev_self and prev_self not in used_files) else self.allocate_unique_feature_file(
-                asset.feature_name, asset.menu_path, entry.entry_id, used_files
+                asset.feature_name, asset.menu_path, used_files
             )
             asset.agent_metadata["feature_file"] = rel_md
             os.makedirs(self.feature_dir, exist_ok=True)
@@ -197,7 +196,7 @@ class AssetRepository:
         assets = list(cumulative.values())
         JsonExporter.export_all(assets, self.all_json_path)
         CsvExporter.export_test_cases(assets, self.csv_path)
-        MarkdownExporter.export_catalog(assets, self.catalog_path, dict_catalog=self.dict_catalog)
+        MarkdownExporter.export_catalog(assets, self.catalog_path)
         if self.dict_catalog.dictionaries:
             MarkdownExporter.export_data_dictionary(self.dict_catalog, self.data_dict_path)
 
@@ -208,7 +207,7 @@ class AssetRepository:
         for key, asset in cumulative.items():
             rel_md = (asset.agent_metadata or {}).get("feature_file")
             if not rel_md or rel_md in used:
-                rel_md = self.allocate_unique_feature_file(asset.feature_name, asset.menu_path, key, used)
+                rel_md = self.allocate_unique_feature_file(asset.feature_name, asset.menu_path, used)
                 asset.agent_metadata["feature_file"] = rel_md
             else:
                 used.add(rel_md)

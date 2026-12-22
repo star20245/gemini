@@ -588,6 +588,15 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
     # Sibling /file/delete action MUST be excluded even though both actions share the name '删除'
     assert [a.api_ref for a in u1_ctx.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
 
+    # S2 build_unit_context also honors ctx.route_normalizer even when builder.normalizer has no prefixes/suffixes
+    builder_default = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    u1_ctx_from_ctx_norm = builder_default.progressive.build_unit_context(
+        ctx, unit_id="U1", unit_name="工程维护", route_ids=[proj_rid],
+        frontend_files=["src/View.vue"], assigned_actions=rec.units[0].assigned_actions,
+    )
+    assert [a.api_ref for a in u1_ctx_from_ctx_norm.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
+    assert u1_ctx_from_ctx_norm.route_normalizer is norm
+
     # Unit-scope critic enforces prefixed/suffixed api_ref match via ctx.route_normalizer even when assigned_action_names is empty
     u1_ctx_no_assign = EntryContext(
         entry=entry, ui_rules=u1_ctx.ui_rules, network_calls=[], backend_slices=[s_proj],
@@ -677,3 +686,85 @@ def test_manifest_fallback_permissions_and_this_handler_anchor(tmp_path: Path):
     fb_ui = adapter.extract_ui_rules(str(tmp_path), "src/Fallback.vue")
     assert "fb_export" in fb_ui.permissions
     assert adapter.validate_entry_integrity(str(tmp_path), "src/Declared.vue") == []
+
+
+def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_noise(tmp_path: Path):
+    """S0 route lines annotate matched/external routes with api_ref-bound buttons+containers (capped at 3) and add zero noise without api_ref."""
+    from case_builder.workspace import PathNormalizer
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    norm = PathNormalizer(global_prefixes=["/api/biz"], strip_suffixes=[".do"])
+    entry = ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue")
+
+    s_del = BackendSlice(
+        route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete",
+        matched=True, controller_file="ProjCtrl.java", controller_line=10,
+    )
+    s_del_get = BackendSlice(
+        route_id="r4", route_method="GET", route_path="/proj/delete", route_name="GET /proj/delete",
+        matched=True, controller_file="ProjCtrl.java", controller_line=20,
+    )
+    s_files = BackendSlice(
+        route_id="r2", route_method="POST", route_path="/proj/queryFiles", route_name="POST /proj/queryFiles",
+        matched=True, controller_file="ProjCtrl.java", controller_line=30,
+    )
+    s_sync = BackendSlice(
+        route_id="r5", route_method="POST", route_path="/proj/sync", route_name="POST /proj/sync",
+        matched=True, controller_file="ProjCtrl.java", controller_line=40,
+    )
+    s_ext = BackendSlice(
+        route_id="r3", route_method="POST", route_path="/ext/export", route_name="POST /ext/export",
+        matched=False,
+    )
+    ui = UIRules(actions=[
+        UIActionSpec(name="删除", container="工程列表 > 操作列", api_ref="POST /api/biz/proj/delete.do", source_file="src/Detail.vue", source_line=10),
+        # Implicit dialog button listed first must be deprioritized below business buttons and not crowd out top 3
+        UIActionSpec(name="确定", container="阶段弹窗", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=19),
+        UIActionSpec(name="阶段1文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
+        # Duplicate (name, container) on the same route must dedup without inflating the '等N项' count
+        UIActionSpec(name="阶段1文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
+        UIActionSpec(name="阶段2文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=21),
+        UIActionSpec(name="阶段3文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=22),
+        UIActionSpec(name="阶段4文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=23),
+        # Fallback to <widget_tag> when container is empty, and omit parentheses when both are empty
+        UIActionSpec(name="更多同步", container="", widget_tag="more-menu", api_ref="POST /proj/sync", source_file="src/Detail.vue", source_line=30),
+        UIActionSpec(name="立即同步", container="", widget_tag="", api_ref="POST /proj/sync", source_file="src/Detail.vue", source_line=31),
+        UIActionSpec(name="导出报表", container="顶部工具栏", api_ref="POST /ext/export", source_file="src/Detail.vue", source_line=5),
+        UIActionSpec(name="已注释删除", container="旧工具栏", api_ref="POST /proj/delete", status="commented", source_file="src/Detail.vue", source_line=11),
+        UIActionSpec(name="返回", container="顶部工具栏", source_file="src/Detail.vue", source_line=4),
+    ])
+    ctx = EntryContext(
+        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_del, s_del_get, s_files, s_sync, s_ext],
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+        route_normalizer=norm,
+    )
+    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    del_line = next(ln for ln in s0.splitlines() if "`POST /proj/delete`" in ln)
+    del_get_line = next(ln for ln in s0.splitlines() if "`GET /proj/delete`" in ln)
+    files_line = next(ln for ln in s0.splitlines() if "`POST /proj/queryFiles`" in ln)
+    sync_line = next(ln for ln in s0.splitlines() if "`POST /proj/sync`" in ln)
+    ext_line = next(ln for ln in s0.splitlines() if "`POST /ext/export`" in ln)
+
+    assert " | 绑定按钮: 「删除」(工程列表 > 操作列)" in del_line
+    assert "已注释删除" not in del_line
+    # Same-path different-method isolation: POST action must NOT annotate GET route
+    assert "绑定按钮:" not in del_get_line
+    # Business buttons outrank implicit '确定'; duplicate '阶段1文件' deduped so total stays 5 (4 business + 确定)
+    assert "阶段1文件" in files_line and "阶段2文件" in files_line and "阶段3文件" in files_line
+    assert files_line.count("阶段1文件") == 1
+    assert "阶段4文件" not in files_line and "确定" not in files_line and "等5项" in files_line
+    # Widget tag fallback and bare button rendering
+    assert " | 绑定按钮: 「更多同步」(<more-menu>), 「立即同步」" in sync_line
+    assert "「立即同步」()" not in sync_line
+    assert " | 绑定按钮: 「导出报表」(顶部工具栏)" in ext_line
+
+    # Non-Manifest / no-api_ref entries emit zero '| 绑定按钮:' noise
+    ctx_plain = EntryContext(
+        entry=entry,
+        ui_rules=UIRules(actions=[UIActionSpec(name="保存", container="底部", source_file="src/Detail.vue", source_line=9)]),
+        network_calls=[], backend_slices=[s_del], anomalies=[], unresolved_api_imports={},
+        user_prompt="", source_corpus="",
+    )
+    s0_plain = builder.progressive.build_lightweight_fact_index(ctx_plain)
+    assert "绑定按钮:" not in s0_plain
+

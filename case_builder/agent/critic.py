@@ -351,8 +351,6 @@ def verify_asset(
             tl = tok.lower()
             if any(kr in tl or tl in kr for kr in known_roles_lower):
                 continue
-            if re.fullmatch(r"[A-Za-z0-9_:.-]+", tok) and (":" in tok or "_" in tok) and tl in corpus_lower:
-                continue
             if tl and tl in corpus_lower:
                 continue
             findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"子用例 `{uc.use_case_name}` 提及角色 `{tok}` 未在实证角色快照或本轮源码中出现。"))

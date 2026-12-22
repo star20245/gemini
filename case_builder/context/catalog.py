@@ -32,13 +32,6 @@ class DictDefinition(BaseModel):
         }.get(self.source, self.source or "外部字典")
 
 
-class RuntimeConfigSpec(BaseModel):
-    key: str
-    description: str = ""
-    default_or_value: str = ""
-    source: str = "CONTEXT_SNAPSHOT"
-
-
 class MenuNode(BaseModel):
     menu_id: str
     parent_id: str = ""
@@ -59,13 +52,11 @@ class RoleBinding(BaseModel):
 
 
 class DictCatalog(BaseModel):
-    """Unified runtime metadata catalog for dictionaries, menus, roles, and runtime configs."""
+    """Unified runtime metadata catalog for dictionaries, menus, and roles."""
 
     dictionaries: Dict[str, DictDefinition] = Field(default_factory=dict)
-    runtime_configs: List[RuntimeConfigSpec] = Field(default_factory=list)
     menus: List[MenuNode] = Field(default_factory=list)
     roles: List[RoleBinding] = Field(default_factory=list)
-    unresolved_codes: Dict[str, List[str]] = Field(default_factory=dict)
 
     @staticmethod
     def anchor_slug(dict_code: str) -> str:
@@ -78,40 +69,6 @@ class DictCatalog(BaseModel):
             return self.dictionaries[code]
         cu = code.upper()
         return next((v for k, v in self.dictionaries.items() if k.upper() == cu), None)
-
-    def merge_from(self, other: "DictCatalog") -> None:
-        for code, defn in other.dictionaries.items():
-            ek = next((k for k in self.dictionaries if k.upper() == code.upper()), None)
-            if ek and not defn.dict_name:
-                defn = defn.model_copy(update={"dict_name": self.dictionaries[ek].dict_name})
-            self.dictionaries[ek or code] = defn
-        cfg_idx = {c.key: i for i, c in enumerate(self.runtime_configs)}
-        for cfg in other.runtime_configs:
-            if cfg.key in cfg_idx:
-                self.runtime_configs[cfg_idx[cfg.key]] = cfg
-            else:
-                cfg_idx[cfg.key] = len(self.runtime_configs)
-                self.runtime_configs.append(cfg)
-        m_idx = {(m.menu_id or f"{m.parent_id}:{m.menu_name}:{m.url}"): i for i, m in enumerate(self.menus)}
-        for m in other.menus:
-            mk = m.menu_id or f"{m.parent_id}:{m.menu_name}:{m.url}"
-            if mk in m_idx:
-                self.menus[m_idx[mk]] = m
-            else:
-                m_idx[mk] = len(self.menus)
-                self.menus.append(m)
-        r_idx = {(r.role_name.strip().lower(), r.role_code.strip().lower()): i for i, r in enumerate(self.roles)}
-        for r in other.roles:
-            rk = (r.role_name.strip().lower(), r.role_code.strip().lower())
-            if rk in r_idx:
-                prev = self.roles[r_idx[rk]]
-                self.roles[r_idx[rk]] = r.model_copy(update={
-                    "target_menus": list(dict.fromkeys(prev.target_menus + r.target_menus)),
-                    "permissions": list(dict.fromkeys(prev.permissions + r.permissions)),
-                })
-            else:
-                r_idx[rk] = len(self.roles)
-                self.roles.append(r)
 
     def match_menu_node(self, route_path: str, menu_code: str = "", entry_title: str = "") -> Optional[MenuNode]:
         if not self.menus:
@@ -299,9 +256,6 @@ def _load_snapshot(raw_path: str, project_root: str, catalog: DictCatalog, is_co
     if isinstance(data, dict) and (is_context or isinstance(data.get("dictionaries"), (dict, list))):
         if data.get("dictionaries") is not None:
             _ingest_snapshot_dicts(data["dictionaries"], catalog)
-        for cfg in data.get("runtime_configs") or []:
-            if isinstance(cfg, dict) and cfg.get("key"):
-                catalog.runtime_configs.append(RuntimeConfigSpec.model_validate(cfg))
         if data.get("menus"):
             _ingest_snapshot_menus(data["menus"], catalog)
         if isinstance(data.get("roles"), list):

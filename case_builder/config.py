@@ -46,7 +46,6 @@ class BackendSlicingSection(LLMBaseModel):
     max_slice_nodes: Optional[int] = None
     max_prompt_slice_chars: Optional[int] = None
     max_single_snippet_chars: Optional[int] = None
-    explore_backend: Optional[str] = None
 
 
 class ProgressivePolicy(LLMBaseModel):

@@ -90,19 +90,16 @@ class ProgressivePlanner:
             return True
         if len(matched) < policy.MIN_MATCHED_SLICES:
             return False
-        if hasattr(context_builder, "compute_fact_clusters"):
-            clusters = context_builder.compute_fact_clusters(ctx)
-            matched_clusters = [
-                [s for s, _ in items if s.matched]
-                for items in clusters.values()
-            ]
-            matched_clusters = [c for c in matched_clusters if c]
-            max_cluster_size = max((len(c) for c in matched_clusters), default=0)
-            if max_cluster_size >= policy.LARGE_CLUSTER_MIN:
-                return True
-            if len(matched_clusters) >= 2:
-                return True
-        elif len(matched) >= policy.LARGE_CLUSTER_MIN:
+        clusters = context_builder.progressive.compute_fact_clusters(ctx)
+        matched_clusters = [
+            [s for s, _ in items if s.matched]
+            for items in clusters.values()
+        ]
+        matched_clusters = [c for c in matched_clusters if c]
+        max_cluster_size = max((len(c) for c in matched_clusters), default=0)
+        if max_cluster_size >= policy.LARGE_CLUSTER_MIN:
+            return True
+        if len(matched_clusters) >= 2:
             return True
         if len(matched) >= policy.ALT_MIN_SLICES:
             d0_chars = sum(
@@ -386,12 +383,8 @@ class ProgressivePlanner:
         )
 
     def decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
-        fact_index = context_builder.build_lightweight_fact_index(ctx)
-        route_index = (
-            context_builder.progressive.build_route_index(ctx)
-            if hasattr(context_builder, "progressive")
-            else None
-        )
+        fact_index = context_builder.progressive.build_lightweight_fact_index(ctx)
+        route_index = context_builder.progressive.build_route_index(ctx)
         system_prompt = build_s1_decompose_prompt(self.policy.max_routes_per_unit)
         msgs = [
             {"role": "system", "content": system_prompt},

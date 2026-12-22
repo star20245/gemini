@@ -172,11 +172,16 @@ class ProgressiveProjector:
 
         if ctx.ui_rules.permissions:
             lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
-        if active_btns := [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]:
-            ordered_btns = sorted(
+        active_btns = [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
+        ordered_btns = (
+            sorted(
                 active_btns,
                 key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
             )
+            if active_btns
+            else []
+        )
+        if ordered_btns:
             seen_b: Set[Tuple[str, str, str]] = set()
             btn_items: List[str] = []
             for a in ordered_btns:
@@ -192,6 +197,27 @@ class ProgressiveProjector:
             lines.append(f"\n### 前端活跃交互入口清单 (纯跳转与弹窗入口按钮也须归属到对应动作单元)\n- {', '.join(shown_btns)}{suffix_b}")
         if ctx.referenced_dict_codes:
             lines.append(f"\n### 引用字典编码\n- {', '.join(f'`{d}`' for d in ctx.referenced_dict_codes[:20])}")
+
+        api_bound_actions = [a for a in ordered_btns if (a.api_ref or "").strip()]
+        route_norm = ctx.route_normalizer or builder.normalizer
+
+        def _bound_actions_suffix(slice_obj: BackendSlice, route_path: str) -> str:
+            if not api_bound_actions:
+                return ""
+            matched_labels: List[str] = []
+            seen_lbl: Set[Tuple[str, str]] = set()
+            for act in api_bound_actions:
+                if route_norm.routes_match(act.api_ref, route_path, method_b=slice_obj.route_method):
+                    nm = act.name.strip()
+                    ct = (act.container or "").strip() or (f"<{act.widget_tag.strip()}>" if (act.widget_tag or "").strip() else "")
+                    lk = (nm, ct)
+                    if lk not in seen_lbl:
+                        seen_lbl.add(lk)
+                        matched_labels.append(f"「{nm}」" + (f"({ct})" if ct else ""))
+            if not matched_labels:
+                return ""
+            extra = f" 等{len(matched_labels)}项" if len(matched_labels) > 3 else ""
+            return f" | 绑定按钮: {', '.join(matched_labels[:3])}{extra}"
 
         lines.append("\n### 后端路由与确定性模块簇地图 (按前端调用组件 × 后端模块预聚簇)")
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
@@ -216,15 +242,16 @@ class ProgressiveProjector:
                 rw = "WRITE" if is_write_slice(s) else "READ"
                 rpath = s.route_path or s.route_name
                 cs_txt = f" | 前端: {', '.join(callsites)}" if callsites else ""
+                btn_txt = _bound_actions_suffix(s, rpath)
                 if not s.matched:
-                    lines.append(f"- R{r_idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}")
+                    lines.append(f"- R{r_idx:02d} | [{rw}|外部] `{s.route_method} {rpath}`{cs_txt}{btn_txt}")
                     continue
                 deepest = self.select_representative_leaf(s)
                 leaf_txt = f" | 代表方法(d{deepest.depth}): {self.compact_module_label(deepest.file_path)}:{deepest.name}" if deepest else ""
                 tables = list(dict.fromkeys((ts.table_name or "").strip() for ts in s.table_schemas if (ts.table_name or "").strip()))[:4]
                 tbl_txt = f" | 表: {', '.join(tables)}" if tables else ""
                 lines.append(
-                    f"- R{r_idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {self.compact_module_label(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}"
+                    f"- R{r_idx:02d} | [{rw}] `{s.route_method} {rpath}` | 入口: {self.compact_module_label(s.controller_file)}:{s.controller_line}{leaf_txt}{tbl_txt}{cs_txt}{btn_txt}"
                 )
         return "\n".join(lines)
 
@@ -264,7 +291,7 @@ class ProgressiveProjector:
         """Build a self-contained EntryContext for one Behavior Unit via exact S0 route_ids and SourceBlockSpec."""
         builder = self._builder
         formatter = builder.formatter
-        normalizer = builder.normalizer
+        normalizer = ctx.route_normalizer or builder.normalizer
 
         route_index = self.build_route_index(ctx)
         unit_slices: List[BackendSlice] = []
@@ -331,8 +358,6 @@ class ProgressiveProjector:
         unit_snips = list(dict.fromkeys(
             sb.rendered_snippet for sb in unit_blocks if sb.rendered_snippet
         ))
-        if not unit_snips and ctx.ui_rules.raw_snippets and not any(sb.rendered_snippet for sb in ctx.ui_rules.source_blocks):
-            unit_snips = list(ctx.ui_rules.raw_snippets)
 
         unit_fe_set = {
             (sb.rel_path or "").replace("\\", "/").strip().lower()

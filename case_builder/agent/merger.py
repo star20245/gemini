@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from ..config import ProgressivePolicy
 from ..context.models import EntryContext
 from ..entities import (
     AccessControlSpec,
@@ -300,11 +299,8 @@ class AssetMerger:
         ctx: EntryContext,
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
         plan: PageBehaviorPlan,
-        *,
-        policy: Optional[ProgressivePolicy] = None,
     ) -> Tuple[FeatureAsset, CriticReport]:
         """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
-        _ = policy
         static_tables = [ts for bs in (ctx.backend_slices or []) for ts in (bs.table_schemas or [])]
 
         merged_rules: List[BusinessRuleEntity] = []

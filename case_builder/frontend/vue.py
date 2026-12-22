@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..workspace.repo_index import RepoIndex
 from ..utils import allocate_fair_budget, render_numbered_lines
 from . import js_ast, ui_markup
-from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIActionSpec, UIRules
+from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIRules
 
 logger = logging.getLogger(__name__)
 
@@ -76,22 +76,12 @@ class VueAdapter(IClientAdapter):
             routed_components_by_root=self._routed_components_by_root,
         )
 
-    def with_routed_components(self, routed_components: Optional[Dict[str, Tuple[str, str]]]) -> "IClientAdapter":
-        merged = dict(self._routed_components_by_root)
-        if routed_components is not None:
-            merged["*"] = dict(routed_components)
-        return type(self)(
-            dialect_profile=self.dialect_profile,
-            repo_index=self._injected_index,
-            routed_components_by_root=merged,
-        )
-
     def _index_for(self, client_root: str) -> RepoIndex:
         if self._injected_index is not None and os.path.abspath(self._injected_index.root) == os.path.abspath(client_root):
             return self._injected_index
         return RepoIndex(client_root)
 
-    def _read_text(self, client_root: str, full_path: str) -> str:
+    def _read_text(self, full_path: str) -> str:
         if self._injected_index is not None:
             txt = self._injected_index.read_text(full_path)
             if txt is not None:
@@ -147,7 +137,7 @@ class VueAdapter(IClientAdapter):
         if cached is not None:
             return cached
         full = os.path.join(client_root, widget_rel)
-        text = self._read_text(client_root, full) if os.path.isfile(full) else ""
+        text = self._read_text(full) if os.path.isfile(full) else ""
         tpl_blocks = self._extract_tag_blocks_with_lines(text, "template")
         if tpl_blocks:
             t_start, t_lines = tpl_blocks[0]
@@ -217,11 +207,9 @@ class VueAdapter(IClientAdapter):
         return list(getattr(rd, "api_prefix_var_names", None) or []) if rd else []
 
     @staticmethod
-    def _extract_script_block(content: str, *, component: bool = False) -> str:
+    def _extract_script_block(content: str) -> str:
         blocks = re.findall(r"<script[^>]*>([\s\S]*?)</script>", content or "", re.IGNORECASE)
-        if blocks or component:
-            return "\n\n".join(blocks)
-        return content or ""
+        return "\n\n".join(blocks) if blocks else (content or "")
 
     @staticmethod
     def _extract_tag_blocks_with_lines(content: str, tag: str) -> List[Tuple[int, List[str]]]:
@@ -299,7 +287,7 @@ class VueAdapter(IClientAdapter):
             if fl.endswith(".vue"):
                 if "/mixins/" in rel.lower():
                     continue
-                txt = self._read_text(client_root, full)
+                txt = self._read_text(full)
                 if "<component" in txt and "is=" in txt and len(txt) < 1200:
                     continue
                 rk = 1 if ("views/business" in rel.lower() or "views/pages" in rel.lower()) else (
@@ -315,7 +303,7 @@ class VueAdapter(IClientAdapter):
                 "main" in fl or "component" in rel.lower() or "plugin" in rel.lower() or "global" in fl
                 or any(fnmatch.fnmatch(rel, pat) for pat in barrel_globs)
             ):
-                txt = self._read_text(client_root, full)
+                txt = self._read_text(full)
                 cur_dir = os.path.dirname(full)
                 var_to_rel: Dict[str, str] = {}
                 for alias, mod in js_ast.extract_es_imports_ast(txt)["default_or_ns"]:
@@ -345,7 +333,7 @@ class VueAdapter(IClientAdapter):
     def _get_routed_map(self, client_root: str) -> Dict[str, Tuple[str, str]]:
         abs_root = os.path.abspath(client_root)
         with self._cache_lock:
-            return dict(self._routed_components_by_root.get(abs_root) or self._routed_components_by_root.get("*") or {})
+            return dict(self._routed_components_by_root.get(abs_root) or {})
 
     def _collect_child_vue_components(self, client_root: str, comp_rel: str, max_depth: int = 2) -> List[str]:
         children, _refs = self._collect_child_vue_components_scoped(
@@ -391,7 +379,7 @@ class VueAdapter(IClientAdapter):
             cur_full = os.path.join(client_root, cur_rel)
             if not os.path.isfile(cur_full):
                 continue
-            content = self._read_text(client_root, cur_full)
+            content = self._read_text(cur_full)
             cur_dir = os.path.dirname(cur_full)
             script_src = self._extract_script_block(content)
             tpl_blocks = self._extract_tag_blocks_with_lines(content, "template")
@@ -488,7 +476,7 @@ class VueAdapter(IClientAdapter):
             router_files = [f.abs_path for f in idx.all_files(exts=(".js", ".ts")) if "router" in f.rel_path.lower()]
 
         for rf in router_files:
-            content = self._read_text(client_root, rf)
+            content = self._read_text(rf)
             if not content:
                 continue
             rdir = os.path.dirname(rf)
@@ -630,7 +618,7 @@ class VueAdapter(IClientAdapter):
         )
         rules.aggregated_components = child_rels
         rules.child_entry_refs = child_entry_refs
-        entry_full_text = self._read_text(client_root, full_comp)
+        entry_full_text = self._read_text(full_comp)
         entry_raw = entry_full_text[:2048]
         ui_d = self._get_ui_dialect()
         if not child_rels and not child_entry_refs and len(entry_full_text) < 1800:
@@ -658,7 +646,7 @@ class VueAdapter(IClientAdapter):
             if not os.path.isfile(vfull) or vfull in seen:
                 continue
             seen.add(vfull)
-            comp_content = self._read_text(client_root, vfull)
+            comp_content = self._read_text(vfull)
             tpl_blocks = self._extract_tag_blocks_with_lines(comp_content, "template")
             comp_items.append((vrel, vfull, comp_content, tpl_blocks))
 
@@ -690,7 +678,7 @@ class VueAdapter(IClientAdapter):
                 ep = os.path.join(vdir, ename)
                 if os.path.isfile(ep) and ep not in seen:
                     seen.add(ep)
-                    self._extract_dict_and_permission_refs(self._read_text(client_root, ep), rules)
+                    self._extract_dict_and_permission_refs(self._read_text(ep), rules)
 
             limit = 8000 if (vrel == component_path or vrel in promoted) else 4000
             norm_vrel = vrel.replace("\\", "/")
@@ -761,7 +749,7 @@ class VueAdapter(IClientAdapter):
                     tag = f"### 配置文件 ({erel})"
                     if any(tag in s for s in rules.raw_snippets):
                         continue
-                    clines = self._read_text(client_root, ep).splitlines()
+                    clines = self._read_text(ep).splitlines()
                     c_start = 1
                     while clines and not clines[0].strip():
                         clines.pop(0)
@@ -781,9 +769,6 @@ class VueAdapter(IClientAdapter):
                             rendered_snippet=cfg_snippet,
                         ))
         return rules
-
-    def extract_network_calls(self, client_root: str, component_path: str) -> List[NetworkCall]:
-        return self.extract_network_calls_with_unresolved(client_root, component_path)[0]
 
     def extract_network_calls_with_unresolved(self, client_root: str, component_path: str) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
         calls: List[NetworkCall] = []
@@ -840,7 +825,7 @@ class VueAdapter(IClientAdapter):
                 if not afull:
                     continue
                 arel = os.path.relpath(afull, client_root).replace("\\", "/")
-                acontent = self._read_text(client_root, afull)
+                acontent = self._read_text(afull)
                 parsed_map, missing_exports = js_ast.resolve_api_module_calls(
                     acontent,
                     fns,
@@ -859,7 +844,7 @@ class VueAdapter(IClientAdapter):
             vfull = os.path.join(client_root, vrel)
             if not os.path.isfile(vfull):
                 continue
-            comp = self._read_text(client_root, vfull)
+            comp = self._read_text(vfull)
             for m in re.finditer(r'(?:url|action)\s*=\s*[\'"`]([^\'"`]+)[\'"`]', comp):
                 if m.group(1).strip().startswith("/"):
                     calls.append(NetworkCall(method="POST", path=m.group(1).strip(), callee_name="template_url", api_file=vrel))
@@ -871,7 +856,7 @@ class VueAdapter(IClientAdapter):
             for sm in re.finditer(r"store\.dispatch\s*\(\s*['\"`]([A-Za-z_]\w*)/([A-Za-z_]\w*)['\"`]", comp):
                 sfile = self._resolve_file(client_root, os.path.join(client_root, "src", "store", "modules"), sm.group(1), (".js", ".ts", f"{os.sep}index.js", f"{os.sep}index.ts"))
                 if sfile:
-                    _scan_api_imports(self._read_text(client_root, sfile), os.path.dirname(sfile))
+                    _scan_api_imports(self._read_text(sfile), os.path.dirname(sfile))
 
         unique: List[NetworkCall] = []
         seen_k: Set[str] = set()
@@ -900,7 +885,7 @@ class VueAdapter(IClientAdapter):
         full = os.path.join(client_root, rel_path)
         if not os.path.isfile(full):
             return ""
-        text = self._read_text(client_root, full)
+        text = self._read_text(full)
         if not text:
             return ""
         titles: List[str] = []

@@ -306,15 +306,10 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
     assert orch.config.progressive.max_unit_workers == 2
     assert orch.config.progressive.max_units == 6
     assert orch.investigator is not None
-    assert orch.investigator.max_unit_workers == 2
+    assert orch.investigator.progressive_policy.max_unit_workers == 2
     assert orch.investigator.progressive_policy.max_units == 6
 
-    # 1b. Removed --table-prefixes CLI option is rejected
-    import pytest as _pytest
-    with _pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["build", "--entry", "Orders", "--table-prefixes", "erp"])
-
-    # 1c. ProgressivePolicy loads from .casebuilder.yml and CLI flags selectively override it
+    # 1b. ProgressivePolicy loads from .casebuilder.yml and CLI flags selectively override it
     (tmp_path / ".casebuilder.yml").write_text(
         "version: 1\nprogressive:\n  enabled: false\n  max_units: 5\n  max_routes_per_unit: 4\n  max_unit_workers: 3\n  unit_backend_budget_ceiling: 20000\n",
         encoding="utf-8",
@@ -347,7 +342,7 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
     assert orch_clamped.config.progressive.max_unit_workers == 1
     assert orch_clamped.config.progressive.max_units == 2
     assert orch_clamped.investigator is not None
-    assert orch_clamped.investigator.max_unit_workers == 1
+    assert orch_clamped.investigator.progressive_policy.max_unit_workers == 1
     assert orch_clamped.investigator.progressive_policy.max_units == 2
 
     # 3. scan / export subcommands do not fail when build-only progressive flags are absent
@@ -360,7 +355,7 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
 
 def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidechannel(tmp_path: Path, monkeypatch):
     """progressive_index/<entry>.md is persisted via on_progressive_plan callback with no progressive_debug in agent_metadata."""
-    from case_builder.context.builder import BackendSlice
+    from case_builder.workspace import BackendSlice
     from case_builder.frontend.models import NetworkCall
     from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 

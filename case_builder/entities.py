@@ -26,16 +26,6 @@ class AccessControlSpec(LLMBaseModel):
     data_scope: str = Field(default="", description="数据权限范围 (如全量/按机构部门隔离)")
 
 
-class FieldDictionaryEntity(LLMBaseModel):
-    label: str = Field(description="字段中文名")
-    prop: str = Field(default="", description="字段英文名/prop")
-    widget_type: str = Field(default="", description="控件类型 (text/select/radio/tree/date等)")
-    required: bool = Field(default=False, description="是否必填")
-    dict_code: str = Field(default="", description="关联系统字典编码")
-    constraints_or_dict: str = Field(default="", description="长度/格式/字典码/枚举选项说明")
-    display_scope: str = Field(default="", description="展示范围 (表单/列表/查询)")
-
-
 class TableSchemaEntity(LLMBaseModel):
     table_name: str = Field(description="数据库表名")
     entity_name: str = Field(default="", description="关联实体/DTO/Mapper")
@@ -136,8 +126,8 @@ class DraftBusinessRuleEntity(LLMBaseModel):
 
 class BusinessRuleEntity(DraftBusinessRuleEntity):
     anchor: Optional[CodeAnchor] = Field(default=None, description="系统解析的结构化锚点")
-    verification_tier: Literal["ANCHOR", "SEMANTIC", "EXECUTED", "INFERRED"] = Field(
-        default="ANCHOR", description="实证等级: ANCHOR | SEMANTIC | EXECUTED | INFERRED"
+    verification_tier: Literal["ANCHOR", "SEMANTIC", "INFERRED"] = Field(
+        default="ANCHOR", description="实证等级: ANCHOR | SEMANTIC | INFERRED"
     )
 
     @model_validator(mode="before")
@@ -294,12 +284,6 @@ class SrsDraftOutput(LLMBaseModel):
         return FeatureAsset.model_validate(self.model_dump())
 
 
-class FullFeatureDraftOutput(SrsDraftOutput):
-    """LLM output schema for single-pass full mode, combining SRS and E2E test cases."""
-
-    test_cases: List[TestCaseEntity] = Field(default_factory=list, description="按当前范围操作规模精炼覆盖四类维度的端到端测试用例")
-
-
 class FeaturePatchOutput(LLMBaseModel):
     """Minimal incremental patch schema used on Critic/Semantic rejection retries."""
 
@@ -389,10 +373,10 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
     return merged, changed_rules, body_changed
 
 
-class FeatureAsset(FullFeatureDraftOutput):
+class FeatureAsset(SrsDraftOutput):
     """Persisted feature asset with deterministic enrichments and verification metadata."""
 
     business_rules: List[BusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")
+    test_cases: List[TestCaseEntity] = Field(default_factory=list, description="端到端测试用例")
     menu_breadcrumb: str = Field(default="", description="完整多级菜单路径")
-    data_dictionary: List[FieldDictionaryEntity] = Field(default_factory=list, description="前端表单/列表字段字典")
     agent_metadata: Dict[str, Any] = Field(default_factory=dict, description="实证门禁与执行元数据")

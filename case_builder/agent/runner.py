@@ -24,14 +24,12 @@ from ..llm.schema import format_validation_error
 from ..utils import clamp_budget
 from .critic import CriticFinding, CriticReport, verify_asset
 from .ledger import SourceLedger
-from .loop import AgentLoop, GateResult, LoopResult
+from .loop import AgentLoop, GateResult
 from .merger import AssetMerger
 from .planner import ProgressivePlanner
 from .prompts import (
     SRS_SYSTEM_PROMPT,
     STAGE2_FOLLOWUP_PROMPT,
-    _S1_DECOMPOSE_SYSTEM_PROMPT,
-    _SHARED_EXAMPLES,
     _build_stage2_prompt,
     serialize_srs_for_stage2,
 )
@@ -63,7 +61,6 @@ class FeatureInvestigator:
         semantic_critic: str = "strict",
         verifier_provider: Optional[IModelProvider] = None,
         include_user_rules: Optional[bool] = None,
-        max_unit_workers: Optional[int] = None,
         progressive_policy: Optional[ProgressivePolicy] = None,
     ) -> None:
         self.provider = provider
@@ -73,14 +70,7 @@ class FeatureInvestigator:
         normalized_sem = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = normalized_sem if normalized_sem in ("strict", "warn", "off") else "strict"
         self.include_user_rules = include_user_rules
-
-        base_policy = progressive_policy or ProgressivePolicy()
-        if max_unit_workers is not None:
-            base_policy = base_policy.model_copy(
-                update={"max_unit_workers": max(1, int(max_unit_workers))}
-            )
-        self.progressive_policy = base_policy
-        self.max_unit_workers = self.progressive_policy.max_unit_workers
+        self.progressive_policy = progressive_policy or ProgressivePolicy()
         self.planner = ProgressivePlanner(provider, self.progressive_policy)
 
     @staticmethod
@@ -103,13 +93,6 @@ class FeatureInvestigator:
 
     def _should_decompose(self, ctx: EntryContext, context_builder: Optional[Any]) -> bool:
         return self.planner.should_decompose(ctx, context_builder, max_steps=self.max_steps)
-
-    def _decompose_behavior_units(
-        self,
-        ctx: EntryContext,
-        context_builder: Any,
-    ) -> Tuple[Optional[PageBehaviorPlan], str]:
-        return self.planner.decompose_behavior_units(ctx, context_builder)
 
     def _investigate_progressive(
         self,
@@ -147,7 +130,7 @@ class FeatureInvestigator:
                 for j, s in enumerate(plan.units)
                 if j != u_idx
             )
-            u_ctx = context_builder.build_unit_context(
+            u_ctx = context_builder.progressive.build_unit_context(
                 ctx,
                 unit_id=u.unit_id,
                 unit_name=u.unit_name,
@@ -189,7 +172,7 @@ class FeatureInvestigator:
             return u, u_asset, u_rep
 
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]] = []
-        with ThreadPoolExecutor(max_workers=min(self.max_unit_workers, len(plan.units))) as pool:
+        with ThreadPoolExecutor(max_workers=min(self.progressive_policy.max_unit_workers, len(plan.units))) as pool:
             futs = [
                 (plan.units[idx], pool.submit(contextvars.copy_context().run, _run_unit, idx))
                 for idx in range(len(plan.units))
@@ -213,12 +196,7 @@ class FeatureInvestigator:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
                 toolkit.ledger.register(obs, origin="tool")
 
-        return AssetMerger.merge_unit_assets(
-            ctx,
-            unit_results,
-            plan,
-            policy=self.progressive_policy,
-        )
+        return AssetMerger.merge_unit_assets(ctx, unit_results, plan)
 
     def _run_stage2(
         self,
@@ -596,13 +574,6 @@ class FeatureInvestigator:
 
 
 __all__ = [
-    "AgentLoop",
     "FeatureInvestigator",
-    "GateResult",
-    "LoopResult",
     "ProgressivePlanCallback",
-    "SRS_SYSTEM_PROMPT",
-    "STAGE2_FOLLOWUP_PROMPT",
-    "_S1_DECOMPOSE_SYSTEM_PROMPT",
-    "_SHARED_EXAMPLES",
 ]

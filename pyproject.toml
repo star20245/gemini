@@ -19,7 +19,6 @@ dependencies = [
 
 [project.scripts]
 code2req = "case_builder.cli:main"
-case-builder = "case_builder.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["case_builder*"]

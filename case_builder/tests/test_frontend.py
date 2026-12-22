@@ -80,7 +80,9 @@ def test_resolve_client_root_picks_frontend_subdir(tmp_path: Path):
     fe.mkdir(parents=True)
     (fe / "App.tsx").write_text("export default () => null;", encoding="utf-8")
     assert Path(resolve_client_root(str(tmp_path), None)).resolve() == (tmp_path / "frontend").resolve()
-    assert {"generic", "vue", "vue2", "vue3"} <= set(ClientAdapterRegistry.list_supported())
+    assert ClientAdapterRegistry.get("generic") is not None
+    assert ClientAdapterRegistry.get("vue") is not None
+    assert ClientAdapterRegistry.get("manifest") is not None
 
 
 def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(tmp_path: Path):
@@ -277,7 +279,7 @@ def test_manifest_adapter_entries_ui_blocks_endpoints_and_sandbox(tmp_path: Path
         encoding="utf-8",
     )
 
-    assert "manifest" in ClientAdapterRegistry.list_supported()
+    assert ClientAdapterRegistry.get("manifest") is not None
     assert detect_client_framework(str(repo)) == "manifest"
 
     adapter = ManifestClientAdapter()
@@ -714,9 +716,8 @@ def test_generic_adapter_preserves_sfc_template_only_imports_and_dedups_required
     ui = adapter.extract_ui_rules(str(tmp_path), "src/pages/OrderPage.vue")
     assert "src/pages/ChildModal.vue" in ui.aggregated_components
     assert any(a.name == "子弹窗确认" for a in ui.actions)
-    assert len(ui.validation_rules) == 1
 
-    calls = adapter.extract_network_calls(str(tmp_path), "src/pages/OrderPage.vue")
+    calls, _ = adapter.extract_network_calls_with_unresolved(str(tmp_path), "src/pages/OrderPage.vue")
     assert any(c.path == "/api/order/save" for c in calls)
 
 

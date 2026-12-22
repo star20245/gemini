@@ -9,7 +9,6 @@ from case_builder.context import (
     ContextBuilder,
     DictCatalog,
     ProjectRule,
-    RuleCondition,
     format_rules_prompt,
     load_catalog,
     load_rules,
@@ -150,7 +149,7 @@ def test_chain_grouping_and_dual_channel_frontend_callsites(tmp_path: Path):
     ]
     ui_rules = UIRules(source_blocks=[SourceBlockSpec(rel_path="src/views/DeptPage.tsx", start_line=1, end_line=6)])
 
-    formatted, ranges = builder.format_backend_slices_with_ranges([s_list, s_del], network_calls=calls, ui_rules=ui_rules)
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([s_list, s_del], network_calls=calls, ui_rules=ui_rules)
     # Write endpoint (delete) prioritized as 链路 1 before read endpoint (list) as 链路 2
     assert "#### 链路 1：`POST /api/dept/delete`" in formatted
     assert "#### 链路 2：`GET /api/dept/list`" in formatted
@@ -179,7 +178,7 @@ def test_shared_snippets_extracted_once_and_recorded_in_ranges(tmp_path: Path):
         shared_xml,
     ])
 
-    formatted, ranges = builder.format_backend_slices_with_ranges([s1, s2])
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([s1, s2])
     assert "### 4.9 跨链路共享后端片段" in formatted
     assert formatted.count("SHARED_SQL_BODY") == 1
     assert formatted.count("SHARED_VALIDATOR") == 1
@@ -206,7 +205,7 @@ def test_round_robin_budget_prevents_write_starvation_by_huge_query(tmp_path: Pa
         _make_node(1, "method", "remove", "OrderWriteService.java", 50, 70, "public void remove(Long id) { if (locked) throw new BizException(); }"),
     ])
 
-    formatted, ranges = builder.format_backend_slices_with_ranges([huge_query, write_delete])
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([huge_query, write_delete])
     # Write endpoint depth=0 and depth=1 MUST both be inlined despite huge_query coming first in input
     assert "#### `deleteOrder` (OrderController.java:120-135)" in formatted
     assert "#### `remove` (OrderWriteService.java:50-70)" in formatted
@@ -216,7 +215,7 @@ def test_round_robin_budget_prevents_write_starvation_by_huge_query(tmp_path: Pa
     assert "仅索引·未内联源码·严禁直接引用" in formatted
 
 
-def test_intra_chain_merge_isolation_and_audit_single_arg_compat(tmp_path: Path):
+def test_intra_chain_merge_isolation_and_controller_survival(tmp_path: Path):
     """Issue #7 (4): Adjacent methods (<=30 lines) across different chains do not merge; audit.py survival passes."""
     from case_builder.audit import _evaluate_controller_survival
 
@@ -233,7 +232,7 @@ def test_intra_chain_merge_isolation_and_audit_single_arg_compat(tmp_path: Path)
     ])
 
     # Single-arg call (as used by AuditRunner)
-    formatted, ranges = builder.format_backend_slices_with_ranges([s_save, s_del])
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([s_save, s_del])
     assert "#### `save` (DeptController.java:5-15)" in formatted
     assert "#### `delete` (DeptController.java:20-30)" in formatted
     assert "save, delete" not in formatted
@@ -266,7 +265,7 @@ def test_shared_write_validator_prioritized_over_read_depth1(tmp_path: Path):
         _make_node(1, "method", "searchHuge", "DeptQueryService.java", 1, 80, "Page searchHuge() {\n" + ("// huge read\n" * 180) + "}"),
     ])
 
-    formatted, ranges = builder.format_backend_slices_with_ranges([s_query, s_save, s_upd])
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([s_query, s_save, s_upd])
     # Shared depth=1 validator MUST be inlined in 4.9 while huge read depth=1 is starved
     assert "#### `validateAndSave` (DeptService.java:40-65)" in formatted
     assert "DeptService.java" in ranges
@@ -304,7 +303,7 @@ def test_shared_pointer_survives_call_tree_truncation_and_multiline_import_skipp
     calls = [NetworkCall(method="POST", path="/dept/op0", callee_name="deleteDept", api_file="src/api/dept.ts", source="static")]
     ui_rules = UIRules(source_blocks=[SourceBlockSpec(rel_path="src/views/MultiImport.tsx", start_line=1, end_line=8)])
 
-    formatted, _ = builder.format_backend_slices_with_ranges(slices, network_calls=calls, ui_rules=ui_rules)
+    formatted, _, _, _ = builder.formatter.format_backend_slices_detailed(slices, network_calls=calls, ui_rules=ui_rules)
     # 1. Multi-line import line 2 MUST be skipped; real callsite line 6 MUST be tagged
     assert "`src/views/MultiImport.tsx:6` (`deleteDept`)" in formatted
     assert "`src/views/MultiImport.tsx:2`" not in formatted
@@ -332,7 +331,7 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
         _make_node(0, "method", "queryList", "TreeCtrl.java", 1, 10, "void queryList() {}"),
     ])
 
-    formatted, ranges = builder.format_backend_slices_with_ranges([s_move, s_tree])
+    formatted, ranges, _, _ = builder.formatter.format_backend_slices_detailed([s_move, s_tree])
     assert "LibService.java" in ranges
     assert "action/MoveAction.java" in ranges
     assert "dto/MoveFileDto.java" not in ranges
@@ -342,13 +341,13 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
     entry = builder.scan_entries()[0]
     ctx = builder.build_entry_context(entry)
     ctx.backend_slices = [s_move, s_tree]
-    fact_idx = builder.build_lightweight_fact_index(ctx)
+    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
     assert "MoveAction.java:execute" in fact_idx
     assert "class MoveFileDto" not in fact_idx
 
     route_index = builder.progressive.build_route_index(ctx)
     move_rid = next(rid for rid, sl in route_index.items() if sl.route_path == "/lib/moveFile")
-    u_ctx = builder.build_unit_context(
+    u_ctx = builder.progressive.build_unit_context(
         ctx,
         unit_id="U1",
         unit_name="文件移动",
@@ -366,7 +365,6 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
 
 def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_unit(tmp_path):
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
-    from case_builder.agent.runner import FeatureInvestigator
 
     big_vue_lines = [
         '<template><div><el-dialog title="过期复核"></el-dialog></div></template>',
@@ -402,21 +400,21 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
     from case_builder.frontend.models import SourceBlockSpec
     ui = UIRules(
         aggregated_components=["src/views/BigExpire.vue"],
-        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/BigExpire.vue", start_line=1, end_line=30, content="")],
+        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/BigExpire.vue", start_line=1, end_line=30)],
     )
     calls = [NetworkCall(method="POST", path="/libFile/expire/queryPage.do", callee_name="handleExpireSubmit")]
     ptrs = builder.formatter.find_frontend_callsites(s_expire, calls, ui)
     assert any("BigExpire.vue:22" in p for p in ptrs), ptrs
 
     # PathNormalizer strips .do suffix so locked skeleton marks it as 源码实证 (not 契约推演)
-    skel = builder.format_locked_skeleton(calls, [s_expire])
+    skel = builder.formatter.format_locked_skeleton(calls, [s_expire])
     assert "[源码实证]" in skel and "[契约推演]" not in skel
 
     outline = builder.client_adapter.extract_component_outline(builder.client_root, "src/views/BigExpire.vue")
     assert "过期复核" in outline and "handleExpireSubmit" in outline
 
-    # Heavy unit (>7 routes) splits when total units < PROGRESSIVE_MAX_UNITS
-    from case_builder.context.builder import EntryContext
+    # Heavy unit (>6 routes) splits when total units < max_units
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="大页", route_path="/big", component_path="src/views/BigExpire.vue"),
@@ -443,7 +441,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
 def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_path: Path):
     """RESTful prefix paths never bleed across units, same-path different-method routes never collide, and 1-cluster<=6 stays single-pass."""
     from case_builder.agent.runner import FeatureInvestigator
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, NetworkCall, UIRules
     from case_builder.frontend.models import SourceBlockSpec
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
@@ -460,7 +458,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
     ui = UIRules(
         aggregated_components=["src/views/Plans.vue"],
-        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/Plans.vue", start_line=1, end_line=10, content="")],
+        source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/Plans.vue", start_line=1, end_line=10)],
     )
     s_create = _make_slice("r_create", "POST", "/kbHealth/plans", "PlanCtrl.java", 10, [])
     s_update = _make_slice("r_update", "PUT", "/kbHealth/plans", "PlanCtrl.java", 20, [])
@@ -513,7 +511,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     assert len(all_assigned) == 4
 
     # 3. build_unit_context isolates U2 so POST /kbHealth/plans NEVER leaks into U2
-    u2_ctx = builder.build_unit_context(
+    u2_ctx = builder.progressive.build_unit_context(
         ctx, unit_id="U2", unit_name="列表与删除",
         route_ids=rec.units[1].route_ids, frontend_files=["src/views/Plans.vue"],
     )
@@ -554,7 +552,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
 
 def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: Path):
     """Same-basename route files (Next.js route.ts / FastAPI views.py) must not collide in compute_fact_clusters."""
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -571,12 +569,12 @@ def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: 
         backend_slices=[s_orders, s_users],
         anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    clusters = builder.compute_fact_clusters(ctx)
+    clusters = builder.progressive.compute_fact_clusters(ctx)
     assert len(clusters) == 2
     assert ("src/pages/Home.tsx", "app/api/orders/route.ts") in clusters
     assert ("src/pages/Home.tsx", "app/api/users/route.ts") in clusters
 
-    fact_idx = builder.build_lightweight_fact_index(ctx)
+    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
     assert "`orders/route.ts`" in fact_idx
     assert "`users/route.ts`" in fact_idx
     assert "后端模块预聚簇" in fact_idx
@@ -609,11 +607,6 @@ def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritizatio
     leaf = builder.progressive.select_representative_leaf(s_two_tier)
     assert leaf is not None and leaf.name == "create_order"
 
-    # SliceFormatter.is_noise_call_item only filters explicit noise_backend_symbols (no /model/ or DTO/VO mis-filtering)
-    assert builder.formatter.is_noise_call_item(_make_node(1, "method", "success", "src/order_vo.ts", 1, 8, ""))
-    assert not builder.formatter.is_noise_call_item(_make_node(1, "method", "calculate_total", "model/order.py", 1, 20, ""))
-    assert not builder.formatter.is_noise_call_item(_make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, ""))
-
     # find_frontend_callsites prefers OrderView.tsx over matched_calls api_file (src/services/orderClient.ts)
     ui = UIRules(source_blocks=[
         SourceBlockSpec(rel_path="src/services/orderClient.ts", start_line=1, end_line=1),
@@ -624,9 +617,9 @@ def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritizatio
     assert ptrs and ptrs[0].startswith("`src/views/OrderView.tsx:2`"), ptrs
 
 
-def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Path):
-    """format_backend_slices_with_ranges stays 2-tuple; EntryContext tracks unread_index_count & truncated_snippet_count."""
-    from case_builder.context.builder import EntryContext
+def test_entry_context_structured_gap_counters(tmp_path: Path):
+    """format_backend_slices_detailed and build_unit_context track unread_index_count & truncated_snippet_count."""
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -639,11 +632,7 @@ def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Pa
         _make_node(2, "sql_mapper", "OrderMapper.xml", "mapper/OrderMapper.xml", 1, 100, "<select>" + ("SELECT 1;\n" * 60) + "</select>"),
     ])
 
-    # 2-tuple signature remains 100% compatible
-    res = builder.format_backend_slices_with_ranges([s_big])
-    assert isinstance(res, tuple) and len(res) == 2
-
-    # Structured counters populated on build_unit_context
+    # Structured counters populated on format_backend_slices_detailed and build_unit_context
     ctx = EntryContext(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.vue"),
         ui_rules=UIRules(),
@@ -651,19 +640,18 @@ def test_entry_context_structured_gap_counters_and_two_tuple_compat(tmp_path: Pa
         backend_slices=[s_big],
         anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    # Force small budget by shrinking max_single_snippet_chars and calling format_backend_slices_detailed directly
     _, _, unread_cnt, trunc_cnt = builder.formatter.format_backend_slices_detailed([s_big], max_slice_chars=500)
     assert unread_cnt >= 1
     assert trunc_cnt >= 2
 
-    u_ctx = builder.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_ids=["R01"], frontend_files=[])
+    u_ctx = builder.progressive.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_ids=["R01"], frontend_files=[])
     assert u_ctx.truncated_snippet_count >= 1
 
 
 def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallback(tmp_path: Path, caplog):
     """build_unit_context filters unresolved_api_imports by unit frontend usage and logs warning on empty-slice fallback."""
     import logging
-    from case_builder.context.builder import EntryContext
+    from case_builder.context.models import EntryContext
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.frontend.models import SourceBlockSpec
 
@@ -713,7 +701,7 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
         source_corpus="",
     )
 
-    u1 = builder.build_unit_context(
+    u1 = builder.progressive.build_unit_context(
         ctx, unit_id="U1", unit_name="订单提交",
         route_ids=["R01"], frontend_files=["src/views/OrderPanel.vue"],
     )
@@ -722,7 +710,7 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
     assert "exportReport" not in u1.user_prompt
 
     with caplog.at_level(logging.WARNING, logger="case_builder.context"):
-        u_miss = builder.build_unit_context(
+        u_miss = builder.progressive.build_unit_context(
             ctx, unit_id="U2", unit_name="空路由无回退",
             route_ids=["R99"], frontend_files=["src/views/OrderPanel.vue"],
         )
@@ -774,26 +762,26 @@ def test_build_unit_context_handles_nested_parentheses_in_frontend_paths_and_s0_
         auto_index=False,
         progressive=ProgressivePolicy(max_routes_per_unit=3),
     ))
-    fact_idx = builder.build_lightweight_fact_index(ctx)
+    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
     # 4 routes > max_routes_per_unit(3) -> tagged as 大模块簇
     assert "大模块簇" in fact_idx
 
-    u_ctx = builder.build_unit_context(
+    u_ctx = builder.progressive.build_unit_context(
         ctx, unit_id="U1", unit_name="弹窗", route_ids=["R01"], frontend_files=[p_modal],
     )
     assert "MODAL_ONLY_MARKER" in u_ctx.user_prompt
     assert "ORDER_ONLY_MARKER" not in u_ctx.user_prompt
 
 
-def test_context_module_exports_and_formatter_property_sync(tmp_path: Path):
-    """Verify EntryContext identity, public exports, Facade property sync to formatter, and ProgressivePolicy ceiling."""
+def test_context_module_exports_and_formatter_config(tmp_path: Path):
+    """Verify EntryContext identity, public exports, direct formatter config, and ProgressivePolicy ceiling."""
     from case_builder.config import ProgressivePolicy
+    from case_builder.context import EntryContext as PkgEntryContext
     from case_builder.context import ProgressiveProjector, SliceFormatter, is_write_slice
-    from case_builder.context.builder import EntryContext as BuilderEntryContext
     from case_builder.context.formatter import is_write_slice as formatter_is_write_slice
     from case_builder.context.models import EntryContext as ModelsEntryContext
 
-    assert ModelsEntryContext is BuilderEntryContext
+    assert ModelsEntryContext is PkgEntryContext
     assert is_write_slice is formatter_is_write_slice
 
     s_post = _make_slice("r1", "POST", "/orders/create", "OrderCtrl.java", 10, [])

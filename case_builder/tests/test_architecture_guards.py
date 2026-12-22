@@ -205,3 +205,124 @@ def test_ui_markup_has_no_project_or_uilib_hardcoding():
     ):
         assert forbidden not in low, f"UI-library or project token {forbidden!r} leaked into ui_markup.py"
 
+
+def test_no_compat_reexports_or_builder_facades():
+    """Prevent compat re-export shims, Builder delegation facades, and deleted dead APIs from creeping back."""
+    # 1. llm/__init__.py must never re-export entities; production code must import entities directly
+    llm_init_tree = ast.parse((ROOT / "llm" / "__init__.py").read_text(encoding="utf-8"))
+    for node in ast.walk(llm_init_tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("entities"):
+            raise AssertionError("llm/__init__.py must not re-export symbols from entities")
+    llm_exports: set[str] = set()
+    for node in llm_init_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                    llm_exports = {
+                        elt.value for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+    entities_tree = ast.parse((ROOT / "entities.py").read_text(encoding="utf-8"))
+    entity_defs = {
+        n.name for n in entities_tree.body
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef))
+    }
+    assert not (llm_exports & entity_defs), (
+        f"llm/__init__.py __all__ must not list entities symbols: {sorted(llm_exports & entity_defs)}"
+    )
+    entity_names = {"FeatureAsset", "SrsDraftOutput", "CRITIC_GATE_VERSION", "BusinessRuleEntity", "TestCaseEntity"}
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "") in ("llm", "case_builder.llm"):
+                imported = {a.name for a in node.names}
+                overlap = imported & entity_names
+                assert not overlap, f"{py}:{node.lineno} imports entities {sorted(overlap)} via llm compat shim"
+
+    # 2. agent/runner.py must not re-export loop/prompt internals or accept redundant max_unit_workers
+    runner_tree = ast.parse((ROOT / "agent" / "runner.py").read_text(encoding="utf-8"))
+    runner_exports: set[str] = set()
+    for node in runner_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                    runner_exports = {
+                        elt.value for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+        elif isinstance(node, ast.ClassDef) and node.name == "FeatureInvestigator":
+            methods = {m.name for m in node.body if isinstance(m, ast.FunctionDef)}
+            assert "_decompose_behavior_units" not in methods, "Dead _decompose_behavior_units regressed into runner.py"
+            init_fn = next(m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__init__")
+            init_args = {a.arg for a in (*init_fn.args.args, *init_fn.args.kwonlyargs)}
+            assert "max_unit_workers" not in init_args, "Redundant max_unit_workers param regressed into FeatureInvestigator.__init__"
+    assert runner_exports == {"FeatureInvestigator", "ProgressivePlanCallback"}, (
+        f"agent/runner.py __all__ must stay minimal, got {sorted(runner_exports)}"
+    )
+
+    # 3. context/builder.py must not reintroduce signature sniffing or Facade delegation wrappers
+    builder_tree = ast.parse((ROOT / "context" / "builder.py").read_text(encoding="utf-8"))
+    for node in ast.walk(builder_tree):
+        if isinstance(node, ast.Import) and any(a.name == "inspect" for a in node.names):
+            raise AssertionError("context/builder.py must not import inspect for adapter signature sniffing")
+        if isinstance(node, ast.ClassDef) and node.name == "ContextBuilder":
+            methods = {m.name for m in node.body if isinstance(m, ast.FunctionDef)}
+            forbidden_facades = {
+                "format_backend_slices_with_ranges",
+                "build_evidence_manifest",
+                "format_locked_skeleton",
+                "format_ui_action_skeleton",
+                "compute_fact_clusters",
+                "build_lightweight_fact_index",
+                "build_unit_context",
+            }
+            assert not (methods & forbidden_facades), (
+                f"Removed ContextBuilder Facade wrapper(s) regressed: {sorted(methods & forbidden_facades)}"
+            )
+
+    # 4. Deleted dead compat APIs must remain absent
+    fmt_tree = ast.parse((ROOT / "context" / "formatter.py").read_text(encoding="utf-8"))
+    fmt_methods = {
+        m.name for n in fmt_tree.body if isinstance(n, ast.ClassDef) and n.name == "SliceFormatter"
+        for m in n.body if isinstance(m, ast.FunctionDef)
+    }
+    assert "format_backend_slices_with_ranges" not in fmt_methods
+    catalog_text = (ROOT / "context" / "catalog.py").read_text(encoding="utf-8")
+    for dead_tok in ("RuntimeConfigSpec", "runtime_configs", "unresolved_codes", "def merge_from"):
+        assert dead_tok not in catalog_text, f"Deleted catalog symbol {dead_tok!r} regressed into catalog.py"
+    fe_init_text = (ROOT / "frontend" / "__init__.py").read_text(encoding="utf-8")
+    for dead_tok in ('"vue2"', '"vue3"', "list_supported", "FieldSpec", "resolve_manifest_path\""):
+        assert dead_tok not in fe_init_text, f"Deleted frontend compat symbol {dead_tok!r} regressed into frontend/__init__.py"
+    manifest_text = (ROOT / "frontend" / "manifest.py").read_text(encoding="utf-8")
+    assert "def resolve_manifest_path(" not in manifest_text, "Dead resolve_manifest_path compat wrapper regressed into manifest.py"
+    entities_text = (ROOT / "entities.py").read_text(encoding="utf-8")
+    for dead_tok in ("FullFeatureDraftOutput", "FieldDictionaryEntity", "data_dictionary"):
+        assert dead_tok not in entities_text, f"Deleted entity symbol {dead_tok!r} regressed into entities.py"
+
+
+def test_all_exports_are_bound_in_production_modules():
+    """Every symbol listed in a production module's __all__ must be actually bound (no dangling re-exports)."""
+    import importlib
+
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        has_all = any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+            for node in tree.body
+        )
+        if not has_all:
+            continue
+        rel = py.relative_to(ROOT.parent).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        mod_name = ".".join(parts)
+        mod = importlib.import_module(mod_name)
+        exports = getattr(mod, "__all__", ())
+        missing = [name for name in exports if not hasattr(mod, name)]
+        assert not missing, f"{mod_name}.__all__ contains unbound symbol(s): {missing}"

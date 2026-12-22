@@ -8,15 +8,14 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .agent import FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
 from .config import PipelineConfig
 from .context import ContextBuilder, EntryContext
+from .entities import CRITIC_GATE_VERSION, FeatureAsset, PageBehaviorPlan
 from .frontend import ClientEntry
 from .llm import (
-    CRITIC_GATE_VERSION,
-    FeatureAsset,
     IModelProvider,
     RunTelemetry,
     bind_run_telemetry,
@@ -82,21 +81,20 @@ class PipelineOrchestrator:
             graph_store=self.context.graph_store,
         )
 
-    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: Any) -> None:
+    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: PageBehaviorPlan) -> None:
         if not fact_index:
             return
         try:
             dbg_dir = os.path.join(self.output_dir, "progressive_index")
             os.makedirs(dbg_dir, exist_ok=True)
             safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", entry.entry_title or entry.entry_id).strip("_") or "entry"
-            s1_plan = plan.model_dump() if hasattr(plan, "model_dump") else (plan if isinstance(plan, dict) else {})
             s1_lines = ["\n## S1 业务动作拆解结果"]
-            if s1_plan.get("shared_context"):
-                s1_lines.append(f"- 共享上下文: {s1_plan['shared_context']}")
-            for u in s1_plan.get("units") or []:
-                s1_lines.append(f"- `{u.get('unit_id')}` **{u.get('unit_name')}** ({len(u.get('route_paths') or [])} 路由): {', '.join(u.get('route_paths') or [])}")
-                if u.get("frontend_focus"):
-                    s1_lines.append(f"  - 前端聚焦: {u['frontend_focus']}")
+            if plan.shared_context:
+                s1_lines.append(f"- 共享上下文: {plan.shared_context}")
+            for u in plan.units:
+                s1_lines.append(f"- `{u.unit_id}` **{u.unit_name}** ({len(u.route_paths)} 路由): {', '.join(u.route_paths)}")
+                if u.frontend_focus:
+                    s1_lines.append(f"  - 前端聚焦: {u.frontend_focus}")
             with open(os.path.join(dbg_dir, f"{safe_name}.md"), "w", encoding="utf-8") as df:
                 df.write(fact_index.rstrip() + "\n" + "\n".join(s1_lines) + "\n")
         except OSError:
@@ -270,7 +268,7 @@ class PipelineOrchestrator:
                     asset = self.build_feature(entry)
                     asset.agent_metadata["duration_ms"] = int((time.monotonic() - t0) * 1000)
                     asset.agent_metadata["llm_timings"] = telemetry.timings_for_entry(entry.entry_id)
-                    self.repository.persist_incremental(entry, asset, cumulative)
+                    self.repository.persist_incremental(asset, cumulative)
                     logger.info("✓ [%s] 完成: %s 规则, %s 用例 (%sms)", entry.entry_title, len(asset.business_rules), len(asset.test_cases), asset.agent_metadata["duration_ms"])
                     return asset
             finally:

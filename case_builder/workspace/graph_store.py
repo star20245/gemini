@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..config import ProjectConfig
 from ..entities import TableSchemaEntity
-from ..languages import fence_language_for_path, language_family
+from ..languages import language_family
 from ..utils import norm_rel_path
 from .repo_index import RepoIndex
 
@@ -770,7 +770,7 @@ class GraphStore:
                     _ensure(tm.group(1), item.file_path, item.name)
         bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]
 
-    def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int, skip_test_files: bool = False) -> BackendSlice:
+    def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int) -> BackendSlice:
         allowed_langs = self.BACKEND_LANG_GROUPS.get(lang) or language_family(lang)
         lc, lp, nc, np = self._sql_clauses(allowed_langs, "n")
         node_filter = self._build_node_filter_sql("n")
@@ -792,7 +792,7 @@ class GraphStore:
                 rows = c.execute(query, (seed_id, max_depth) + lp + np + (self._max_slice_nodes,)).fetchall()
                 seen_ids: Set[str] = set()
                 for nid, kind, name, fpath, sline, eline, depth in rows:
-                    if nid in seen_ids or self.is_ignored_path(fpath) or (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
+                    if nid in seen_ids or self.is_ignored_path(fpath) or (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                         continue
                     seen_ids.add(nid)
                     bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=depth, code_snippet=self._read_source_snippet(fpath, sline, eline)))
@@ -812,7 +812,7 @@ class GraphStore:
                         f"ORDER BY impl.file_path ASC, impl.start_line ASC, impl.id ASC",
                         tuple(iids),
                     ).fetchall():
-                        if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
+                        if nid not in seen_ids and not self.is_ignored_path(fpath) and not (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                             seen_ids.add(nid)
                             impl_files.append(fpath)
                             bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=2, code_snippet=self._read_source_snippet(fpath, sline, eline)))
@@ -833,13 +833,12 @@ class GraphStore:
                             f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC LIMIT 15",
                             src_params + lp + np,
                         ).fetchall():
-                            if nid not in seen_ids and not self.is_ignored_path(fpath) and not (skip_test_files and fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
+                            if nid not in seen_ids and not self.is_ignored_path(fpath) and not (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                                 seen_ids.add(nid)
                                 bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=3, code_snippet=self._read_source_snippet(fpath, sline, eline)))
 
                 self._append_related_xml_and_entities(bslice, bslice.controller_file)
                 self._extract_table_schemas(bslice)
-                bslice.markdown_context = self._format_markdown_context(bslice)
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {e}"
             logger.warning("[GraphStore] 切片失败: %s", e)
@@ -854,7 +853,7 @@ class GraphStore:
             matched=True, route_id=rid, route_name=route_dict.get("name", ""), route_method=route_dict.get("method", "GET"),
             route_path=route_dict.get("path", ""), controller_file=route_dict.get("file_path", ""), controller_line=route_dict.get("start_line", 0),
         )
-        self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth, skip_test_files=True)
+        self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth)
         if not bslice.notes.startswith("切片过程发生异常"):
             with self._lock:
                 self._route_slice_cache[(rid, max_depth)] = bslice.model_copy(deep=True)
@@ -873,7 +872,7 @@ class GraphStore:
             matched=True, route_id=tid, route_name=f"{method} {path}".strip(), route_method=method, route_path=path,
             controller_file=target_dict.get("target_file", ""), controller_line=int(target_dict.get("target_start_line") or 0), notes=note,
         )
-        self._populate_slice_from_cte(bslice, seed_sql="SELECT ?, 0", seed_id=tid, lang=(target_dict.get("target_language") or "").lower(), max_depth=max_depth, skip_test_files=True)
+        self._populate_slice_from_cte(bslice, seed_sql="SELECT ?, 0", seed_id=tid, lang=(target_dict.get("target_language") or "").lower(), max_depth=max_depth)
         if not bslice.notes.startswith("切片过程发生异常"):
             with self._lock:
                 self._symbol_slice_cache[(tid, max_depth)] = bslice.model_copy(deep=True)
@@ -895,15 +894,3 @@ class GraphStore:
         if s > len(lines) or e < s:
             return ""
         return "\n".join(lines[s - 1:e])
-
-    @staticmethod
-    def _format_markdown_context(bslice: BackendSlice) -> str:
-        md = [f"- 接口端点: `{bslice.route_name}`", f"- 触发入口: `{bslice.controller_file}` (第 {bslice.controller_line} 行)"]
-        if bslice.notes:
-            md.append(f"- 对齐说明: {bslice.notes}")
-        md.append("- 调用链深度追踪:")
-        for item in bslice.call_tree:
-            md.append(f"{'  ' * (item.depth + 1)}* [深度 {item.depth}] `{item.kind}` **{item.name}** (`{item.file_path}:{item.start_line}-{item.end_line}`)")
-            if item.code_snippet:
-                md.append(f"```{fence_language_for_path(item.file_path)}\n{item.code_snippet}\n```")
-        return "\n".join(md)

@@ -304,16 +304,6 @@ def _iter_named_functions_ast(tree: Any):
             yield fn_name, fn_body
 
 
-def get_function_body_text_ast(js_code: str, func_name: str) -> Optional[str]:
-    if not func_name:
-        return None
-    tree = _parse_tree(js_code)
-    for fn_name, fn_body in _iter_named_functions_ast(tree):
-        if fn_name == func_name:
-            return _node_text(fn_body)
-    return None
-
-
 def extract_api_function_calls_ast(js_code: str, target_funcs: List[str], const_map: Optional[Dict[str, str]] = None) -> Dict[str, Tuple[str, str]]:
     targets = set(target_funcs)
     if not targets:
@@ -532,34 +522,6 @@ def extract_value_exports_ast(js_code: str) -> Set[str]:
                             if nnode is not None and nnode.type == "identifier":
                                 names.add(_node_text(nnode).strip())
     return names
-
-
-def extract_object_arrays_ast(js_code: str) -> List[Tuple[str, List[str]]]:
-    tree = _parse_tree(js_code)
-    arrays: List[Tuple[str, List[str]]] = []
-    seen: Set[Tuple[int, int]] = set()
-    for node in _walk(tree.root_node):
-        vname, arr_node = "", None
-        if node.type == "variable_declarator" and len(node.named_children) >= 2:
-            kn, vn = _get_decl_name_val(node)
-            if kn is not None and vn is not None and vn.type == "array" and kn.type == "identifier":
-                vname, arr_node = _node_text(kn).strip(), vn
-        elif node.type == "assignment_expression" and len(node.named_children) >= 2:
-            vn = _unwrap_ts_expr(node.named_children[1])
-            if vn is not None and vn.type == "array":
-                vname, arr_node = _node_text(node.named_children[0]).split(".")[-1].strip(), vn
-        elif node.type == "pair" and len(node.named_children) >= 2:
-            vn = _unwrap_ts_expr(node.named_children[1])
-            if vn is not None and vn.type == "array":
-                vname, arr_node = _pair_key(node.named_children[0]), vn
-        if vname and arr_node is not None:
-            rng = (arr_node.start_byte, arr_node.end_byte)
-            if rng not in seen:
-                objs = [_node_text(ch) for ch in arr_node.named_children if ch.type == "object"]
-                if objs:
-                    seen.add(rng)
-                    arrays.append((vname, objs))
-    return arrays
 
 
 _SFC_SCRIPT_EXTS = (".vue", ".svelte", ".astro")
