@@ -140,6 +140,13 @@ class FeatureInvestigator:
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
                 assigned_actions=u.assigned_actions,
+                assigned_action_ids=u.assigned_action_ids,
+                excluded_action_ids=[
+                    aid
+                    for j, s in enumerate(plan.units)
+                    if j != u_idx
+                    for aid in (s.assigned_action_ids or [])
+                ],
             )
             u_ledger = SourceLedger.from_entry_context(
                 u_ctx,

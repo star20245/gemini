@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
 from ..context.models import EntryContext
+from ..context.progressive import build_action_index
 from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..workspace import BackendSlice, PathNormalizer
@@ -52,6 +53,30 @@ def _common_prefix_len(a: List[str], b: List[str]) -> int:
         else:
             break
     return common
+
+
+def _static_path_segments(s: BackendSlice) -> List[str]:
+    rp = (s.route_path or s.route_name or "").strip()
+    return [
+        seg.split(".")[0].strip().lower()
+        for seg in rp.split("/")
+        if seg and not seg.startswith((":", "{", "$"))
+    ]
+
+
+def _pack_atomic_groups(groups: List[List[str]], max_per_unit: int) -> Tuple[List[str], List[str]]:
+    """Partition >= 2 atomic route groups into (left, right) without splitting any group."""
+    ordered = sorted(groups, key=len, reverse=True)
+    left: List[str] = list(ordered[0])
+    right: List[str] = []
+    for grp in ordered[1:]:
+        if not right:
+            right.extend(grp)
+        elif len(left) <= len(right) and len(left) + len(grp) <= max_per_unit:
+            left.extend(grp)
+        else:
+            right.extend(grp)
+    return left, right
 
 
 class ProgressivePlanner:
@@ -117,11 +142,17 @@ class ProgressivePlanner:
         ctx: EntryContext,
         *,
         route_index: Optional[Dict[str, BackendSlice]] = None,
+        action_index: Optional[Dict[str, Any]] = None,
         policy: Optional[ProgressivePolicy] = None,
         normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping S0 route_id assignment and balanced non-empty units."""
         route_norm = normalizer or ctx.route_normalizer or _ROUTE_NORMALIZER
+        effective_action_index = (
+            dict(action_index)
+            if action_index is not None
+            else build_action_index(ctx.ui_rules.actions)
+        )
         effective_index: Dict[str, BackendSlice] = (
             dict(route_index)
             if route_index is not None
@@ -204,7 +235,75 @@ class ProgressivePlanner:
             a_u.frontend_files = list(dict.fromkeys([*a_u.frontend_files, *b_u.frontend_files]))
             a_u.frontend_focus = "；".join(filter(None, [a_u.frontend_focus, b_u.frontend_focus]))
 
-        # Split any overloaded unit (> max_per_unit) along controller boundary first
+        api_bound_actions = [a for a in effective_action_index.values() if (a.api_ref or "").strip()]
+
+        def _container_for_route(rid: str) -> str:
+            sl = effective_index[rid]
+            rpath = sl.route_path or sl.route_name or ""
+            for act in api_bound_actions:
+                if route_norm.routes_match(act.api_ref, rpath, method_b=sl.route_method):
+                    raw_c = re.sub(r"^插槽:", "", (act.container or "").strip()).strip()
+                    if raw_c:
+                        return raw_c
+                    if (act.widget_tag or "").strip():
+                        return f"<{act.widget_tag.strip()}>"
+            return ""
+
+        def _partition_overloaded(rids: List[str]) -> Tuple[List[str], List[str]]:
+            # Tier 1: controller / backend module boundary
+            by_ctrl: Dict[str, List[str]] = {}
+            for rid in rids:
+                by_ctrl.setdefault(ctrl_by_id.get(rid, "") or "default", []).append(rid)
+            if len(by_ctrl) >= 2:
+                return _pack_atomic_groups(list(by_ctrl.values()), max_per_unit)
+
+            # Tier 2: api_ref-bound UI container boundary (top-level first, then full container if shared)
+            raw_containers = {rid: _container_for_route(rid) for rid in rids}
+            named_containers = [c for c in raw_containers.values() if c]
+            if named_containers:
+                top_set = {c.split(">")[0].strip().lower() for c in named_containers}
+                use_full = len(top_set) == 1 and len({c.lower() for c in named_containers}) >= 2
+                by_container: Dict[str, List[str]] = {}
+                for rid in rids:
+                    rc = raw_containers[rid]
+                    ck = (rc.lower() if use_full else rc.split(">")[0].strip().lower()) if rc else "__unassigned__"
+                    by_container.setdefault(ck, []).append(rid)
+                if len(by_container) >= 2:
+                    ordered = [
+                        grp for _, grp in sorted(
+                            by_container.items(),
+                            key=lambda kv: (1 if kv[0] == "__unassigned__" else 0, -len(kv[1])),
+                        )
+                    ]
+                    return _pack_atomic_groups(ordered, max_per_unit)
+
+            # Tier 3: static route sub-module prefix boundary (excluding leaf verb segment)
+            seg_lists = {rid: _static_path_segments(effective_index[rid]) for rid in rids}
+            first_segs = seg_lists[rids[0]]
+            common_len = 0
+            for pos in range(len(first_segs)):
+                if all(pos < len(seg_lists[r]) and seg_lists[r][pos] == first_segs[pos] for r in rids):
+                    common_len += 1
+                else:
+                    break
+            by_prefix: Dict[str, List[str]] = {}
+            has_submodule = False
+            for rid in rids:
+                segs = seg_lists[rid]
+                if len(segs) > common_len + 1:
+                    pk = segs[common_len]
+                    has_submodule = True
+                else:
+                    pk = "__root__"
+                by_prefix.setdefault(pk, []).append(rid)
+            if has_submodule and len(by_prefix) >= 2:
+                return _pack_atomic_groups(list(by_prefix.values()), max_per_unit)
+
+            # Tier 4: deterministic midpoint fallback
+            mid = len(rids) // 2
+            return rids[:mid], rids[mid:]
+
+        # Split any overloaded unit (> max_per_unit) along controller -> container -> path-prefix -> midpoint
         while len(clean_units) < max_units:
             heavy_idx = next(
                 (i for i, u in enumerate(clean_units) if len(u.route_ids) > max_per_unit),
@@ -213,22 +312,7 @@ class ProgressivePlanner:
             if heavy_idx is None:
                 break
             hu = clean_units[heavy_idx]
-            by_ctrl: Dict[str, List[str]] = {}
-            for rid in hu.route_ids:
-                ck = ctrl_by_id.get(rid, "") or "default"
-                by_ctrl.setdefault(ck, []).append(rid)
-            if len(by_ctrl) >= 2:
-                ordered_groups = sorted(by_ctrl.values(), key=len, reverse=True)
-                left_ids: List[str] = list(ordered_groups[0])
-                right_ids: List[str] = []
-                for grp in ordered_groups[1:]:
-                    if len(left_ids) + len(grp) <= max_per_unit and len(right_ids) > 0:
-                        left_ids.extend(grp)
-                    else:
-                        right_ids.extend(grp)
-            else:
-                mid = len(hu.route_ids) // 2
-                left_ids, right_ids = hu.route_ids[:mid], hu.route_ids[mid:]
+            left_ids, right_ids = _partition_overloaded(hu.route_ids)
             if not left_ids or not right_ids:
                 break
             hu.route_ids = left_ids
@@ -259,12 +343,15 @@ class ProgressivePlanner:
                         tail = _static_tail(rp)
                         if len(tail) >= 3:
                             toks.add(tail)
-                    for a in (ctx.ui_rules.actions or []):
-                        if a.status == "active" and (a.api_ref or "").strip():
-                            if any(route_norm.routes_match(a.api_ref, rp) for rp in rpaths):
-                                nm = re.sub(r"\s+", "", (a.name or "").strip()).lower()
-                                if len(nm) >= 2:
-                                    toks.add(nm)
+                    for a in api_bound_actions:
+                        if any(route_norm.routes_match(a.api_ref, rp) for rp in rpaths):
+                            nm = re.sub(r"\s+", "", (a.name or "").strip()).lower()
+                            if len(nm) >= 2:
+                                toks.add(nm)
+                            for cseg in re.split(r"\s*>\s*", re.sub(r"^插槽:", "", (a.container or "").strip())):
+                                cs = re.sub(r"\s+", "", cseg).lower()
+                                if len(cs) >= 2:
+                                    toks.add(cs)
                     return toks
 
                 own_toks = _tokens_for(own_rids, own_routes)
@@ -298,28 +385,24 @@ class ProgressivePlanner:
             u.unit_id = f"U{idx}"
             u.route_paths = [_format_display_route(effective_index[rid]) for rid in u.route_ids]
 
-        # Deterministically assign all unconditional business UI buttons to units so both pure-navigation and api-bound buttons are structurally owned and enforced inside each unit
-        active_actions = [a for a in (ctx.ui_rules.actions or []) if a.status == "active" and (a.name or "").strip()]
-        if active_actions:
+        # Deterministically assign all unconditional business UI buttons by strong S0 action_id ('A01'..'Ann')
+        if effective_action_index:
             generic_dlg = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
             all_focus_norm = "".join(
                 re.sub(r"\s+", "", f"{u.unit_name} {u.frontend_focus}").lower()
                 for u in clean_units
             )
             extra_by_unit: Dict[int, List[str]] = {}
-            seen_assigned: Set[Tuple[str, str]] = set()
-            for a in active_actions:
+            for aid, a in effective_action_index.items():
                 raw_name = a.name.strip()
                 norm_name = re.sub(r"\s+", "", raw_name).lower()
                 api_ref = (a.api_ref or "").strip()
-                assign_key = (norm_name, api_ref.lower())
-                if not norm_name or norm_name in generic_dlg or assign_key in seen_assigned or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
+                if not norm_name or norm_name in generic_dlg or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
                     continue
-                seen_assigned.add(assign_key)
                 c_full = re.sub(r"^插槽:", "", (a.container or "")).strip()
                 c_clean = c_full.split(">")[0].strip()
-                c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", c_full)]
-                name_tokens = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", raw_name)]
+                c_tokens = [t for t in re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]+|[A-Za-z0-9_]{3,}", c_full)]
+                name_tokens = [t for t in re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]+|[A-Za-z0-9_]{3,}", raw_name)]
                 name_bigrams = list(dict.fromkeys(
                     raw_name[k : k + 2]
                     for k in range(max(0, len(raw_name) - 1))
@@ -365,6 +448,8 @@ class ProgressivePlanner:
                     return (api_hit, sym_hit, container_hit, name_hit, file_hit, -uidx)
 
                 best_idx, _ = max(enumerate(clean_units), key=_btn_unit_score)
+                if aid not in clean_units[best_idx].assigned_action_ids:
+                    clean_units[best_idx].assigned_action_ids.append(aid)
                 if raw_name not in clean_units[best_idx].assigned_actions:
                     clean_units[best_idx].assigned_actions.append(raw_name)
                 parts = [p for p in norm_name.split("/") if p]
@@ -385,6 +470,7 @@ class ProgressivePlanner:
     def decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
         fact_index = context_builder.progressive.build_lightweight_fact_index(ctx)
         route_index = context_builder.progressive.build_route_index(ctx)
+        action_index = context_builder.progressive.build_action_index(ctx)
         system_prompt = build_s1_decompose_prompt(self.policy.max_routes_per_unit)
         msgs = [
             {"role": "system", "content": system_prompt},
@@ -425,6 +511,7 @@ class ProgressivePlanner:
                 raw_plan,
                 ctx,
                 route_index=route_index,
+                action_index=action_index,
                 policy=self.policy,
                 normalizer=getattr(context_builder, "normalizer", None),
             ), fact_index
