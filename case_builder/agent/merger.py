@@ -5,10 +5,12 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..context.models import EntryContext
+from ..context.progressive import action_identity_key, build_action_index
 from ..entities import (
     AccessControlSpec,
     ApiContractEntity,
     BehaviorUnitPlan,
+    ButtonLogicSpec,
     BusinessRuleEntity,
     FeatureAsset,
     PageBehaviorPlan,
@@ -16,6 +18,7 @@ from ..entities import (
     TableSchemaEntity,
     TestCaseEntity,
 )
+from ..workspace import PathNormalizer
 from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
 
 _BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
@@ -537,3 +540,74 @@ class AssetMerger:
             "test_case_rule_coverage": tc_cov,
         }
         return merged_asset, merged_critic
+
+    @staticmethod
+    def map_missing_actions_to_units(
+        missing_actions: Sequence[Any],
+        plan: PageBehaviorPlan,
+        ctx: EntryContext,
+    ) -> Dict[int, List[Any]]:
+        """Deterministically route S4 missing UIActionSpec items back to owning Behavior Units."""
+        if not missing_actions or not plan.units:
+            return {}
+        action_index = build_action_index(ctx.ui_rules.actions)
+        aid_by_key = {action_identity_key(act): aid for aid, act in action_index.items()}
+        unit_by_aid: Dict[str, int] = {}
+        for uidx, u in enumerate(plan.units):
+            for aid in (u.assigned_action_ids or []):
+                unit_by_aid.setdefault(aid.strip().upper(), uidx)
+        route_norm = ctx.route_normalizer or PathNormalizer()
+        routed: Dict[int, List[Any]] = {}
+
+        for act in missing_actions:
+            aid = aid_by_key.get(action_identity_key(act))
+            if aid and aid in unit_by_aid:
+                routed.setdefault(unit_by_aid[aid], []).append(act)
+                continue
+            api_ref = (getattr(act, "api_ref", "") or "").strip()
+            raw_name = (getattr(act, "name", "") or "").strip()
+            norm_name = re.sub(r"\s+", "", raw_name).lower()
+            c_full = re.sub(r"^插槽:", "", (getattr(act, "container", "") or "")).strip()
+            c_tokens = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]+|[A-Za-z0-9_]{3,}", c_full)
+            src_l = (getattr(act, "source_file", "") or "").replace("\\", "/").lower()
+
+            def _score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int, int]:
+                uidx, u = pair
+                api_hit = int(bool(api_ref) and any(route_norm.routes_match(api_ref, rp) for rp in (u.route_paths or [])))
+                assigned_hit = int(any(re.sub(r"\s+", "", n).lower() == norm_name for n in (u.assigned_actions or [])))
+                utxt = f"{u.unit_name} {u.frontend_focus}".lower()
+                ctx_hit = sum(1 for tok in c_tokens if tok.lower() in utxt)
+                if raw_name and raw_name.lower() in utxt:
+                    ctx_hit += 2
+                file_hit = int(bool(src_l) and any(f.replace("\\", "/").lower() == src_l for f in (u.frontend_files or [])))
+                return (api_hit, assigned_hit, ctx_hit, file_hit, -uidx)
+
+            best_idx, _ = max(enumerate(plan.units), key=_score)
+            routed.setdefault(best_idx, []).append(act)
+        return routed
+
+    @staticmethod
+    def merge_healed_sub_use_case_buttons(base_asset: FeatureAsset, patched_asset: FeatureAsset) -> FeatureAsset:
+        """Preserve pre-existing buttons on patched SubUseCaseSpecs when an incremental heal patch only emits delta buttons."""
+        base_by_name = {(u.use_case_name or "").strip(): u for u in base_asset.sub_use_cases if (u.use_case_name or "").strip()}
+        if not base_by_name:
+            return patched_asset
+        out = patched_asset.model_copy(deep=True)
+        for idx, uc in enumerate(out.sub_use_cases):
+            orig_uc = base_by_name.get((uc.use_case_name or "").strip())
+            if orig_uc is None or not orig_uc.buttons:
+                continue
+            merged_btns: List[ButtonLogicSpec] = [b.model_copy(deep=True) for b in orig_uc.buttons]
+            btn_idx = {re.sub(r"\s+", "", b.name.strip()).lower(): i for i, b in enumerate(merged_btns) if b.name.strip()}
+            for nb in uc.buttons or []:
+                nm = (nb.name or "").strip()
+                if not nm:
+                    continue
+                bk = re.sub(r"\s+", "", nm).lower()
+                if bk not in btn_idx:
+                    btn_idx[bk] = len(merged_btns)
+                    merged_btns.append(nb.model_copy(deep=True))
+                elif (nb.logic or "").strip() and len(nb.logic.strip()) > len((merged_btns[btn_idx[bk]].logic or "").strip()):
+                    merged_btns[btn_idx[bk]] = nb.model_copy(deep=True)
+            out.sub_use_cases[idx] = uc.model_copy(update={"buttons": merged_btns})
+        return out

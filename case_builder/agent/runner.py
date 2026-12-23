@@ -22,7 +22,7 @@ from ..entities import (
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..llm.schema import format_validation_error
 from ..utils import clamp_budget
-from .critic import CriticFinding, CriticReport, verify_asset
+from .critic import CriticFinding, CriticReport, find_missing_ui_actions, verify_asset
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult
 from .merger import AssetMerger
@@ -123,13 +123,9 @@ class FeatureInvestigator:
                     exc,
                 )
 
-        def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]:
+        def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport, EntryContext, SourceLedger]:
             u = plan.units[u_idx]
-            siblings = "; ".join(
-                f"{s.unit_id}:{s.unit_name}"
-                for j, s in enumerate(plan.units)
-                if j != u_idx
-            )
+            siblings = "; ".join(f"{s.unit_id}:{s.unit_name}" for j, s in enumerate(plan.units) if j != u_idx)
             u_ctx = context_builder.progressive.build_unit_context(
                 ctx,
                 unit_id=u.unit_id,
@@ -142,43 +138,57 @@ class FeatureInvestigator:
                 assigned_actions=u.assigned_actions,
                 assigned_action_ids=u.assigned_action_ids,
                 excluded_action_ids=[
-                    aid
-                    for j, s in enumerate(plan.units)
-                    if j != u_idx
-                    for aid in (s.assigned_action_ids or [])
+                    aid for j, s in enumerate(plan.units) if j != u_idx for aid in (s.assigned_action_ids or [])
                 ],
-            )
-            u_ledger = SourceLedger.from_entry_context(
-                u_ctx,
-                project_root=context_builder.project_root,
-                client_root=context_builder.client_root,
-                repo_index=context_builder.repo_index,
-                graph_store=context_builder.graph_store,
-            )
-            u_toolkit = LocalCodeGraphToolkit(
-                project_root=context_builder.project_root,
-                client_root=context_builder.client_root,
-                repo_index=context_builder.repo_index,
-                client_index=context_builder.client_index,
-                graph_store=context_builder.graph_store,
-                ledger=u_ledger,
-                focus_dir=toolkit.focus_dir,
             )
             write_cnt = sum(1 for s in u_ctx.backend_slices if is_write_slice(s))
             unit_max = max(4, min(12, write_cnt + 4))
             unit_min = max(3, min(unit_max - 2, (write_cnt + 1) // 2 + 2))
-            u_asset, u_rep = self.investigate(
-                u_ctx,
-                u_toolkit,
-                mode=mode,
-                context_builder=None,
-                _allow_decompose=False,
-                _case_budget=(unit_min, unit_max),
-                _unit_scope=u.unit_name,
-            )
-            return u, u_asset, u_rep
+            for unit_attempt in range(2):
+                u_ledger = SourceLedger.from_entry_context(
+                    u_ctx,
+                    project_root=context_builder.project_root,
+                    client_root=context_builder.client_root,
+                    repo_index=context_builder.repo_index,
+                    graph_store=context_builder.graph_store,
+                )
+                u_toolkit = LocalCodeGraphToolkit(
+                    project_root=context_builder.project_root,
+                    client_root=context_builder.client_root,
+                    repo_index=context_builder.repo_index,
+                    client_index=context_builder.client_index,
+                    graph_store=context_builder.graph_store,
+                    ledger=u_ledger,
+                    focus_dir=toolkit.focus_dir,
+                )
+                try:
+                    u_asset, u_rep = self.investigate(
+                        u_ctx,
+                        u_toolkit,
+                        mode=mode,
+                        context_builder=None,
+                        _allow_decompose=False,
+                        _case_budget=(unit_min, unit_max),
+                        _unit_scope=u.unit_name,
+                        _retry_direct=(unit_attempt > 0),
+                    )
+                    if unit_attempt > 0:
+                        u_asset.agent_metadata["unit_isolated_retried"] = True
+                    return u, u_asset, u_rep, u_ctx, u_ledger
+                except GatewayRequestError:
+                    raise
+                except Exception as exc:
+                    if unit_attempt == 0:
+                        logger.warning(
+                            "[Progressive] [%s] 动作单元 %s (%s) 首轮执行异常，执行单单元隔离重试（直出+降思考）: %s",
+                            ctx.entry.entry_title, u.unit_id, u.unit_name, exc,
+                        )
+                        continue
+                    raise
+            raise RuntimeError(f"动作单元 {u.unit_id} 重试耗尽")
 
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]] = []
+        unit_runtime: List[Tuple[EntryContext, SourceLedger]] = []
         with ThreadPoolExecutor(max_workers=min(self.progressive_policy.max_unit_workers, len(plan.units))) as pool:
             futs = [
                 (plan.units[idx], pool.submit(contextvars.copy_context().run, _run_unit, idx))
@@ -186,16 +196,15 @@ class FeatureInvestigator:
             ]
             for u_plan, fut in futs:
                 try:
-                    unit_results.append(fut.result())
+                    u_p, u_a, u_r, u_c, u_l = fut.result()
+                    unit_results.append((u_p, u_a, u_r))
+                    unit_runtime.append((u_c, u_l))
                 except GatewayRequestError:
                     raise
                 except Exception as exc:
                     logger.warning(
                         "[Progressive] [%s] 动作单元 %s (%s) 执行失败，安全回退单轨模式: %s",
-                        ctx.entry.entry_title,
-                        u_plan.unit_id,
-                        u_plan.unit_name,
-                        exc,
+                        ctx.entry.entry_title, u_plan.unit_id, u_plan.unit_name, exc,
                     )
                     return None
 
@@ -203,7 +212,107 @@ class FeatureInvestigator:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
                 toolkit.ledger.register(obs, origin="tool")
 
-        return AssetMerger.merge_unit_assets(ctx, unit_results, plan)
+        merged_asset, merged_critic = AssetMerger.merge_unit_assets(ctx, unit_results, plan)
+        merged_asset, merged_critic = self._heal_s4_missing_ui_buttons(ctx, plan, unit_results, unit_runtime, merged_asset, merged_critic)
+        retried_cnt = sum(1 for _, ua, _ in unit_results if (ua.agent_metadata or {}).get("unit_isolated_retried"))
+        if retried_cnt > 0:
+            merged_asset.agent_metadata["unit_isolated_retries"] = retried_cnt
+        return merged_asset, merged_critic
+
+    def _heal_s4_missing_ui_buttons(
+        self,
+        ctx: EntryContext,
+        plan: PageBehaviorPlan,
+        unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
+        unit_runtime: List[Tuple[EntryContext, SourceLedger]],
+        merged_asset: FeatureAsset,
+        merged_critic: CriticReport,
+    ) -> Tuple[FeatureAsset, CriticReport]:
+        """Attempt 1-shot targeted FeaturePatchOutput heal when S4 only fails on <=8 MISSING_UI_BUTTON items."""
+        if merged_critic.passed or self.max_critic_retries <= 0 or not all(u_rep.passed for _, _, u_rep in unit_results):
+            return merged_asset, merged_critic
+        issue_codes = {f.code for f in merged_critic.findings if f.severity == "ISSUE"}
+        if issue_codes != {"MISSING_UI_BUTTON"}:
+            return merged_asset, merged_critic
+        missing_actions = find_missing_ui_actions(merged_asset, ctx)
+        if not (0 < len(missing_actions) <= 8):
+            return merged_asset, merged_critic
+
+        target_map = AssetMerger.map_missing_actions_to_units(missing_actions, plan, ctx)
+        targets = sorted(target_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:2]
+        updated = list(unit_results)
+        healed_any = False
+
+        for u_idx, acts in targets:
+            u_plan, u_asset, _ = updated[u_idx]
+            u_ctx, u_ledger = unit_runtime[u_idx]
+            if not u_asset.sub_use_cases:
+                continue
+            uc_lines = "\n".join(
+                f"- `{uc.use_case_name}` ({uc.scene_type}) 已有按钮: {', '.join(b.name for b in uc.buttons) or '无'}"
+                for uc in u_asset.sub_use_cases
+            )
+            miss_lines = "\n".join(
+                f"- 「{a.name.strip()}」"
+                + (f" 容器={a.container}" if (a.container or "").strip() else "")
+                + (f" handler={a.handler}" if (a.handler or "").strip() else "")
+                + (f" api={a.api_ref}" if (a.api_ref or "").strip() else "")
+                + (f" 源码={a.source_file}:{a.source_line}" if a.source_line else "")
+                for a in acts
+            )
+            heal_user = (
+                f"### [S4 按钮局部补齐 · 单元 {u_plan.unit_id}:{u_plan.unit_name}]\n"
+                f"当前已有子用例：\n{uc_lines}\n\n"
+                f"以下源码确认可见按钮在合并门禁中被遗漏，请严格沿用原名将其补入最匹配的已有子用例 `buttons` 表（严禁修改或删除无关字段）：\n"
+                f"{miss_lines}\n\n"
+                f"参考本单元已观察源码片段（截断）：\n{(u_ctx.source_corpus or '')[:12000]}"
+            )
+            heal_msgs = [
+                {"role": "system", "content": "你是严谨的需求规格修补助手。仅返回合法的 FeaturePatchOutput JSON（只填 `upsert_sub_use_cases`，每个子用例只需写 `use_case_name` 和需补齐的 `buttons`），严禁编造源码不存在的行为。"},
+                {"role": "user", "content": heal_user},
+            ]
+            try:
+                with llm_call_stage("PATCH"):
+                    turn = self.provider.chat_turn(
+                        heal_msgs, temperature=0.1, reasoning_effort="none", response_schema=FeaturePatchOutput,
+                    )
+                if turn.truncated or not isinstance(turn.parsed_dict, dict):
+                    continue
+                patch_obj = FeaturePatchOutput.model_validate(turn.parsed_dict)
+                if not patch_obj.upsert_sub_use_cases:
+                    continue
+                patched, changed_rules, body_changed = apply_feature_patch(u_asset, patch_obj)
+                healed = AssetMerger.merge_healed_sub_use_case_buttons(u_asset, patched)
+                if len(find_missing_ui_actions(healed, u_ctx, actions=acts)) >= len(acts):
+                    continue
+                healed_rep = verify_asset(healed, u_ctx, u_ledger, require_test_cases=False, is_unit_scope=True)
+                if healed_rep.passed and self.semantic_critic != "off":
+                    sem = SemanticEvidenceVerifier.verify(
+                        healed, u_ledger, self.verifier_provider,
+                        mode=self.semantic_critic, supplemental_context=u_ctx.supplemental_context,
+                        route_path=ctx.entry.route_path, component_path=ctx.entry.component_path,
+                        include_user_rules=self.include_user_rules,
+                        changed_rule_ids=changed_rules, recheck_body=body_changed,
+                    )
+                    healed_rep.merge(sem.findings)
+                if not healed_rep.passed:
+                    logger.warning("[Progressive] [%s] S4 局部补齐未通过单元门禁，放弃补丁: %s", ctx.entry.entry_title, healed_rep.issues[:2])
+                    continue
+                healed.agent_metadata = dict(u_asset.agent_metadata or {})
+                healed.agent_metadata["patch_retries"] = int(healed.agent_metadata.get("patch_retries") or 0) + 1
+                healed.agent_metadata["s4_button_healed"] = True
+                updated[u_idx] = (u_plan, healed, healed_rep)
+                healed_any = True
+            except GatewayRequestError:
+                raise
+            except Exception as exc:
+                logger.warning("[Progressive] [%s] S4 按钮局部自愈异常，保留原始合并结果: %s", ctx.entry.entry_title, exc)
+
+        if not healed_any:
+            return merged_asset, merged_critic
+        remerged_asset, remerged_critic = AssetMerger.merge_unit_assets(ctx, updated, plan)
+        remerged_asset.agent_metadata["s4_button_heal_applied"] = True
+        return remerged_asset, remerged_critic
 
     def _run_stage2(
         self,
@@ -318,6 +427,7 @@ class FeatureInvestigator:
         _allow_decompose: bool = True,
         _case_budget: Optional[Tuple[int, int]] = None,
         _unit_scope: str = "",
+        _retry_direct: bool = False,
     ) -> Tuple[FeatureAsset, CriticReport]:
         if _allow_decompose and self._should_decompose(ctx, context_builder):
             prog = self._investigate_progressive(
@@ -365,7 +475,7 @@ class FeatureInvestigator:
         else:
             explore_budget = min(raw_explore, 1)
 
-        start_with_tools = bool(explore_budget > 0 and (has_high or has_med or heavy_low))
+        start_with_tools = False if _retry_direct else bool(explore_budget > 0 and (has_high or has_med or heavy_low))
         critic_budget = 0 if self.max_steps == 1 else self.max_critic_retries
 
         if ctx.anomalies:
@@ -531,7 +641,7 @@ class FeatureInvestigator:
             can_use_patch=lambda out: bool(state["asset"] and state["asset"].business_rules),
             is_empty_output=lambda out: not getattr(out, "sub_use_cases", None) and not getattr(out, "business_rules", None),
         )
-        loop_res = loop.run(SRS_SYSTEM_PROMPT, init_prompt)
+        loop_res = loop.run(SRS_SYSTEM_PROMPT, init_prompt, disable_initial_reasoning=_retry_direct)
         asset: FeatureAsset = state["asset"] or loop_res.output.to_feature_asset()  # type: ignore[union-attr]
         critic: CriticReport = (
             loop_res.gate_result.payload
