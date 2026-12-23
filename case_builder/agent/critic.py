@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
 from ..context.models import EntryContext
+from ..context.progressive import action_identity_key
 from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from ..languages import BACKEND_LINE_REF_PATTERN
 from ..workspace import PathNormalizer
@@ -175,10 +176,13 @@ def check_missing_ui_buttons(
     missing_btns = [a for a in required_btns if not _btn_matches(a.name, output_norms)]
     if not missing_btns:
         return []
-    desc = "、".join(
-        f"「{a.name.strip()}」({a.source_file}:{a.source_line})" if a.source_line else f"「{a.name.strip()}」"
-        for a in missing_btns[:8]
-    )
+
+    def _fmt_missing(act: Any) -> str:
+        loc = f"{act.source_file}:{act.source_line}" if act.source_line else ""
+        ctx_parts = [p for p in ((getattr(act, "container", "") or "").strip(), loc) if p]
+        return f"「{act.name.strip()}」({' | '.join(ctx_parts)})" if ctx_parts else f"「{act.name.strip()}」"
+
+    desc = "、".join(_fmt_missing(a) for a in missing_btns[:8])
     return [CriticFinding(
         code="MISSING_UI_BUTTON",
         message=f"源码可见操作按钮遗漏，未出现在任何子用例的 `buttons` 表中: {desc}。请按源码文案补齐至对应子用例的 `buttons`。",
@@ -394,23 +398,36 @@ def verify_asset(
             findings.extend(check_missing_ui_buttons(asset, ctx))
         elif is_unit_scope and active_actions:
             route_norm = ctx.route_normalizer or _ROUTE_NORMALIZER
-            assigned_norms = {_norm_btn(n) for n in (ctx.assigned_action_names or []) if (n or "").strip()}
-            unit_bound_actions = [
-                a for a in active_actions
-                if (_norm_btn(a.name) in assigned_norms)
-                or (
-                    ctx.backend_slices
-                    and (a.api_ref or "").strip()
-                    and any(
+            unit_bound_actions: List[Any] = []
+            seen_bound: Set[Tuple[str, str, str, str, str, int]] = set()
+
+            def _add_bound(act: Any) -> None:
+                k = action_identity_key(act)
+                if k not in seen_bound:
+                    seen_bound.add(k)
+                    unit_bound_actions.append(act)
+
+            if ctx.assigned_action_specs:
+                for a in ctx.assigned_action_specs:
+                    if a.status == "active" and (a.name or "").strip():
+                        _add_bound(a)
+            elif ctx.assigned_action_names:
+                assigned_norms = {_norm_btn(n) for n in ctx.assigned_action_names if (n or "").strip()}
+                for a in active_actions:
+                    if _norm_btn(a.name) in assigned_norms:
+                        _add_bound(a)
+
+            if ctx.backend_slices:
+                for a in active_actions:
+                    if (a.api_ref or "").strip() and any(
                         route_norm.routes_match(
                             a.api_ref,
                             s.route_path or s.route_name or "",
                             method_b=s.route_method,
                         )
                         for s in ctx.backend_slices
-                    )
-                )
-            ]
+                    ):
+                        _add_bound(a)
             if unit_bound_actions:
                 findings.extend(check_missing_ui_buttons(asset, ctx, actions=unit_bound_actions))
 

@@ -183,6 +183,7 @@ class BehaviorUnitPlan(LLMBaseModel):
     frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
     frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
     assigned_actions: List[str] = Field(default_factory=list, description="归属本单元的确定性前端按钮名称清单 (由系统在 S1 确定性分配)")
+    assigned_action_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 按钮编号清单 (如 ['A01', 'A02']，由系统在 S1 确定性分配)")
 
 
 class PageBehaviorPlan(LLMBaseModel):

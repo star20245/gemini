@@ -4,10 +4,10 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..config import ProgressivePolicy
-from ..frontend import NetworkCall
+from ..frontend import NetworkCall, UIActionSpec
 from ..utils import norm_rel_path
 from ..workspace import BackendSlice
 from .formatter import is_executable_kind, is_write_slice, is_xml_snippet
@@ -18,8 +18,59 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
+_ACTION_ID_RE = re.compile(r"^A(\d+)$", re.IGNORECASE)
 _IMPLICIT_DIALOG_BTNS = frozenset({"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"})
 _S0_MAX_ACTIVE_BUTTONS = 60
+
+
+def action_identity_key(act: Any) -> Tuple[str, str, str, str, str, int]:
+    """Canonical deterministic identity tuple for a UIActionSpec across S0/S1/S2/Critic."""
+    return (
+        re.sub(r"\s+", "", (getattr(act, "name", "") or "").strip()).lower(),
+        re.sub(r"\s+", "", (getattr(act, "container", "") or "").strip()).lower(),
+        (getattr(act, "widget_tag", "") or "").strip().lower(),
+        re.sub(r"\s+", " ", (getattr(act, "api_ref", "") or "").strip()).lower(),
+        norm_rel_path(getattr(act, "source_file", "") or "").lower(),
+        int(getattr(act, "source_line", 0) or 0),
+    )
+
+
+def build_action_index(actions: Sequence[UIActionSpec]) -> Dict[str, UIActionSpec]:
+    """Build canonical S0 action_id ('A01'..'Ann') -> active UIActionSpec mapping."""
+    active_btns = [
+        a for a in (actions or ())
+        if getattr(a, "status", "active") == "active" and (getattr(a, "name", "") or "").strip()
+    ]
+    if not active_btns:
+        return {}
+    ordered = sorted(
+        active_btns,
+        key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
+    )
+    index: Dict[str, UIActionSpec] = {}
+    seen: Set[Tuple[str, str, str, str, str, int]] = set()
+    a_idx = 0
+    for act in ordered:
+        key = action_identity_key(act)
+        if key in seen:
+            continue
+        seen.add(key)
+        a_idx += 1
+        index[f"A{a_idx:02d}"] = act
+    return index
+
+
+def _normalize_action_id(raw_id: str, valid_ids: Dict[str, UIActionSpec]) -> Optional[str]:
+    tok = (raw_id or "").strip().upper()
+    if not tok:
+        return None
+    if tok in valid_ids:
+        return tok
+    if m := _ACTION_ID_RE.match(tok):
+        padded = f"A{int(m.group(1)):02d}"
+        if padded in valid_ids:
+            return padded
+    return None
 
 
 class ProgressiveProjector:
@@ -136,6 +187,11 @@ class ProgressiveProjector:
                 index[f"R{r_idx:02d}"] = s
         return index
 
+    @staticmethod
+    def build_action_index(ctx: EntryContext) -> Dict[str, UIActionSpec]:
+        """Return the canonical S0 action_id ('A01'..'Ann') -> active UIActionSpec mapping."""
+        return build_action_index(ctx.ui_rules.actions)
+
     def build_lightweight_fact_index(self, ctx: EntryContext) -> str:
         """S0: 0-LLM lightweight fact index (~3k-8k chars) for progressive disclosure decomposition."""
         builder = self._builder
@@ -172,25 +228,18 @@ class ProgressiveProjector:
 
         if ctx.ui_rules.permissions:
             lines.append(f"\n### 权限标识\n- {', '.join(f'`{p}`' for p in ctx.ui_rules.permissions[:20])}")
-        active_btns = [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
-        ordered_btns = (
-            sorted(
-                active_btns,
-                key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
-            )
-            if active_btns
-            else []
-        )
-        if ordered_btns:
-            seen_b: Set[Tuple[str, str, str]] = set()
+        action_index = self.build_action_index(ctx)
+        ordered_btns = list(action_index.values())
+        if action_index:
+            seen_b: Set[Tuple[str, str, str, str]] = set()
             btn_items: List[str] = []
-            for a in ordered_btns:
-                bk = (a.name.strip(), a.container.strip(), a.widget_tag.strip())
+            for aid, a in action_index.items():
+                bk = (a.name.strip(), a.container.strip(), a.widget_tag.strip(), (a.api_ref or "").strip())
                 if bk in seen_b:
                     continue
                 seen_b.add(bk)
                 ctx_tag = a.container or (f"<{a.widget_tag}>" if a.widget_tag else "")
-                btn_items.append(f"「{a.name.strip()}」" + (f"({ctx_tag})" if ctx_tag else ""))
+                btn_items.append(f"{aid}:「{a.name.strip()}」" + (f"({ctx_tag})" if ctx_tag else ""))
             overflow_b = max(0, len(btn_items) - _S0_MAX_ACTIVE_BUTTONS)
             shown_btns = btn_items[:_S0_MAX_ACTIVE_BUTTONS]
             suffix_b = f"（另有 {overflow_b} 个未展开）" if overflow_b else ""
@@ -287,6 +336,8 @@ class ProgressiveProjector:
         shared_context: str = "",
         sibling_units_summary: str = "",
         assigned_actions: Optional[List[str]] = None,
+        assigned_action_ids: Optional[List[str]] = None,
+        excluded_action_ids: Optional[List[str]] = None,
     ) -> EntryContext:
         """Build a self-contained EntryContext for one Behavior Unit via exact S0 route_ids and SourceBlockSpec."""
         builder = self._builder
@@ -365,10 +416,35 @@ class ProgressiveProjector:
             if sb.rel_path
         } | wanted_fe
 
+        action_index = self.build_action_index(ctx)
+        assigned_action_specs: List[UIActionSpec] = []
+        assigned_aid_set: Set[str] = set()
+        for raw_aid in assigned_action_ids or []:
+            norm_aid = _normalize_action_id(raw_aid, action_index)
+            if norm_aid and norm_aid not in assigned_aid_set:
+                assigned_aid_set.add(norm_aid)
+                assigned_action_specs.append(action_index[norm_aid])
+        assigned_key_set = {action_identity_key(a) for a in assigned_action_specs}
+
+        excluded_key_set: Set[Tuple[str, str, str, str, str, int]] = set()
+        for raw_aid in excluded_action_ids or []:
+            norm_aid = _normalize_action_id(raw_aid, action_index)
+            if norm_aid and norm_aid not in assigned_aid_set:
+                excluded_key_set.add(action_identity_key(action_index[norm_aid]))
+        excluded_key_set -= assigned_key_set
+
         assigned_action_list = [n.strip() for n in (assigned_actions or []) if n and n.strip()]
+        if not assigned_action_list and assigned_action_specs:
+            assigned_action_list = list(dict.fromkeys(a.name.strip() for a in assigned_action_specs if a.name.strip()))
         assigned_action_norms = {re.sub(r"\s+", "", n).lower() for n in assigned_action_list}
 
         def _action_in_unit(act: Any) -> bool:
+            if act.status == "active" and (assigned_key_set or excluded_key_set):
+                akey = action_identity_key(act)
+                if akey in assigned_key_set:
+                    return True
+                if akey in excluded_key_set:
+                    return False
             api_ref = (act.api_ref or "").strip()
             if act.status == "active" and api_ref and unit_slices:
                 if any(
@@ -381,7 +457,11 @@ class ProgressiveProjector:
                     for s in ctx.backend_slices
                 ):
                     return False
-            if act.status == "active" and re.sub(r"\s+", "", (act.name or "").strip()).lower() in assigned_action_norms:
+            if (
+                not assigned_key_set
+                and act.status == "active"
+                and re.sub(r"\s+", "", (act.name or "").strip()).lower() in assigned_action_norms
+            ):
                 return True
             return (
                 act.origin in ("widget", "runtime")
@@ -461,7 +541,15 @@ class ProgressiveProjector:
             scope_banner_parts.append(
                 f"- 前端聚焦区域：{frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）"
             )
-        if assigned_action_list:
+        if assigned_action_specs:
+            lbls = [
+                f"「{a.name.strip()}」({a.container.strip()})" if (a.container or "").strip() else f"「{a.name.strip()}」"
+                for a in assigned_action_specs
+            ]
+            scope_banner_parts.append(
+                f"- **本单元必须覆盖的确定性操作按钮**（须全部列入本单元子用例 `buttons` 表，严格沿用原名）：{'、'.join(lbls)}"
+            )
+        elif assigned_action_list:
             scope_banner_parts.append(
                 f"- **本单元必须覆盖的确定性操作按钮**（须全部列入本单元子用例 `buttons` 表，严格沿用原名）：{'、'.join(f'「{n}」' for n in assigned_action_list)}"
             )
@@ -518,5 +606,6 @@ class ProgressiveProjector:
             unread_index_count=unread_index_count,
             truncated_snippet_count=truncated_snippet_count,
             assigned_action_names=assigned_action_list,
+            assigned_action_specs=assigned_action_specs,
             route_normalizer=normalizer,
         )
