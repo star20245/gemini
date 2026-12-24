@@ -931,3 +931,207 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
     assert rec_pfx is not None and len(rec_pfx.units) == 3
     pfx_sets = [set(rec_pfx.units[0].route_ids), set(rec_pfx.units[1].route_ids)]
     assert {"R01", "R03"} in pfx_sets and {"R02", "R04"} in pfx_sets
+
+
+def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallback(tmp_path: Path):
+    """When one parallel unit fails transiently, _run_unit retries it once in-place (direct+none reasoning) without re-running healthy units."""
+    from case_builder.agent import FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
+    from case_builder.llm import IModelProvider, TurnResponse
+
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "src" / "pages" / "UserPage.tsx").write_text(
+        "export const MAX_LEN = 200;\nexport function UserPage() { return null; }\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    entry = ClientEntry(entry_id="u", entry_title="用户页", route_path="/UserPage", component_path="src/pages/UserPage.tsx")
+    ctx = builder.build_entry_context(entry)
+    ctx.backend_slices = [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
+        for i in range(5)
+    ] + [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
+        for i in range(5, 10)
+    ]
+    ledger = SourceLedger.from_entry_context(ctx, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+
+    counts = {"u1": 0, "u2": 0}
+    u2_retry_meta: list = []
+
+    class FlakyUnitProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            if response_schema is PageBehaviorPlan:
+                return TurnResponse(parsed_dict={
+                    "page_summary": "用户管理页",
+                    "shared_context": "",
+                    "units": [
+                        {"unit_id": "U1", "unit_name": "文件操作", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/pages/UserPage.tsx"]},
+                        {"unit_id": "U2", "unit_name": "目录树操作", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
+                    ],
+                })
+            if response_schema is SrsDraftOutput:
+                joined = "\n".join(str(m.get("content") or "") for m in messages)
+                if "业务动作单元 U2" in joined:
+                    counts["u2"] += 1
+                    # Exhaust AgentLoop's internal format_retries (2 calls) on attempt 0 so _run_unit triggers isolated retry
+                    if counts["u2"] <= 2:
+                        raise ValueError("transient schema failure on U2")
+                    u2_retry_meta.append((reasoning_effort, tools))
+                    d = {
+                        "feature_name": "目录树操作", "menu_path": "/UserPage", "api_endpoint": "POST /api/tree/op5",
+                        "sub_use_cases": [{"use_case_name": "目录维护", "description": "维护目录", "actors": "已登录用户", "scene_type": "FORM", "case_business_rules": "上限200"}],
+                        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1", "description": "MAX_LEN为200"}],
+                    }
+                    return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+                counts["u1"] += 1
+                d = {
+                    "feature_name": "文件操作", "menu_path": "/UserPage", "api_endpoint": "POST /api/file/op0",
+                    "sub_use_cases": [{"use_case_name": "文件维护", "description": "维护文件", "actors": "已登录用户", "scene_type": "LIST", "case_business_rules": "上限200"}],
+                    "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1", "description": "MAX_LEN上限200"}],
+                }
+                return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+            return TurnResponse(parsed_dict={})
+
+    inv = FeatureInvestigator(FlakyUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    asset, rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
+    assert rep.passed is True
+    assert asset.agent_metadata["stage1_mode"] == "progressive_units"
+    assert asset.agent_metadata.get("unit_isolated_retries") == 1
+    assert counts == {"u1": 1, "u2": 3}
+    assert u2_retry_meta == [("none", None)]
+
+
+def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects_gates(tmp_path: Path):
+    """S4 local heal routes missing buttons to target unit, preserves pre-existing buttons on delta patch, and rejects unsafe patches or retry=0."""
+    from case_builder.agent import AssetMerger, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+    from case_builder.entities import BehaviorUnitPlan, FeaturePatchOutput, PageBehaviorPlan, SrsDraftOutput
+    from case_builder.llm import IModelProvider, TurnResponse
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "View.vue").write_text(
+        "<template>\n"
+        "  <button @click='doQuery'>查询</button>\n"
+        "  <button @click='doExport'>导出</button>\n"
+        "  <button @click='goBack'>返回</button>\n"
+        "  <!-- <button @click='oldDel'>已隐藏删除</button> -->\n"
+        "</template>\n",
+        encoding="utf-8",
+    )
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    entry = ClientEntry(entry_id="v", entry_title="视图页", route_path="/view", component_path="src/View.vue")
+    slices = [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
+        for i in range(5)
+    ] + [
+        BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
+        for i in range(5, 10)
+    ]
+    ui = UIRules(
+        actions=[
+            UIActionSpec(name="查询", container="文件列表区", api_ref="POST /api/file/op0", source_file="src/View.vue", source_line=2),
+            UIActionSpec(name="导出", container="目录树区", api_ref="POST /api/tree/op5", source_file="src/View.vue", source_line=3),
+            UIActionSpec(name="返回", container="目录树区", source_file="src/View.vue", source_line=4),
+            UIActionSpec(name="已隐藏删除", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
+        ],
+    )
+    ctx = EntryContext(
+        entry=entry, ui_rules=ui, network_calls=[], backend_slices=slices,
+        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    )
+
+    # 1. Direct unit test: AssetMerger.map_missing_actions_to_units honors strong Phase-1 A01..Ann IDs first
+    plan_with_ids = PageBehaviorPlan(
+        page_summary="视图页",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="文件区", route_ids=["R01", "R02", "R03", "R04", "R05"], route_paths=["POST /api/file/op0"], frontend_files=["src/View.vue"], assigned_action_ids=["A01"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="目录树区", route_ids=["R06", "R07", "R08", "R09", "R10"], route_paths=["POST /api/tree/op5"], frontend_files=["src/View.vue"], assigned_action_ids=["A02", "A03"]),
+        ],
+    )
+    routed_strong = AssetMerger.map_missing_actions_to_units([ui.actions[2]], plan_with_ids, ctx)
+    assert list(routed_strong.keys()) == [1]
+
+    # Build a plan where '返回' was omitted from assigned_action_ids so both U1 & U2 pass unit Critic, triggering S4-only MISSING_UI_BUTTON
+    plan_missing_unassigned = PageBehaviorPlan(
+        page_summary="视图页",
+        units=[
+            BehaviorUnitPlan(unit_id="U1", unit_name="文件区", route_ids=["R01", "R02", "R03", "R04", "R05"], route_paths=["POST /api/file/op0"], frontend_files=["src/View.vue"], frontend_focus="文件列表区查询", assigned_actions=["查询"], assigned_action_ids=["A01"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="目录树区", route_ids=["R06", "R07", "R08", "R09", "R10"], route_paths=["POST /api/tree/op5"], frontend_files=["src/View.vue"], frontend_focus="目录树区导出", assigned_actions=["导出"], assigned_action_ids=["A02"]),
+        ],
+    )
+
+    def _run_scenario(*, max_critic_retries: int, heal_patch_dict: dict):
+        patch_calls: list = []
+
+        class HealProvider(IModelProvider):
+            def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+                joined = "\n".join(str(m.get("content") or "") for m in messages)
+                if response_schema is FeaturePatchOutput:
+                    patch_calls.append((joined, reasoning_effort))
+                    return TurnResponse(parsed_dict=heal_patch_dict)
+                if response_schema is SrsDraftOutput:
+                    if "业务动作单元 U2" in joined:
+                        d = {
+                            "feature_name": "目录树区", "menu_path": "/view", "api_endpoint": "POST /api/tree/op5",
+                            "sub_use_cases": [{
+                                "use_case_name": "目录导出", "description": "导出目录", "actors": "已登录用户", "scene_type": "LIST",
+                                "buttons": [{"name": "导出", "logic": "调用导出接口"}],
+                            }],
+                            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:3", "description": "点击导出"}],
+                        }
+                    else:
+                        d = {
+                            "feature_name": "文件区", "menu_path": "/view", "api_endpoint": "POST /api/file/op0",
+                            "sub_use_cases": [{
+                                "use_case_name": "文件查询", "description": "查询文件", "actors": "已登录用户", "scene_type": "LIST",
+                                "buttons": [{"name": "查询", "logic": "调用查询接口"}],
+                            }],
+                            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:2", "description": "点击查询"}],
+                        }
+                    return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+                return TurnResponse(parsed_dict={})
+
+        inv = FeatureInvestigator(HealProvider(), max_steps=3, max_critic_retries=max_critic_retries, semantic_critic="off")
+        inv.planner.decompose_behavior_units = lambda _ctx, _cb: (plan_missing_unassigned, "S0")  # type: ignore[method-assign]
+        ledger = SourceLedger.from_entry_context(ctx, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+        ledger.register("src/View.vue", start_line=1, end_line=6, origin="initial")
+        tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+        res_asset, res_rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
+        return res_asset, res_rep, patch_calls
+
+    # 2. Happy path: delta-only patch adds '返回' to U2 while preserving pre-existing '导出' -> S4 passes!
+    good_patch = {
+        "upsert_sub_use_cases": [{
+            "use_case_name": "目录导出",
+            "buttons": [{"name": "返回", "logic": "返回上一页"}],
+        }]
+    }
+    asset_ok, rep_ok, calls_ok = _run_scenario(max_critic_retries=1, heal_patch_dict=good_patch)
+    assert rep_ok.passed is True
+    assert asset_ok.agent_metadata.get("s4_button_heal_applied") is True
+    assert len(calls_ok) == 1 and "U2:目录树区" in calls_ok[0][0] and calls_ok[0][1] == "none"
+    u2_uc = next(u for u in asset_ok.sub_use_cases if u.use_case_name == "目录导出")
+    assert [b.name for b in u2_uc.buttons] == ["导出", "返回"]
+
+    # 3. Guard: max_critic_retries=0 disables S4 local heal completely
+    asset_no_retry, rep_no_retry, calls_no_retry = _run_scenario(max_critic_retries=0, heal_patch_dict=good_patch)
+    assert rep_no_retry.passed is False
+    assert calls_no_retry == []
+    assert not asset_no_retry.agent_metadata.get("s4_button_heal_applied")
+
+    # 4. Guard: broken heal patch adding a commented-out button is rejected by unit Tier-1 Critic (never weakens gate)
+    bad_patch = {
+        "upsert_sub_use_cases": [{
+            "use_case_name": "目录导出",
+            "buttons": [
+                {"name": "返回", "logic": "返回上一页"},
+                {"name": "已隐藏删除", "logic": "误加注释按钮"},
+            ],
+        }]
+    }
+    asset_bad, rep_bad, calls_bad = _run_scenario(max_critic_retries=1, heal_patch_dict=bad_patch)
+    assert len(calls_bad) == 1
+    assert rep_bad.passed is False
+    assert not asset_bad.agent_metadata.get("s4_button_heal_applied")
+    assert any(f.code == "MISSING_UI_BUTTON" for f in rep_bad.findings)

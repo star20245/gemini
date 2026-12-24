@@ -107,6 +107,7 @@ class AgentLoop:
         user_prompt: str,
         *,
         initial_messages: Optional[List[Dict[str, Any]]] = None,
+        disable_initial_reasoning: bool = False,
     ) -> LoopResult:
         if initial_messages:
             messages = list(initial_messages)
@@ -131,7 +132,7 @@ class AgentLoop:
         cum_tool_chars = 0
         format_retries = 0
         patch_active = False
-        disable_reasoning_next = False
+        disable_reasoning_next = bool(disable_initial_reasoning)
         skip_schema_next = False
         empty_output_retried = False
 

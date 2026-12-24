@@ -144,13 +144,13 @@ def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
     return False
 
 
-def check_missing_ui_buttons(
+def find_missing_ui_actions(
     asset: FeatureAsset,
     ctx: EntryContext,
     *,
     actions: Optional[Sequence[Any]] = None,
-) -> List[CriticFinding]:
-    """Enforce coverage of statically confirmed unconditional business UI buttons."""
+) -> List[Any]:
+    """Return statically confirmed unconditional business UIActionSpec items missing from asset buttons."""
     src_actions = ctx.ui_rules.actions if actions is None else actions
     active_actions = [a for a in (src_actions or []) if a.status == "active" and (a.name or "").strip()]
     if not active_actions:
@@ -173,7 +173,17 @@ def check_missing_ui_buttons(
         for b in (uc.buttons or [])
         if (b.name or "").strip()
     ]
-    missing_btns = [a for a in required_btns if not _btn_matches(a.name, output_norms)]
+    return [a for a in required_btns if not _btn_matches(a.name, output_norms)]
+
+
+def check_missing_ui_buttons(
+    asset: FeatureAsset,
+    ctx: EntryContext,
+    *,
+    actions: Optional[Sequence[Any]] = None,
+) -> List[CriticFinding]:
+    """Enforce coverage of statically confirmed unconditional business UI buttons."""
+    missing_btns = find_missing_ui_actions(asset, ctx, actions=actions)
     if not missing_btns:
         return []
 
