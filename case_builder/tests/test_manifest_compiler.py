@@ -975,7 +975,8 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
                 joined = "\n".join(str(m.get("content") or "") for m in messages)
                 if "业务动作单元 U2" in joined:
                     counts["u2"] += 1
-                    if counts["u2"] == 1:
+                    # Exhaust AgentLoop's internal format_retries (2 calls) on attempt 0 so _run_unit triggers isolated retry
+                    if counts["u2"] <= 2:
                         raise ValueError("transient schema failure on U2")
                     u2_retry_meta.append((reasoning_effort, tools))
                     d = {
@@ -998,7 +999,7 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
     assert rep.passed is True
     assert asset.agent_metadata["stage1_mode"] == "progressive_units"
     assert asset.agent_metadata.get("unit_isolated_retries") == 1
-    assert counts == {"u1": 1, "u2": 2}
+    assert counts == {"u1": 1, "u2": 3}
     assert u2_retry_meta == [("none", None)]
 
 
