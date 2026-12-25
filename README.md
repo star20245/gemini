@@ -8,11 +8,35 @@
 
 ## 一、设计文档与架构图
 
+### 1. 系统总体架构（有哪些积木、怎么分工）
+
 ![v3.1 系统总体架构图](docs/assets/system-architecture.svg)
+
+> **看图导读（左 → 中 → 右，中间自上而下 4 层）**：
+> - **左栏（AI 预编译层）**：遇到非标前端或桌面端（JavaFX / 定制低代码），可用 `code2req-compiler` Skill 离线逐页编译 `.casebuilder/entries/*.json`，经 0-Token 漂移门禁校验后交由底层 `Manifest` 适配器确定性消费，不靠脆正则硬抠。
+> - **中间 4 层（单向依赖）**：**L1 编排层**（`CLI` / `PipelineOrchestrator` / 薄平铺 `FeatureRunner`）只做调度；**L2 6 阶段管道**（`① Context → ② Plan → ③ Stage 1 → ④ Reduce → ⑤ Stage 2 → ⑥ Store`）阶段间零跨阶段互调；**L3 横切底座**提供通用 `AgentLoop`、只读 `VerificationGate`、`SourceLedger` 与动态 Prompt/Schema；**L4 双向 SPI**通过 `IClientAdapter`（前端）与 `ISchemaExtractor`（后端）隔离所有技术栈差异。
+> - **右栏（⑥ Store 交付隔离）**：`AssetRepository` 为唯一发布闸门——`PASS` 向上进入 `features/` 正式交付，`FAIL` 向下落入 `drafts/` 隔离舱并自动撤回旧版，杜绝脏数据污染总表。
+
+### 2. 6 阶段渐进式分治与后置弹性用例流水线（一个页面进来怎么跑完）
 
 ![v3.1 6 阶段渐进式分治与后置弹性用例流水线](docs/assets/progressive-data-pipeline.svg)
 
+> **看图导读（自上而下，关注中间分流与底部合流）**：
+> - **顶部 ① Context（0-LLM）**：提取不可变 `PageFacts`，为每条路由（`R01..Rnn`）与可见按钮（`A01..Ann`）编强 ID，并压缩 3~8KB S0 索引供 ② `ExecutionPlanner` 按复杂度分流。
+> - **左路 · 80% 常规页快路径（`U=1`）**：0 规划 LLM，整页直跑 ③ `SrsSynthesizer`，④ `Reduce` 跳过合并仅水合附录并原样透传 `messages`，⑤ `Stage 2` 在 `≤140K` 时直接续接前缀命中 KV-Cache。
+> - **右路 · Top 15% 巨页分治（`U=K`）**：② `Plan` 将 `R+A` 100% 互斥分给 `U1..Uk`；③ 并行单元按 18K~32K 动态预算深挖并在单元门禁内闭环必覆按钮（单单元异常仅隔离重试 1 次，仍失败直落 `drafts/`，不再整页回退单轨）；④ `Reduce` 零 LLM 完成全局 `BR_xxx` 重排、静态表去重、附录水合与 O(1) 按钮守恒断言。
+> - **底部合流 · ⑤ 后置弹性 Stage 2**：严格在全页 SRS 通过 Reduce 之后触发，直接绑定定稿全局 `BR_xxx`，按 `compute_case_budget` 弹性计算用例配额，核验后统一落 ⑥ `Store`。
+
+### 3. 只读实证门禁与后置 Stage 2 流转（怎么防编造、驳回后怎么修）
+
 ![v3.1 只读实证门禁与后置 Stage 2 流转图](docs/assets/verification-flow.svg)
+
+> **看图导读（首行主线 → 中间红色自愈回路 → 底部绿/红分岔）**：
+> - **首行正向主线**：`UnitScope` 按需经 `EXPLORE`（4 个只读工具查磁盘源码，已读行精确登记进 `SourceLedger`）→ `DRAFT / PATCH` 输出结构化 SRS（默认不生成 Mermaid 流程图，可按需开启）→ 进只读 `VerificationGate` 两道门禁：**Tier-1** 查锚点行号、单元必覆按钮与注释按钮；**Tier-2** 零历史语义盲审，规则批为子集时自动拆独立并发的跨文件 `body` 批防误杀。
+> - **中间红色虚线（按错因精准分流）**：缺源码/行号未读回 `EXPLORE` 补查；源码已见但语义矛盾则附带冲突源码原文直回 `DRAFT / PATCH` 做局部补丁，不重写全文。
+> - **底部两条出路**：绿线 `Stage 1 PASS` 先过 ④ `Reduce` 归约守恒，再进后置 ⑤ `Stage 2` 生成并核验用例，最终进 ⑥ `features/`；红线 `FAIL / 异常` 隔离至 ⑥ `drafts/`，等 `--resume` 单独重跑通过后自动解封。
+
+### 4. 设计文档索引
 
 1. **[系统总体架构与模块真源 (`docs/01-architecture.md`)](docs/01-architecture.md)**  
    阐述 v3.1 **4 层正交 × 6 阶段管道**、底层 5 层单向依赖 DAG（48 个生产模块）、双向可插拔 SPI（前端 `IClientAdapter` + 后端 `ISchemaExtractor`）、不可变 `PageFacts`/`UnitScope` 边界、CLI 5 子命令与交付物生命周期。
