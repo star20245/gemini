@@ -34,7 +34,6 @@ class PageFacts:
     network_calls: List[NetworkCall] = field(default_factory=list)
     backend_slices: List[BackendSlice] = field(default_factory=list)
     anomalies: List[AnomalySignal] = field(default_factory=list)
-    unresolved_api_imports: Dict[str, List[str]] = field(default_factory=dict)
     route_index: Dict[str, BackendSlice] = field(default_factory=dict)
     action_index: Dict[str, UIActionSpec] = field(default_factory=dict)
     dict_context_text: str = ""
@@ -62,7 +61,6 @@ class UnitScope:
     network_calls: List[NetworkCall] = field(default_factory=list)
     backend_slices: List[BackendSlice] = field(default_factory=list)
     anomalies: List[AnomalySignal] = field(default_factory=list)
-    unresolved_api_imports: Dict[str, List[str]] = field(default_factory=dict)
     route_ids: List[str] = field(default_factory=list)
     action_ids: List[str] = field(default_factory=list)
     assigned_action_specs: List[UIActionSpec] = field(default_factory=list)

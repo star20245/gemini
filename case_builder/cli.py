@@ -46,8 +46,7 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     d_false = False if with_defaults else argparse.SUPPRESS
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--project", default=d_proj, help="目标全栈工程根目录")
-    p.add_argument("--client-dir", default=d_none, help="前端子目录 (默认自动探测)")
-    p.add_argument("--framework", default=d_none, help="客户端适配器: generic | vue | manifest (默认自动探测)")
+    p.add_argument("--client-dir", default=d_none, help="前端子目录 (默认自动定位 .casebuilder 清单所在目录)")
     p.add_argument("--profile", default=d_none, help="项目配置 .casebuilder.yml 路径")
     p.add_argument("--output", default=d_none, help="产物输出目录或体检报告路径")
     p.add_argument("--dict-file", default=d_none, help="外部字典快照 JSON 路径")
@@ -59,7 +58,6 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
 
 def _make_filter_parser(include_changed_since: bool = True) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--include-standalone", action="store_true", default=False, help="包含未被路由引用的独立视图")
     p.add_argument("--include", default=None, help="仅保留路径或标题命中关键字的入口 (逗号分隔)")
     p.add_argument("--exclude", default=None, help="排除命中关键字的入口 (逗号分隔)")
     p.add_argument("--only-menu", action="store_true", default=False, help="仅保留命中已加载菜单树的入口")
@@ -138,8 +136,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             return
 
         report = AuditRunner.run(
-            project_root=args.project, client_dir=args.client_dir, framework=args.framework,
-            include_standalone=args.include_standalone, include_patterns=_split_csv(args.include),
+            project_root=args.project, client_dir=args.client_dir,
+            include_patterns=_split_csv(args.include),
             exclude_patterns=_split_csv(args.exclude), only_menu=args.only_menu,
             dict_file=args.dict_file, context_file=args.context_file, profile_path=args.profile,
         )
@@ -166,14 +164,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         prog_kwargs["max_unit_workers"] = max(1, int(raw_unit_workers))
     progressive = ProgressivePolicy(**prog_kwargs)
     cfg = PipelineConfig(
-        project_root=args.project, client_dir=args.client_dir, framework=args.framework,
+        project_root=args.project, client_dir=args.client_dir,
         output_dir=args.output, profile_path=args.profile,
         auto_index=(is_build and not getattr(args, "no_auto_index", False)),
         mode=getattr(args, "mode", "full"),
         max_steps=getattr(args, "max_steps", 5),
         max_critic_retries=getattr(args, "max_critic_retries", 1),
         semantic_critic=getattr(args, "semantic_critic", "strict"),
-        include_standalone=getattr(args, "include_standalone", False),
         include_patterns=_split_csv(getattr(args, "include", None)),
         exclude_patterns=_split_csv(getattr(args, "exclude", None)),
         only_menu=getattr(args, "only_menu", False),

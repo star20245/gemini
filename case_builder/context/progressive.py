@@ -301,7 +301,6 @@ class UnitProjector:
             else:
                 unit_ui_rules = facts.ui_rules
 
-            unit_unresolved = dict(facts.unresolved_api_imports)
             unit_anomalies = list(facts.anomalies)
             if any(sb.truncated for sb in unit_ui_rules.source_blocks) and not any(
                 a.code == "ANOMALY_TRUNCATED_SOURCE" for a in unit_anomalies
@@ -403,28 +402,6 @@ class UnitProjector:
                 "actions": [a for a in facts.ui_rules.actions if _action_in_unit(a)],
             })
 
-            unit_unresolved = {}
-            if facts.unresolved_api_imports:
-                unit_fe_rels = list(dict.fromkeys(
-                    norm_rel_path(r) for r in [*(sb.rel_path for sb in unit_blocks if sb.rel_path), *target_fe_files] if norm_rel_path(r)
-                ))
-                fe_chunks = [txt for rel in unit_fe_rels if (txt := self.client_index.read_text(rel))]
-                if unit_snips:
-                    fe_chunks.extend(unit_snips)
-                unit_fe_corpus = "\n".join(fe_chunks)
-                unit_call_api_files = {norm_rel_path(nc.api_file).lower() for nc in unit_calls if nc.api_file}
-                for af, fns in facts.unresolved_api_imports.items():
-                    af_norm = norm_rel_path(af).lower()
-                    matched_fns = [
-                        fn for fn in fns
-                        if fn and (
-                            (unit_fe_corpus and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(fn)}(?![A-Za-z0-9_$])", unit_fe_corpus))
-                            or (not unit_fe_corpus and af_norm in unit_call_api_files)
-                        )
-                    ]
-                    if matched_fns:
-                        unit_unresolved[af] = matched_fns
-
             unit_budget = self.estimate_dynamic_backend_budget(unit_slices)
             backend_text, included_ranges, unread_cnt, trunc_cnt = self.formatter.format_backend_slices_detailed(
                 unit_slices, network_calls=unit_calls, ui_rules=unit_ui_rules, max_slice_chars=unit_budget
@@ -443,12 +420,11 @@ class UnitProjector:
                 backend_slices=unit_slices,
                 registered_routes=self.registered_routes,
                 project_config=self.project_config,
-                unresolved_api_imports=unit_unresolved,
                 repo_index=self.client_index,
             )
 
         manifest = self.formatter.build_evidence_manifest(
-            facts.entry, unit_ui_rules, unit_calls, unit_slices, unit_unresolved, set(included_ranges.keys())
+            facts.entry, unit_ui_rules, unit_calls, unit_slices, set(included_ranges.keys())
         )
         locked_skeleton = self.formatter.format_locked_skeleton(unit_calls, unit_slices)
         ui_action_skeleton = self.formatter.format_ui_action_skeleton(unit_ui_rules, unit_scope=is_unit_scoped)
@@ -465,7 +441,6 @@ class UnitProjector:
             network_calls=unit_calls,
             backend_slices=unit_slices,
             anomalies=unit_anomalies,
-            unresolved_api_imports=unit_unresolved,
             route_ids=route_ids,
             action_ids=assigned_action_ids,
             assigned_action_specs=assigned_action_specs,
@@ -478,7 +453,6 @@ class UnitProjector:
             ui_action_skeleton_text=ui_action_skeleton,
             source_corpus=corpus,
             included_backend_ranges=included_ranges,
-            supplemental_context=self.client_adapter.extract_verification_context(corpus),
             unread_index_count=unread_cnt,
             truncated_snippet_count=trunc_cnt,
             dict_context_text=facts.dict_context_text,

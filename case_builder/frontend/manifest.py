@@ -355,11 +355,14 @@ class ManifestClientAdapter(IClientAdapter):
         _, fp = self._load_manifest(client_root)
         return fp
 
-    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
-        _ = include_standalone
+    def discover_entries(self, client_root: str) -> List[ClientEntry]:
         manifest, _ = self._load_manifest(client_root)
         if manifest is None:
-            logger.warning("[ManifestClientAdapter] 未找到清单文件 %s (root=%s)", self._effective_manifest_rel(), os.path.abspath(client_root))
+            logger.warning(
+                "[ManifestClientAdapter] 未找到预编译清单 %s (root=%s)，请先运行 code2req-compiler Skill 生成 version=2 的 .casebuilder/entries.json",
+                self._effective_manifest_rel(),
+                os.path.abspath(client_root),
+            )
             return []
         entries: List[ClientEntry] = []
         for item in manifest.entries:

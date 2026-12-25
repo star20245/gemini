@@ -13,8 +13,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from .agent.planner import ExecutionPlanner
 from .config import PipelineConfig
 from .context.builder import ContextBuilder
+from .context.progressive import dedup_exec_chars
 from .utils import atomic_write_json
 from .workspace import BackendSlice
 
@@ -37,6 +39,9 @@ class AuditMetrics(BaseModel):
     unique_permissions: int = 0
     max_call_tree_nodes: int = 0
     max_prompt_slice_chars: int = 0
+    total_planned_tasks: int = 0
+    max_task_routes: int = 0
+    max_task_exec_chars: int = 0
     controller_survival_rate: float = 1.0
     unmatched_calls_total: int = 0
     param_prefix_unmatched_calls: int = 0
@@ -136,7 +141,6 @@ def _build_clusters(metrics: AuditMetrics, records: List[Dict[str, Any]]) -> Lis
         ("ANOMALY_MANIFEST_DRIFT", "HIGH"),
         ("ANOMALY_ZERO_API", "HIGH"),
         ("ANOMALY_PARTIAL_API_LOSS", "HIGH"),
-        ("ANOMALY_SHELL_COMPONENT", "HIGH"),
     ):
         cnt = metrics.anomaly_counts.get(code, 0)
         if cnt > 0:
@@ -187,7 +191,7 @@ def compare_audit_reports(
     if c.controller_survival_rate < min(b.controller_survival_rate, min_controller_survival):
         regressions.append(MetricRegression(metric="controller_survival_rate", before=b.controller_survival_rate, after=c.controller_survival_rate, reason=f"核心代码留存率下降: {c.controller_survival_rate:.0%}"))
 
-    for code in ("ANOMALY_MANIFEST_DRIFT", "ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS", "ANOMALY_SHELL_COMPONENT"):
+    for code in ("ANOMALY_MANIFEST_DRIFT", "ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS"):
         bv, cv = b.anomaly_counts.get(code, 0), c.anomaly_counts.get(code, 0)
         if cv > bv:
             regressions.append(MetricRegression(metric=f"anomaly:{code}", before=bv, after=cv, reason=f"高危异常 `{code}` 增加: {bv} -> {cv}"))
@@ -207,8 +211,6 @@ class AuditRunner:
         project_root: str,
         *,
         client_dir: Optional[str] = None,
-        framework: Optional[str] = None,
-        include_standalone: bool = False,
         include_patterns: Optional[List[str]] = None,
         exclude_patterns: Optional[List[str]] = None,
         only_menu: bool = False,
@@ -217,11 +219,12 @@ class AuditRunner:
         profile_path: Optional[str] = None,
     ) -> AuditReport:
         cfg = PipelineConfig(
-            project_root=project_root, client_dir=client_dir, framework=framework, auto_index=False,
-            include_standalone=include_standalone, include_patterns=include_patterns, exclude_patterns=exclude_patterns,
+            project_root=project_root, client_dir=client_dir, auto_index=False,
+            include_patterns=include_patterns, exclude_patterns=exclude_patterns,
             only_menu=only_menu, dict_file=dict_file, context_file=context_file, profile_path=profile_path,
         )
         builder = ContextBuilder(cfg)
+        planner = ExecutionPlanner(builder.progressive_policy)
         entries, routes = builder.scan_entries(), builder.registered_routes
         ignored_pfxs = list(builder.project_config.routing.ignore_unmatched_prefixes)
 
@@ -229,12 +232,15 @@ class AuditRunner:
         matched_routes, all_tables, all_dicts, all_perms = set(), set(), set(), set()
         active_actions_seen, commented_actions_seen = set(), set()
         zero_calls = matched_be = with_tables = max_nodes = max_chars = core_tot = core_surv = unmatched_tot = param_unmatched = 0
+        total_planned_tasks = max_task_routes = max_task_exec_chars = 0
         unmatched_seg1: Dict[str, set] = collections.defaultdict(set)
         records: List[Dict[str, Any]] = []
+        max_single = builder.formatter.max_single_snippet_chars
 
         with builder.graph_store.db_session():
             for e in entries:
-                ui, calls, slices, sigs, _ = builder.extract_and_slice(e)
+                facts = builder.extract_page_facts(e)
+                ui, calls, slices, sigs = facts.ui_rules, facts.network_calls, facts.backend_slices, facts.anomalies
                 acodes, amsgs = set(), {}
                 for s in sigs:
                     anomalies[s.code] += 1
@@ -259,7 +265,6 @@ class AuditRunner:
                 etables = set()
                 for s in mslices:
                     matched_routes.add(s.route_id or s.route_name)
-                    max_nodes = max(max_nodes, len(s.call_tree))
                     for t in s.table_schemas:
                         if t.table_name:
                             etables.add(t.table_name.lower())
@@ -267,12 +272,23 @@ class AuditRunner:
                 if etables:
                     with_tables += 1
 
-                fmt, _, _, _ = builder.formatter.format_backend_slices_detailed(slices)
-                max_chars = max(max_chars, len(fmt))
-                has_cb, surv_cb = _evaluate_controller_survival(mslices, fmt)
-                if has_cb:
-                    core_tot += 1
-                    core_surv += int(surv_cb)
+                # Same-ruler offline evaluation using 0-LLM ExecutionPlanner tasks
+                plan = planner.plan(facts, builder.projector)
+                total_planned_tasks += len(plan.units)
+                for unit in plan.units:
+                    u_slices = [facts.route_index[rid] for rid in unit.route_ids if rid in facts.route_index]
+                    u_matched = [s for s in u_slices if s.matched]
+                    max_task_routes = max(max_task_routes, len(u_slices))
+                    max_task_exec_chars = max(max_task_exec_chars, dedup_exec_chars(u_slices, max_single=max_single))
+                    for s in u_matched:
+                        max_nodes = max(max_nodes, len(s.call_tree))
+                    u_budget = builder.projector.estimate_dynamic_backend_budget(u_slices)
+                    fmt, _, _, _ = builder.formatter.format_backend_slices_detailed(u_slices, max_slice_chars=u_budget)
+                    max_chars = max(max_chars, len(fmt))
+                    has_cb, surv_cb = _evaluate_controller_survival(u_matched, fmt)
+                    if has_cb:
+                        core_tot += 1
+                        core_surv += int(surv_cb)
 
                 for s in slices:
                     if not s.matched:
@@ -298,6 +314,7 @@ class AuditRunner:
             active_ui_actions=len(active_actions_seen), commented_ui_actions=len(commented_actions_seen),
             unique_permissions=len(all_perms),
             max_call_tree_nodes=max_nodes, max_prompt_slice_chars=max_chars,
+            total_planned_tasks=total_planned_tasks, max_task_routes=max_task_routes, max_task_exec_chars=max_task_exec_chars,
             controller_survival_rate=round(core_surv / core_tot, 4) if core_tot > 0 else 1.0,
             unmatched_calls_total=unmatched_tot, param_prefix_unmatched_calls=param_unmatched,
             unmatched_prefix_counts=dict(sorted(((k, len(v)) for k, v in unmatched_seg1.items()), key=lambda kv: (-kv[1], kv[0]))[:20]),
@@ -326,7 +343,7 @@ class AuditRunner:
             "\n==================== Code2Req 全仓离线体检报告 ====================",
             f"工程目录: {report.project_root} | 前端: {report.client_root} | 配置: {report.dialect_profile_used or '(默认)'}",
             f"入口: {m.total_entries} | 注册路由: {m.registered_routes} | 字典: {m.unique_dict_codes} | 零接口: {m.zero_call_entries}",
-            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
+            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 规划任务: {m.total_planned_tasks} (单任务<= {m.max_task_routes} 路由 / {m.max_task_exec_chars}c) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
         ]
         if report.clusters:
             lines.append(f"根因聚类 Top-{min(5, len(report.clusters))}:")
@@ -375,7 +392,7 @@ def run_golden_suite(golden_root: str) -> Tuple[bool, Dict[str, Dict[str, Any]]]
             cdir = os.path.join(tmp, name)
             shutil.copytree(fsrc, cdir)
             _materialize_fixture_db(cdir)
-            report = AuditRunner.run(project_root=cdir, include_standalone=bool(exp.get("include_standalone", False)))
+            report = AuditRunner.run(project_root=cdir)
         diff = compare_audit_reports(
             AuditReport(project_root=name, client_root=name, generated_at="expected", metrics=AuditMetrics(**exp.get("min_metrics", {}))),
             report,

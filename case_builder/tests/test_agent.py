@@ -50,13 +50,31 @@ class FakeProvider(IModelProvider):
 
 
 def _make_sample_repo(tmp_path: Path) -> Path:
-    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / ".casebuilder").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "pages").mkdir(parents=True, exist_ok=True)
     (tmp_path / "src" / "pages" / "UserPage.tsx").write_text(
         "const MAX_LEN = 200;\n"
         "export function validate(name: string) {\n"
         "  if (!name || name.length > MAX_LEN) throw new Error('用户名不能超过200字符');\n"
         "}\n"
         "export default function UserPage() { return null; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 2,
+            "entries": [{
+                "entry_id": "user_page",
+                "entry_title": "UserPage",
+                "route_path": "/UserPage",
+                "component_path": "src/pages/UserPage.tsx",
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/pages/UserPage.tsx"],
+                }],
+            }],
+        }, ensure_ascii=False),
         encoding="utf-8",
     )
     return tmp_path
@@ -2372,7 +2390,7 @@ def test_include_flowchart_default_off_and_opt_in_on(tmp_path: Path):
 
     # End-to-end FeatureRunner -> SrsSynthesizer wiring verifies both prompt and response_schema sent to provider
     repo = _make_sample_repo(tmp_path)
-    cfg = PipelineConfig(project_root=str(repo), client_dir=".", framework="generic", auto_index=False)
+    cfg = PipelineConfig(project_root=str(repo), client_dir=".", auto_index=False)
     cb = ContextBuilder(cfg)
     entry = cb.scan_entries()[0]
 

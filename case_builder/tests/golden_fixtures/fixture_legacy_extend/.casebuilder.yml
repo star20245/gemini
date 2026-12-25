@@ -3,8 +3,3 @@ routing:
   strip_suffixes:
     - ".do"
     - ".action"
-ui_extraction:
-  field_config_files:
-    - "custom.js"
-  dict_code_arg_keys:
-    - "dicCode"

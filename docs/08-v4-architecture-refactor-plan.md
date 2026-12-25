@@ -93,8 +93,8 @@
 | :---: | :--- | :---: | :---: | :--- |
 | **M0** | 架构设计与实施计划定稿（本文档） | `[x]` | `867e048` | 文档自洽完整，已提交到 `refactor/v4-compile-first` |
 | **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | `6b87177` | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
-| **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[x]` | M2 | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿（136 passed，6/6 golden PASS） |
-| **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[ ]` | — | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿 |
+| **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[x]` | `c45d92f` | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿（136 passed，6/6 golden PASS） |
+| **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[x]` | M3 | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿（124 passed） |
 | **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[ ]` | — | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-design.md` 与 `docs/assets/*.svg`（须渲染预览确认零重叠） |
 | **M5** | 端到端多仓实证对照（`qh-wz-yjbid` + `ChannelsPage` + `ruoyi`） | `[ ]` | — | 3 仓样本编译为 `v2 sections[]` 过 `0-Token audit`；输出到 `bench_v4_*`：`项目管理` 0 抖动且后端恢复、`ChannelsPage` 1st-pass PASS、轻页保 `K=1` 与 98%+ KV-Cache |
 
@@ -296,17 +296,17 @@
 
 **目标**：彻底告别前端静态猜测与多框架探测，全仓收敛为纯预编译 `v2` 引擎，并让 `audit.py` 接入 0-LLM `ExecutionPlanner` 实现同尺离线体检。
 
-- [ ] **3.1 删除 4 个前端静态猜测模块与多框架探测**
+- [x] **3.1 删除 4 个前端静态猜测模块与多框架探测**
   - 删除文件：`case_builder/frontend/vue.py`、`case_builder/frontend/generic.py`、`case_builder/frontend/js_ast.py`、`case_builder/frontend/ui_markup.py`。
   - 瘦身 `case_builder/frontend/__init__.py`：删除 `VueAdapter`、`GenericClientAdapter`、`detect_client_framework` 及无用的多框架探测逻辑；保留 `ManifestClientAdapter`、`resolve_project_root`、`resolve_client_root`、`has_client_manifest`、`resolve_manifest_paths`（若未找到 `.casebuilder/entries.json` 或 `.casebuilder/entries/*.json`，给出清晰报错提示运行 `code2req-compiler` 预编译）。
   - 瘦身 `case_builder/frontend/models.py`：移除仅服务旧静态适配器的无用字段/方法（`ClientEntry.is_standalone`、`UIRules.unresolved_shells`、`IClientAdapter.extract_component_outline`、`IClientAdapter.extract_verification_context` 等，同步核对 `context/builder.py`、`context/progressive.py`、`agent/verifier.py` 无残余引用）。
-- [ ] **3.2 清理 `config.py` / `cli.py` / `pipeline.py` / `context/builder.py`**
+- [x] **3.2 清理 `config.py` / `cli.py` / `pipeline.py` / `context/builder.py`**
   - `config.py`：删除 `UIExtractionSection`、`ProjectConfig.ui_extraction`、`RoutingSection.api_prefix_var_names`、`ProjectSection.framework`、`PipelineConfig.framework`、`PipelineConfig.include_standalone`。
   - `cli.py`：移除 `--framework` 与 `--include-standalone` CLI 参数（或确认 `run_builder.py` / `cli.py` 全部命令干净无遗留）。
   - `context/builder.py`：固定使用 `ManifestClientAdapter`（不再做 `framework` 路由判断），删除 `unresolved_api_imports` / `ANOMALY_SHELL_COMPONENT` 等旧前端静态探测残留路径（保留 `ANOMALY_MANIFEST_DRIFT`、`ANOMALY_ZERO_API`、`ANOMALY_PARTIAL_API_LOSS` 等通用异常检测）。
-- [ ] **3.3 `audit.py` 接入 0-LLM `ExecutionPlanner`（离线同尺体检）**
+- [x] **3.3 `audit.py` 接入 0-LLM `ExecutionPlanner`（离线同尺体检）**
   - 在 `case_builder/audit.py` 中，对每个 `PageFacts` 调用 0-LLM `ExecutionPlanner.plan(facts, builder.projector)`，按**规划后的每个真实执行 Task**统计 `max_prompt_slice_chars` 与 `max_call_tree_nodes`（彻底消除 `KnowledgeBasePage` 71 路由未拆分误报超 36k 的假告警），并在 `AuditMetrics` 中输出 `total_planned_tasks` / `max_task_routes` / `max_task_exec_chars`。
-- [ ] **3.4 迁移全部 6 套黄金基准至 `version = 2` 纯清单协议**
+- [x] **3.4 迁移全部 6 套黄金基准至 `version = 2` 纯清单协议**
   - 逐一检查并迁移 `case_builder/tests/golden_fixtures/` 下全部 6 个 fixture：
     1. `fixture_manifest_desktop`（已于 M1 迁 `v2`）
     2. `fixture_vue3_modern`
@@ -316,7 +316,7 @@
     6. `fixture_ui_action_grounding`
   - 为每个 fixture 补齐真实锚定的 `.casebuilder/entries.json`（`version = 2`，纯嵌套 `sections[]`），清理其 `.casebuilder.yml` 中已删除的 `ui_extraction` / `api_prefix_var_names` 字段，并更新 `expected_baseline.json`。
   - 清理 `test_frontend.py` 中专测 `VueAdapter` / `GenericClientAdapter` / `js_ast` / `ui_markup` 的旧用例，补齐 `v2` 清单 + 0-LLM `audit` 同尺体检单测；同步更新 `test_pipeline_and_cli.py`。
-- [ ] **3.5 M3 全量门禁**
+- [x] **3.5 M3 全量门禁**
   - 确认 `pytest -q` 全绿、`python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` **6/6 PASS** 后提交 M3。
 
 ---

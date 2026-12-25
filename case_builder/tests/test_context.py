@@ -77,10 +77,34 @@ def test_catalog_static_and_snapshot_loading(tmp_path: Path):
     assert cat.resolve_roles_for_entry("/orders") == ["订单管理员"]
 
 
-def test_context_builder_end_to_end_on_generic_repo(tmp_path: Path):
+def test_context_builder_end_to_end_on_v2_manifest_repo(tmp_path: Path):
+    (tmp_path / ".casebuilder").mkdir()
     (tmp_path / "src" / "pages").mkdir(parents=True)
     (tmp_path / "src" / "pages" / "OrdersPage.tsx").write_text(
         "import axios from 'axios';\nexport default function OrdersPage() { axios.post('/api/orders/create'); return null; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 2,
+            "entries": [{
+                "entry_id": "orders_page",
+                "entry_title": "OrdersPage",
+                "route_path": "/OrdersPage",
+                "component_path": "src/pages/OrdersPage.tsx",
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/pages/OrdersPage.tsx"],
+                    "endpoints": [{
+                        "method": "POST",
+                        "path": "/api/orders/create",
+                        "api_file": "src/pages/OrdersPage.tsx",
+                        "source_line": 2,
+                    }],
+                }],
+            }],
+        }),
         encoding="utf-8",
     )
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -314,10 +338,28 @@ def test_shared_pointer_survives_call_tree_truncation_and_multiline_import_skipp
 
 
 def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_path: Path):
-    """S0 fact index stays compact, deep executable methods beat DTO classes, and build_unit_context isolates slices."""
+    """Deep executable methods beat DTO classes, and project_unit isolates slices per unit."""
+    (tmp_path / ".casebuilder").mkdir()
     (tmp_path / "src" / "pages").mkdir(parents=True)
     (tmp_path / "src" / "pages" / "LibPage.tsx").write_text("export default function LibPage() { return null; }\n", encoding="utf-8")
     (tmp_path / "src" / "pages" / "TreeComp.tsx").write_text("export function TreeComp() { return null; }\n", encoding="utf-8")
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 2,
+            "entries": [{
+                "entry_id": "lib_page",
+                "entry_title": "LibPage",
+                "route_path": "/LibPage",
+                "component_path": "src/pages/LibPage.tsx",
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/pages/LibPage.tsx", "src/pages/TreeComp.tsx"],
+                }],
+            }],
+        }),
+        encoding="utf-8",
+    )
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     builder.formatter.max_backend_slice_chars = 650
@@ -390,7 +432,7 @@ def test_callsite_scan_and_zero_llm_overload_split(tmp_path):
     comp.write_text("\n".join(big_vue_lines), encoding="utf-8")
     (tmp_path / ".casebuilder.yml").write_text("version: 1\nrouting:\n  strip_suffixes: ['.do']\n", encoding="utf-8")
 
-    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     s_expire = _make_slice("r_exp", "POST", "/libFile/expire/queryPage", "ExpireCtrl.java", 10, [
         _make_node(0, "method", "queryPage", "ExpireCtrl.java", 10, 20, "void queryPage() {}"),
         _make_node(2, "method", "queryPage", "ExpireService.java", 40, 70, "void queryPage() { " + ("/* core business logic */ " * 15) + "}"),
@@ -443,7 +485,7 @@ def test_progressive_restful_isolation_method_preservation_and_zero_llm_gate(tmp
         "  }\n}\n</script>\n",
         encoding="utf-8",
     )
-    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     ui = UIRules(
         aggregated_components=["src/views/Plans.vue"],
         source_blocks=[SourceBlockSpec(title="主文件", rel_path="src/views/Plans.vue", start_line=1, end_line=10)],
@@ -597,14 +639,13 @@ def test_unit_scope_structured_gap_counters(tmp_path: Path):
     assert u_scope.truncated_snippet_count >= 1
 
 
-def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallback(tmp_path: Path, caplog):
-    """project_unit filters unresolved_api_imports by unit frontend usage and logs warning on empty-slice fallback."""
+def test_unit_context_isolates_frontend_files_and_warns_on_empty_fallback(tmp_path: Path, caplog):
+    """project_unit isolates frontend_files per Task and logs warning when non-empty route_ids resolve to 0 slices."""
     import logging
     from case_builder.agent.prompts import render_stage1_user_prompt
     from case_builder.context.models import PageFacts
     from case_builder.entities import BehaviorUnitPlan
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.frontend.models import SourceBlockSpec
 
     (tmp_path / "src" / "views").mkdir(parents=True)
     (tmp_path / "src" / "views" / "OrderPanel.vue").write_text(
@@ -615,38 +656,14 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
         "<script>import { exportReport } from '@/api/report'; export default { methods: { exp() { exportReport(); } } }</script>\n",
         encoding="utf-8",
     )
-    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     s_order = _make_slice("r1", "POST", "/orders/submit", "OrderCtrl.java", 10, [])
-    ui = UIRules(
-        aggregated_components=["src/views/ReportModal.vue"],
-        source_blocks=[
-            SourceBlockSpec(
-                rel_path="src/views/OrderPanel.vue",
-                start_line=1,
-                end_line=1,
-                rendered_snippet="### 组件脚本 (src/views/OrderPanel.vue)\n```javascript\nsubmitOrder()\n```",
-            ),
-            SourceBlockSpec(
-                rel_path="src/views/ReportModal.vue",
-                start_line=1,
-                end_line=1,
-                rendered_snippet="### 组件脚本 (src/views/ReportModal.vue)\n```javascript\nexportReport()\n```",
-            ),
-        ],
-        raw_snippets=[
-            "### 组件脚本 (src/views/OrderPanel.vue)\n```javascript\nsubmitOrder()\n```",
-            "### 组件脚本 (src/views/ReportModal.vue)\n```javascript\nexportReport()\n```",
-        ],
-    )
+    ui = UIRules(aggregated_components=["src/views/ReportModal.vue"])
     facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/views/OrderPanel.vue"),
         ui_rules=ui,
         network_calls=[],
         backend_slices=[s_order],
-        unresolved_api_imports={
-            "src/api/order.ts": ["submitOrder"],
-            "src/api/report.ts": ["exportReport"],
-        },
     )
 
     u1 = builder.project_unit(
@@ -654,9 +671,9 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
         BehaviorUnitPlan(unit_id="U1", unit_name="订单提交", route_ids=["R01"], frontend_files=["src/views/OrderPanel.vue"]),
         is_unit_scoped=True,
     )
-    assert u1.unresolved_api_imports == {"src/api/order.ts": ["submitOrder"]}
-    assert any(a.code == "ANOMALY_PARTIAL_API_LOSS" and "submitOrder" in a.message for a in u1.anomalies)
-    assert "exportReport" not in render_stage1_user_prompt(u1)
+    rendered_u1 = render_stage1_user_prompt(u1)
+    assert "submitOrder" in rendered_u1
+    assert "exportReport" not in rendered_u1
 
     with caplog.at_level(logging.WARNING, logger="case_builder.context"):
         u_miss = builder.project_unit(
@@ -807,7 +824,7 @@ def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_pat
     assert "已注释/隐藏按钮" in skeleton and "「批量删除」" in skeleton
 
     entry = ClientEntry(entry_id="item", entry_title="项目管理", route_path="/item", component_path="src/Item.vue")
-    manifest = builder.formatter.build_evidence_manifest(entry, ui, [], [], {}, set())
+    manifest = builder.formatter.build_evidence_manifest(entry, ui, [], [], set())
     assert "`<my-search>` -> `src/Search.vue` (120 行)" in manifest
 
     s_list = _make_slice("r1", "POST", "/item/list", "ItemCtrl.java", 10, [])

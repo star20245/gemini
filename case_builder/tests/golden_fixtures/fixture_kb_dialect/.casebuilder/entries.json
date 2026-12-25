@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "entry_id": "assistant_shell",
+      "entry_title": "智能助手配置",
+      "route_path": "/kb/assistant",
+      "component_path": "src/views/shell/index.vue",
+      "module": "kb",
+      "sections": [
+        {
+          "section_id": "detail_form",
+          "title": "智能助手配置",
+          "files": [
+            "src/views/shell/index.vue",
+            "src/views/detail/index.vue"
+          ],
+          "actions": [
+            {
+              "name": "保存配置",
+              "position": "表单区",
+              "handler": "onSave",
+              "trigger_condition": "list.length > 0",
+              "api_ref": "POST /kbmod/assistant/save",
+              "source_file": "src/views/detail/index.vue",
+              "source_line": 3,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/kbmod/assistant/detail",
+              "callee_name": "getDetail",
+              "api_file": "src/views/detail/index.vue",
+              "source_line": 16
+            },
+            {
+              "method": "POST",
+              "path": "/kbmod/assistant/save",
+              "callee_name": "saveConfig",
+              "api_file": "src/views/detail/index.vue",
+              "source_line": 20
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

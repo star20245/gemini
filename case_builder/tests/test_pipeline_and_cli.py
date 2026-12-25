@@ -53,10 +53,32 @@ def test_golden_fixtures_6_of_6_pass():
     assert passed, f"Golden suite failed: {details}"
 
 
+def _write_single_orders_manifest(tmp_path: Path) -> None:
+    (tmp_path / ".casebuilder").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".casebuilder" / "entries.json").write_text(
+        json.dumps({
+            "version": 2,
+            "entries": [{
+                "entry_id": "orders",
+                "entry_title": "Orders",
+                "route_path": "/Orders",
+                "component_path": "src/pages/Orders.tsx",
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/pages/Orders.tsx"],
+                }],
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+
 def test_pipeline_build_resume_and_draft_rejection(tmp_path: Path):
     (tmp_path / "src" / "pages").mkdir(parents=True)
     page_file = tmp_path / "src" / "pages" / "Orders.tsx"
     page_file.write_text("export default function Orders() { return <div>Orders</div>; }\n", encoding="utf-8")
+    _write_single_orders_manifest(tmp_path)
     out_dir = tmp_path / "out"
 
     valid_payload = {
@@ -234,6 +256,7 @@ def test_v3_10_quiet_mode_run_log_and_enriched_run_summary(tmp_path: Path):
 
     (tmp_path / "src" / "pages").mkdir(parents=True)
     (tmp_path / "src" / "pages" / "Orders.tsx").write_text("export default function Orders() { return <div>Orders</div>; }\n", encoding="utf-8")
+    _write_single_orders_manifest(tmp_path)
     out_dir = tmp_path / "out"
 
     valid_payload = {
@@ -358,6 +381,7 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
         "export default function Orders() {\n  return <div>Orders</div>;\n}\n",
         encoding="utf-8",
     )
+    _write_single_orders_manifest(tmp_path)
     out_dir = tmp_path / "out"
 
     class ProgressivePipelineProvider(IModelProvider):
@@ -527,10 +551,6 @@ def test_manifest_auto_anchors_project_root_with_sibling_web_dir_and_audit_drift
     assert builder.framework == "manifest"
     assert Path(builder.client_root).resolve() == tmp_path.resolve()
 
-    # Explicit --framework generic still overrides manifest when requested
-    override_builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), framework="generic", auto_index=False))
-    assert override_builder.framework == "generic"
-
     clean_report = AuditRunner.run(str(tmp_path))
     assert clean_report.metrics.total_entries == 1
     assert clean_report.metrics.matched_be_entries == 1
@@ -667,7 +687,6 @@ def test_manifest_client_dir_fallback_to_project_root_and_search_client_hint(tmp
     builder = ContextBuilder(PipelineConfig(
         project_root=str(tmp_path),
         client_dir="tool",
-        framework="manifest",
         auto_index=False,
     ))
     assert builder.framework == "manifest"

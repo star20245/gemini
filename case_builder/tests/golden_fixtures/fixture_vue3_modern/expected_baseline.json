@@ -1,12 +1,12 @@
 {
   "min_metrics": {
-    "total_entries": 2,
-    "matched_be_entries": 2,
+    "total_entries": 1,
+    "matched_be_entries": 1,
     "matched_unique_routes": 1,
-    "entries_with_tables": 2,
+    "entries_with_tables": 1,
     "total_unique_tables": 1,
     "unique_dict_codes": 0,
-    "active_ui_actions": 2,
+    "active_ui_actions": 1,
     "controller_survival_rate": 1.0,
     "anomaly_counts": {}
   },

@@ -452,7 +452,6 @@ class SliceFormatter:
         ui_rules: UIRules,
         network_calls: List[NetworkCall],
         backend_slices: List[BackendSlice],
-        unresolved_api_imports: Dict[str, List[str]],
         observed_backend_files: Set[str],
     ) -> str:
         lines: List[str] = []
@@ -480,8 +479,6 @@ class SliceFormatter:
                 api_funcs.setdefault(nc.api_file, [])
                 if nc.callee_name and nc.callee_name not in api_funcs[nc.api_file]:
                     api_funcs[nc.api_file].append(nc.callee_name)
-        for af, fns in unresolved_api_imports.items():
-            api_funcs.setdefault(af, []).extend(fn for fn in fns if fn and fn not in api_funcs.get(af, []))
         if api_funcs:
             lines.append("- 前端 API 模块:")
             for af, fns in api_funcs.items():

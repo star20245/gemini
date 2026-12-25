@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 class ProjectSection(LLMBaseModel):
     client_dir: Optional[str] = None
-    framework: Optional[str] = None
     manifest_path: Optional[str] = None
     include_flowchart: bool = False
     include_patterns: List[str] = Field(default_factory=list)
@@ -28,17 +27,7 @@ class RoutingSection(LLMBaseModel):
     gateway_prefixes: List[str] = Field(default_factory=list)
     context_paths: List[str] = Field(default_factory=list)
     strip_suffixes: List[str] = Field(default_factory=list)
-    api_prefix_var_names: List[str] = Field(default_factory=list)
     ignore_unmatched_prefixes: List[str] = Field(default_factory=list)
-
-
-class UIExtractionSection(LLMBaseModel):
-    field_config_files: List[str] = Field(default_factory=list)
-    dict_call_functions: List[str] = Field(default_factory=list)
-    dict_code_arg_keys: List[str] = Field(default_factory=list)
-    permission_directives: List[str] = Field(default_factory=list)
-    shell_component_tags: List[str] = Field(default_factory=list)
-    component_barrel_globs: List[str] = Field(default_factory=list)
 
 
 class BackendSlicingSection(LLMBaseModel):
@@ -65,7 +54,6 @@ class ProjectConfig(LLMBaseModel):
     version: int = 1
     project: ProjectSection = Field(default_factory=ProjectSection)
     routing: RoutingSection = Field(default_factory=RoutingSection)
-    ui_extraction: UIExtractionSection = Field(default_factory=UIExtractionSection)
     backend_slicing: BackendSlicingSection = Field(default_factory=BackendSlicingSection)
     progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)
 
@@ -125,7 +113,6 @@ class PipelineConfig(BaseModel):
 
     project_root: str = "."
     client_dir: Optional[str] = None
-    framework: Optional[str] = None
     output_dir: Optional[str] = None
     profile_path: Optional[str] = None
     auto_index: bool = True
@@ -133,7 +120,6 @@ class PipelineConfig(BaseModel):
     max_steps: int = 5
     max_critic_retries: int = 1
     semantic_critic: str = "strict"  # strict | warn | off
-    include_standalone: bool = False
     include_patterns: Optional[List[str]] = None
     exclude_patterns: Optional[List[str]] = None
     only_menu: bool = False

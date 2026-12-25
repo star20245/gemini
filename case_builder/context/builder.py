@@ -10,13 +10,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..config import PipelineConfig, ProjectConfig, load_project_config
 from ..entities import BehaviorUnitPlan
 from ..frontend import (
-    ClientAdapterRegistry,
     ClientEntry,
     IClientAdapter,
+    ManifestClientAdapter,
     NetworkCall,
     UIRules,
-    detect_client_framework,
-    has_client_manifest,
     resolve_client_root,
     resolve_project_root,
 )
@@ -41,11 +39,11 @@ def detect_anomalies(
     backend_slices: List[BackendSlice],
     registered_routes: List[Dict[str, Any]],
     project_config: Optional[ProjectConfig] = None,
-    unresolved_api_imports: Optional[Dict[str, List[str]]] = None,
     repo_index: Optional[RepoIndex] = None,
     integrity_issues: Optional[List[str]] = None,
 ) -> List[AnomalySignal]:
     """Pure structural blind-spot detector (zero framework regexes in core)."""
+    _ = project_config
     signals: List[AnomalySignal] = []
     if integrity_issues:
         preview = "; ".join(integrity_issues[:3])
@@ -65,31 +63,10 @@ def detect_anomalies(
         except OSError:
             content = ""
 
-    shell_tags = [t.strip() for t in (project_config.ui_extraction.shell_component_tags if project_config else []) if t and t.strip()]
-    unresolved_shells = list(ui_rules.unresolved_shells or [])
-    if content:
-        if unresolved_shells:
-            signals.append(AnomalySignal(
-                code="ANOMALY_SHELL_COMPONENT", severity="HIGH",
-                message=f"组件 `{entry.component_path}` 引用动态薄壳 {', '.join(unresolved_shells[:3])} 且静态未能穿透，请用 `search_code` 定位真实子组件。",
-            ))
-        elif shell_tags and len(content) < 1800 and any(re.search(rf"<{re.escape(tag)}\b", content) for tag in shell_tags) and not ui_rules.aggregated_components:
-            signals.append(AnomalySignal(
-                code="ANOMALY_SHELL_COMPONENT", severity="HIGH",
-                message=f"组件 `{entry.component_path}` 为薄壳入口且未聚合真实业务子组件，请主动检索内部视图实现。",
-            ))
-
     if not network_calls and content and _NETWORK_HINT_RE.search(content):
         signals.append(AnomalySignal(
             code="ANOMALY_ZERO_API", severity="HIGH",
-            message=f"组件 `{entry.component_path}` 含网络/状态调用特征但静态未提取出 URL，请补查 API 封装或调用链。",
-        ))
-
-    if unresolved_api_imports:
-        desc = ", ".join(f"{af}({','.join(fns[:4])})" for af, fns in list(unresolved_api_imports.items())[:3])
-        signals.append(AnomalySignal(
-            code="ANOMALY_PARTIAL_API_LOSS", severity="HIGH",
-            message=f"部分前端 API 导出函数未能静态解出 URL ({desc})，请用 `read_code_lines` 或 `codegraph_explore` 核实。",
+            message=f"组件 `{entry.component_path}` 含网络/状态调用特征但清单未声明接口，请核查补齐 endpoints[]。",
         ))
 
     unmatched = [s for s in backend_slices if not s.matched]
@@ -132,37 +109,8 @@ class ContextBuilder:
 
         eff_client_dir = config.client_dir or self.project_config.project.client_dir
         manifest_path = self.project_config.project.manifest_path
-        explicit_fw = (config.framework or self.project_config.project.framework or "").strip().lower() or None
-
-        if explicit_fw == "manifest":
-            self.framework = "manifest"
-            cand_root = (
-                resolve_client_root(self.project_root, eff_client_dir)
-                if eff_client_dir
-                else self.project_root
-            )
-            if (
-                eff_client_dir
-                and not has_client_manifest(cand_root, manifest_path=manifest_path)
-                and has_client_manifest(self.project_root, manifest_path=manifest_path)
-            ):
-                logger.info(
-                    "[ContextBuilder] manifest 模式下 `%s` 未发现清单，已回落锚定至工程根目录 %s",
-                    cand_root,
-                    self.project_root,
-                )
-                self.client_root = self.project_root
-            else:
-                self.client_root = cand_root
-        elif explicit_fw:
-            self.framework = explicit_fw
-            self.client_root = resolve_client_root(self.project_root, eff_client_dir)
-        elif not eff_client_dir and has_client_manifest(self.project_root, manifest_path=manifest_path):
-            self.framework = "manifest"
-            self.client_root = self.project_root
-        else:
-            self.client_root = resolve_client_root(self.project_root, eff_client_dir)
-            self.framework = detect_client_framework(self.client_root, manifest_path=manifest_path)
+        self.framework = "manifest"
+        self.client_root = resolve_client_root(self.project_root, eff_client_dir, manifest_path=manifest_path)
 
         self.client_index = (
             self.repo_index
@@ -175,13 +123,12 @@ class ContextBuilder:
         self.include_patterns = [p.strip() for p in (eff_inc or []) if p and p.strip()]
         self.exclude_patterns = [p.strip() for p in (eff_exc or []) if p and p.strip()]
         self.only_menu = config.only_menu
-        self.include_standalone = config.include_standalone
 
         self.noise_backend_symbols = frozenset(set(self.NOISE_BACKEND_SYMBOLS) | set(self.project_config.backend_slicing.noise_methods))
         init_max_slice_chars = int(self.project_config.backend_slicing.max_prompt_slice_chars or self.DEFAULT_MAX_BACKEND_SLICE_CHARS)
         init_max_single_chars = int(self.project_config.backend_slicing.max_single_snippet_chars or self.DEFAULT_MAX_SINGLE_SNIPPET_CHARS)
 
-        adapter = ClientAdapterRegistry.get(self.framework)
+        adapter: IClientAdapter = ManifestClientAdapter()
         if not self.project_config.is_empty():
             adapter = adapter.with_dialect_profile(self.project_config)
         self.client_adapter: IClientAdapter = adapter.with_repo_index(self.client_index)
@@ -265,7 +212,7 @@ class ContextBuilder:
         return raw
 
     def scan_entries(self) -> List[ClientEntry]:
-        entries = self.client_adapter.discover_entries(self.client_root, include_standalone=self.include_standalone)
+        entries = self.client_adapter.discover_entries(self.client_root)
         if self.include_patterns:
             entries = [e for e in entries if any(p in e.route_path or p in e.entry_title for p in self.include_patterns)]
         if self.exclude_patterns:
@@ -310,7 +257,7 @@ class ContextBuilder:
 
     def extract_and_slice(
         self, entry: ClientEntry
-    ) -> Tuple[UIRules, List[NetworkCall], List[BackendSlice], List[AnomalySignal], Dict[str, List[str]]]:
+    ) -> Tuple[UIRules, List[NetworkCall], List[BackendSlice], List[AnomalySignal]]:
         ui_rules = self.client_adapter.extract_ui_rules(self.client_root, entry.component_path)
         if self.catalog.dictionaries:
             matched_codes = self._match_catalog_dicts_in_components(
@@ -322,7 +269,7 @@ class ContextBuilder:
                     seen_u.add(code.upper())
                     ui_rules.referenced_dict_codes.append(code)
 
-        network_calls, unresolved_api_imports = self.client_adapter.extract_network_calls_with_unresolved(
+        network_calls, _ = self.client_adapter.extract_network_calls_with_unresolved(
             self.client_root, entry.component_path
         )
 
@@ -348,16 +295,9 @@ class ContextBuilder:
                 route_by_id = {r["id"]: r for r in self.registered_routes if r.get("id")}
                 matched_locs = {(s.controller_file, s.controller_line) for s in backend_slices if s.matched and s.controller_file}
                 seen_calls = {f"{c.method.upper()}:{c.path}" for c in network_calls}
-                resolved_src: Dict[str, Tuple[Set[str], Set[int]]] = {}
 
                 for tgt in cross_targets:
                     sf = tgt.get("source_file") or ""
-                    if sf:
-                        syms, lns = resolved_src.setdefault(sf, (set(), set()))
-                        if tgt.get("source_symbol"):
-                            syms.add(tgt["source_symbol"])
-                        if tgt.get("source_line"):
-                            lns.add(int(tgt["source_line"]))
                     bs = self._slice_cross_tier_target(tgt, route_by_id)
                     if bs is None:
                         continue
@@ -381,28 +321,13 @@ class ContextBuilder:
                             source="codegraph",
                         ))
 
-                if unresolved_api_imports:
-                    for api_rel, funcs in list(unresolved_api_imports.items()):
-                        api_proj = self._to_project_rel(api_rel)
-                        resolved_names: Set[str] = self.graph_store.get_non_callable_symbol_names(api_proj)
-                        if api_proj in resolved_src:
-                            src_syms, src_lns = resolved_src[api_proj]
-                            resolved_names |= src_syms | self.graph_store.get_covering_symbol_names(api_proj, src_lns)
-                        if resolved_names:
-                            rem = [fn for fn in funcs if fn not in resolved_names]
-                            if rem:
-                                unresolved_api_imports[api_rel] = rem
-                            else:
-                                unresolved_api_imports.pop(api_rel, None)
-
         integrity_issues = self.client_adapter.validate_entry_integrity(self.client_root, entry.component_path)
         anomalies = detect_anomalies(
             client_root=self.client_root, entry=entry, ui_rules=ui_rules, network_calls=network_calls,
             backend_slices=backend_slices, registered_routes=self.registered_routes,
-            project_config=self.project_config, unresolved_api_imports=unresolved_api_imports,
-            repo_index=self.client_index, integrity_issues=integrity_issues,
+            project_config=self.project_config, repo_index=self.client_index, integrity_issues=integrity_issues,
         )
-        return ui_rules, network_calls, backend_slices, anomalies, unresolved_api_imports
+        return ui_rules, network_calls, backend_slices, anomalies
 
     @staticmethod
     def collect_dict_codes(ui_rules: UIRules) -> List[str]:
@@ -417,7 +342,7 @@ class ContextBuilder:
 
     def extract_page_facts(self, entry: ClientEntry) -> PageFacts:
         """Extract immutable whole-page static facts with pre-built route_index and action_index (zero Prompt assembly)."""
-        ui_rules, calls, slices, anomalies, unresolved_apis = self.extract_and_slice(entry)
+        ui_rules, calls, slices, anomalies = self.extract_and_slice(entry)
         net_summary = "; ".join(f"{c.method} {c.path}" for c in calls) or "无显式网络调用"
         menu_code = str((entry.meta or {}).get("menu_code", "") or "")
         breadcrumb = self.catalog.resolve_menu_breadcrumb(entry.route_path, menu_code=menu_code, entry_title=entry.entry_title)
@@ -433,7 +358,6 @@ class ContextBuilder:
             network_calls=calls,
             backend_slices=slices,
             anomalies=anomalies,
-            unresolved_api_imports=unresolved_apis,
             dict_context_text=dict_text,
             unresolved_dict_codes=unresolved_dicts,
             referenced_dict_codes=ref_dicts,

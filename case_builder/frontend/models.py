@@ -39,7 +39,7 @@ class NetworkCall(BaseModel):
     callee_name: str = Field(default="")
     api_file: Optional[str] = Field(default="")
     source_line: int = Field(default=0)
-    source: str = Field(default="static")
+    source: str = Field(default="manifest")
     section_id: str = Field(default="")
 
 
@@ -54,14 +54,13 @@ class ClientSectionSpec(BaseModel):
 
 
 class ClientEntry(BaseModel):
-    """Generic business entry (menu item, route page, or standalone view)."""
+    """Generic business entry declared by v2 `.casebuilder/entries.json`."""
 
     entry_id: str = Field(description="入口唯一标识")
     entry_title: str = Field(description="菜单或功能名称")
     route_path: str = Field(description="前端路由/页面标识")
     component_path: str = Field(description="关联视图组件相对路径")
     module: Optional[str] = Field(default="", description="所属模块")
-    is_standalone: bool = Field(default=False, description="是否为未被路由引用的孤立视图")
     consumed_components: List[str] = Field(default_factory=list, description="已聚合子组件路径")
     sections: List[ClientSectionSpec] = Field(default_factory=list, description="结构化页面区块")
     meta: Dict[str, Any] = Field(default_factory=dict, description="附加元数据")
@@ -75,15 +74,14 @@ class UIRules(BaseModel):
     aggregated_components: List[str] = Field(default_factory=list)
     widget_refs: List[Dict[str, str]] = Field(default_factory=list)
     child_entry_refs: List[Dict[str, str]] = Field(default_factory=list)
-    unresolved_shells: List[str] = Field(default_factory=list)
     referenced_dict_codes: List[str] = Field(default_factory=list)
 
 
 class IClientAdapter(ABC):
-    """Minimal 3-method SPI for frontend scanners."""
+    """Minimal SPI for declarative client adapters."""
 
     @abstractmethod
-    def discover_entries(self, client_root: str, include_standalone: bool = False) -> List[ClientEntry]:
+    def discover_entries(self, client_root: str) -> List[ClientEntry]:
         pass
 
     @abstractmethod
@@ -101,12 +99,6 @@ class IClientAdapter(ABC):
 
     def with_repo_index(self, repo_index: Optional[Any]) -> "IClientAdapter":
         return self
-
-    def extract_verification_context(self, source_corpus: str, max_chars: int = 3000) -> str:
-        return ""
-
-    def extract_component_outline(self, client_root: str, rel_path: str) -> str:
-        return ""
 
     def validate_entry_integrity(self, client_root: str, component_path: str) -> List[str]:
         return []

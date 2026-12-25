@@ -124,7 +124,7 @@ class PipelineOrchestrator:
             for c in entry.consumed_components:
                 files.update(_norm_c(c))
             try:
-                ui, calls, slices, _, _ = self.context.extract_and_slice(entry)
+                ui, calls, slices, _ = self.context.extract_and_slice(entry)
                 for c in ui.aggregated_components:
                     files.update(_norm_c(c))
                 for sb in ui.source_blocks:

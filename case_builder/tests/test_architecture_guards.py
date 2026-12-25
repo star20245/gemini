@@ -170,17 +170,6 @@ def test_manifest_adapter_has_no_framework_hardcoding():
         assert forbidden not in low, f"Framework-specific token {forbidden!r} leaked into manifest.py"
 
 
-def test_ui_markup_has_no_project_or_uilib_hardcoding():
-    """Shared declarative UI markup extractor must contain zero project- or UI-library-specific hardcoding."""
-    ui_markup_py = ROOT / "frontend" / "ui_markup.py"
-    low = ui_markup_py.read_text(encoding="utf-8").lower()
-    for forbidden in (
-        "project-search", "project-table", "bw-upload", "bw-popup", "bw-form",
-        "shjjsys", "el-button", "el-radio", "a-button", "n-button", "t-button", "element-ui",
-    ):
-        assert forbidden not in low, f"UI-library or project token {forbidden!r} leaked into ui_markup.py"
-
-
 def test_no_compat_reexports_or_builder_facades():
     """Prevent compat re-export shims, Builder delegation facades, and deleted dead APIs from creeping back."""
     # 1. llm/__init__.py must never re-export entities; production code must import entities directly

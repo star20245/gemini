@@ -1,0 +1,42 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "entry_id": "sys_task",
+      "entry_title": "定时任务管理",
+      "route_path": "/sys/task",
+      "component_path": "src/views/task/index.vue",
+      "module": "sys",
+      "sections": [
+        {
+          "section_id": "main",
+          "title": "定时任务管理",
+          "files": [
+            "src/views/task/index.vue",
+            "src/views/task/custom.js"
+          ],
+          "actions": [
+            {
+              "name": "新增任务",
+              "position": "工具栏",
+              "handler": "onAdd",
+              "api_ref": "POST /sys/task/save.do",
+              "source_file": "src/views/task/index.vue",
+              "source_line": 3,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/sys/task/save.do",
+              "api_file": "src/views/task/index.vue",
+              "source_line": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

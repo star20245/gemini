@@ -440,7 +440,7 @@ def verify_asset(
                 findings.extend(check_missing_ui_buttons(asset, scope, actions=unit_bound_actions))
 
         # Warn on buttons in output not backed by any statically extracted active button
-        if active_actions and not scope.ui_rules.unresolved_shells and output_btn_names:
+        if active_actions and output_btn_names:
             unverified_btns: List[str] = []
             for raw, rn in zip(output_btn_names, output_norms):
                 if rn in IMPLICIT_DIALOG_BUTTONS:

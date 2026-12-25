@@ -128,7 +128,7 @@ def test_manifest_declared_actions_widgets_permissions_and_drift_gate(tmp_path: 
     # 5. Formatter renders widget summary, api_ref, and runtime marker
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     entry = adapter.discover_entries(str(tmp_path))[0]
-    ev_manifest = builder.formatter.build_evidence_manifest(entry, ui, [], [], {}, set())
+    ev_manifest = builder.formatter.build_evidence_manifest(entry, ui, [], [], set())
     assert "`<more-menu>` -> `src/components/MoreMenu.vue`" in ev_manifest
     assert "接收 :items 数组渲染更多下拉项" in ev_manifest
     skel = SliceFormatter.format_ui_action_skeleton(ui)
