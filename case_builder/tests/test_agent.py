@@ -1046,9 +1046,10 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
 def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     """order_item vs item must not false-merge; equivalent tables merge identically regardless of unit order."""
     from case_builder.agent.critic import CriticReport
+    from case_builder.agent.models import ExecutionPlan, UnitSrsResult
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, TableSchemaEntity
 
     t_order_item = TableSchemaEntity(
         table_name="order_item", entity_name="OrderItem", primary_key="id",
@@ -1080,14 +1081,14 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"])
-    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
 
     a1 = FeatureAsset(feature_name="A", menu_path="/orders", api_endpoint="/a", table_schemas=[t_prefixed, t_item])
     a2 = FeatureAsset(feature_name="B", menu_path="/orders", api_endpoint="/b", table_schemas=[t_unprefixed])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
-    merged_fwd, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
-    merged_rev, _ = AssetMerger.merge_unit_assets(ctx, [(u2, a2, rep), (u1, a1, rep)], plan)
+    merged_fwd, _, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2, rep)])
+    merged_rev, _, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u2, a2, rep), UnitSrsResult(u1, a1, rep)])
 
     assert len(merged_fwd.table_schemas) == 2
     assert len(merged_rev.table_schemas) == 2
@@ -1102,9 +1103,10 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
 def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units():
     """Cross-unit test cases with generic same title survive when related_rules is empty or maps to distinct global BRs."""
     from case_builder.agent.critic import CriticReport
+    from case_builder.agent.models import ExecutionPlan, UnitSrsResult
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan
 
     ctx = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
@@ -1112,7 +1114,7 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_paths=["/a"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="编辑", route_paths=["/b"])
-    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset.model_validate({
@@ -1141,7 +1143,7 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     })
 
     from case_builder.agent.merger import AssetMerger
-    merged, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    merged, _, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2, rep)])
     titles = [tc.title for tc in merged.test_cases]
     # Both empty-ref generic cases survive; both distinct-BR same-title cases survive; identical shared-BR SECURITY case deduplicates
     assert titles.count("必填项校验失败") == 2
@@ -1152,7 +1154,7 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
 
 def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
     """reconcile_behavior_plan binds route_ids deterministically and backfills HTTP/RPC/EVENT display routes; prompts stay neutral."""
-    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.agent.prompts import _SHARED_EXAMPLES, build_s1_decompose_prompt
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
@@ -1183,7 +1185,7 @@ def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
             BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_ids=["R02", "R03"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    rec = ExecutionPlanner.reconcile_plan(plan, ctx)
     assert rec is not None
     assert rec.units[0].route_ids == ["R01"]
     assert rec.units[0].route_paths == ["POST /erp/order/save"]
@@ -1261,11 +1263,11 @@ def test_source_ledger_from_unit_scope_preserves_spans_and_excludes_unread_api_f
 def test_table_dedup_union_find_transitivity_across_all_permutations():
     """Union-Find table deduplication satisfies both commutativity and transitivity across all 6 permutations of A ~ B ~ C."""
     import itertools
-    from case_builder.agent import AssetMerger
+    from case_builder.agent import AssetMerger, ExecutionPlan, UnitSrsResult
     from case_builder.agent.critic import CriticReport
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, TableSchemaEntity
 
     # A ~ B via generic technical prefix 'sys', B ~ C via entity_name match, A !~ C directly (t_a has empty entity_name)
     t_a = TableSchemaEntity(
@@ -1299,7 +1301,8 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
         ui_rules=UIRules(),
     )
     rep = CriticReport(passed=True, grounding_score=1.0)
-    plan = PageBehaviorPlan(
+    plan = ExecutionPlan(
+        is_progressive=True,
         page_summary="meta",
         shared_context="",
         units=[
@@ -1312,10 +1315,10 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
     baseline_dump = None
     for perm in itertools.permutations([t_a, t_b, t_c]):
         unit_results = [
-            (plan.units[i], FeatureAsset(feature_name=f"U{i+1}", menu_path="/meta", api_endpoint=f"/{i}", table_schemas=[tbl]), rep)
+            UnitSrsResult(plan.units[i], FeatureAsset(feature_name=f"U{i+1}", menu_path="/meta", api_endpoint=f"/{i}", table_schemas=[tbl]), rep)
             for i, tbl in enumerate(perm)
         ]
-        merged_asset, _ = AssetMerger.merge_unit_assets(ctx, unit_results, plan)
+        merged_asset, _, _ = AssetMerger.merge_and_hydrate(ctx, plan, unit_results)
         assert len(merged_asset.table_schemas) == 1
         cur_dump = merged_asset.table_schemas[0].model_dump()
         if baseline_dump is None:
@@ -1328,12 +1331,12 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
 
 def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge():
     """Static BackendSlice tables anchor dedup; 2-column tables sharing user_id NEVER false-merge."""
-    from case_builder.agent import AssetMerger
+    from case_builder.agent import AssetMerger, ExecutionPlan, UnitSrsResult
     from case_builder.agent.critic import CriticReport
     from case_builder.config import ProgressivePolicy
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan, TableSchemaEntity
+    from case_builder.entities import BehaviorUnitPlan, TableSchemaEntity
     from case_builder.workspace import BackendSlice
 
     assert AssetMerger.GENERIC_TABLE_PREFIXES == frozenset({"t", "tb", "tbl", "sys"})
@@ -1370,12 +1373,12 @@ def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_ids=["R01"])
-    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
     a1 = FeatureAsset(feature_name="A", menu_path="/docs", api_endpoint="/a", table_schemas=[t_llm_prefixed, t_llm_zh])
     a2 = FeatureAsset(feature_name="B", menu_path="/docs", api_endpoint="/b", table_schemas=[t_llm_short])
 
-    merged, _ = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    merged, _, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2, rep)])
     assert len(merged.table_schemas) == 1
     assert merged.table_schemas[0].table_name == "erp_doc"
     assert set(merged.table_schemas[0].key_columns) == {"id", "title", "author", "summary"}
@@ -1388,11 +1391,11 @@ def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge
 
 def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically():
     """progressive_units agent_metadata includes critic_history ([unit_id]-tagged) and aggregated rule_lint."""
-    from case_builder.agent import AssetMerger
+    from case_builder.agent import AssetMerger, ExecutionPlan, UnitSrsResult
     from case_builder.agent.critic import CriticReport
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.entities import BehaviorUnitPlan
 
     ctx = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
@@ -1400,7 +1403,7 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="审批", route_ids=["R02"])
-    plan = PageBehaviorPlan(page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset.model_validate({
@@ -1422,7 +1425,7 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
         },
     })
 
-    merged, merged_rep = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2, rep)], plan)
+    merged, merged_rep, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2, rep)])
     meta = merged.agent_metadata
     assert "critic_history" in meta and len(meta["critic_history"]) == 2
     assert meta["critic_history"][0]["unit_id"] == "U1"
@@ -1531,8 +1534,8 @@ def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_co
 
 
 def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
-    """ProgressivePlanner.reconcile_behavior_plan drops unmapped/empty units and falls back to None when < 2 valid units remain."""
-    from case_builder.agent import ProgressivePlanner
+    """ExecutionPlanner.reconcile_plan drops unmapped/empty units and falls back to None when < 2 valid units remain."""
+    from case_builder.agent import ExecutionPlanner
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
@@ -1556,7 +1559,7 @@ def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
             BehaviorUnitPlan(unit_id="U2", unit_name="幻觉路由", route_ids=["R99", "BAD_ID"]),
         ],
     )
-    assert ProgressivePlanner.reconcile_behavior_plan(plan_one_valid, ctx) is None
+    assert ExecutionPlanner.reconcile_plan(plan_one_valid, ctx) is None
 
     # Case 2: 2 valid units + 1 phantom unit + duplicate & invalid IDs -> phantom dropped, 2 surviving units non-empty
     plan_two_valid = PageBehaviorPlan(
@@ -1568,7 +1571,7 @@ def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
             BehaviorUnitPlan(unit_id="U3", unit_name="删除", route_ids=["R01", "R02"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan_two_valid, ctx)
+    rec = ExecutionPlanner.reconcile_plan(plan_two_valid, ctx)
     assert rec is not None
     assert [u.unit_id for u in rec.units] == ["U1", "U2"]
     assert rec.units[0].route_ids == ["R01"]
@@ -1579,7 +1582,7 @@ def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
 
 def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respects_policy_cap():
     """Omitted route_ids break ties by -len(unit.route_ids) (smaller unit wins) and split honors policy.max_routes_per_unit."""
-    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.config import ProgressivePolicy
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
@@ -1603,13 +1606,13 @@ def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respect
             BehaviorUnitPlan(unit_id="U2", unit_name="小单元", route_ids=["R04"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=4))
+    rec = ExecutionPlanner.reconcile_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=4))
     assert rec is not None
     assert rec.units[0].route_ids == ["R01", "R02", "R03"]
     assert rec.units[1].route_ids == ["R04", "R05"]
 
     # With max_routes_per_unit=2, U1 (3 routes) splits deterministically
-    rec_split = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=2))
+    rec_split = ExecutionPlanner.reconcile_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=2))
     assert rec_split is not None
     assert len(rec_split.units) == 3
     assert all(len(u.route_ids) <= 2 for u in rec_split.units)
@@ -1701,9 +1704,9 @@ def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     assert not any(f.code in ("COMMENTED_BUTTON_LISTED", "MISSING_UI_BUTTON", "UNVERIFIED_UI_BUTTON") for f in rep_good.findings)
 
 
-def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_container():
-    """Omitted pure-navigation and widget-mounted buttons are deterministically assigned to matching units in reconcile_behavior_plan."""
-    from case_builder.agent.planner import ProgressivePlanner
+def test_reconcile_plan_enforces_100pct_mutually_exclusive_action_ids_without_chinese_scoring():
+    """Omitted mandatory action_ids are deterministically partitioned by api_ref -> source_file -> min-load (zero Chinese 2-gram scoring)."""
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
@@ -1714,7 +1717,7 @@ def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_conta
         ui_rules=UIRules(actions=[
             UIActionSpec(name="返回", source_file="src/Detail.vue", source_line=5),
             UIActionSpec(name="指标分析", source_file="src/Detail.vue", source_line=70),
-            UIActionSpec(name="上传文件", source_file="src/Upload.vue", source_line=12, container="导入工程数据", origin="widget", widget_tag="my-upload"),
+            UIActionSpec(name="上传文件", source_file="src/Upload.vue", source_line=12, container="导入工程数据", api_ref="POST /detail/import", origin="widget", widget_tag="my-upload"),
             UIActionSpec(name="确定", source_file="src/Detail.vue", source_line=90),
         ]),
         backend_slices=[
@@ -1725,24 +1728,25 @@ def test_reconcile_behavior_plan_assigns_omitted_nav_and_widget_buttons_by_conta
     plan = PageBehaviorPlan(
         page_summary="详情页",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="详情初始化与返回", route_ids=["R01"], frontend_files=["src/Detail.vue"], frontend_focus="返回与基础展示"),
-            BehaviorUnitPlan(unit_id="U2", unit_name="工程数据导入", route_ids=["R02"], frontend_files=["src/Detail.vue"], frontend_focus="导入弹窗提交"),
+            BehaviorUnitPlan(unit_id="U1", unit_name="详情初始化与返回", route_ids=["R01"], frontend_files=["src/Detail.vue"], action_ids=["A01"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="工程数据导入", route_ids=["R02"], frontend_files=["src/Upload.vue"], action_ids=[]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    rec = ExecutionPlanner.reconcile_plan(plan, ctx)
     assert rec is not None
-    # '指标分析' (pure nav) attaches to U1; '上传文件(导入工程数据)' attaches to U2 by container match; generic '确定' ignored
-    assert "指标分析" in rec.units[0].frontend_focus
-    assert "上传文件(导入工程数据)" in rec.units[1].frontend_focus
-    assert "确定" not in rec.units[0].frontend_focus and "确定" not in rec.units[1].frontend_focus
+    # A01('返回') honored in U1; A03('上传文件') routed to U2 by api_ref & file; A02('指标分析') routed to U1 by source_file; implicit A04('确定') excluded
+    assert rec.units[0].action_ids == ["A01", "A02"]
+    assert rec.units[1].action_ids == ["A03"]
+    all_aids = rec.units[0].action_ids + rec.units[1].action_ids
+    assert len(all_aids) == len(set(all_aids)) == 3
 
 
 def test_merger_enforces_full_page_missing_ui_button_gate():
-    """S4 AssetMerger enforces full-page MISSING_UI_BUTTON after merging parallel units."""
-    from case_builder.agent import AssetMerger
+    """S4 AssetMerger.merge_and_hydrate enforces O(1) full-page MISSING_UI_BUTTON conservation and U=1 KV-Cache passthrough."""
+    from case_builder.agent import AssetMerger, ExecutionPlan, UnitSrsResult
     from case_builder.agent.critic import CriticReport
     from case_builder.context.models import PageFacts
-    from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, PageBehaviorPlan, SubUseCaseSpec
+    from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, SubUseCaseSpec
     from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
 
     ctx = PageFacts(
@@ -1755,7 +1759,7 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="查询", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="新增", route_ids=["R02"])
-    plan = PageBehaviorPlan(page_summary="项目管理", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, page_summary="项目管理", shared_context="", units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset(
@@ -1766,9 +1770,18 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
         feature_name="新增", menu_path="/proj",
         sub_use_cases=[SubUseCaseSpec(use_case_name="项目新增", buttons=[ButtonLogicSpec(name="新增", logic="新增")])],
     )
-    merged_bad, rep_bad = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2_missing, rep)], plan)
+    merged_bad, rep_bad, shared_prog = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2_missing, rep)])
+    assert shared_prog is None
     assert rep_bad.passed is False
     assert any(f.code == "MISSING_UI_BUTTON" and "导出" in f.message for f in rep_bad.findings)
+
+    # U=1 fast-path skips multi-unit merge and preserves Stage-1 messages verbatim for KV-Cache
+    single_plan = ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1])
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    single_asset, single_rep, shared_single = AssetMerger.merge_and_hydrate(
+        ctx, single_plan, [UnitSrsResult(u1, a1, rep, messages=msgs)],
+    )
+    assert single_asset is a1 and single_rep is rep and shared_single is msgs
     assert merged_bad.agent_metadata["critic_passed"] is False
 
     a2_ok = FeatureAsset(
@@ -1778,7 +1791,7 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
             ButtonLogicSpec(name="导出", logic="导出"),
         ])],
     )
-    merged_ok, rep_ok = AssetMerger.merge_unit_assets(ctx, [(u1, a1, rep), (u2, a2_ok, rep)], plan)
+    merged_ok, rep_ok, _ = AssetMerger.merge_and_hydrate(ctx, plan, [UnitSrsResult(u1, a1, rep), UnitSrsResult(u2, a2_ok, rep)])
     assert rep_ok.passed is True
     assert merged_ok.agent_metadata["critic_passed"] is True
 

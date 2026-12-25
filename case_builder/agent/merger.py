@@ -1,4 +1,4 @@
-"""Deterministic S4 asset merger: collision-free BR/TC renumbering, static-anchored table dedup, and critic aggregation."""
+"""Stage 4 (Reduce): deterministic 0-LLM merger, static-anchored table dedup, appendix hydration, and O(1) button conservation."""
 from __future__ import annotations
 
 import re
@@ -6,27 +6,23 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..context.formatter import SliceFormatter
 from ..context.models import PageFacts
-from ..context.progressive import action_identity_key, build_action_index
 from ..entities import (
     AccessControlSpec,
     ApiContractEntity,
-    BehaviorUnitPlan,
-    ButtonLogicSpec,
     BusinessRuleEntity,
     FeatureAsset,
-    PageBehaviorPlan,
     SubUseCaseSpec,
     TableSchemaEntity,
     TestCaseEntity,
 )
-from ..workspace import PathNormalizer
 from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
+from .models import ExecutionPlan, UnitSrsResult
 
 _BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
 
 
 class AssetMerger:
-    """0-LLM deterministic merger for parallel Behavior Unit assets."""
+    """0-LLM deterministic reducer: merges U=K unit assets or passes through U=1 fast-path, hydrates appendix, asserts button conservation."""
 
     GENERIC_TABLE_PREFIXES = frozenset({"t", "tb", "tbl", "sys"})
 
@@ -84,17 +80,14 @@ class AssetMerger:
 
     @classmethod
     def _build_static_anchor_maps(
-        cls,
-        static_tables: Sequence[TableSchemaEntity],
+        cls, static_tables: Sequence[TableSchemaEntity],
     ) -> Tuple[Set[str], Dict[str, str], Dict[str, str], Dict[str, str]]:
-        """Build canonical lookup maps from static BackendSlice (table_name, entity_name) ground truth."""
         static_names: Set[str] = set()
         by_compact: Dict[str, str] = {}
         by_entity: Dict[str, str] = {}
         suffix_candidates: Dict[str, Set[str]] = {}
-
-        for st in static_tables or ():
-            tn, is_ascii, ent = cls.table_stem_info(st)
+        for ts in static_tables:
+            tn, is_ascii, ent = cls.table_stem_info(ts)
             if not tn or not is_ascii:
                 continue
             static_names.add(tn)
@@ -103,25 +96,14 @@ class AssetMerger:
                 by_entity.setdefault(ent, tn)
             if "_" in tn:
                 _, suf = tn.split("_", 1)
-                if suf:
+                if len(suf) >= 3:
                     suffix_candidates.setdefault(suf, set()).add(tn)
-
-        # Only map an unprefixed suffix to a static prefixed table when unambiguous and not itself a static table
-        by_unambiguous_suffix: Dict[str, str] = {
-            suf: next(iter(cands))
-            for suf, cands in suffix_candidates.items()
-            if len(cands) == 1 and suf not in static_names
-        }
-        return static_names, by_compact, by_entity, by_unambiguous_suffix
+        by_suffix = {suf: next(iter(cands)) for suf, cands in suffix_candidates.items() if len(cands) == 1 and suf not in static_names}
+        return static_names, by_compact, by_entity, by_suffix
 
     @classmethod
     def _resolve_static_anchor(
-        cls,
-        ts: TableSchemaEntity,
-        static_names: Set[str],
-        by_compact: Dict[str, str],
-        by_entity: Dict[str, str],
-        by_suffix: Dict[str, str],
+        cls, ts: TableSchemaEntity, static_names: Set[str], by_compact: Dict[str, str], by_entity: Dict[str, str], by_suffix: Dict[str, str],
     ) -> Optional[str]:
         tn, is_ascii, ent = cls.table_stem_info(ts)
         if not tn:
@@ -129,8 +111,7 @@ class AssetMerger:
         if tn in static_names:
             return tn
         if is_ascii:
-            compact = tn.replace("_", "")
-            if compact in by_compact:
+            if (compact := tn.replace("_", "")) in by_compact:
                 return by_compact[compact]
             if tn in by_suffix:
                 return by_suffix[tn]
@@ -140,20 +121,13 @@ class AssetMerger:
 
     @classmethod
     def tables_equivalent(
-        cls,
-        a: TableSchemaEntity,
-        b: TableSchemaEntity,
-        *,
-        anchor_a: Optional[str] = None,
-        anchor_b: Optional[str] = None,
+        cls, a: TableSchemaEntity, b: TableSchemaEntity, *, anchor_a: Optional[str] = None, anchor_b: Optional[str] = None,
     ) -> bool:
         tn_a, ascii_a, ent_a = cls.table_stem_info(a)
         tn_b, ascii_b, ent_b = cls.table_stem_info(b)
         if not tn_a or not tn_b:
             return False
-        if tn_a == tn_b:
-            return True
-        if anchor_a and anchor_b and anchor_a == anchor_b:
+        if tn_a == tn_b or (anchor_a and anchor_b and anchor_a == anchor_b):
             return True
         if ascii_a and ascii_b:
             if tn_a.replace("_", "") == tn_b.replace("_", ""):
@@ -168,73 +142,44 @@ class AssetMerger:
                 if suf_b == tn_a or suf_b.replace("_", "") == tn_a.replace("_", ""):
                     matched_prefix = pfx_b
             if matched_prefix is not None:
-                if matched_prefix in cls.GENERIC_TABLE_PREFIXES:
-                    return True
-                if ent_a and ent_b and len(ent_a) >= 3 and ent_a == ent_b:
-                    return True
+                return matched_prefix in cls.GENERIC_TABLE_PREFIXES or bool(ent_a and ent_b and len(ent_a) >= 3 and ent_a == ent_b)
             return False
         return bool(ent_a and len(ent_a) >= 4 and ent_a == ent_b)
 
     @classmethod
     def merge_table_pair(
-        cls,
-        cur_t: TableSchemaEntity,
-        ts: TableSchemaEntity,
-        *,
-        static_table_names: Optional[Set[str]] = None,
+        cls, cur_t: TableSchemaEntity, ts: TableSchemaEntity, *, static_table_names: Optional[Set[str]] = None,
     ) -> TableSchemaEntity:
         """Strictly commutative merge of two equivalent TableSchemaEntity records."""
-        rank_ts = cls.table_canonical_rank(ts, static_table_names=static_table_names)
-        rank_cur = cls.table_canonical_rank(cur_t, static_table_names=static_table_names)
-        winner, loser = (ts, cur_t) if rank_ts > rank_cur else (cur_t, ts)
+        winner, loser = (ts, cur_t) if cls.table_canonical_rank(ts, static_table_names=static_table_names) > cls.table_canonical_rank(cur_t, static_table_names=static_table_names) else (cur_t, ts)
         ent = (winner.entity_name or "").strip() or (loser.entity_name or "").strip()
         pk = (winner.primary_key or "").strip() or (loser.primary_key or "").strip()
-        anchor = max(
-            (cur_t.source_anchor or "", ts.source_anchor or ""),
-            key=lambda s: (cls.anchor_persistence_weight(s), len(s.strip()), s.strip()),
-        )
-        constraints = max(
-            (cur_t.constraints or "", ts.constraints or ""),
-            key=lambda s: (len(s.strip()), s.strip()),
-        )
+        anchor = max((cur_t.source_anchor or "", ts.source_anchor or ""), key=lambda s: (cls.anchor_persistence_weight(s), len(s.strip()), s.strip()))
+        constraints = max((cur_t.constraints or "", ts.constraints or ""), key=lambda s: (len(s.strip()), s.strip()))
         col_by_norm: Dict[str, str] = {}
         for c in [*(cur_t.key_columns or []), *(ts.key_columns or [])]:
-            cs = (c or "").strip()
-            if not cs:
-                continue
-            ck = cs.lower()
-            if ck not in col_by_norm or (len(cs), cs) > (len(col_by_norm[ck]), col_by_norm[ck]):
-                col_by_norm[ck] = cs
+            if cs := (c or "").strip():
+                ck = cs.lower()
+                if ck not in col_by_norm or (len(cs), cs) > (len(col_by_norm[ck]), col_by_norm[ck]):
+                    col_by_norm[ck] = cs
         pk_l = pk.strip().lower()
         merged_cols = sorted(col_by_norm.values(), key=lambda c: (0 if pk_l and c.lower() == pk_l else 1, c.lower()))
         return winner.model_copy(update={
-            "table_name": winner.table_name,
-            "entity_name": ent,
-            "primary_key": pk,
-            "key_columns": merged_cols,
-            "constraints": constraints,
-            "source_anchor": anchor,
+            "table_name": winner.table_name, "entity_name": ent, "primary_key": pk,
+            "key_columns": merged_cols, "constraints": constraints, "source_anchor": anchor,
         })
 
     @classmethod
     def deduplicate_tables(
-        cls,
-        tables: Sequence[TableSchemaEntity],
-        *,
-        static_tables: Sequence[TableSchemaEntity] = (),
+        cls, tables: Sequence[TableSchemaEntity], *, static_tables: Sequence[TableSchemaEntity] = (),
     ) -> List[TableSchemaEntity]:
         """Union-Find connected-component table deduplication anchored on static BackendSlice physical tables."""
         valid = [ts for ts in tables if cls.table_stem_info(ts)[0]]
         n = len(valid)
         if n <= 1:
             return [ts.model_copy(deep=True) for ts in valid]
-
         static_names, by_compact, by_entity, by_suffix = cls._build_static_anchor_maps(static_tables)
-        anchors = [
-            cls._resolve_static_anchor(ts, static_names, by_compact, by_entity, by_suffix)
-            for ts in valid
-        ]
-
+        anchors = [cls._resolve_static_anchor(ts, static_names, by_compact, by_entity, by_suffix) for ts in valid]
         parent = list(range(n))
 
         def _find(i: int) -> int:
@@ -243,20 +188,12 @@ class AssetMerger:
                 i = parent[i]
             return i
 
-        def _union(i: int, j: int) -> None:
-            ri, rj = _find(i), _find(j)
-            if ri != rj:
-                parent[rj] = ri
-
         for i in range(n):
             for j in range(i + 1, n):
-                if cls.tables_equivalent(
-                    valid[i],
-                    valid[j],
-                    anchor_a=anchors[i],
-                    anchor_b=anchors[j],
-                ):
-                    _union(i, j)
+                if cls.tables_equivalent(valid[i], valid[j], anchor_a=anchors[i], anchor_b=anchors[j]):
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[rj] = ri
 
         components: Dict[int, List[int]] = {}
         for idx in range(n):
@@ -265,10 +202,8 @@ class AssetMerger:
         def _member_sort_key(ts: TableSchemaEntity) -> Tuple[Any, ...]:
             return (
                 cls.table_canonical_rank(ts, static_table_names=static_names),
-                (ts.entity_name or "").strip(),
-                (ts.primary_key or "").strip(),
-                (ts.source_anchor or "").strip(),
-                (ts.constraints or "").strip(),
+                (ts.entity_name or "").strip(), (ts.primary_key or "").strip(),
+                (ts.source_anchor or "").strip(), (ts.constraints or "").strip(),
                 tuple(sorted(c.strip().lower() for c in (ts.key_columns or []) if c and c.strip())),
             )
 
@@ -324,37 +259,46 @@ class AssetMerger:
                         asset.table_schemas.append(by_tbl[tk])
 
     @classmethod
-    def merge_unit_assets(
+    def merge_and_hydrate(
         cls,
         facts: PageFacts,
-        unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
-        plan: PageBehaviorPlan,
-    ) -> Tuple[FeatureAsset, CriticReport]:
-        """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
-        static_tables = [ts for bs in (facts.backend_slices or []) for ts in (bs.table_schemas or [])]
+        plan: ExecutionPlan,
+        unit_results: Sequence[UnitSrsResult],
+        formatter: Optional[SliceFormatter] = None,
+    ) -> Tuple[FeatureAsset, CriticReport, Optional[List[Dict[str, Any]]]]:
+        """Unified Stage-4 reducer: U=1 fast-path passes through messages for KV-Cache; U>1 merges + hydrates + asserts button conservation."""
+        if not unit_results:
+            empty = FeatureAsset(feature_name=facts.entry.entry_title, menu_path=facts.entry.route_path)
+            return empty, CriticReport(passed=False, issues=["无单元产出结果"]), None
 
+        # U=1 fast path: skip multi-unit merge, hydrate appendix when passed, preserve messages verbatim for Stage-2 KV-Cache
+        if not plan.is_progressive and len(unit_results) == 1:
+            r0 = unit_results[0]
+            if r0.critic.passed and formatter is not None:
+                cls.hydrate_appendix(r0.asset, facts, formatter)
+            return r0.asset, r0.critic, r0.messages
+
+        static_tables = [ts for bs in (facts.backend_slices or ()) for ts in (bs.table_schemas or ())]
         merged_rules: List[BusinessRuleEntity] = []
         rule_dedup: Dict[Tuple[str, str], str] = {}
         unit_id_maps: List[Dict[str, str]] = []
         all_verdicts: List[Dict[str, Any]] = []
 
-        for _, u_asset, _ in unit_results:
+        for ur in unit_results:
             u_map: Dict[str, str] = {}
             old_verdicts = {
                 str(v.get("rule_id", "")).strip().upper(): v
-                for v in ((u_asset.agent_metadata or {}).get("semantic_verdicts") or [])
+                for v in ((ur.asset.agent_metadata or {}).get("semantic_verdicts") or [])
                 if isinstance(v, dict)
             }
-            for r in u_asset.business_rules:
+            for r in ur.asset.business_rules:
                 local_id = (r.rule_id or "").strip().upper()
-                norm_anchor = re.sub(r"\s+", "", (r.code_anchor or "").strip().lower())
-                norm_desc = re.sub(r"\s+", "", (r.description or "").strip().lower())
-                dkey = (norm_anchor, norm_desc)
-                if norm_desc and dkey in rule_dedup:
+                dkey = (re.sub(r"\s+", "", (r.code_anchor or "").strip().lower()), re.sub(r"\s+", "", (r.description or "").strip().lower()))
+                if dkey[1] and dkey in rule_dedup:
                     gid = rule_dedup[dkey]
                 else:
                     gid = f"BR_{len(merged_rules) + 1:03d}"
-                    if norm_desc:
+                    if dkey[1]:
                         rule_dedup[dkey] = gid
                     merged_rules.append(r.model_copy(update={"rule_id": gid}))
                     if local_id in old_verdicts:
@@ -374,7 +318,8 @@ class AssetMerger:
         perms: List[str] = []
         data_scopes: List[str] = []
 
-        for (_, u_asset, _), u_map in zip(unit_results, unit_id_maps):
+        for ur, u_map in zip(unit_results, unit_id_maps):
+            u_asset = ur.asset
             for uc in u_asset.sub_use_cases:
                 uc_data = cls.rewrite_br_refs_recursive(uc.model_dump(), u_map)
                 raw_btns = uc_data.get("buttons") or []
@@ -382,65 +327,50 @@ class AssetMerger:
                     dedup_btns: List[Dict[str, Any]] = []
                     btn_idx: Dict[str, int] = {}
                     for b in raw_btns:
-                        if not isinstance(b, dict):
+                        if not isinstance(b, dict) or not (bname := (b.get("name") or "").strip()):
                             continue
-                        bname = (b.get("name") or "").strip()
                         blogic = (b.get("logic") or "").strip()
-                        if not bname:
-                            continue
                         bk = re.sub(r"\s+", "", bname).lower()
                         if bk not in btn_idx:
                             btn_idx[bk] = len(dedup_btns)
                             dedup_btns.append({"name": bname, "logic": blogic})
-                        elif blogic:
-                            cur_l = dedup_btns[btn_idx[bk]]["logic"]
-                            if not cur_l:
-                                dedup_btns[btn_idx[bk]]["logic"] = blogic
-                            elif blogic not in cur_l and cur_l not in blogic:
-                                dedup_btns[btn_idx[bk]]["logic"] = f"{cur_l}；{blogic}"
-                            elif len(blogic) > len(cur_l):
-                                dedup_btns[btn_idx[bk]]["logic"] = blogic
+                        else:
+                            ex = dedup_btns[btn_idx[bk]]["logic"]
+                            if blogic and blogic not in ex:
+                                dedup_btns[btn_idx[bk]]["logic"] = f"{ex}；{blogic}" if ex else blogic
                     uc_data["buttons"] = dedup_btns
                 merged_ucs.append(SubUseCaseSpec.model_validate(uc_data))
-
             for tc in u_asset.test_cases:
-                new_refs: List[str] = []
-                for rid in tc.related_rules or []:
-                    ru = str(rid).strip().upper()
-                    mapped = u_map.get(ru, "")
-                    if mapped and mapped not in new_refs:
-                        new_refs.append(mapped)
-                tkey = re.sub(r"\s+", "", (tc.title or "").strip().lower())
-                if new_refs and tkey:
-                    dkey = ((tc.type or "").strip().upper(), tuple(sorted(new_refs)), tkey)
-                    if dkey in seen_tc_keys:
-                        continue
-                    seen_tc_keys.add(dkey)
-                tc_data = cls.rewrite_br_refs_recursive(tc.model_dump(), u_map)
-                tc_data["case_id"] = f"TC_{len(merged_tcs) + 1:03d}"
-                tc_data["related_rules"] = new_refs
-                merged_tcs.append(TestCaseEntity.model_validate(tc_data))
-
+                remapped_refs = list(dict.fromkeys(
+                    u_map[rk] for raw_r in (tc.related_rules or [])
+                    if (rk := (raw_r or "").strip().upper()) in u_map
+                ))
+                tc_title = (tc.title or "").strip().lower()
+                if remapped_refs:
+                    tkey = (tc_title, tuple(sorted(remapped_refs)), "")
+                else:
+                    tkey = (tc_title, (), re.sub(r"\s+", "", (tc.input_and_steps or "").strip().lower())[:120])
+                if tkey in seen_tc_keys:
+                    continue
+                seen_tc_keys.add(tkey)
+                merged_tcs.append(tc.model_copy(update={"case_id": f"TC_{len(merged_tcs) + 1:03d}", "related_rules": remapped_refs}))
             for ac in u_asset.api_contracts:
                 ek = " ".join((ac.endpoint or "").split()).upper()
                 if not ek:
                     continue
-                if ek not in api_idx:
+                if ek in api_idx:
+                    cur = merged_apis[api_idx[ek]]
+                    merged_apis[api_idx[ek]] = cur.model_copy(update={
+                        "purpose": cur.purpose if len(cur.purpose) >= len(ac.purpose) else ac.purpose,
+                        "request_params": cur.request_params if len(cur.request_params) >= len(ac.request_params) else ac.request_params,
+                        "response_schema": cur.response_schema if len(cur.response_schema) >= len(ac.response_schema) else ac.response_schema,
+                        "error_handling": cur.error_handling if len(cur.error_handling) >= len(ac.error_handling) else ac.error_handling,
+                        "grounding_type": "源码实证" if ("源码实证" in (cur.grounding_type, ac.grounding_type)) else (cur.grounding_type or ac.grounding_type),
+                    })
+                else:
                     api_idx[ek] = len(merged_apis)
                     merged_apis.append(ac.model_copy(deep=True))
-                else:
-                    cur = merged_apis[api_idx[ek]]
-                    if ac.grounding_type == "源码实证" and cur.grounding_type != "源码实证":
-                        cur.grounding_type = "源码实证"
-                    if len(ac.purpose or "") > len(cur.purpose or ""):
-                        cur.purpose = ac.purpose
-                    if len(ac.request_params or "") > len(cur.request_params or ""):
-                        cur.request_params = ac.request_params
-                    if len(ac.error_handling or "") > len(cur.error_handling or ""):
-                        cur.error_handling = ac.error_handling
-
             raw_tables.extend(u_asset.table_schemas)
-
             if u_asset.access_control:
                 for p in u_asset.access_control.roles_or_permissions:
                     if p and p not in perms:
@@ -448,25 +378,21 @@ class AssetMerger:
                 if u_asset.access_control.data_scope and u_asset.access_control.data_scope not in data_scopes:
                     data_scopes.append(u_asset.access_control.data_scope)
 
-        merged_tables = cls.deduplicate_tables(raw_tables, static_tables=static_tables)
-
-        first_asset = unit_results[0][1]
-        summary = plan.page_summary or first_asset.summary
+        first_asset = unit_results[0].asset
         merged_asset = FeatureAsset(
             feature_name=facts.entry.entry_title or first_asset.feature_name,
             menu_path=facts.entry.route_path or first_asset.menu_path,
             menu_breadcrumb=facts.menu_breadcrumb or first_asset.menu_breadcrumb,
             api_endpoint=facts.net_summary or first_asset.api_endpoint,
-            summary=summary,
+            summary=plan.page_summary or first_asset.summary,
             sub_use_cases=merged_ucs,
             access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
-            table_schemas=merged_tables,
+            table_schemas=cls.deduplicate_tables(raw_tables, static_tables=static_tables),
             api_contracts=merged_apis,
             business_rules=merged_rules,
             test_cases=merged_tcs,
         )
 
-        # Merge CriticReports weighted by unit rule count, plus symmetric critic_history & rule_lint
         merged_critic = CriticReport(passed=True, grounding_score=1.0)
         total_w = 0
         weighted_g = 0.0
@@ -480,7 +406,8 @@ class AssetMerger:
         steps_total = explore_total = critic_retries_total = patch_retries_total = 0
         first_pass_all = True
 
-        for (u_plan, u_asset, u_rep), u_map in zip(unit_results, unit_id_maps):
+        for ur, u_map in zip(unit_results, unit_id_maps):
+            u_plan, u_asset, u_rep = ur.unit_plan, ur.asset, ur.critic
             u_meta = u_asset.agent_metadata or {}
             w = max(1, len(u_asset.business_rules))
             total_w += w
@@ -488,29 +415,22 @@ class AssetMerger:
             if u_meta.get("semantic_verified_ratio") is not None:
                 sem_ratios.append((float(u_meta["semantic_verified_ratio"]), w))
             merged_critic.merge([
-                CriticFinding(
-                    code=f.code,
-                    severity=f.severity,
-                    stage=f.stage,
-                    message=f"[{u_plan.unit_id}:{u_plan.unit_name}] {f.message}",
-                )
+                CriticFinding(code=f.code, severity=f.severity, stage=f.stage, message=f"[{u_plan.unit_id}:{u_plan.unit_name}] {f.message}")
                 for f in u_rep.findings
             ])
             for rec in u_meta.get("critic_history") or []:
-                if not isinstance(rec, dict):
-                    continue
-                rcopy = dict(rec)
-                rcopy["unit_id"] = u_plan.unit_id
-                rcopy["stage"] = f"[{u_plan.unit_id}] {rcopy.get('stage') or 'STAGE1_SRS'}"
-                critic_history_all.append(rcopy)
+                if isinstance(rec, dict):
+                    rcopy = dict(rec)
+                    rcopy["unit_id"] = u_plan.unit_id
+                    rcopy["stage"] = f"[{u_plan.unit_id}] {rcopy.get('stage') or 'STAGE1_SRS'}"
+                    critic_history_all.append(rcopy)
             u_lint = u_meta.get("rule_lint") or u_rep.rule_lint_summary or {}
             for code, info in (u_lint.get("by_code") or {}).items():
                 if not isinstance(info, dict):
                     continue
                 bucket = lint_by_code.setdefault(code, [])
                 for raw_rid in info.get("rule_ids") or []:
-                    ru = str(raw_rid).strip().upper()
-                    gid = u_map.get(ru, ru)
+                    gid = u_map.get(str(raw_rid).strip().upper(), str(raw_rid).strip().upper())
                     if gid and gid not in bucket:
                         bucket.append(gid)
             observed_all.update(u_meta.get("observed_files") or [])
@@ -531,18 +451,24 @@ class AssetMerger:
         }
         merged_critic.rule_lint_summary = merged_rule_lint
         merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
+
+        # O(1) button conservation assertion across merged units
         if facts.ui_rules.actions:
             merged_critic.merge(check_missing_ui_buttons(merged_asset, facts))
+
+        if merged_critic.passed and formatter is not None:
+            cls.hydrate_appendix(merged_asset, facts, formatter)
+
         sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
         valid_global_ids = {r.rule_id.upper() for r in merged_rules}
         covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids
         tc_cov = round(len(covered_ids) / len(valid_global_ids), 4) if valid_global_ids else None
 
         merged_asset.agent_metadata = {
-            "mode": unit_results[0][1].agent_metadata.get("mode", "full"),
+            "mode": first_asset.agent_metadata.get("mode", "full"),
             "stage1_mode": "progressive_units",
             "behavior_units": len(unit_results),
-            "behavior_unit_names": [f"{u.unit_id}:{u.unit_name}" for u, _, _ in unit_results],
+            "behavior_unit_names": [f"{ur.unit_plan.unit_id}:{ur.unit_plan.unit_name}" for ur in unit_results],
             "steps_taken": steps_total,
             "explore_steps": explore_total,
             "critic_retries": critic_retries_total,
@@ -557,7 +483,7 @@ class AssetMerger:
             "critic_first_pass": first_pass_all,
             "critic_history": critic_history_all,
             "grounding_score": merged_critic.grounding_score,
-            "semantic_critic_mode": unit_results[0][1].agent_metadata.get("semantic_critic_mode", "strict"),
+            "semantic_critic_mode": first_asset.agent_metadata.get("semantic_critic_mode", "strict"),
             "semantic_verified_ratio": sem_ratio,
             "semantic_verdicts": all_verdicts,
             "critic_issues": list(merged_critic.issues),
@@ -566,74 +492,4 @@ class AssetMerger:
             "applied_rules": applied_all,
             "test_case_rule_coverage": tc_cov,
         }
-        return merged_asset, merged_critic
-
-    @staticmethod
-    def map_missing_actions_to_units(
-        missing_actions: Sequence[Any],
-        plan: PageBehaviorPlan,
-        facts: PageFacts,
-    ) -> Dict[int, List[Any]]:
-        """Deterministically route S4 missing UIActionSpec items back to owning Behavior Units."""
-        if not missing_actions or not plan.units:
-            return {}
-        action_index = build_action_index(facts.ui_rules.actions)
-        aid_by_key = {action_identity_key(act): aid for aid, act in action_index.items()}
-        unit_by_aid: Dict[str, int] = {}
-        for uidx, u in enumerate(plan.units):
-            for aid in (u.action_ids or []):
-                unit_by_aid.setdefault(aid.strip().upper(), uidx)
-        route_norm = facts.route_normalizer or PathNormalizer()
-        routed: Dict[int, List[Any]] = {}
-
-        for act in missing_actions:
-            aid = aid_by_key.get(action_identity_key(act))
-            if aid and aid in unit_by_aid:
-                routed.setdefault(unit_by_aid[aid], []).append(act)
-                continue
-            api_ref = (getattr(act, "api_ref", "") or "").strip()
-            raw_name = (getattr(act, "name", "") or "").strip()
-            norm_name = re.sub(r"\s+", "", raw_name).lower()
-            c_full = re.sub(r"^插槽:", "", (getattr(act, "container", "") or "")).strip()
-            c_tokens = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]+|[A-Za-z0-9_]{3,}", c_full)
-            src_l = (getattr(act, "source_file", "") or "").replace("\\", "/").lower()
-
-            def _score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int]:
-                uidx, u = pair
-                api_hit = int(bool(api_ref) and any(route_norm.routes_match(api_ref, rp) for rp in (u.route_paths or [])))
-                utxt = f"{u.unit_name} {u.frontend_focus}".lower()
-                ctx_hit = sum(1 for tok in c_tokens if tok.lower() in utxt)
-                if raw_name and raw_name.lower() in utxt:
-                    ctx_hit += 2
-                file_hit = int(bool(src_l) and any(f.replace("\\", "/").lower() == src_l for f in (u.frontend_files or [])))
-                return (api_hit, ctx_hit, file_hit, -uidx)
-
-            best_idx, _ = max(enumerate(plan.units), key=_score)
-            routed.setdefault(best_idx, []).append(act)
-        return routed
-
-    @staticmethod
-    def merge_healed_sub_use_case_buttons(base_asset: FeatureAsset, patched_asset: FeatureAsset) -> FeatureAsset:
-        """Preserve pre-existing buttons on patched SubUseCaseSpecs when an incremental heal patch only emits delta buttons."""
-        base_by_name = {(u.use_case_name or "").strip(): u for u in base_asset.sub_use_cases if (u.use_case_name or "").strip()}
-        if not base_by_name:
-            return patched_asset
-        out = patched_asset.model_copy(deep=True)
-        for idx, uc in enumerate(out.sub_use_cases):
-            orig_uc = base_by_name.get((uc.use_case_name or "").strip())
-            if orig_uc is None or not orig_uc.buttons:
-                continue
-            merged_btns: List[ButtonLogicSpec] = [b.model_copy(deep=True) for b in orig_uc.buttons]
-            btn_idx = {re.sub(r"\s+", "", b.name.strip()).lower(): i for i, b in enumerate(merged_btns) if b.name.strip()}
-            for nb in uc.buttons or []:
-                nm = (nb.name or "").strip()
-                if not nm:
-                    continue
-                bk = re.sub(r"\s+", "", nm).lower()
-                if bk not in btn_idx:
-                    btn_idx[bk] = len(merged_btns)
-                    merged_btns.append(nb.model_copy(deep=True))
-                elif (nb.logic or "").strip() and len(nb.logic.strip()) > len((merged_btns[btn_idx[bk]].logic or "").strip()):
-                    merged_btns[btn_idx[bk]] = nb.model_copy(deep=True)
-            out.sub_use_cases[idx] = uc.model_copy(update={"buttons": merged_btns})
-        return out
+        return merged_asset, merged_critic, None

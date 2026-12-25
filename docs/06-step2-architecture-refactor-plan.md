@@ -57,8 +57,8 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | :--- | :--- | :---: | :---: | :--- |
 | **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `ce691b1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
 | **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[x]` | `3dbd5ae` | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
-| **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[x]` | `M3` | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
-| **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[ ]` | — | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
+| **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[x]` | `c39fcdf` | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
+| **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[x]` | `M4` | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
 | **M5** | ⑤ `stage2.py` 后置弹性用例 + L1 `FeatureRunner` + `pipeline.py` 接线 | `[ ]` | — | 删净 `FeatureInvestigator` 与递归标志；`runner.py <= 200L`；`pipeline.py` 吸收 Git 过滤 |
 | **M6** | 机械守卫收紧 + `docs/` 同步 + 全量验收 | `[ ]` | — | 新增防回流守卫全绿；`docs/01,02,05` 同步；全量 `pytest` + 6 黄金基准 PASS |
 
@@ -155,7 +155,7 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：从源头数学保证按钮守恒，抽离单单元 SRS 合成阶段，彻底删除 S4 按钮自愈与中文启发式拆句/打分。
 
-- [ ] **4.1 重构 `case_builder/agent/planner.py` 为 `ExecutionPlanner`**
+- [x] **4.1 重构 `case_builder/agent/planner.py` 为 `ExecutionPlanner`**
   - 定义 `ExecutionPlan`（统一承载 `U=1` 快路径与 `U=K` 巨页路径）：
     ```python
     @dataclass
@@ -174,17 +174,17 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
     1. 校验并强制 `route_ids` 100% 互斥全覆盖；
     2. 超载单元拆分（按 controller → container → path-prefix → midpoint）时，同步按 `api_ref` / `source_file` / 均匀分配同步切分该单元的 `action_ids`，不再拆中文自然语言 `frontend_focus`；
     3. 校验并强制所有必覆 `action_ids` 100% 互斥全覆盖（若 S1 漏分某按钮，仅按 `api_ref` 匹配 → `source_file` 匹配 → 最小负载单元 3 步确定性兜底，零中文分词/2-gram）。
-- [ ] **4.2 新建 `case_builder/agent/stage1.py`（`SrsSynthesizer`）**
+- [x] **4.2 新建 `case_builder/agent/stage1.py`（`SrsSynthesizer`）**
   - 定义 `UnitSrsResult(unit_plan, asset, critic, sem_result, messages, scope, ledger)`。
   - 从 `runner.py` 抽离单单元 Stage 1 SRS 合成逻辑：渲染 Prompt（调 `PromptRenderer`）→ 算预算 → 运行 `AgentLoop`（注入 `VerificationGate.evaluate_srs` + `FeaturePatchOutput` 增量修补）→ 回填 `verification_tiers` 与 `agent_metadata`。
   - 关键增强：在单元门禁（`critic.py::verify_asset` 当 `is_unit_scope=True` 时）强制检查 `scope.assigned_action_specs` 全部出现在本单元 `sub_use_cases[].buttons` 中，缺漏直接在当前单元的 `AgentLoop` Patch 循环内闭环修复。
-- [ ] **4.3 瘦身 `case_builder/agent/merger.py` 并吸收附录水合**
+- [x] **4.3 瘦身 `case_builder/agent/merger.py` 并吸收附录水合**
   - 彻底删除 `map_missing_actions_to_units`（L545-587）和 `merge_healed_sub_use_case_buttons`（L589-613）。
   - 承接原 `builder.py:528-574` 的确定性附录水合方法 `AssetMerger.hydrate_appendix(asset: FeatureAsset, facts: PageFacts, formatter: ContextFormatter) -> None`。
   - 提供统一入口 `AssetMerger.merge_and_hydrate(facts: PageFacts, plan: ExecutionPlan, unit_results: Sequence[UnitSrsResult], formatter: ContextFormatter) -> Tuple[FeatureAsset, CriticReport, Optional[List[Dict[str, Any]]]]`：
     - `U=1`：跳过多单元合并，仅在 `passed` 时执行 `hydrate_appendix`，原样透传 `r0.messages` 供 Stage 2 命中 KV-Cache。
     - `U>1`：0-LLM 合并（`BR_xxx` 全局重排 + 静态表并查集去重）+ `hydrate_appendix` + O(1) 按钮守恒断言（验证合并后按钮集覆盖整页必覆动作集）。
-- [ ] **4.4 M4 测试与验收**
+- [x] **4.4 M4 测试与验收**
   - 更新 `test_agent.py`、`test_context.py`、`test_manifest_compiler.py` 中涉及 `planner` / `merger` / `S4 heal` 的旧单测（删除测试已废除 S4 自愈的测试，替换为验证 ② `Plan` `action_ids` 互斥全覆盖 + ③ 单元门禁按钮闭环 + ④ `merge_and_hydrate` O(1) 守恒）。
   - 运行 `pytest -q` 与 6 套黄金基准全绿。
 
@@ -263,4 +263,5 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | 2026-12-25 | Step 1.5 | `ad9c31e` | 清净 `custom.js`/`dicCode`/`.do` 遗留默认配置，为 `fixture_legacy_extend` 补齐显式 `.casebuilder.yml`（`133 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M1 | `ce691b1` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M2 | `3dbd5ae` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |
-| 2026-12-25 | M3 | `pending-hash` | 抽离严格只读实证裁判 `VerificationGate`（`agent/gate.py`），取代 `runner.py` 局部 `gate` 闭包并补齐独立单测（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M3 | `c39fcdf` | 抽离严格只读实证裁判 `VerificationGate`（`agent/gate.py`），取代 `runner.py` 局部 `gate` 闭包并补齐独立单测（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M4 | `pending-hash` | 重构 `ExecutionPlanner`（100% 互斥 `R+A` 强绑定，删除中文拆句与 2-gram 打分）、抽离 `SrsSynthesizer`（`stage1.py`）与 `ExecutionPlan`/`UnitSrsResult`（`agent/models.py`）、瘦身 `AssetMerger.merge_and_hydrate`（删除 S4 自愈旁路）（`135 passed`, 6/6 golden PASS） |

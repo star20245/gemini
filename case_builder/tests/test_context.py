@@ -440,8 +440,8 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
             BehaviorUnitPlan(unit_id="U2", unit_name="轻单元", route_ids=["R11", "R12"]),
         ],
     )
-    from case_builder.agent.planner import ProgressivePlanner
-    reconciled = ProgressivePlanner.reconcile_behavior_plan(heavy_plan, facts)
+    from case_builder.agent.planner import ExecutionPlanner
+    reconciled = ExecutionPlanner.reconcile_plan(heavy_plan, facts)
     assert reconciled is not None
     assert len(reconciled.units) == 3
     assert all(len(u.route_ids) <= 6 for u in reconciled.units)
@@ -510,8 +510,8 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
             ),
         ],
     )
-    from case_builder.agent.planner import ProgressivePlanner
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=route_index)
+    from case_builder.agent.planner import ExecutionPlanner
+    rec = ExecutionPlanner.reconcile_plan(plan, facts, route_index=route_index)
     assert rec is not None
     all_assigned = [r for u in rec.units for r in u.route_paths]
     assert "POST /kbHealth/plans" in all_assigned

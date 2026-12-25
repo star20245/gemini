@@ -322,8 +322,8 @@ def test_manifest_snippet_budget_uses_full_total_budget_for_few_files(tmp_path: 
 
 
 def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_path: Path):
-    """S2 excludes sibling api_ref actions from same-file units, and S1 reconcile scores full container & name bigrams."""
-    from case_builder.agent.planner import ProgressivePlanner
+    """S1 ExecutionPlanner honors explicit action_ids + deterministic fallback, and S2 strictly isolates unit action_ids."""
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -337,26 +337,25 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
         UIActionSpec(name="返回", container="顶部按钮栏", source_file="src/Detail.vue", source_line=5),
     ])
     facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_edit, s_files])
-    # Planner assigns '可研估算查看' to U2 (阶段单元格查看) instead of U1 (工程列表编辑)
+    aindex = builder.projector.build_action_index(facts)
+    # S1 binds pure-UI '可研估算查看' (A03) explicitly to U2 while leaving api_ref-bound & nav actions for deterministic reconciliation
     plan = PageBehaviorPlan(
         page_summary="项目概况",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="工程编辑闭环", route_ids=["R01"], frontend_files=["src/Detail.vue"], frontend_focus="工程列表操作列编辑"),
-            BehaviorUnitPlan(unit_id="U2", unit_name="工程列表阶段文件查看", route_ids=["R02"], frontend_files=["src/Detail.vue"], frontend_focus="工程列表阶段单元格的可研估算文件列表/查看"),
+            BehaviorUnitPlan(unit_id="U1", unit_name="工程编辑闭环", route_ids=["R01"], frontend_files=["src/Detail.vue"], action_ids=[]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="工程列表阶段文件查看", route_ids=["R02"], frontend_files=["src/Detail.vue"], action_ids=["A03"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts)
+    rec = ExecutionPlanner.reconcile_plan(plan, facts, action_index=aindex)
     assert rec is not None
-    assert "可研估算查看" not in rec.units[0].frontend_focus
-    assert "可研估算查看" in rec.units[1].frontend_focus
-    # Every unconditional business action is structurally partitioned into strong action_ids
-    aindex = builder.projector.build_action_index(facts)
     u0_names = [aindex[aid].name for aid in rec.units[0].action_ids]
     u1_names = [aindex[aid].name for aid in rec.units[1].action_ids]
     assert "编辑" in u0_names
     assert "可研估算文件列表" in u1_names
     assert "可研估算查看" in u1_names
     assert "返回" in (u0_names + u1_names)
+    assert len(rec.units[0].action_ids) + len(rec.units[1].action_ids) == 4
+    assert set(rec.units[0].action_ids).isdisjoint(set(rec.units[1].action_ids))
 
     # S2 strictly projects each unit's action_ids without sibling api_ref leakage
     u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
@@ -390,11 +389,12 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
     assert any(f.code == "MISSING_UI_BUTTON" and "可研估算查看" in f.message for f in rep_u2.findings)
 
 
-def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons():
-    """Splitting an overloaded unit strips sibling-only frontend_focus clauses, and S4 deduplicates same-name buttons per UC."""
+def test_overloaded_unit_split_partitions_action_ids_and_merger_dedups_buttons():
+    """Splitting an overloaded unit partitions both route_ids and action_ids cleanly, and S4 deduplicates same-name buttons per UC."""
     from case_builder.agent.critic import CriticReport
     from case_builder.agent.merger import AssetMerger
-    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.models import ExecutionPlan, UnitSrsResult
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.config import ProgressivePolicy
     from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
 
@@ -409,6 +409,7 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
         UIActionSpec(name="新建工程", api_ref="POST /proj/add", source_file="src/Detail.vue", source_line=8),
         UIActionSpec(name="编辑", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=71),
         UIActionSpec(name="删除", api_ref="POST /proj/delete", source_file="src/Detail.vue", source_line=72),
+        UIActionSpec(name="详情查看", api_ref="POST /item/detail", source_file="src/Detail.vue", source_line=80),
     ])
     facts = PageFacts(
         entry=ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue"),
@@ -419,17 +420,16 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
         units=[
             BehaviorUnitPlan(
                 unit_id="U1", unit_name="详情加载与工程增删改", route_ids=["R01", "R02", "R03", "R04"],
-                frontend_files=["src/Detail.vue"],
-                frontend_focus="页面初始化调用 detail（R04）；顶部按钮「新建工程」与操作列「编辑」「删除」对应 add/edit/delete（R01/R02/R03）",
+                frontend_files=["src/Detail.vue"], action_ids=["A01", "A02", "A03", "A04"],
             ),
-            BehaviorUnitPlan(unit_id="U2", unit_name="导出", route_ids=["R05"], frontend_files=["src/Detail.vue"], frontend_focus="批量导出"),
+            BehaviorUnitPlan(unit_id="U2", unit_name="导出", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec = ExecutionPlanner.reconcile_plan(plan, facts, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec is not None and len(rec.units) == 3
     u_a, u_b = rec.units[0], rec.units[1]
-    assert "新建工程" in u_a.frontend_focus and "detail" not in u_a.frontend_focus.split("仅覆盖本分片")[0]
-    assert "detail" in u_b.frontend_focus and "新建工程" not in u_b.frontend_focus
+    assert set(u_a.action_ids) == {"A01", "A02", "A03"}
+    assert set(u_b.action_ids) == {"A04"}
 
     # S4 merger deduplicates repeated button names inside a single sub-use-case while preserving distinct logic
     u_plan = BehaviorUnitPlan(unit_id="U1", unit_name="测试", route_ids=["R01"])
@@ -445,10 +445,10 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
             ],
         )],
     )
-    merged, _ = AssetMerger.merge_unit_assets(
+    merged, _, _ = AssetMerger.merge_and_hydrate(
         PageFacts(entry=facts.entry),
-        [(u_plan, a, CriticReport(passed=True))],
-        PageBehaviorPlan(page_summary="测试", units=[u_plan]),
+        ExecutionPlan(is_progressive=True, page_summary="测试", shared_context="", units=[u_plan]),
+        [UnitSrsResult(u_plan, a, CriticReport(passed=True))],
     )
     btns = merged.sub_use_cases[0].buttons
     assert [b.name for b in btns] == ["确定", "取消"]
@@ -535,7 +535,7 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
     """Configured PathNormalizer (prefixes/suffixes) works in planner/critic, and sibling api_ref beats same-name assigned_actions."""
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
-    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.entities import BehaviorUnitPlan, BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
     from case_builder.workspace import PathNormalizer
 
@@ -561,7 +561,7 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
             BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=[file_rid], frontend_files=["src/View.vue"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=rindex)
+    rec = ExecutionPlanner.reconcile_plan(plan, facts, route_index=rindex)
     assert rec is not None
     aindex = builder.projector.build_action_index(facts)
     assert [aindex[aid].name for aid in rec.units[0].action_ids] == ["删除"]
@@ -746,7 +746,7 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
     """S0->S1->S2->Critic strong action_ids ('A01'..'Ann') isolate same-name no-api_ref buttons across containers."""
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
-    from case_builder.agent.planner import ProgressivePlanner
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.entities import (
         BehaviorUnitPlan,
         BusinessRuleEntity,
@@ -777,18 +777,18 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
     assert "A01:「查看」(工程列表 > 阶段A)" in s0
     assert "A02:「查看」(工程列表 > 阶段B)" in s0
 
-    # S1 reconciles each same-name no-api_ref button into its matching unit by strong action_id
+    # S1 honors explicit strong action_ids to isolate same-name no-api_ref buttons across containers
     rindex = builder.projector.build_route_index(facts)
     ra = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageA/list")
     rb = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageB/list")
     plan = PageBehaviorPlan(
         page_summary="项目概况",
         units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="阶段A管理", route_ids=[ra], frontend_files=["src/Detail.vue"], frontend_focus="工程列表阶段A查看与导出"),
-            BehaviorUnitPlan(unit_id="U2", unit_name="阶段B管理", route_ids=[rb], frontend_files=["src/Detail.vue"], frontend_focus="工程列表阶段B查看与导出"),
+            BehaviorUnitPlan(unit_id="U1", unit_name="阶段A管理", route_ids=[ra], frontend_files=["src/Detail.vue"], action_ids=["A01", "A03"]),
+            BehaviorUnitPlan(unit_id="U2", unit_name="阶段B管理", route_ids=[rb], frontend_files=["src/Detail.vue"], action_ids=["A02", "A04"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=rindex, action_index=aindex)
+    rec = ExecutionPlanner.reconcile_plan(plan, facts, route_index=rindex, action_index=aindex)
     assert rec is not None
     assert rec.units[0].action_ids == ["A01", "A03"]
     assert rec.units[1].action_ids == ["A02", "A04"]
@@ -826,8 +826,8 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
 
 
 def test_overloaded_unit_smart_split_by_container_and_path_prefix():
-    """Single-controller overloaded units split along api_ref UI container boundaries first, then static path prefixes."""
-    from case_builder.agent.planner import ProgressivePlanner
+    """Single-controller overloaded units split along api_ref UI container boundaries first, then static path prefixes, partitioning action_ids cleanly."""
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.config import ProgressivePolicy
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
 
@@ -853,21 +853,19 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
         units=[
             BehaviorUnitPlan(
                 unit_id="U1", unit_name="综合编辑", route_ids=["R01", "R02", "R03", "R04"],
-                frontend_files=["src/Detail.vue"],
-                frontend_focus="基础信息弹窗保存与校验；附件管理弹窗上传与删除",
+                frontend_files=["src/Detail.vue"], action_ids=["A01", "A02", "A03", "A04"],
             ),
             BehaviorUnitPlan(unit_id="U2", unit_name="其他", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
         ],
     )
-    rec_dlg = ProgressivePlanner.reconcile_behavior_plan(plan_dlg, facts_dlg, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec_dlg = ExecutionPlanner.reconcile_plan(plan_dlg, facts_dlg, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec_dlg is not None and len(rec_dlg.units) == 3
     pair_sets = [set(rec_dlg.units[0].route_ids), set(rec_dlg.units[1].route_ids)]
     assert {"R01", "R03"} in pair_sets and {"R02", "R04"} in pair_sets
-    # Focus clauses follow their respective dialog container
     base_u = next(u for u in rec_dlg.units[:2] if set(u.route_ids) == {"R01", "R03"})
     att_u = next(u for u in rec_dlg.units[:2] if set(u.route_ids) == {"R02", "R04"})
-    assert "基础信息弹窗" in base_u.frontend_focus and "附件管理弹窗" not in base_u.frontend_focus
-    assert "附件管理弹窗" in att_u.frontend_focus and "基础信息弹窗" not in att_u.frontend_focus
+    assert set(base_u.action_ids) == {"A01", "A03"}
+    assert set(att_u.action_ids) == {"A02", "A04"}
 
     # 2. Single controller with no UI actions, interleaved sub-module paths (/proj/file/* vs /proj/stage/*) -> Tier-3 prefix split
     pfx_slices = [
@@ -885,7 +883,7 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
             BehaviorUnitPlan(unit_id="U2", unit_name="日志", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
         ],
     )
-    rec_pfx = ProgressivePlanner.reconcile_behavior_plan(plan_pfx, facts_pfx, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec_pfx = ExecutionPlanner.reconcile_plan(plan_pfx, facts_pfx, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec_pfx is not None and len(rec_pfx.units) == 3
     pfx_sets = [set(rec_pfx.units[0].route_ids), set(rec_pfx.units[1].route_ids)]
     assert {"R01", "R03"} in pfx_sets and {"R02", "R04"} in pfx_sets
@@ -962,10 +960,17 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
     assert u2_retry_meta == [("none", None)]
 
 
-def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects_gates(tmp_path: Path):
-    """S4 local heal routes missing buttons to target unit, preserves pre-existing buttons on delta patch, and rejects unsafe patches or retry=0."""
-    from case_builder.agent import AssetMerger, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
-    from case_builder.entities import BehaviorUnitPlan, FeaturePatchOutput, PageBehaviorPlan, SrsDraftOutput
+def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_path: Path):
+    """Plan partitions 100% R+A -> unit Stage-1 gate heals missing assigned buttons inside AgentLoop -> Reduce asserts O(1) conservation."""
+    from case_builder.agent import (
+        AssetMerger,
+        ExecutionPlanner,
+        LocalCodeGraphToolkit,
+        SourceLedger,
+        SrsSynthesizer,
+        VerificationGate,
+    )
+    from case_builder.entities import FeaturePatchOutput, PageBehaviorPlan, SrsDraftOutput
     from case_builder.llm import IModelProvider, TurnResponse
 
     (tmp_path / "src").mkdir()
@@ -987,108 +992,86 @@ def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
-    ui = UIRules(
-        actions=[
-            UIActionSpec(name="查询", container="文件列表区", api_ref="POST /api/file/op0", source_file="src/View.vue", source_line=2),
-            UIActionSpec(name="导出", container="目录树区", api_ref="POST /api/tree/op5", source_file="src/View.vue", source_line=3),
-            UIActionSpec(name="返回", container="目录树区", source_file="src/View.vue", source_line=4),
-            UIActionSpec(name="已隐藏删除", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
-        ],
-    )
+    ui = UIRules(actions=[
+        UIActionSpec(name="查询", container="文件列表区", api_ref="POST /api/file/op0", source_file="src/View.vue", source_line=2),
+        UIActionSpec(name="导出", container="目录树区", api_ref="POST /api/tree/op5", source_file="src/View.vue", source_line=3),
+        UIActionSpec(name="返回", container="目录树区", source_file="src/View.vue", source_line=4),
+        UIActionSpec(name="已隐藏删除", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
+    ])
     facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=slices)
-    scope = builder.project_unit(facts, is_unit_scoped=False)
 
-    # 1. Direct unit test: AssetMerger.map_missing_actions_to_units honors strong Phase-1 A01..Ann IDs first
-    plan_with_ids = PageBehaviorPlan(
-        page_summary="视图页",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="文件区", route_ids=["R01", "R02", "R03", "R04", "R05"], route_paths=["POST /api/file/op0"], frontend_files=["src/View.vue"], action_ids=["A01"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="目录树区", route_ids=["R06", "R07", "R08", "R09", "R10"], route_paths=["POST /api/tree/op5"], frontend_files=["src/View.vue"], action_ids=["A02", "A03"]),
-        ],
-    )
-    routed_strong = AssetMerger.map_missing_actions_to_units([ui.actions[2]], plan_with_ids, facts)
-    assert list(routed_strong.keys()) == [1]
+    # 1. ExecutionPlanner reconciles 100% of mandatory action_ids even when S1 omits '返回' (A03)
+    class PlanAndUnitProvider(IModelProvider):
+        def __init__(self):
+            self.u2_patched = False
 
-    # Build a plan where '返回' was omitted from action_ids so both U1 & U2 pass unit Critic, triggering S4-only MISSING_UI_BUTTON
-    plan_missing_unassigned = PageBehaviorPlan(
-        page_summary="视图页",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="文件区", route_ids=["R01", "R02", "R03", "R04", "R05"], route_paths=["POST /api/file/op0"], frontend_files=["src/View.vue"], frontend_focus="文件列表区查询", action_ids=["A01"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="目录树区", route_ids=["R06", "R07", "R08", "R09", "R10"], route_paths=["POST /api/tree/op5"], frontend_files=["src/View.vue"], frontend_focus="目录树区导出", action_ids=["A02"]),
-        ],
-    )
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            joined = "\n".join(str(m.get("content") or "") for m in messages)
+            if response_schema is PageBehaviorPlan:
+                return TurnResponse(parsed_dict={
+                    "page_summary": "视图页",
+                    "shared_context": "",
+                    "units": [
+                        {"unit_id": "U1", "unit_name": "文件区", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/View.vue"], "action_ids": ["A01"]},
+                        {"unit_id": "U2", "unit_name": "目录树区", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/View.vue"], "action_ids": ["A02"]},
+                    ],
+                })
+            if response_schema is FeaturePatchOutput:
+                self.u2_patched = True
+                return TurnResponse(parsed_dict={
+                    "upsert_sub_use_cases": [{
+                        "use_case_name": "目录导出",
+                        "buttons": [
+                            {"name": "导出", "logic": "调用导出接口"},
+                            {"name": "返回", "logic": "返回上一页"},
+                        ],
+                    }]
+                })
+            if response_schema is SrsDraftOutput:
+                if "业务动作单元 U2" in joined:
+                    # Initially omit '返回' -> unit VerificationGate catches MISSING_UI_BUTTON and triggers unit-local Patch
+                    d = {
+                        "feature_name": "目录树区", "menu_path": "/view", "api_endpoint": "POST /api/tree/op5",
+                        "sub_use_cases": [{
+                            "use_case_name": "目录导出", "description": "导出目录", "actors": "已登录用户", "scene_type": "LIST",
+                            "buttons": [{"name": "导出", "logic": "调用导出接口"}],
+                        }],
+                        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:3", "description": "点击导出"}],
+                    }
+                else:
+                    d = {
+                        "feature_name": "文件区", "menu_path": "/view", "api_endpoint": "POST /api/file/op0",
+                        "sub_use_cases": [{
+                            "use_case_name": "文件查询", "description": "查询文件", "actors": "已登录用户", "scene_type": "LIST",
+                            "buttons": [{"name": "查询", "logic": "调用查询接口"}],
+                        }],
+                        "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:2", "description": "点击查询"}],
+                    }
+                return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+            return TurnResponse(parsed_dict={})
 
-    def _run_scenario(*, max_critic_retries: int, heal_patch_dict: dict):
-        patch_calls: list = []
+    prov = PlanAndUnitProvider()
+    planner = ExecutionPlanner(prov)
+    plan = planner.plan(facts, builder.projector, max_steps=3)
+    assert plan.is_progressive is True
+    # 100% mutually exclusive R+A coverage guaranteed at Plan stage
+    all_aids = [aid for u in plan.units for aid in u.action_ids]
+    assert set(all_aids) == {"A01", "A02", "A03"} and len(all_aids) == 3
 
-        class HealProvider(IModelProvider):
-            def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
-                joined = "\n".join(str(m.get("content") or "") for m in messages)
-                if response_schema is FeaturePatchOutput:
-                    patch_calls.append((joined, reasoning_effort))
-                    return TurnResponse(parsed_dict=heal_patch_dict)
-                if response_schema is SrsDraftOutput:
-                    if "业务动作单元 U2" in joined:
-                        d = {
-                            "feature_name": "目录树区", "menu_path": "/view", "api_endpoint": "POST /api/tree/op5",
-                            "sub_use_cases": [{
-                                "use_case_name": "目录导出", "description": "导出目录", "actors": "已登录用户", "scene_type": "LIST",
-                                "buttons": [{"name": "导出", "logic": "调用导出接口"}],
-                            }],
-                            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:3", "description": "点击导出"}],
-                        }
-                    else:
-                        d = {
-                            "feature_name": "文件区", "menu_path": "/view", "api_endpoint": "POST /api/file/op0",
-                            "sub_use_cases": [{
-                                "use_case_name": "文件查询", "description": "查询文件", "actors": "已登录用户", "scene_type": "LIST",
-                                "buttons": [{"name": "查询", "logic": "调用查询接口"}],
-                            }],
-                            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/View.vue:2", "description": "点击查询"}],
-                        }
-                    return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
-                return TurnResponse(parsed_dict={})
+    # 2. Run Stage 1 SrsSynthesizer per unit -> missing button closed inside unit AgentLoop Patch
+    stage1 = SrsSynthesizer(prov, max_steps=3, max_critic_retries=1)
+    gate = VerificationGate(prov, semantic_critic="off")
+    results = []
+    for u in plan.units:
+        u_scope = builder.project_unit(facts, u, is_unit_scoped=True)
+        u_ledger = SourceLedger.from_unit_scope(u_scope, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+        u_ledger.register("src/View.vue", start_line=1, end_line=6, origin="initial")
+        u_tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=u_ledger)
+        results.append(stage1.synthesize_unit(u_scope, u, u_tk, gate, mode="srs"))
 
-        inv = FeatureInvestigator(HealProvider(), max_steps=3, max_critic_retries=max_critic_retries, semantic_critic="off")
-        inv.planner.decompose_behavior_units = lambda _facts, _cb: (plan_missing_unassigned, "S0")  # type: ignore[method-assign]
-        ledger = SourceLedger.from_unit_scope(scope, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
-        ledger.register("src/View.vue", start_line=1, end_line=6, origin="initial")
-        tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
-        res_asset, res_rep = inv.investigate(scope, tk, mode="srs", context_builder=builder, facts=facts)
-        return res_asset, res_rep, patch_calls
-
-    # 2. Happy path: delta-only patch adds '返回' to U2 while preserving pre-existing '导出' -> S4 passes!
-    good_patch = {
-        "upsert_sub_use_cases": [{
-            "use_case_name": "目录导出",
-            "buttons": [{"name": "返回", "logic": "返回上一页"}],
-        }]
-    }
-    asset_ok, rep_ok, calls_ok = _run_scenario(max_critic_retries=1, heal_patch_dict=good_patch)
-    assert rep_ok.passed is True
-    assert asset_ok.agent_metadata.get("s4_button_heal_applied") is True
-    assert len(calls_ok) == 1 and "U2:目录树区" in calls_ok[0][0] and calls_ok[0][1] == "none"
-    u2_uc = next(u for u in asset_ok.sub_use_cases if u.use_case_name == "目录导出")
-    assert [b.name for b in u2_uc.buttons] == ["导出", "返回"]
-
-    # 3. Guard: max_critic_retries=0 disables S4 local heal completely
-    asset_no_retry, rep_no_retry, calls_no_retry = _run_scenario(max_critic_retries=0, heal_patch_dict=good_patch)
-    assert rep_no_retry.passed is False
-    assert calls_no_retry == []
-    assert not asset_no_retry.agent_metadata.get("s4_button_heal_applied")
-
-    # 4. Guard: broken heal patch adding a commented-out button is rejected by unit Tier-1 Critic (never weakens gate)
-    bad_patch = {
-        "upsert_sub_use_cases": [{
-            "use_case_name": "目录导出",
-            "buttons": [
-                {"name": "返回", "logic": "返回上一页"},
-                {"name": "已隐藏删除", "logic": "误加注释按钮"},
-            ],
-        }]
-    }
-    asset_bad, rep_bad, calls_bad = _run_scenario(max_critic_retries=1, heal_patch_dict=bad_patch)
-    assert len(calls_bad) == 1
-    assert rep_bad.passed is False
-    assert not asset_bad.agent_metadata.get("s4_button_heal_applied")
-    assert any(f.code == "MISSING_UI_BUTTON" for f in rep_bad.findings)
+    # 3. Stage 4 Reduce merges with 0 LLM and passes O(1) button conservation automatically
+    merged, merged_rep, _ = AssetMerger.merge_and_hydrate(facts, plan, results, formatter=builder.formatter)
+    assert merged_rep.passed is True
+    all_out_btns = {b.name for uc in merged.sub_use_cases for b in uc.buttons}
+    assert {"查询", "导出", "返回"} <= all_out_btns
+    assert prov.u2_patched is True or all(r.critic.passed for r in results)

@@ -11,10 +11,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Set, Tuple
 
-from .agent import AssetMerger, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+from .agent import AssetMerger, ExecutionPlan, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
 from .config import PipelineConfig
 from .context import ContextBuilder, UnitScope
-from .entities import CRITIC_GATE_VERSION, FeatureAsset, PageBehaviorPlan
+from .entities import CRITIC_GATE_VERSION, FeatureAsset
 from .frontend import ClientEntry
 from .llm import (
     IModelProvider,
@@ -154,7 +154,7 @@ class PipelineOrchestrator:
             graph_store=self.context.graph_store,
         )
 
-    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: PageBehaviorPlan) -> None:
+    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: ExecutionPlan) -> None:
         if not fact_index:
             return
         try:
