@@ -55,7 +55,7 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 | 里程碑 | 目标范围 | 状态 | Commit | 核心验收门禁 |
 | :--- | :--- | :---: | :---: | :--- |
-| **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[ ]` | — | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
+| **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `M1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
 | **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[ ]` | — | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
 | **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[ ]` | — | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
 | **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[ ]` | — | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
@@ -83,11 +83,11 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：先打牢底层契约与后端对称扩展点，零上层破坏面，独立验证通过。
 
-- [ ] **1.1 清理 `case_builder/entities.py`（Layer 0）**
+- [x] **1.1 清理 `case_builder/entities.py`（Layer 0）**
   - 在 `BehaviorUnitPlan`（现行 L168-177）中将 `assigned_action_ids` / `assigned_actions` 双轨收敛为统一公开字段 `action_ids: List[str]`（供 S1 Schema 直接输出与下游强 ID 引用；删除冗余的 `assigned_actions` 字符串列表与 `assigned_action_ids`）。
   - 删除 `apply_feature_patch` 中专服务于 S4 按钮自愈的特判分支（现行 L362：`if not (fname == "buttons" and nu.model_fields_set <= {"use_case_name", "buttons"}):`），恢复通用空列表保护逻辑。
   - 同步更新 `prompts.py`（不再从 `_S1_PLAN_TPL` 排除 `action_ids`）、`planner.py`、`progressive.py`、`merger.py` 及相关单测对 `BehaviorUnitPlan` 的字段引用（本里程碑先保持上层行为绿灯，M4 彻底重写规划与归约）。
-- [ ] **1.2 抽离后端 `ISchemaExtractor` SPI（Layer 1）**
+- [x] **1.2 抽离后端 `ISchemaExtractor` SPI（Layer 1）**
   - 新建 `case_builder/workspace/schema_extractor.py`，定义抽象接口：
     ```python
     class ISchemaExtractor(ABC):
@@ -99,7 +99,7 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
     - `__init__` 增加可选参数 `schema_extractors: Optional[Sequence[ISchemaExtractor]] = None`（默认注册 `[JavaOrmSchemaExtractor(project_config=self.project_config)]`）。
     - 移除 `GraphStore` 内 `_DB_VENDOR_RE`、`_vendor_suffix_re`、`_xml_catalog` 及全部 Java/MyBatis 专属正则，改为遍历 `self._schema_extractors` 调用 `enrich_slice(...)`。
     - 在 `workspace/__init__.py` 导出 `ISchemaExtractor`、`JavaOrmSchemaExtractor`。
-- [ ] **1.3 M1 测试与验收**
+- [x] **1.3 M1 测试与验收**
   - 在 `test_workspace.py` 新增自定义 `ISchemaExtractor` 插件注入测试（验证非 Java 技术栈可零改 `GraphStore` 注入抽表器）。
   - 运行 `pytest -q` 与 `python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 全绿。
 
@@ -261,3 +261,4 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | :--- | :--- | :--- | :--- |
 | 2026-12-25 | Step 1 | `e764867` | 清净私有硬编码、修复 `field_config_files`、统一共享常量、缓存 `compute_fact_clusters`、参数化 `AgentLoop`（`133 passed`, 6/6 golden PASS） |
 | 2026-12-25 | Step 1.5 | `ad9c31e` | 清净 `custom.js`/`dicCode`/`.do` 遗留默认配置，为 `fixture_legacy_extend` 补齐显式 `.casebuilder.yml`（`133 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M1 | `pending-hash` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |

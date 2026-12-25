@@ -136,10 +136,9 @@ class FeatureInvestigator:
                 frontend_focus=u.frontend_focus,
                 shared_context=plan.shared_context,
                 sibling_units_summary=siblings,
-                assigned_actions=u.assigned_actions,
-                assigned_action_ids=u.assigned_action_ids,
+                assigned_action_ids=u.action_ids,
                 excluded_action_ids=[
-                    aid for j, s in enumerate(plan.units) if j != u_idx for aid in (s.assigned_action_ids or [])
+                    aid for j, s in enumerate(plan.units) if j != u_idx for aid in (s.action_ids or [])
                 ],
             )
             write_cnt = sum(1 for s in u_ctx.backend_slices if is_write_slice(s))

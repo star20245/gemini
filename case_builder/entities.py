@@ -182,8 +182,7 @@ class BehaviorUnitPlan(LLMBaseModel):
     route_paths: List[str] = Field(default_factory=list, description="展示用路由路径清单 (由系统按 route_ids 确定性回填)")
     frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
     frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
-    assigned_actions: List[str] = Field(default_factory=list, description="归属本单元的确定性前端按钮名称清单 (由系统在 S1 确定性分配)")
-    assigned_action_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 按钮编号清单 (如 ['A01', 'A02']，由系统在 S1 确定性分配)")
+    action_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 按钮编号清单 (如 ['A01', 'A02'])")
 
 
 class PageBehaviorPlan(LLMBaseModel):
@@ -359,8 +358,7 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
                         if default_sentinel is not None and ns == default_sentinel and es and es != ns:
                             continue
                     elif isinstance(nval, list) and not nval and isinstance(old_val, list) and old_val:
-                        if not (fname == "buttons" and nu.model_fields_set <= {"use_case_name", "buttons"}):
-                            continue
+                        continue
                     updates[fname] = copy.deepcopy(nval)
                 if updates:
                     merged.sub_use_cases[u_map[uk]] = existing.model_copy(update=updates)

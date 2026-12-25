@@ -354,7 +354,6 @@ class ProgressiveProjector:
         frontend_focus: str = "",
         shared_context: str = "",
         sibling_units_summary: str = "",
-        assigned_actions: Optional[List[str]] = None,
         assigned_action_ids: Optional[List[str]] = None,
         excluded_action_ids: Optional[List[str]] = None,
     ) -> EntryContext:
@@ -452,9 +451,7 @@ class ProgressiveProjector:
                 excluded_key_set.add(action_identity_key(action_index[norm_aid]))
         excluded_key_set -= assigned_key_set
 
-        assigned_action_list = [n.strip() for n in (assigned_actions or []) if n and n.strip()]
-        if not assigned_action_list and assigned_action_specs:
-            assigned_action_list = list(dict.fromkeys(a.name.strip() for a in assigned_action_specs if a.name.strip()))
+        assigned_action_list = list(dict.fromkeys(a.name.strip() for a in assigned_action_specs if a.name.strip()))
         assigned_action_norms = {re.sub(r"\s+", "", n).lower() for n in assigned_action_list}
 
         def _action_in_unit(act: Any) -> bool:

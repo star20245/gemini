@@ -64,8 +64,8 @@ SRS_TRUNCATION_RETRY_PROMPT = "上轮输出被截断，请大幅精简各字段�
 
 _S1_PLAN_TPL = render_pydantic_prompt_template(
     PageBehaviorPlan,
-    exclude_fields=("route_paths", "assigned_actions", "assigned_action_ids"),
-    field_examples={"units[].route_ids": ["R01", "R02"]},
+    exclude_fields=("route_paths",),
+    field_examples={"units[].route_ids": ["R01", "R02"], "units[].action_ids": ["A01", "A02"]},
     indent=None,
 )
 

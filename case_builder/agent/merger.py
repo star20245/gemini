@@ -554,7 +554,7 @@ class AssetMerger:
         aid_by_key = {action_identity_key(act): aid for aid, act in action_index.items()}
         unit_by_aid: Dict[str, int] = {}
         for uidx, u in enumerate(plan.units):
-            for aid in (u.assigned_action_ids or []):
+            for aid in (u.action_ids or []):
                 unit_by_aid.setdefault(aid.strip().upper(), uidx)
         route_norm = ctx.route_normalizer or PathNormalizer()
         routed: Dict[int, List[Any]] = {}
@@ -571,16 +571,15 @@ class AssetMerger:
             c_tokens = re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]+|[A-Za-z0-9_]{3,}", c_full)
             src_l = (getattr(act, "source_file", "") or "").replace("\\", "/").lower()
 
-            def _score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int, int]:
+            def _score(pair: Tuple[int, BehaviorUnitPlan]) -> Tuple[int, int, int, int]:
                 uidx, u = pair
                 api_hit = int(bool(api_ref) and any(route_norm.routes_match(api_ref, rp) for rp in (u.route_paths or [])))
-                assigned_hit = int(any(re.sub(r"\s+", "", n).lower() == norm_name for n in (u.assigned_actions or [])))
                 utxt = f"{u.unit_name} {u.frontend_focus}".lower()
                 ctx_hit = sum(1 for tok in c_tokens if tok.lower() in utxt)
                 if raw_name and raw_name.lower() in utxt:
                     ctx_hit += 2
                 file_hit = int(bool(src_l) and any(f.replace("\\", "/").lower() == src_l for f in (u.frontend_files or [])))
-                return (api_hit, assigned_hit, ctx_hit, file_hit, -uidx)
+                return (api_hit, ctx_hit, file_hit, -uidx)
 
             best_idx, _ = max(enumerate(plan.units), key=_score)
             routed.setdefault(best_idx, []).append(act)

@@ -402,4 +402,52 @@ def test_graph_store_enclosing_exact_path_readonly_and_no_premature_3500_truncat
     assert "line_120" in snip
 
 
+def test_graph_store_custom_schema_extractor_spi_for_non_java_stack(tmp_path: Path):
+    """Non-Java backend stacks can inject a custom ISchemaExtractor plugin without modifying GraphStore."""
+    from case_builder.entities import TableSchemaEntity
+    from case_builder.workspace import BackendSlice, ISchemaExtractor
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    db_path = db_dir / "codegraph.db"
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "orders.py").write_text(
+        "class OrderModel:\n"
+        "    __tablename__ = 't_py_orders'\n"
+        "def create_order():\n"
+        "    return OrderModel()\n",
+        encoding="utf-8",
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("route:1", "route", "POST /py/orders", "POST /py/orders", "backend/orders.py", "python", 3, 4),
+            ("fn:1", "function", "create_order", "orders.create_order", "backend/orders.py", "python", 3, 4),
+        ],
+    )
+    conn.execute("INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)", ("route:1", "fn:1", "references", None))
+    conn.commit()
+    conn.close()
+
+    class SqlAlchemyExtractor(ISchemaExtractor):
+        def enrich_slice(self, bslice: BackendSlice, *, project_root, repo_index, project_config, controller_file=""):
+            import re
+            src = repo_index.read_text(controller_file) or ""
+            for m in re.finditer(r"__tablename__\s*=\s*['\"]([A-Za-z0-9_]+)['\"]", src):
+                bslice.table_schemas.append(
+                    TableSchemaEntity(table_name=m.group(1), entity_name="OrderModel", source_anchor=controller_file)
+                )
+
+    store = GraphStore(str(tmp_path), auto_index=False, schema_extractors=[SqlAlchemyExtractor()])
+    routes = store.get_all_routes()
+    bslice = store.slice_by_route(routes[0])
+    assert [t.table_name for t in bslice.table_schemas] == ["t_py_orders"]
+    assert bslice.table_schemas[0].entity_name == "OrderModel"
+
+
+
 

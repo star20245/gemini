@@ -11,42 +11,16 @@ import sqlite3
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
-
-from pydantic import BaseModel, Field
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from ..config import ProjectConfig
-from ..entities import TableSchemaEntity
 from ..languages import language_family
 from ..utils import DEFAULT_IGNORE_DIRS, norm_rel_path
+from .models import BackendSlice, CallTreeNode
 from .repo_index import RepoIndex
+from .schema_extractor import ISchemaExtractor, JavaOrmSchemaExtractor
 
 logger = logging.getLogger(__name__)
-
-
-class CallTreeNode(BaseModel):
-    node_id: str
-    kind: str
-    name: str
-    file_path: str
-    start_line: int
-    end_line: int
-    depth: int
-    code_snippet: str = ""
-
-
-class BackendSlice(BaseModel):
-    matched: bool = False
-    route_id: str = ""
-    route_name: str = ""
-    route_method: str = ""
-    route_path: str = ""
-    controller_file: str = ""
-    controller_line: int = 0
-    call_tree: List[CallTreeNode] = Field(default_factory=list)
-    table_schemas: List[TableSchemaEntity] = Field(default_factory=list)
-    markdown_context: str = ""
-    notes: str = ""
 
 
 class GraphStore:
@@ -57,7 +31,6 @@ class GraphStore:
     CROSS_TIER_CLIENT_TO_SERVER = "client→server"
     FRONTEND_TRAVERSAL_LANGS = ("typescript", "javascript", "tsx", "jsx", "vue", "svelte", "astro")
     _TEST_FILE_RE = re.compile(r"(?:^|/)(?:__tests__|tests|test)/|\.(?:test|spec)\.[^/]+$|_tests?\.[a-z0-9]+$", re.I)
-    _DB_VENDOR_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|mapper|dao)$", re.I)
 
     def __init__(
         self,
@@ -67,6 +40,7 @@ class GraphStore:
         project_config: Optional[ProjectConfig] = None,
         ignore_path_patterns: Optional[List[str]] = None,
         repo_index: Optional[RepoIndex] = None,
+        schema_extractors: Optional[Sequence[ISchemaExtractor]] = None,
     ) -> None:
         self.project_root = os.path.abspath(project_root)
         self.db_path = os.path.join(self.project_root, ".codegraph", "codegraph.db")
@@ -79,18 +53,13 @@ class GraphStore:
         self._cte_noise_methods = tuple(dict.fromkeys(list(self.CTE_NOISE_METHODS) + extra_noise))
         custom_max = self.project_config.backend_slicing.max_slice_nodes
         self._max_slice_nodes = int(custom_max) if custom_max and int(custom_max) > 0 else self.MAX_SLICE_NODES
-
-        extra_v = [
-            s if s.startswith("_") else f"_{s}"
-            for s in (s.strip().lower() for s in self.project_config.backend_slicing.xml_vendor_suffixes if s and s.strip())
-        ]
-        self._vendor_suffix_re = (
-            re.compile(rf"(?:{'|'.join(re.escape(v) for v in extra_v)}|_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|mapper|dao)$", re.I)
-            if extra_v else self._DB_VENDOR_RE
+        self._schema_extractors: Tuple[ISchemaExtractor, ...] = (
+            tuple(schema_extractors)
+            if schema_extractors is not None
+            else (JavaOrmSchemaExtractor(project_config=self.project_config),)
         )
 
         self._routes_cache: Optional[List[Dict[str, Any]]] = None
-        self._xml_catalog: Optional[Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, List[str]], Dict[str, str]]] = None
         self._route_slice_cache: Dict[Any, BackendSlice] = {}
         self._symbol_slice_cache: Dict[Any, BackendSlice] = {}
         self._enclosing_cache: Dict[Tuple[str, int], Optional[Tuple[int, int]]] = {}
@@ -612,155 +581,6 @@ class GraphStore:
             logger.warning("[GraphStore] 查询 Route 节点失败: %s", e)
         return list(routes)
 
-    def _normalize_mapper_stem(self, raw_name: str) -> str:
-        s, prev = re.sub(r"\.xml$", "", (raw_name or "").strip(), flags=re.I), None
-        while s and s != prev:
-            prev, s = s, self._vendor_suffix_re.sub("", s)
-        return re.sub(r"[^a-z0-9]", "", s.lower())
-
-    def _ensure_xml_catalog(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, List[str]], Dict[str, str]]:
-        with self._lock:
-            if self._xml_catalog is not None:
-                return self._xml_catalog
-            by_name, by_ns, by_stem, entity_idx = {}, {}, {}, {}
-            ns_re = re.compile(r'<mapper\b[^>]*\bnamespace\s*=\s*[\'"]([^\'"]+)[\'"]', re.I)
-            tbl_re = re.compile(r"@(?:Table|TableName)\s*\(")
-            for item in self.repo_index.all_files(exts=(".xml", ".java", ".kt")):
-                fl, full = item.name_lower, item.abs_path
-                if fl.endswith(".xml"):
-                    by_name.setdefault(os.path.basename(fl), []).append(full)
-                    if stem := self._normalize_mapper_stem(os.path.basename(fl)):
-                        by_stem.setdefault(stem, []).append(full)
-                    head = (self.repo_index.read_text(full) or "")[:1024]
-                    if nm := ns_re.search(head):
-                        fqn = nm.group(1).strip()
-                        simple = fqn.split(".")[-1]
-                        by_ns.setdefault(fqn.lower(), []).append(full)
-                        by_ns.setdefault(simple.lower(), []).append(full)
-                        if ns_stem := self._normalize_mapper_stem(simple):
-                            by_stem.setdefault(ns_stem, []).append(full)
-                elif any(k in item.rel_path.lower() for k in ("entity", "model", "domain", "po", "bean")) or re.search(r"(?:entity|po|do|model|domain)\.(?:java|kt)$", fl):
-                    head = (self.repo_index.read_text(full) or "")[:1024]
-                    if tbl_re.search(head):
-                        entity_idx[os.path.splitext(os.path.basename(fl))[0].lower()] = full
-            self._xml_catalog = (by_name, by_ns, by_stem, entity_idx)
-            return self._xml_catalog
-
-    def _append_related_xml_and_entities(self, bslice: BackendSlice, controller_file: str) -> None:
-        by_name, by_ns, by_stem, entity_idx = self._ensure_xml_catalog()
-        keys, seen_k = [], set()
-
-        def _add_k(k: str) -> None:
-            kl = (k or "").strip()
-            if kl and len(kl) >= 3 and kl.lower() not in seen_k:
-                seen_k.add(kl.lower())
-                keys.append(kl)
-
-        for item in list(bslice.call_tree):
-            if item.kind in ("class", "interface") and item.name:
-                _add_k(item.name)
-            if item.file_path:
-                fstem = os.path.splitext(os.path.basename(item.file_path))[0]
-                _add_k(fstem)
-                if m := re.match(r"^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|QueryService|TxService|ServiceImpl|Service|Mapper|Dao|Repository)$", fstem):
-                    _add_k(m.group(1))
-                if re.search(r"(?:Mapper|Dao|Repository|ServiceImpl|Service)\.(?:java|kt)$", item.file_path, re.I):
-                    hdr = self._read_source_snippet(item.file_path, 1, 30)
-                    for gm in re.finditer(r"(?:BaseMapper|JpaRepository|CrudRepository|IService|ServiceImpl)\s*<\s*(?:[A-Z]\w*\s*,\s*)?([A-Z][A-Za-z0-9_]+)", hdr):
-                        _add_k(gm.group(1))
-            if item.code_snippet:
-                for gm in re.finditer(r"(?:BaseMapper|JpaRepository|CrudRepository|IService|ServiceImpl)\s*<\s*([A-Z][A-Za-z0-9_]+)", item.code_snippet):
-                    _add_k(gm.group(1))
-                for sm in re.finditer(r"['\"]([A-Za-z_]\w+)\.[A-Za-z_]\w+['\"]", item.code_snippet):
-                    _add_k(sm.group(1))
-        if controller_file:
-            if m := re.match(r"^([A-Z][A-Za-z0-9]+?)Controller$", os.path.splitext(os.path.basename(controller_file))[0]):
-                _add_k(m.group(1))
-
-        seen_ids = {n.node_id for n in bslice.call_tree}
-        added = 0
-        for key in keys:
-            if added >= 4:
-                break
-            pl = key.lower()
-            ns_stem = self._normalize_mapper_stem(pl)
-            cands = [*by_name.get(f"{pl}.xml", []), *by_name.get(f"{pl}mapper.xml", []), *by_name.get(f"{pl}dao.xml", []), *by_ns.get(pl, [])]
-            if ns_stem and len(ns_stem) >= 4:
-                cands.extend(by_stem.get(ns_stem, []))
-            for full in dict.fromkeys(cands):
-                if added >= 4:
-                    break
-                rel = os.path.relpath(full, self.project_root).replace("\\", "/")
-                nid = f"xml:{rel}"
-                if nid in seen_ids:
-                    continue
-                seen_ids.add(nid)
-                raw_txt = self.repo_index.read_text(full) or ""
-                if not raw_txt.strip():
-                    continue
-                ol = max(1, len(raw_txt.splitlines()))
-                bslice.call_tree.append(CallTreeNode(node_id=nid, kind="sql_mapper", name=os.path.basename(full), file_path=rel, start_line=1, end_line=ol, depth=3, code_snippet=raw_txt))
-                added += 1
-
-        for key in keys:
-            kl = key.lower()
-            ent_p = entity_idx.get(kl) or entity_idx.get(f"{kl}entity") or entity_idx.get(f"{kl}po") or entity_idx.get(f"{kl}do")
-            if ent_p:
-                rel = os.path.relpath(ent_p, self.project_root).replace("\\", "/")
-                nid = f"entity:{rel}"
-                if nid not in seen_ids:
-                    seen_ids.add(nid)
-                    bslice.call_tree.append(CallTreeNode(
-                        node_id=nid, kind="class", name=os.path.splitext(os.path.basename(ent_p))[0],
-                        file_path=rel, start_line=1, end_line=80, depth=3, code_snippet=self._read_source_snippet(rel, 1, 80),
-                    ))
-
-    @staticmethod
-    def _extract_table_schemas(bslice: BackendSlice) -> None:
-        tables: Dict[str, Dict[str, Any]] = {}
-
-        def _ensure(tname: str, anchor: str, entity: str = "") -> Dict[str, Any]:
-            k = tname.lower()
-            if k not in tables:
-                tables[k] = {"table_name": tname, "entity_name": entity, "primary_key": "", "key_columns": [], "constraints": "", "source_anchor": anchor}
-            elif entity and not tables[k]["entity_name"]:
-                tables[k]["entity_name"] = entity
-            return tables[k]
-
-        for item in bslice.call_tree:
-            code = item.code_snippet or ""
-            if not code:
-                continue
-            if item.file_path.endswith(".xml") or item.kind == "sql_mapper":
-                clean = re.sub(r"<!--[\s\S]*?-->", "", code)
-                rm = re.search(r'<resultMap[^>]+type\s*=\s*[\'"]([^\'"]+)[\'"]', clean)
-                ent = rm.group(1).split(".")[-1] if rm else ""
-                found = []
-                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_]\w*[`"\']?\.[`"\']?)?([A-Za-z_]\w*)[`"\']?', clean, re.I):
-                    t = tm.group(1)
-                    if t.upper() not in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR") and t.lower() not in {x.lower() for x in found}:
-                        found.append(t)
-                id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', code)
-                pk_col = id_m.group(1) if id_m else ""
-                cols = []
-                for gm in re.finditer(r"<(?:id|result)\b([^>]+)>", code):
-                    cm = re.search(r'\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
-                    pm = re.search(r'\bproperty\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
-                    if cm and pm:
-                        es = f"{cm.group(1)}({pm.group(1)})" if cm.group(1) != pm.group(1) else cm.group(1)
-                        if es not in cols:
-                            cols.append(es)
-                for t in found[:5]:
-                    tb = _ensure(t, item.file_path, ent)
-                    tb["primary_key"] = tb["primary_key"] or pk_col
-                    for c in cols[:20]:
-                        if c not in tb["key_columns"]:
-                            tb["key_columns"].append(c)
-            elif item.file_path.endswith((".java", ".kt")):
-                if tm := re.search(r'@(?:Table|TableName)\s*\(\s*(?:name\s*=\s*)?[\'"]([^\'"]+)[\'"]', code):
-                    _ensure(tm.group(1), item.file_path, item.name)
-        bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]
-
     def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int) -> BackendSlice:
         allowed_langs = self.get_allowed_languages(lang, for_explore=False)
         lc, lp, nc, np = self._sql_clauses(allowed_langs, "n")
@@ -828,8 +648,14 @@ class GraphStore:
                                 seen_ids.add(nid)
                                 bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=3, code_snippet=self._read_source_snippet(fpath, sline, eline)))
 
-                self._append_related_xml_and_entities(bslice, bslice.controller_file)
-                self._extract_table_schemas(bslice)
+                for extractor in self._schema_extractors:
+                    extractor.enrich_slice(
+                        bslice,
+                        project_root=self.project_root,
+                        repo_index=self.repo_index,
+                        project_config=self.project_config,
+                        controller_file=bslice.controller_file,
+                    )
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {e}"
             logger.warning("[GraphStore] 切片失败: %s", e)

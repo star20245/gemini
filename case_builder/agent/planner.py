@@ -447,10 +447,8 @@ class ProgressivePlanner:
                     return (api_hit, sym_hit, container_hit, name_hit, file_hit, -uidx)
 
                 best_idx, _ = max(enumerate(clean_units), key=_btn_unit_score)
-                if aid not in clean_units[best_idx].assigned_action_ids:
-                    clean_units[best_idx].assigned_action_ids.append(aid)
-                if raw_name not in clean_units[best_idx].assigned_actions:
-                    clean_units[best_idx].assigned_actions.append(raw_name)
+                if aid not in clean_units[best_idx].action_ids:
+                    clean_units[best_idx].action_ids.append(aid)
                 parts = [p for p in norm_name.split("/") if p]
                 if not (norm_name in all_focus_norm or (len(parts) >= 2 and any(p in all_focus_norm for p in parts))):
                     label = f"{raw_name}({c_clean})" if c_clean else raw_name
