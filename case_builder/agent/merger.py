@@ -7,8 +7,13 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from ..context.formatter import SliceFormatter
 from ..context.models import PageFacts
 from ..entities import (
-    AccessControlSpec, ApiContractEntity, BusinessRuleEntity, FeatureAsset,
-    SubUseCaseSpec, TableSchemaEntity, TestCaseEntity,
+    AccessControlSpec,
+    ApiContractEntity,
+    BusinessRuleEntity,
+    FeatureAsset,
+    SubUseCaseSpec,
+    TableSchemaEntity,
+    TestCaseEntity,
 )
 from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
 from .models import ExecutionPlan, UnitSrsResult
@@ -379,10 +384,13 @@ class AssetMerger:
             menu_path=facts.entry.route_path or first_asset.menu_path,
             menu_breadcrumb=facts.menu_breadcrumb or first_asset.menu_breadcrumb,
             api_endpoint=facts.net_summary or first_asset.api_endpoint,
-            summary=plan.page_summary or first_asset.summary, sub_use_cases=merged_ucs,
+            summary=plan.page_summary or first_asset.summary,
+            sub_use_cases=merged_ucs,
             access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
             table_schemas=cls.deduplicate_tables(raw_tables, static_tables=static_tables),
-            api_contracts=merged_apis, business_rules=merged_rules, test_cases=merged_tcs,
+            api_contracts=merged_apis,
+            business_rules=merged_rules,
+            test_cases=merged_tcs,
         )
 
         merged_critic = CriticReport(passed=True, grounding_score=1.0)
@@ -461,17 +469,27 @@ class AssetMerger:
             "stage1_mode": "progressive_units",
             "behavior_units": len(unit_results),
             "behavior_unit_names": [f"{ur.unit_plan.unit_id}:{ur.unit_plan.unit_name}" for ur in unit_results],
-            "steps_taken": steps_total, "explore_steps": explore_total,
-            "critic_retries": critic_retries_total, "patch_retries": patch_retries_total,
-            "tool_calls": tools_all, "tool_calls_count": len(tools_all),
-            "tool_queried_files": sorted(queried_all), "observed_files": sorted(observed_all),
+            "steps_taken": steps_total,
+            "explore_steps": explore_total,
+            "critic_retries": critic_retries_total,
+            "patch_retries": patch_retries_total,
+            "tool_calls": tools_all,
+            "tool_calls_count": len(tools_all),
+            "tool_queried_files": sorted(queried_all),
+            "observed_files": sorted(observed_all),
             "anomalies_detected": [a.model_dump() for a in facts.anomalies],
-            "critic_passed": merged_critic.passed, "critic_gate_version": merged_critic.gate_version,
-            "critic_first_pass": first_pass_all, "critic_history": critic_history_all,
+            "critic_passed": merged_critic.passed,
+            "critic_gate_version": merged_critic.gate_version,
+            "critic_first_pass": first_pass_all,
+            "critic_history": critic_history_all,
             "grounding_score": merged_critic.grounding_score,
             "semantic_critic_mode": first_asset.agent_metadata.get("semantic_critic_mode", "strict"),
-            "semantic_verified_ratio": sem_ratio, "semantic_verdicts": all_verdicts,
-            "critic_issues": list(merged_critic.issues), "critic_warnings": list(merged_critic.warnings),
-            "rule_lint": merged_rule_lint, "applied_rules": applied_all, "test_case_rule_coverage": tc_cov,
+            "semantic_verified_ratio": sem_ratio,
+            "semantic_verdicts": all_verdicts,
+            "critic_issues": list(merged_critic.issues),
+            "critic_warnings": list(merged_critic.warnings),
+            "rule_lint": merged_rule_lint,
+            "applied_rules": applied_all,
+            "test_case_rule_coverage": tc_cov,
         }
         return merged_asset, merged_critic, None

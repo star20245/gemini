@@ -27,7 +27,7 @@
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ L1 编排层 (Orchestration)                                                  │
 │   cli.py ──▶ pipeline.py (并发/--resume/Git增量过滤) / audit.py            │
-│                    └──▶ agent/runner.py (薄平铺 FeatureRunner, <=220L)      │
+│                    └──▶ agent/runner.py (薄平铺 FeatureRunner)              │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ L2 6 阶段管道 (零跨阶段互调; 交接经 PageFacts/UnitScope & ExecutionPlan)     │
 │   ① Context  context/{builder,progressive,formatter,models,catalog,rules}  │
@@ -51,12 +51,12 @@
 
 | 包 / 模块 | 所属逻辑层 | 核心职责 | 机械守卫约束 |
 | :--- | :---: | :--- | :--- |
-| `config.py` / `entities.py` / `languages.py` / `utils.py` | L3 底座 (DAG L0) | `PipelineConfig`、`ProjectConfig`、`ProgressivePolicy`（5 公开字段）、Pydantic 领域实体单一真源（含统一 `BehaviorUnitPlan.action_ids`）、多语言行锚点正则与路径沙箱 | 零框架与运行期依赖；`entities.py <= 400L` |
-| `workspace/` | L4 后端 SPI (DAG L1) | `RepoIndex` 单次遍历缓存；`PathNormalizer` 路由与代理前缀归一化；`models.py`（`CallTreeNode` / `BackendSlice`）；`GraphStore` 只读连接池、递归 CTE、跨层边与 FTS5；`schema_extractor.py` 定义 `ISchemaExtractor` SPI 与默认 `JavaOrmSchemaExtractor` | `graph_store.py <= 760L` 且禁止出现 `@TableName`/`BaseMapper`/`JpaRepository`/`resultMap`；`schema_extractor.py <= 260L` |
+| `config.py` / `entities.py` / `languages.py` / `utils.py` | L3 底座 (DAG L0) | `PipelineConfig`、`ProjectConfig`、`ProgressivePolicy`（5 公开字段）、Pydantic 领域实体单一真源（含统一 `BehaviorUnitPlan.action_ids`）、多语言行锚点正则与路径沙箱 | 零框架与运行期依赖 |
+| `workspace/` | L4 后端 SPI (DAG L1) | `RepoIndex` 单次遍历缓存；`PathNormalizer` 路由与代理前缀归一化；`models.py`（`CallTreeNode` / `BackendSlice`）；`GraphStore` 只读连接池、递归 CTE、跨层边与 FTS5；`schema_extractor.py` 定义 `ISchemaExtractor` SPI 与默认 `JavaOrmSchemaExtractor` | `graph_store.py` 禁止出现 `@TableName`/`BaseMapper`/`JpaRepository`/`resultMap` 与 Java-only 后缀硬编码 |
 | `frontend/` | L4 前端 SPI (DAG L2) | 3 方法 `IClientAdapter` SPI：`GenericClientAdapter`（跨栈默认 + `tsconfig.json` 别名）、`VueAdapter`（Vue 2/3 存量加速）、`ManifestClientAdapter`（`.casebuilder/entries.json` 零框架硬编码直连）；`ui_markup.py` 与 `js_ast.py` 提供无截断 `UIActionSpec` 提取与死导入剪枝 | 严禁反向泄露至 `context/` 或 `agent/`；严禁 UI 库与私有方言硬编码 |
-| `context/` | L2 ① Context (DAG L3) | `models.py` 定义纯静态 `PageFacts` / `UnitScope` / `AnomalySignal`（无 Prompt 文本）；`builder.py`（`ContextBuilder.extract_page_facts`）执行双通道静态提取；`progressive.py`（无状态 `UnitProjector`）负责 S0 事实索引与 S2 强 ID `UnitScope` 投影；`formatter.py`（`SliceFormatter` / `is_write_slice`）负责切片排序去重；`catalog.py` / `rules.py` 装载先验目录与项目规则 | 零 LLM、零 `FeatureAsset`、零 `subprocess`、零 `USER_PROMPT_TEMPLATE`；`builder.py <= 450L`，`progressive.py <= 420L` |
+| `context/` | L2 ① Context (DAG L3) | `models.py` 定义纯静态 `PageFacts` / `UnitScope` / `AnomalySignal`（无 Prompt 文本）；`builder.py`（`ContextBuilder.extract_page_facts`）执行双通道静态提取；`progressive.py`（无状态 `UnitProjector`）负责 S0 事实索引与 S2 强 ID `UnitScope` 投影；`formatter.py`（`SliceFormatter` / `is_write_slice`）负责切片排序去重；`catalog.py` / `rules.py` 装载先验目录与项目规则 | 零 LLM、零 `FeatureAsset`、零 `subprocess`、零 `USER_PROMPT_TEMPLATE` |
 | `llm/` | L3 底座 (DAG L4) | `schema.py` 派生紧凑 JSON 模板与结构化纠偏摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 严禁重导出 `entities` 符号 |
-| `agent/` | L1 + L2 ②~⑤ + L3 (DAG L5) | **L1**：`runner.py`（平铺 `FeatureRunner`）；**L2**：`planner.py`（`ExecutionPlanner`）、`stage1.py`（`SrsSynthesizer`）、`merger.py`（`AssetMerger`）、`stage2.py`（`TestCaseSynthesizer`）；**L3**：`models.py`、`prompts.py`（`PromptRenderer`）、`loop.py`（`AgentLoop`）、`gate.py`（只读 `VerificationGate`）、`critic.py`、`verifier.py`、`ledger.py`（`SourceLedger.from_unit_scope`）、`tools.py` | 4 个 L2 阶段文件严禁互相导入；`runner <= 220L`、`gate <= 220L`、`stage1 <= 260L`、`stage2 <= 260L`、`planner <= 320L`、`merger <= 480L` |
+| `agent/` | L1 + L2 ②~⑤ + L3 (DAG L5) | **L1**：`runner.py`（平铺 `FeatureRunner`）；**L2**：`planner.py`（`ExecutionPlanner`）、`stage1.py`（`SrsSynthesizer`）、`merger.py`（`AssetMerger`）、`stage2.py`（`TestCaseSynthesizer`）；**L3**：`models.py`、`prompts.py`（`PromptRenderer`）、`loop.py`（`AgentLoop`）、`gate.py`（只读 `VerificationGate`）、`critic.py`、`verifier.py`、`ledger.py`（`SourceLedger.from_unit_scope`）、`tools.py` | 4 个 L2 阶段文件严禁互相导入；严格只读工作区 |
 | `store/` | L2 ⑥ Store (DAG L6) | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 墓碑隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
 | `pipeline.py` / `audit.py` / `cli.py` | L1 编排 (DAG L7) | `PipelineOrchestrator` 并发调度、Git `--changed-since` 变更过滤、内容寻址 `--resume` 与 `on_progressive_plan` 落盘；`AuditRunner` 离线守恒体检与 6 套黄金基准回归；`cli.py` 5 子命令入口 | 严禁跨层重复附录水合 |
 
@@ -90,7 +90,7 @@
 * **`ManifestClientAdapter`**：读取声明式 `.casebuilder/entries.json` 直连真实源码文件与可选端点列表，通吃 JavaFX / Qt / WPF / Android / iOS 等非 Web 工程，内置路径沙箱与漂移体检（`ANOMALY_MANIFEST_DRIFT`）。**红线：严禁通过有损转译壳接入。**
 
 ### 2. 后端 Schema SPI：`ISchemaExtractor`（`workspace/schema_extractor.py`）
-定义 `can_handle(call_tree, repo_index) -> bool` 与 `extract(call_tree, repo_index, graph_store) -> List[TableSchemaEntity]` 两个方法，默认注册 `JavaOrmSchemaExtractor`（覆盖 MyBatis XML Mapper、`@Table`/`@TableName` 与 JPA 实体）。后续扩展 Prisma / SQLAlchemy / GORM / TypeORM 仅需新增实现类并注入 `GraphStore(..., schema_extractors=[...])`，无需修改 `GraphStore` 核心图检索代码。
+定义 `enrich_slice(bslice, *, project_root, repo_index, project_config, controller_file="") -> None` 单一扩展接口，默认注册 `JavaOrmSchemaExtractor`（覆盖 MyBatis XML Mapper、`@Table`/`@TableName` 与 JPA 实体）。后续扩展 Prisma / SQLAlchemy / GORM / TypeORM 仅需新增实现类并注入 `GraphStore(..., schema_extractors=[...])`，无需修改 `GraphStore` 核心图检索代码。
 
 ---
 

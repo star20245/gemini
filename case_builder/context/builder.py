@@ -10,8 +10,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..config import PipelineConfig, ProjectConfig, load_project_config
 from ..entities import BehaviorUnitPlan
 from ..frontend import (
-    ClientAdapterRegistry, ClientEntry, IClientAdapter, NetworkCall, UIRules,
-    detect_client_framework, has_client_manifest, resolve_client_root, resolve_project_root,
+    ClientAdapterRegistry,
+    ClientEntry,
+    IClientAdapter,
+    NetworkCall,
+    UIRules,
+    detect_client_framework,
+    has_client_manifest,
+    resolve_client_root,
+    resolve_project_root,
 )
 from ..utils import is_path_within, norm_rel_path
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
@@ -183,35 +190,59 @@ class ContextBuilder:
             self.profile_hash = hashlib.sha256(f"{self.profile_hash}:{adapter_fp}".encode("utf-8")).hexdigest()[:12]
 
         self.normalizer = PathNormalizer.from_project(
-            self.project_root, self.client_root,
+            self.project_root,
+            self.client_root,
             extra_prefixes=self.project_config.routing.gateway_prefixes,
             extra_context_paths=self.project_config.routing.context_paths,
             extra_strip_suffixes=self.project_config.routing.strip_suffixes,
             repo_index=self.repo_index,
         )
         self.graph_store = GraphStore(
-            self.project_root, auto_index=config.auto_index, project_config=self.project_config, repo_index=self.repo_index,
+            self.project_root,
+            auto_index=config.auto_index,
+            project_config=self.project_config,
+            repo_index=self.repo_index,
         )
         self.registered_routes = self.graph_store.get_all_routes()
         self.catalog: DictCatalog = load_catalog(
-            self.project_root, dict_file=config.dict_file, context_file=config.context_file, repo_index=self.repo_index,
+            self.project_root,
+            dict_file=config.dict_file,
+            context_file=config.context_file,
+            repo_index=self.repo_index,
         )
 
         base_progressive = self.project_config.progressive
-        prog_overrides = {k: getattr(config.progressive, k) for k in config.progressive.model_fields_set}
-        self.progressive_policy = base_progressive.model_copy(update=prog_overrides) if prog_overrides else base_progressive
+        prog_overrides = {
+            k: getattr(config.progressive, k)
+            for k in config.progressive.model_fields_set
+        }
+        self.progressive_policy = (
+            base_progressive.model_copy(update=prog_overrides)
+            if prog_overrides
+            else base_progressive
+        )
 
         self.formatter = SliceFormatter(
-            normalizer=self.normalizer, repo_index=self.repo_index, client_index=self.client_index,
-            graph_store=self.graph_store, noise_backend_symbols=self.noise_backend_symbols,
-            max_backend_slice_chars=init_max_slice_chars, max_single_snippet_chars=init_max_single_chars,
+            normalizer=self.normalizer,
+            repo_index=self.repo_index,
+            client_index=self.client_index,
+            graph_store=self.graph_store,
+            noise_backend_symbols=self.noise_backend_symbols,
+            max_backend_slice_chars=init_max_slice_chars,
+            max_single_snippet_chars=init_max_single_chars,
             to_project_rel=self._to_project_rel,
         )
         self.projector = UnitProjector(
-            formatter=self.formatter, normalizer=self.normalizer, client_root=self.client_root,
-            client_index=self.client_index, client_adapter=self.client_adapter, graph_store=self.graph_store,
-            registered_routes=self.registered_routes, project_config=self.project_config,
-            progressive_policy=self.progressive_policy, to_project_rel=self._to_project_rel,
+            formatter=self.formatter,
+            normalizer=self.normalizer,
+            client_root=self.client_root,
+            client_index=self.client_index,
+            client_adapter=self.client_adapter,
+            graph_store=self.graph_store,
+            registered_routes=self.registered_routes,
+            project_config=self.project_config,
+            progressive_policy=self.progressive_policy,
+            to_project_rel=self._to_project_rel,
             detect_anomalies_fn=detect_anomalies,
         )
 
@@ -397,22 +428,40 @@ class ContextBuilder:
         unresolved_dicts = [c for c in ref_dicts if not (self.catalog.get(c) and self.catalog.get(c).items)]
 
         facts = PageFacts(
-            entry=entry, ui_rules=ui_rules, network_calls=calls, backend_slices=slices, anomalies=anomalies,
-            unresolved_api_imports=unresolved_apis, dict_context_text=dict_text,
-            unresolved_dict_codes=unresolved_dicts, referenced_dict_codes=ref_dicts,
-            known_roles=known_roles, roles_text=roles_text, menu_breadcrumb=breadcrumb,
-            menu_code=menu_code, net_summary=net_summary, route_normalizer=self.normalizer,
+            entry=entry,
+            ui_rules=ui_rules,
+            network_calls=calls,
+            backend_slices=slices,
+            anomalies=anomalies,
+            unresolved_api_imports=unresolved_apis,
+            dict_context_text=dict_text,
+            unresolved_dict_codes=unresolved_dicts,
+            referenced_dict_codes=ref_dicts,
+            known_roles=known_roles,
+            roles_text=roles_text,
+            menu_breadcrumb=breadcrumb,
+            menu_code=menu_code,
+            net_summary=net_summary,
+            route_normalizer=self.normalizer,
         )
         facts.route_index = self.projector.build_route_index(facts)
         facts.action_index = self.projector.build_action_index(facts)
         return facts
 
     def project_unit(
-        self, facts: PageFacts, unit_plan: Optional[BehaviorUnitPlan] = None,
-        *, is_unit_scoped: bool = False, shared_context: str = "", sibling_summary: str = "",
+        self,
+        facts: PageFacts,
+        unit_plan: Optional[BehaviorUnitPlan] = None,
+        *,
+        is_unit_scoped: bool = False,
+        shared_context: str = "",
+        sibling_summary: str = "",
     ) -> UnitScope:
         """Statelessly project `PageFacts` into a full-page or unit-scoped `UnitScope`."""
         return self.projector.project_unit(
-            facts, unit_plan, is_unit_scoped=is_unit_scoped,
-            shared_context=shared_context, sibling_summary=sibling_summary,
+            facts,
+            unit_plan,
+            is_unit_scoped=is_unit_scoped,
+            shared_context=shared_context,
+            sibling_summary=sibling_summary,
         )

@@ -44,14 +44,24 @@ def _static_path_segments(s: BackendSlice) -> List[str]:
 
 
 def _common_prefix_len(a: List[str], b: List[str]) -> int:
-    return next((i for i, (sa, sb) in enumerate(zip(a, b)) if sa != sb), min(len(a), len(b)))
+    n = 0
+    for sa, sb in zip(a, b):
+        if sa != sb:
+            break
+        n += 1
+    return n
 
 
 def _pack_atomic_groups(groups: List[List[str]], max_per_unit: int) -> Tuple[List[str], List[str]]:
     ordered = sorted(groups, key=len, reverse=True)
     left, right = list(ordered[0]), []
     for grp in ordered[1:]:
-        (left if (right and len(left) <= len(right) and len(left) + len(grp) <= max_per_unit) else right).extend(grp)
+        if not right:
+            right.extend(grp)
+        elif len(left) <= len(right) and len(left) + len(grp) <= max_per_unit:
+            left.extend(grp)
+        else:
+            right.extend(grp)
     return left, right
 
 
@@ -97,18 +107,30 @@ class ExecutionPlanner:
         )
         action_index = dict(facts.action_index) if facts.action_index else build_action_index(facts.ui_rules.actions)
         u1 = BehaviorUnitPlan(
-            unit_id="U1", unit_name=facts.entry.entry_title or "主流程",
-            route_ids=list(route_index.keys()), route_paths=[_format_display_route(s) for s in route_index.values()],
+            unit_id="U1",
+            unit_name=facts.entry.entry_title or "主流程",
+            route_ids=list(route_index.keys()),
+            route_paths=[_format_display_route(s) for s in route_index.values()],
             frontend_files=[facts.entry.component_path] if facts.entry.component_path else [],
             action_ids=[aid for aid, act in action_index.items() if is_mandatory_action(act)],
         )
-        return ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1], fact_index_markdown=fact_index_markdown)
+        return ExecutionPlan(
+            is_progressive=False,
+            page_summary="",
+            shared_context="",
+            units=[u1],
+            fact_index_markdown=fact_index_markdown,
+        )
 
     @staticmethod
     def reconcile_plan(
-        plan: PageBehaviorPlan, facts: PageFacts, *,
-        route_index: Optional[Dict[str, BackendSlice]] = None, action_index: Optional[Dict[str, UIActionSpec]] = None,
-        policy: Optional[ProgressivePolicy] = None, normalizer: Optional[PathNormalizer] = None,
+        plan: PageBehaviorPlan,
+        facts: PageFacts,
+        *,
+        route_index: Optional[Dict[str, BackendSlice]] = None,
+        action_index: Optional[Dict[str, UIActionSpec]] = None,
+        policy: Optional[ProgressivePolicy] = None,
+        normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically enforce 100% mutually exclusive R+A coverage with zero Chinese tokenization/2-gram scoring."""
         route_norm = normalizer or facts.route_normalizer or _ROUTE_NORMALIZER
@@ -137,9 +159,12 @@ class ExecutionPlanner:
                     assigned_a.add(naid)
                     kept_a.append(naid)
             clean_units.append(BehaviorUnitPlan(
-                unit_id=f"U{len(clean_units) + 1}", unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
-                route_ids=kept_r, frontend_files=[f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe),
-                frontend_focus=(u.frontend_focus or "").strip(), action_ids=kept_a,
+                unit_id=f"U{len(clean_units) + 1}",
+                unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
+                route_ids=kept_r,
+                frontend_files=[f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe),
+                frontend_focus=(u.frontend_focus or "").strip(),
+                action_ids=kept_a,
             ))
         if len(clean_units) < 2:
             return None

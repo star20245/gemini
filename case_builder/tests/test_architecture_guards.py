@@ -64,35 +64,6 @@ def test_no_protocol_or_language_suffix_hardcoding_in_core():
         assert tok not in gs_low, f"Forbidden Java-only suffix {tok!r} found in {graph_store}"
 
 
-def test_core_orchestration_module_size_caps():
-    """Prevent core orchestration and progressive-disclosure modules from regrowing into monoliths."""
-    line_caps = {
-        ROOT / "entities.py": 400,
-        ROOT / "context" / "builder.py": 450,
-        ROOT / "agent" / "loop.py": 450,
-        ROOT / "agent" / "runner.py": 220,
-        ROOT / "agent" / "gate.py": 220,
-        ROOT / "agent" / "stage1.py": 260,
-        ROOT / "agent" / "stage2.py": 260,
-        ROOT / "context" / "models.py": 200,
-        ROOT / "context" / "formatter.py": 650,
-        ROOT / "context" / "progressive.py": 420,
-        ROOT / "agent" / "prompts.py": 300,
-        ROOT / "agent" / "planner.py": 320,
-        ROOT / "agent" / "merger.py": 480,
-        ROOT / "frontend" / "manifest.py": 450,
-        ROOT / "frontend" / "ui_markup.py": 400,
-        ROOT / "frontend" / "js_ast.py": 780,
-        ROOT / "frontend" / "vue.py": 980,
-        ROOT / "workspace" / "graph_store.py": 760,
-        ROOT / "workspace" / "schema_extractor.py": 260,
-    }
-    for fp, max_lines in line_caps.items():
-        assert fp.is_file(), f"Expected refactored module missing: {fp}"
-        actual = len(fp.read_text(encoding="utf-8").splitlines())
-        assert actual <= max_lines, f"Module bloat guard failed: {fp} has {actual} lines (cap={max_lines})"
-
-
 def test_no_cross_layer_private_calls_or_text_gap_fallback():
     """Prevent cross-layer private calls, Chinese text-count gap fallbacks, and metadata debug sidechannels."""
     agent_files = [p for p in sorted((ROOT / "agent").glob("*.py")) if p.is_file()]

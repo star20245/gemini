@@ -6,7 +6,7 @@
 
 ## 一、平铺编排与 6 阶段执行流（`FeatureRunner`）
 
-每个业务入口由 L1 薄编排 `FeatureRunner.run()`（`agent/runner.py`，<= 220 行，零自我递归、零失败回退单轨）平铺驱动：
+每个业务入口由 L1 薄编排 `FeatureRunner.run()`（`agent/runner.py`，零自我递归、零失败回退单轨）平铺驱动：
 
 ```text
 ClientEntry

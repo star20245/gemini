@@ -51,22 +51,34 @@ class FeatureRunner:
         self.progressive_policy = progressive_policy or ProgressivePolicy()
         self.planner = ExecutionPlanner(provider, self.progressive_policy)
         self.stage1 = SrsSynthesizer(
-            provider, max_steps=self.max_steps, max_critic_retries=self.max_critic_retries,
+            provider,
+            max_steps=self.max_steps,
+            max_critic_retries=self.max_critic_retries,
             include_user_rules=self.include_user_rules,
         )
         self.stage2 = TestCaseSynthesizer(provider, max_workers=self.progressive_policy.max_unit_workers)
 
     @staticmethod
     def _build_unit_toolkit(
-        cb: ContextBuilder, scope, focus_dir: str,
+        context_builder: ContextBuilder,
+        scope,
+        focus_dir: str,
     ) -> Tuple[SourceLedger, LocalCodeGraphToolkit]:
         ledger = SourceLedger.from_unit_scope(
-            scope, project_root=cb.project_root, client_root=cb.client_root,
-            repo_index=cb.repo_index, graph_store=cb.graph_store,
+            scope,
+            project_root=context_builder.project_root,
+            client_root=context_builder.client_root,
+            repo_index=context_builder.repo_index,
+            graph_store=context_builder.graph_store,
         )
         toolkit = LocalCodeGraphToolkit(
-            project_root=cb.project_root, client_root=cb.client_root, repo_index=cb.repo_index,
-            client_index=cb.client_index, graph_store=cb.graph_store, ledger=ledger, focus_dir=focus_dir,
+            project_root=context_builder.project_root,
+            client_root=context_builder.client_root,
+            repo_index=context_builder.repo_index,
+            client_index=context_builder.client_index,
+            graph_store=context_builder.graph_store,
+            ledger=ledger,
+            focus_dir=focus_dir,
         )
         return ledger, toolkit
 
@@ -125,11 +137,25 @@ class FeatureRunner:
             finding = CriticFinding(code="UNIT_EXECUTION_FAILED", message=err_msg)
             failed_rep = CriticReport(passed=False, issues=[err_msg], findings=[finding], grounding_score=0.0)
             failed_asset = FeatureAsset(
-                feature_name=u.unit_name, menu_path=facts.entry.route_path, api_endpoint=u_scope.net_summary,
+                feature_name=u.unit_name,
+                menu_path=facts.entry.route_path,
+                api_endpoint=u_scope.net_summary,
                 agent_metadata={
-                    "mode": mode, "stage1_mode": "single", "critic_passed": False, "critic_first_pass": False,
-                    "critic_history": [{"turn": 0, "stage": "STAGE1_SRS", "passed": False, "issues": [err_msg], "findings": [finding.model_dump()]}],
-                    "semantic_critic_mode": gate.semantic_critic, "unit_isolated_retried": True,
+                    "mode": mode,
+                    "stage1_mode": "single",
+                    "critic_passed": False,
+                    "critic_first_pass": False,
+                    "critic_history": [
+                        {
+                            "turn": 0,
+                            "stage": "STAGE1_SRS",
+                            "passed": False,
+                            "issues": [err_msg],
+                            "findings": [finding.model_dump()],
+                        }
+                    ],
+                    "semantic_critic_mode": gate.semantic_critic,
+                    "unit_isolated_retried": True,
                     "observed_files": sorted(last_ledger.get_observed_files()) if last_ledger else [],
                 },
             )
@@ -166,7 +192,9 @@ class FeatureRunner:
                     logger.warning("[FeatureRunner] [%s] on_progressive_plan 回调异常，已忽略: %s", eff_facts.entry.entry_title, exc)
 
         gate = VerificationGate(
-            self.verifier_provider, semantic_critic=self.semantic_critic, include_user_rules=self.include_user_rules,
+            self.verifier_provider,
+            semantic_critic=self.semantic_critic,
+            include_user_rules=self.include_user_rules,
         )
         unit_results = self._run_stage1_units(eff_facts, plan, context_builder, gate, mode=mode)
         asset, critic, shared_msgs = AssetMerger.merge_and_hydrate(
@@ -177,8 +205,13 @@ class FeatureRunner:
             asset.agent_metadata["unit_isolated_retries"] = retried_cnt
 
         if mode == "full" and critic.passed:
-            self.stage2.run(asset, eff_facts, plan, unit_results, gate, critic=critic, shared_messages=shared_msgs)
+            self.stage2.run(
+                asset, eff_facts, plan, unit_results, gate, critic=critic, shared_messages=shared_msgs
+            )
         return asset, critic
 
 
-__all__ = ["FeatureRunner", "ProgressivePlanCallback"]
+__all__ = [
+    "FeatureRunner",
+    "ProgressivePlanCallback",
+]
