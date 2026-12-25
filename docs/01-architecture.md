@@ -1,49 +1,52 @@
-# 系统总体架构与模块真源 (`v3.1`)
+# 系统总体架构与模块真源 (`v4.0`)
 
-本文档定义 `code-to-requirements`（`v3-clean` Step 2 重构后）的 **4 层正交 × 6 阶段管道**架构原则、双向 SPI 扩展边界、底层 5 层单向依赖 DAG 及 CLI 交付生命周期，作为当前代码库的唯一架构真源。
+本文档定义 `code-to-requirements`（`v4.0` 编译优先架构重构后）的 **纯预编译 `v2 sections[]` × 三段式运行引擎 × CodeGraph 双消费工具层** 架构原则、5 层自底向上单向依赖 DAG 及 CLI 交付生命周期，作为当前代码库的唯一架构真源。
 
 ---
 
 ## 一、核心设计原则
 
-1. **4 层正交 × 6 阶段确定性管道（Orthogonal Layers & Stage Isolation）**  
-   将业务编排、6 阶段执行、横切底座与双向 SPI 彻底正交拆分。L2 的 6 个阶段彼此独立，**阶段间严禁互相跨阶段导入**，仅通过 `context/models.py`（`PageFacts` / `UnitScope`）与 `agent/models.py`（`ExecutionPlan` / `UnitSrsResult`）传递不可变/结构化交接对象。
-2. **80% 常规页零退化快路径（Fast-Path First）**  
-   常规页（`U=1`）在 ② `Plan` 阶段 0 LLM 直出单单元计划，③ `Stage 1` 单轨运行，④ `Reduce` 跳过多单元合并并原样透传 `messages`，⑤ `Stage 2` 在对话前缀 `<= 140,000` 字符时直接续接前缀完整保留 KV-Cache 收益；仅 Top 15% 巨页触发并行分治。
-3. **重图谱、双向 SPI 薄适配（Graph-First, Symmetric SPI）**  
-   跨语言符号定义、上下游调用链与跨层调用边（`HTTP` / `Tauri IPC` / `RPC` / `Event`）统一下沉至 `.codegraph/codegraph.db`。前端接入通过 `IClientAdapter` SPI 插件化，后端 ORM / 数据库表结构提取通过 `ISchemaExtractor` SPI 插件化（`GraphStore` 100% ORM/语言无关，默认注册 `JavaOrmSchemaExtractor`）；内核不包含任何业务词表或项目特化正则。
-4. **同步单轨并发内核与单一真源账本（Single-Ledger & Read-Only Gate）**  
-   全链路基于标准库 `ThreadPoolExecutor` + 线程局部 `requests.Session` + 网关并发信号量执行。源码可见区间统一记入 `SourceLedger`，每条业务规则经严格只读的 `VerificationGate`（Tier-1 `CRITIC_GATE_VERSION = "5"` + Tier-2 零历史语义盲审）把关；未通过资产隔离落盘至 `drafts/`，严禁污染正式交付物。
+1. **纯预编译唯一输入协议（Compile-First `version = 2` `sections[]`）**  
+   彻底删除静态前端启发式猜测器（`vue.py` / `generic.py` / `js_ast.py` / `ui_markup.py` 与前端方言配置），统一由一次性 `code2req-compiler` Skill 精读源码产出 `.casebuilder/entries.json`（或 `.casebuilder/entries/*.json` 分片）。清单严格要求 `version = 2` 且以客观界面区块 `sections[]` 组织每个页面的 `files[]` / `actions[]` / `endpoints[]`（轻页 1 区块，多弹窗重页 N 区块），编译器绝不编造运行期 `tasks`。
+2. **0-LLM 物理任务规划与 80% 常规轻页零退化（Deterministic Plan & Fast-Path）**  
+   彻底删除 S0 摘要、运行期 LLM 规划器与 `reconcile_plan` 修补链，`agent/planner.py` 彻底断开 `IModelProvider`。`ExecutionPlanner` 仅凭 `entry.sections[]` 与 CodeGraph `dedup_exec_chars` 执行 3 条 100% 确定性调度规则：全页 `≤ 6 路由` 且 `≤ 22,000c` 直接合为 `K=1`（零线程池、`AssetMerger` 透传 `messages` 保留 Stage-2 **98%+ KV-Cache**）；超限时按 `1 section = 1 Task` 映射，单区块超载时仅在区块内按 Controller → 静态路径子段 → CodeGraph 最小增量拆为主/从子任务。
+3. **按 Task 独享 24K 前端预算 + CodeGraph L4 双消费工具层**  
+   加载期（`ManifestClientAdapter.extract_ui_rules`）不再做整页 24K 提前截断，改为在 `UnitProjector.project_unit()` 为每个执行 Task 独立按 24,000 字符公平预算渲染其 `files`。CodeGraph 作为 L4 双消费工具层，**A 面（0-Token 5ms）**负责 `dedup_exec_chars`、首屏骨架 + `ISchemaExtractor` 物理表提取、跨层边 `origin_file` 溯源与 `audit` 离线体检；**B 面（Agent Tools）**提供 4 个只读调查工具。
+4. **严格只读双层门禁与单向 Import DAG**  
+   `SourceLedger` 精确登记已观察行区间，`VerificationGate` 严格只读（当 `MISSING_UI_BUTTON` 指向未读 `(source_file, source_line)` 时自动放开 `allow_tools = True` 允许定向补读）。全仓 44 个生产模块（约 11,375 LOC）严格满足自底向上 5 层单向依赖 DAG 与 L2 阶段间隔离守卫。
 5. **Schema 单一事实源（Pydantic-Driven Contracts）**  
-   大模型输出契约、Prompt JSON 示例模板与校验纠偏均由 Layer 0 `case_builder/entities.py` 的 Pydantic 模型派生；所有 Prompt 渲染统一收口于 `agent/prompts.py`（`PromptRenderer`），`context/` 严禁拼装提示词或触碰交付实体。
+   大模型输出契约、Prompt JSON 示例模板与校验纠偏均由 Layer 0 `case_builder/entities.py` 派生；所有 Prompt 渲染统一收口于 `agent/prompts.py`（`PromptRenderer`），`context/` 严禁拼装提示词或触碰交付实体。
 
 ---
 
-## 二、4 层正交架构与 6 阶段管道
+## 二、4 层正交架构与三段式运行引擎
 
-`case_builder/` 共 48 个生产模块（含包入口），同时满足**自底向上单向导入 DAG**（`test_strict_five_layer_import_dag`）与 **L2 阶段间隔离红线**（`test_step2_orthogonal_layer_and_stage_isolation_guards`）：
+`case_builder/` 共 44 个生产模块（含包入口），同时满足**自底向上单向导入 DAG**（`test_strict_five_layer_import_dag`）、**L2 阶段间隔离**（`test_step2_orthogonal_layer_and_stage_isolation_guards`）与 **`v4.0` 三项防回归机械守卫**（零静态前端适配器、规划器 0-LLM、清单严格 `v2`）：
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ L1 编排层 (Orchestration)                                                  │
-│   cli.py ──▶ pipeline.py (并发/--resume/Git增量过滤) / audit.py            │
+│ 编译期（一次性 · AI Skill）                                                 │
+│   code2req-compiler Skill ──▶ .casebuilder/entries.json (version=2)        │
+│                                  └──▶ 0-Token audit (v2 闭环 + 0-LLM 体检) │
+├────────────────────────────────────────────────────────────────────────────┤
+│ L1 极简编排层 (Orchestration)                                              │
+│   cli.py ──▶ pipeline.py (并发/--resume/Git过滤) / audit.py (同尺体检)     │
 │                    └──▶ agent/runner.py (薄平铺 FeatureRunner)              │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L2 6 阶段管道 (零跨阶段互调; 交接经 PageFacts/UnitScope & ExecutionPlan)     │
-│   ① Context  context/{builder,progressive,formatter,models,catalog,rules}  │
-│   ② Plan     agent/planner.py   (ExecutionPlanner: U=1 0-LLM / U=K R+A)    │
-│   ③ Stage 1  agent/stage1.py    (SrsSynthesizer: 单单元 SRS + 按钮闭环)      │
-│   ④ Reduce   agent/merger.py    (AssetMerger.merge_and_hydrate + 守恒断言)  │
-│   ⑤ Stage 2  agent/stage2.py    (TestCaseSynthesizer: 后置弹性用例合成)      │
-│   ⑥ Store    store/{repository,exporters}.py (features/ | drafts/)         │
+│ L2 三段式核心引擎 (零跨阶段互调; 交接经 PageFacts/UnitScope & ExecutionPlan) │
+│   ① Plan      agent/planner.py   (0-LLM ExecutionPlanner: sections+≤6/≤22k)│
+│   ② Execute   context/progressive.py (每Task独享24K) + agent/stage1.py     │
+│   ③ Aggregate agent/merger.py (0-LLM 归约/K=1透传) + agent/stage2.py (TC)   │
+│   ⑥ Store     store/{repository,exporters}.py (features/ | drafts/)        │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L3 横切核心底座 (Cross-Cutting Core & Domain Contracts)                     │
+│ L3 横切核心底座与领域契约                                                   │
 │   agent/{loop,gate,critic,verifier,ledger,tools,prompts,models}.py         │
-│   llm/{provider,schema}.py · entities.py · config.py · languages.py · utils│
+│   llm/{provider,schema}.py · context/{builder,formatter,catalog,rules}.py  │
+│   frontend/{manifest,models}.py · entities.py · config.py · languages/utils│
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L4 双向可插拔 SPI (Symmetric Pluggable Adapters)                            │
-│   前端 SPI: frontend/ (IClientAdapter: Generic / Vue / Manifest + markup)   │
-│   后端 SPI: workspace/ (GraphStore · ISchemaExtractor/JavaOrm · Normalizer) │
+│ L4 CodeGraph & 仓库双消费工具层                                             │
+│   A面 (0-Token 5ms): workspace/{graph_store,schema_extractor,normalizer}   │
+│   B面 (Agent Tools): agent/tools.py (explore/outline/read_lines/search)    │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -51,57 +54,38 @@
 
 | 包 / 模块 | 所属逻辑层 | 核心职责 | 机械守卫约束 |
 | :--- | :---: | :--- | :--- |
-| `config.py` / `entities.py` / `languages.py` / `utils.py` | L3 底座 (DAG L0) | `PipelineConfig`、`ProjectConfig`、`ProgressivePolicy`（5 公开字段）、Pydantic 领域实体单一真源（含统一 `BehaviorUnitPlan.action_ids`）、多语言行锚点正则与路径沙箱 | 零框架与运行期依赖 |
-| `workspace/` | L4 后端 SPI (DAG L1) | `RepoIndex` 单次遍历缓存；`PathNormalizer` 路由与代理前缀归一化；`models.py`（`CallTreeNode` / `BackendSlice`）；`GraphStore` 只读连接池、递归 CTE、跨层边与 FTS5；`schema_extractor.py` 定义 `ISchemaExtractor` SPI 与默认 `JavaOrmSchemaExtractor` | `graph_store.py` 禁止出现 `@TableName`/`BaseMapper`/`JpaRepository`/`resultMap` 与 Java-only 后缀硬编码 |
-| `frontend/` | L4 前端 SPI (DAG L2) | 3 方法 `IClientAdapter` SPI：`GenericClientAdapter`（跨栈默认 + `tsconfig.json` 别名）、`VueAdapter`（Vue 2/3 存量加速）、`ManifestClientAdapter`（`.casebuilder/entries.json` 零框架硬编码直连）；`ui_markup.py` 与 `js_ast.py` 提供无截断 `UIActionSpec` 提取与死导入剪枝 | 严禁反向泄露至 `context/` 或 `agent/`；严禁 UI 库与私有方言硬编码 |
-| `context/` | L2 ① Context (DAG L3) | `models.py` 定义纯静态 `PageFacts` / `UnitScope` / `AnomalySignal`（无 Prompt 文本）；`builder.py`（`ContextBuilder.extract_page_facts`）执行双通道静态提取；`progressive.py`（无状态 `UnitProjector`）负责 S0 事实索引与 S2 强 ID `UnitScope` 投影；`formatter.py`（`SliceFormatter` / `is_write_slice`）负责切片排序去重；`catalog.py` / `rules.py` 装载先验目录与项目规则 | 零 LLM、零 `FeatureAsset`、零 `subprocess`、零 `USER_PROMPT_TEMPLATE` |
+| `config.py` / `entities.py` / `languages.py` / `utils.py` | L3 底座 (DAG L0) | `PipelineConfig`、`ProjectConfig`（已删前端方言段）、`ProgressivePolicy`（`enabled` / `max_routes_per_unit=6` / `max_unit_exec_chars=22000` / `max_unit_workers=4` / `unit_backend_budget_ceiling=32000`）、Pydantic 领域实体单一真源（`BehaviorUnitPlan` 含 `section_id` / `is_primary_subtask`，已删 `PageBehaviorPlan`） | 零框架与运行期依赖 |
+| `workspace/` | L4 CodeGraph A面 (DAG L1) | `RepoIndex` 单次遍历缓存；`PathNormalizer` 路由归一化；`models.py`（`CallTreeNode` / `BackendSlice`）；`GraphStore` 只读连接池、递归 CTE、跨层边（保留第 0 跳 `origin_file`）与 FTS5；`schema_extractor.py` 定义 `ISchemaExtractor` SPI 与默认 `JavaOrmSchemaExtractor` | `graph_store.py` 禁止出现 ORM 硬编码与 Java-only 后缀 |
+| `frontend/` | L3 协议加载 (DAG L2) | 唯一适配器 `ManifestClientAdapter`：严格校验 `version == 2` 纯嵌套 `sections[]`、沙箱文件存在、`local` 按钮 `source_file ∈ section.files \| {component_path}`、跨区块端点 `(method, path)` 互斥与 `±3` 行锚点；加载期不提前截断前端源码 | 禁止存在 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 及 `version == 1` 分支 |
+| `context/` | L2 静态装载与投影 (DAG L3) | `models.py` 定义纯静态 `PageFacts` / `UnitScope` / `AnomalySignal`；`builder.py` 执行双通道静态提取（固定 `ManifestClientAdapter`）；`progressive.py`（无状态 `UnitProjector`）提供 `compute_slice_exec_nodes` / `dedup_exec_chars` 与按 Task 独享 24K 前端渲染的 `project_unit()`；`formatter.py`、`catalog.py`、`rules.py` | 零 LLM、零 `FeatureAsset`、零 `subprocess`、零 S0 Markdown 拼装 |
 | `llm/` | L3 底座 (DAG L4) | `schema.py` 派生紧凑 JSON 模板与结构化纠偏摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 严禁重导出 `entities` 符号 |
-| `agent/` | L1 + L2 ②~⑤ + L3 (DAG L5) | **L1**：`runner.py`（平铺 `FeatureRunner`）；**L2**：`planner.py`（`ExecutionPlanner`）、`stage1.py`（`SrsSynthesizer`）、`merger.py`（`AssetMerger`）、`stage2.py`（`TestCaseSynthesizer`）；**L3**：`models.py`、`prompts.py`（`PromptRenderer`）、`loop.py`（`AgentLoop`）、`gate.py`（只读 `VerificationGate`）、`critic.py`、`verifier.py`、`ledger.py`（`SourceLedger.from_unit_scope`）、`tools.py` | 4 个 L2 阶段文件严禁互相导入；严格只读工作区 |
+| `agent/` | L1 + L2 + L3 (DAG L5) | **L1**：`runner.py`；**L2**：`planner.py`（0-LLM 物理规划）、`stage1.py`（单 Task SRS 合成）、`merger.py`（0-LLM 归约与守恒）、`stage2.py`（后置弹性用例）；**L3**：`models.py`、`prompts.py`、`loop.py`、`gate.py`（含未读按钮行解锁）、`critic.py`、`verifier.py`、`ledger.py`、`tools.py` | `planner.py` 禁止导入 `IModelProvider`/`llm_call_stage`；4 个 L2 阶段文件严禁互相导入 |
 | `store/` | L2 ⑥ Store (DAG L6) | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 墓碑隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
-| `pipeline.py` / `audit.py` / `cli.py` | L1 编排 (DAG L7) | `PipelineOrchestrator` 并发调度、Git `--changed-since` 变更过滤、内容寻址 `--resume` 与 `on_progressive_plan` 落盘；`AuditRunner` 离线守恒体检与 6 套黄金基准回归；`cli.py` 5 子命令入口 | 严禁跨层重复附录水合 |
+| `pipeline.py` / `audit.py` / `cli.py` | L1 编排 (DAG L7) | `PipelineOrchestrator` 并发调度、Git `--changed-since`、`--resume`；`AuditRunner` 接入 0-LLM `ExecutionPlanner` 按真实 Task 同尺统计体量与 6 套 `v2` 黄金基准回归；`cli.py` 5 子命令入口 | 严禁跨层重复附录水合 |
 
 ---
 
-## 三、双通道跨层对齐与渐进式分治
+## 三、双通道跨层对齐与三段式执行流
 
-`ContextBuilder.extract_and_slice()` 通过两条互补通道绑定前端入口与后端实现，并由 `extract_page_facts()` 产出不可变 `PageFacts`（含预构建 `route_index: R01..Rnn` 与 `action_index: A01..Ann`）：
+`ContextBuilder.extract_page_facts()` 消费 `v2 sections[]` 并通过双通道绑定后端切片，产出不可变 `PageFacts`（含按 `entry.sections` 顺序编号的 `route_index: R01..Rnn` 与 `action_index: A01..Ann`）：
 
 1. **通道 A：静态路由归一化 + SQLite 递归 CTE（`PathNormalizer` + `GraphStore.slice_by_route`）**
-   * `PathNormalizer.from_project()` 自动探测前端代理配置（`vite.config.*`、`vue.config.js`、`next.config.*`、`nuxt.config.*`）与后端 `context-path`，结合 `.casebuilder.yml` 中的 `gateway_prefixes` / `strip_suffixes` 对齐路由。
-   * `GraphStore.slice_by_route(..., max_depth=6)` 沿 `calls` / `references` / `implements`（展开上限 15）执行递归 CTE 切片（`MAX_SLICE_NODES = 40`），自动滤除 `<= 4` 行零出边叶访问器与噪声方法；切片完成后委托可插拔的 `ISchemaExtractor` 链（默认 `JavaOrmSchemaExtractor`）提取物理表结构 `TableSchemaEntity`。
-2. **通道 B：CodeGraph 合成跨层边（`GraphStore.discover_cross_tier_targets`）**
-   * 直接消费 `.codegraph/codegraph.db` 中 `json_extract(edges.metadata, '$.tier') = 'client→server'` 的跨层边（覆盖 HTTP、Tauri `invoke` IPC、RPC 与事件通道），自入口组件及子组件向下遍历最多 4 跳并消解未解析 API 导出符号。
-3. **三轮轮询预算与结构化投影（`SliceFormatter` + `UnitProjector`）**
-   * 后端切片按 **写接口 > 读接口 > 外部未匹配接口** 排序，跨链路复用片段抽至末尾 `4.9` 节仅内联一次；单片段上限 `4,000` 字符，整页基础预算 `18,000` 字符（渐进单元按可执行代码区间动态估算至 `unit_backend_budget_ceiling`，默认 `32,000` 字符），按 Round 1（入口层）→ Round 2（可执行业务方法）→ Round 3（共享层与 XML）分配，仅实际内联区间记入 `SourceLedger`。
-4. **统一 6 阶段渐进式分治（`U=1` 与 `U=K` 同构）**
-   * ② `ExecutionPlanner.plan()`：常规页 0 LLM 返回单单元 `ExecutionPlan(is_progressive=False)`；巨页触发 S1 拆解，对 `R01..Rnn` 与必覆 `A01..Ann` 执行 100% 互斥强 ID 分配与 3 步确定性校准（`api_ref` → `source_file` → 最小负载，零中文分词/2-gram）。
-   * ③ `SrsSynthesizer.synthesize_unit()`：按 `UnitScope` 独立运行 `AgentLoop` 与只读 `VerificationGate.evaluate_srs()`，单元门禁强制核验 `scope.assigned_action_specs` 全部落入本单元 `sub_use_cases[].buttons`，缺漏直接在单元内通过 Patch 闭环补齐。
-   * ④ `AssetMerger.merge_and_hydrate()`：`U=1` 跳过合并、水合附录并原样透传 `messages`；`U>1` 执行 0-LLM 全局 `BR_xxx` 重排、静态物理表锚定并查集去重、附录水合与 O(1) 整页按钮守恒断言（不再需要 S4 按钮自愈旁路）。
-   * ⑤ `TestCaseSynthesizer.run()`：严格后置于全页 SRS 通过 Reduce 之后，按 `compute_case_budget()` 弹性分配配额（`U=1 <= 140k` 续接 KV-Cache 前缀；`U>1` 按单元并行生成并全局重排 `TC_001..TC_nnn`）。
+   * 对齐 `section.endpoints[]` 与 `.codegraph/codegraph.db` 中的后端路由，沿 `calls` / `references` / `implements` 递归切片，再经 `ISchemaExtractor` SPI 提取物理表结构。
+2. **通道 B：CodeGraph 跨层边（`GraphStore.discover_cross_tier_targets`）**
+   * 消费 `json_extract(edges.metadata, '$.tier') = 'client→server'` 跨层边，沿递归 CTE 透传第 0 跳起点 UI 文件 `origin_file`，补充未显式声明的 RPC/IPC/事件调用。
+3. **三段式运行引擎（Plan → Execute → Aggregate）**
+   * **① Plan（0-LLM `ExecutionPlanner`）**：整页 `≤ 6 路由` 且 `dedup_exec_chars ≤ 22,000` → `K=1`；否则按 `entry.sections[]` 映射 `1 section = 1 Task`（纯 UI 区块保留为独立 0 路由 Task）；单区块超载时按 Controller → 静态路径子段 → CodeGraph 最小增量拆为主/从子任务（整套保留 `section.files`，`api_ref` 按钮跟路由走，通用按钮归主子任务）。
+   * **② Execute（`UnitProjector` + `SrsSynthesizer`）**：每个 Task 在 `project_unit()` 中独享 24,000 字符前端预算与 18K~32K 动态后端预算；经 `AgentLoop` 与只读 `VerificationGate` 闭环（未读 `MISSING_UI_BUTTON` 行自动解锁 `allow_tools = True`）。
+   * **③ Aggregate（`AssetMerger` + `TestCaseSynthesizer`）**：`K=1` 透传 `messages` 保留 98%+ KV-Cache；`K>1` 零 LLM 归约重排 `BR_xxx`、静态物理表并查集去重与 O(1) 按钮守恒，再后置并发生成弹性测试用例。
 
 ---
 
-## 四、双向可插拔 SPI 边界
-
-### 1. 前端 SPI：`IClientAdapter`（`frontend/`）
-定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls_with_unresolved`）及 `validate_entry_integrity` / `content_fingerprint` / `extract_component_outline` / `extract_verification_context` 扩展钩子：
-* **`GenericClientAdapter`**：通用 Web 跨栈底座（React / Next.js / Vue / Svelte / Astro 等），解析 `tsconfig.json` / `jsconfig.json` 别名并通过 `js_ast` 执行死导入剪枝与 JSX/TSX 按钮提取。
-* **`VueAdapter`**：Vue 2/3 存量加速层，支持嵌套路由隔离、双 `<script>` 合并、显式 `field_config_files` 聚合、动态薄壳穿透与无截断 `ui_markup` 按钮提取。
-* **`ManifestClientAdapter`**：读取声明式 `.casebuilder/entries.json` 直连真实源码文件与可选端点列表，通吃 JavaFX / Qt / WPF / Android / iOS 等非 Web 工程，内置路径沙箱与漂移体检（`ANOMALY_MANIFEST_DRIFT`）。**红线：严禁通过有损转译壳接入。**
-
-### 2. 后端 Schema SPI：`ISchemaExtractor`（`workspace/schema_extractor.py`）
-定义 `enrich_slice(bslice, *, project_root, repo_index, project_config, controller_file="") -> None` 单一扩展接口，默认注册 `JavaOrmSchemaExtractor`（覆盖 MyBatis XML Mapper、`@Table`/`@TableName` 与 JPA 实体）。后续扩展 Prisma / SQLAlchemy / GORM / TypeORM 仅需新增实现类并注入 `GraphStore(..., schema_extractors=[...])`，无需修改 `GraphStore` 核心图检索代码。
-
----
-
-## 五、CLI 5 子命令与产物生命周期
-
-`case_builder/cli.py` 提供 5 个职责正交的子命令（公共工程与字典参数兼容写在子命令前或后）：
+## 四、CLI 5 子命令与产物生命周期
 
 | 子命令 | 模型调用 | 核心行为与退出码约定 |
 | :--- | :---: | :--- |
-| `scan` | 0 Token | 扫描前端业务入口清单，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since` 过滤。 |
-| `audit` | 0 Token | 执行全仓守恒体检（输出 `audit_report.json`）或 `--golden-dir` 黄金基准回归；指定 `--fail-on-regression` 且存在退化或 `HIGH` 级集群时返回退出码 `1`。 |
-| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；支持 `--max-unit-workers` / `--max-units` 覆写 `ProgressivePolicy`；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
-| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since` 及 `ProgressivePolicy` 选项）；存在失败或驳回入口时返回退出码 `1`。 |
+| `scan` | 0 Token | 读取 `.casebuilder/entries[.json]` 列出预编译业务入口，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since` 过滤。 |
+| `audit` | 0 Token | 执行 `v2` 清单 4 条漂移门禁 + 0-LLM `ExecutionPlanner` 同尺 Task 体量体检（输出 `total_planned_tasks` / `max_task_routes` / `max_task_exec_chars`）或 `--golden-dir` 6 套黄金基准回归。 |
+| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；支持 `--max-unit-workers`、`--include-flowchart`；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
+| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since`）；存在失败或驳回入口时返回退出码 `1`。 |
 | `export` | 0 Token | 基于已有 `features/*.json` 与最新 `DictCatalog` 纯离线重新生成 `README.md`、`all_test_cases.json`、`test_cases_matrix.csv` 与 `DATA_DICTIONARY.md`。 |

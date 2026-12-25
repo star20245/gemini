@@ -94,8 +94,8 @@
 | **M0** | 架构设计与实施计划定稿（本文档） | `[x]` | `867e048` | 文档自洽完整，已提交到 `refactor/v4-compile-first` |
 | **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | `6b87177` | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
 | **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[x]` | `c45d92f` | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿（136 passed，6/6 golden PASS） |
-| **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[x]` | M3 | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿（124 passed） |
-| **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[ ]` | — | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-design.md` 与 `docs/assets/*.svg`（须渲染预览确认零重叠） |
+| **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[x]` | `c44d9d1` | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿（124 passed） |
+| **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[x]` | M4 | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-agent-and-gates.md`、`README.md` 与 Ondine 渲染目视验收的 `docs/assets/*.svg`；`pytest -q` 全绿（127 passed，6/6 golden PASS） |
 | **M5** | 端到端多仓实证对照（`qh-wz-yjbid` + `ChannelsPage` + `ruoyi`） | `[ ]` | — | 3 仓样本编译为 `v2 sections[]` 过 `0-Token audit`；输出到 `bench_v4_*`：`项目管理` 0 抖动且后端恢复、`ChannelsPage` 1st-pass PASS、轻页保 `K=1` 与 98%+ KV-Cache |
 
 ---
@@ -325,16 +325,16 @@
 
 **目标**：将 `v4.0` 架构不变量沉淀为自动化机械守卫，防止退化回静态前端解析或运行期 LLM 规划，并同步仓库文档与架构图。
 
-- [ ] **4.1 升级 `case_builder/tests/test_architecture_guards.py`**
+- [x] **4.1 升级 `case_builder/tests/test_architecture_guards.py`**
   - 新增/更新机械守卫断言：
     1. `test_no_static_frontend_adapters_regress`：`case_builder/frontend/` 禁止存在 `vue.py`、`generic.py`、`js_ast.py`、`ui_markup.py` 或 `VueAdapter` / `GenericClientAdapter` / `detect_client_framework`；
     2. `test_planner_is_strictly_zero_llm`：`agent/planner.py` AST 禁止导入 `IModelProvider`、`llm_call_stage`、`GatewayRequestError`，全仓禁止出现 `PageBehaviorPlan`、`reconcile_plan`、`should_decompose`、`build_lightweight_fact_index`、`compute_fact_clusters`、`build_s1_decompose_prompt`；
     3. `test_manifest_is_strictly_v2_sections`：`frontend/manifest.py` 禁止保留 `version == 1` 兼容分支；
     4. `test_strict_five_layer_import_dag`：确认 `audit.py`（L7）→ `agent/planner.py`（L5）等全部导入严格满足自底向上 DAG 且零向上导入。
-- [ ] **4.2 更新架构文档与正式 SVG 资产**
+- [x] **4.2 更新架构文档与正式 SVG 资产**
   - 同步更新 `docs/01-architecture.md`、`docs/02-design.md`（若存在）中关于前端唯一预编译 `v2 sections[]`、三段式运行引擎（0-LLM Plan / Execute / Aggregate）与 L4 CodeGraph 双消费工具层的说明；
   - 重新生成 `docs/assets/system-architecture.svg`、`docs/assets/progressive-data-pipeline.svg`（务必使用自动布局工具如 `ondine-diagrams` 或本地渲染截图目视验收，**严禁交付文字裁切或标签重叠的盲写 SVG**）。
-- [ ] **4.3 M4 全量门禁**
+- [x] **4.3 M4 全量门禁**
   - 运行 `pytest -q` 与 `audit --golden-dir` 全绿后提交 M4。
 
 ---

@@ -409,3 +409,71 @@ def test_step2_orthogonal_layer_and_stage_isolation_guards():
                     parts = alias.name.split(".")
                     if len(parts) >= 3 and parts[0] == "case_builder" and parts[1] == "agent" and parts[2] in forbidden_peers:
                         raise AssertionError(f"Cross-stage import violation: agent/{stage_name}.py:{node.lineno} imports {alias.name}")
+
+
+def test_no_static_frontend_adapters_regress():
+    """v4 guard: legacy static frontend heuristic adapters must stay permanently deleted."""
+    fe_dir = ROOT / "frontend"
+    for deleted_file in ("vue.py", "generic.py", "js_ast.py", "ui_markup.py"):
+        assert not (fe_dir / deleted_file).exists(), f"Deleted static frontend module regressed: frontend/{deleted_file}"
+
+    forbidden_tokens = (
+        "VueAdapter",
+        "GenericClientAdapter",
+        "detect_client_framework",
+        "UIExtractionSection",
+        "api_prefix_var_names",
+    )
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        for tok in forbidden_tokens:
+            assert tok not in text, f"Deleted static frontend symbol {tok!r} regressed into {py}"
+
+
+def test_planner_is_strictly_zero_llm():
+    """v4 guard: ExecutionPlanner is strictly 0-LLM and all S0/LLM-planning legacy symbols remain deleted."""
+    planner_py = ROOT / "agent" / "planner.py"
+    tree = ast.parse(planner_py.read_text(encoding="utf-8"))
+    forbidden_imports = {"IModelProvider", "llm_call_stage", "GatewayRequestError"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported = {a.name for a in node.names}
+            overlap = imported & forbidden_imports
+            assert not overlap, f"agent/planner.py:{node.lineno} must be strictly 0-LLM, found {sorted(overlap)}"
+            assert not (node.module or "").endswith("llm.provider"), f"agent/planner.py:{node.lineno} imports llm.provider"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "llm.provider" not in alias.name, f"agent/planner.py:{node.lineno} imports {alias.name}"
+
+    deleted_plan_symbols = (
+        "PageBehaviorPlan",
+        "reconcile_plan",
+        "should_decompose",
+        "build_lightweight_fact_index",
+        "compute_fact_clusters",
+        "build_s1_decompose_prompt",
+    )
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        for sym in deleted_plan_symbols:
+            assert sym not in text, f"Deleted S0/LLM-planning symbol {sym!r} regressed into {py}"
+
+
+def test_manifest_is_strictly_v2_sections():
+    """v4 guard: frontend/manifest.py accepts strictly version=2 pure nested sections[] with zero v1 compat branches."""
+    manifest_text = (ROOT / "frontend" / "manifest.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "version == 1",
+        "version != 1",
+        'get("version", 1)',
+        "get('version', 1)",
+        "ui_markup",
+        "allocate_fair_budget",
+    ):
+        assert forbidden not in manifest_text, f"Forbidden v1/legacy pattern {forbidden!r} found in frontend/manifest.py"
+    assert "self.version != 2" in manifest_text
+    assert 'data.get("version") != 2' in manifest_text
