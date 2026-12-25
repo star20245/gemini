@@ -1,239 +1,209 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 800" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 854" width="1160">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+  </style>
   <defs>
-    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b"/>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
     </marker>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#2563eb"/>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
     </marker>
-    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#4f46e5"/>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
     </marker>
-    <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#be185d"/>
+    <marker id="arrow-pink" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ec4899"/>
     </marker>
-    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#059669"/>
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#d97706"/>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
     </marker>
   </defs>
 
-  <!-- Background -->
-  <rect width="1160" height="800" fill="#ffffff"/>
+  <!-- Canvas -->
+  <rect width="1160" height="854" fill="#ffffff"/>
 
-  <!-- ==================== Header ==================== -->
-  <text x="32" y="34" font-size="20" font-weight="700" fill="#0f172a">v3.0 渐进式披露架构与数据处理流水线</text>
-  <text x="32" y="55" font-size="12" fill="#64748b">0-LLM 事实压缩 → 结构化分流 → 按动作隔离与动态区间深挖 → 双层门禁核验 → 确定性全局归并与双视图交付</text>
+  <!-- Header -->
+  <text x="580" y="32" font-size="17" font-weight="700" fill="#1e293b" text-anchor="middle">v3.1 6 阶段渐进式分治与后置弹性用例流水线</text>
+  <text x="580" y="52" font-size="11" fill="#64748b" text-anchor="middle">① 纯静态 PageFacts → ② U=1 快路 / U=K R+A 拆解 → ③ 并行 SRS + 按钮闭环 → ④ 0-LLM 归约守恒 → ⑤ 后置弹性用例 → ⑥ 交付</text>
 
   <!-- Legend -->
-  <g transform="translate(808, 22)">
-    <rect x="0" y="0" width="12" height="12" rx="3" fill="#eff6ff" stroke="#93c5fd"/>
-    <text x="17" y="10" font-size="10.5" fill="#475569">0-LLM 确定性</text>
-    <rect x="96" y="0" width="12" height="12" rx="3" fill="#f5f3ff" stroke="#c4b5fd"/>
-    <text x="113" y="10" font-size="10.5" fill="#475569">LLM 推理/取证</text>
-    <rect x="196" y="0" width="12" height="12" rx="3" fill="#fdf2f8" stroke="#f9a8d4"/>
-    <text x="213" y="10" font-size="10.5" fill="#475569">门禁与合并</text>
-    <rect x="278" y="0" width="12" height="12" rx="3" fill="#ecfdf5" stroke="#6ee7b7"/>
-    <text x="295" y="10" font-size="10.5" fill="#475569">交付产物</text>
+  <g transform="translate(366, 60)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#dbeafe" stroke="#3b82f6"/>
+    <text x="17" y="10" font-size="10" fill="#475569">0-LLM 确定性</text>
+    <rect x="104" y="0" width="12" height="12" rx="3" fill="#f3e8ff" stroke="#a855f7"/>
+    <text x="121" y="10" font-size="10" fill="#475569">LLM 推理/合成</text>
+    <rect x="210" y="0" width="12" height="12" rx="3" fill="#fce7f3" stroke="#ec4899"/>
+    <text x="227" y="10" font-size="10" fill="#475569">门禁与归约</text>
+    <rect x="304" y="0" width="12" height="12" rx="3" fill="#d1fae5" stroke="#22c55e"/>
+    <text x="321" y="10" font-size="10" fill="#475569">交付资产</text>
   </g>
 
-  <!-- ==================== BAND 1: 0-LLM Static Indexing & Routing (y=72..188) ==================== -->
-  <rect x="24" y="72" width="1112" height="116" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2"/>
-  <rect x="36" y="82" width="168" height="20" rx="5" fill="#dbeafe"/>
-  <text x="120" y="96" font-size="10.5" font-weight="700" fill="#1e40af" text-anchor="middle">阶段一 · 0-LLM 静态感知与分流</text>
+  <!-- ==================== 1. Background Containers ==================== -->
+  <!-- Band 1: Stage 1 Context + Routing (y=84..198) -->
+  <rect x="24" y="84" width="1112" height="114" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="36" y="100" font-size="11" font-weight="600" fill="#64748b">① Context（0-LLM 静态提取 · ContextBuilder + UnitProjector）与复杂度分流</text>
 
-  <!-- Node 1.1: Source & CodeGraph -->
-  <rect x="36" y="110" width="308" height="66" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="50" y="130" font-size="12.5" font-weight="700" fill="#0f172a">1. 全仓源码 &amp; CodeGraph 图谱</text>
-  <text x="50" y="148" font-size="10.5" fill="#475569">• 前端：视图 / Manifest 分片、死导入剪枝、按钮骨架与 API</text>
-  <text x="50" y="165" font-size="10.5" fill="#475569">• 后端：CTE 调用链 (depth=6 · ≤40节点 · 拓扑安全过滤)</text>
+  <!-- Band 2 Left: Path A U=1 Fast Path (x=24..248, y=240..514) -->
+  <rect x="24" y="240" width="224" height="274" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="36" y="256" font-size="11" font-weight="600" fill="#475569">路径 A · 80% 常规页快路径 (U=1)</text>
 
-  <!-- Arrow 1.1 -> 1.2 -->
-  <line x1="344" y1="143" x2="412" y2="143" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arr-blue)"/>
-  <rect x="352" y="122" width="54" height="16" rx="4" fill="#eff6ff"/>
-  <text x="379" y="133" font-size="9.5" font-weight="600" fill="#1d4ed8" text-anchor="middle">双通道切片</text>
+  <!-- Band 2 Right: Path B U=K Progressive (x=274..1136, y=240..514) -->
+  <rect x="274" y="240" width="862" height="274" rx="10" fill="#faf5ff" stroke="#a855f7" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="286" y="256" font-size="11" font-weight="600" fill="#6b21a8">路径 B · Top 15% 巨页分治（② Plan + ③ Stage 1 并行单元）</text>
 
-  <!-- Node 1.2: S0 Fact Index -->
-  <rect x="416" y="110" width="334" height="66" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
-  <text x="430" y="130" font-size="12.5" font-weight="700" fill="#1e3a8a">2. S0 轻量事实索引 (压缩至 ~3–8KB)</text>
-  <text x="430" y="148" font-size="10.5" fill="#1d4ed8">• 前端符号大纲 + 活跃交互按钮清单 + 字典/权限引用</text>
-  <text x="430" y="165" font-size="10.5" fill="#1d4ed8">• 按 (组件 × 后端模块路径) 确定性预聚簇，输出模块簇拓扑</text>
+  <!-- Parallel Units Sub-box inside Path B (x=548..1122, y=268..500) -->
+  <rect x="548" y="268" width="574" height="232" rx="9" fill="#ffffff" stroke="#a855f7" stroke-width="1.1" stroke-dasharray="6,4"/>
+  <text x="560" y="284" font-size="10.5" font-weight="600" fill="#6b21a8">③ SrsSynthesizer 并行单元深挖 (U1 .. Uk 独立隔离执行)</text>
 
-  <!-- Arrow 1.2 -> 1.3 -->
-  <line x1="750" y1="143" x2="818" y2="143" stroke="#2563eb" stroke-width="1.5" marker-end="url(#arr-blue)"/>
-  <rect x="758" y="122" width="54" height="16" rx="4" fill="#eff6ff"/>
-  <text x="785" y="133" font-size="9.5" font-weight="600" fill="#1d4ed8" text-anchor="middle">簇拓扑指标</text>
+  <!-- Band 3: Stage 4 Reduce (x=274..1136, y=546..636) -->
+  <rect x="274" y="546" width="862" height="90" rx="10" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="286" y="562" font-size="11" font-weight="600" fill="#9d174d">④ Reduce · AssetMerger.merge_and_hydrate（0-LLM 归约 · 附录水合 · O(1) 按钮守恒）</text>
 
-  <!-- Node 1.3: Structural Gate -->
-  <rect x="822" y="110" width="302" height="66" rx="8" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
-  <text x="836" y="130" font-size="12.5" font-weight="700" fill="#92400e">3. S0 结构化分流门禁 (按复杂度决策)</text>
-  <text x="836" y="148" font-size="10.5" fill="#b45309">• 触发渐进拆解：大簇 ≥7 · 多簇且 ≥6 路由</text>
-  <text x="836" y="165" font-size="10.5" fill="#b45309">• 或：网络调用 ≥12 · 入口上下文 ≥10K 字符</text>
+  <!-- Band 4: Stage 5 Post-Reduce TestCaseSynthesizer (x=24..1136, y=664..748) -->
+  <rect x="24" y="664" width="1112" height="84" rx="10" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="36" y="680" font-size="11" font-weight="600" fill="#6b21a8">⑤ Stage 2 · TestCaseSynthesizer（严格后置：全页 SRS PASS 后触发 · 弹性 compute_case_budget）</text>
 
-  <!-- ==================== Split Arrows from Band 1 to Band 2 (y=188..232) ==================== -->
-  <!-- Left branch: Single-pass -->
-  <path d="M 896 176 L 896 202 L 136 202 L 136 230" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-slate)"/>
-  <rect x="356" y="192" width="166" height="18" rx="4" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
-  <text x="439" y="204" font-size="10" font-weight="600" fill="#475569" text-anchor="middle">否 · 常规原子页（直通零额外开销）</text>
+  <!-- Band 5: Stage 6 Store (x=24..1136, y=774..836) -->
+  <rect x="24" y="774" width="1112" height="62" rx="10" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="36" y="790" font-size="11" font-weight="600" fill="#166534">⑥ Store · AssetRepository（仅 critic_passed=True 入正式目录，未通过隔离至 drafts/）</text>
 
-  <!-- Right branch: Progressive -->
-  <path d="M 1030 176 L 1030 214 L 404 214 L 404 230" fill="none" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#arr-indigo)"/>
-  <rect x="652" y="204" width="184" height="18" rx="4" fill="#eef2ff" stroke="#c7d2fe" stroke-width="0.8"/>
-  <text x="744" y="216" font-size="10" font-weight="600" fill="#4338ca" text-anchor="middle">是 · 重型/多簇页（进入渐进式分治）</text>
+  <!-- ==================== 2. Connectors ==================== -->
+  <!-- Band 1 horizontal arrows -->
+  <path d="M359,149 L393,149" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
+  <path d="M753,149 L787,149" fill="none" stroke="#3b82f6" stroke-width="1.4" marker-end="url(#arrow-blue)"/>
 
-  <!-- ==================== BAND 2: Execution Paths (y=234..544) ==================== -->
+  <!-- Band 1 -> Band 2 smooth split curves -->
+  <path d="M902,188 C902,206 136,196 136,229" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <text x="430" y="226" font-size="10" font-weight="600" fill="#475569" text-anchor="middle">否 · 常规页 (0 规划 LLM，直出 U1)</text>
 
-  <!-- Left Column: Single-Pass Mode -->
-  <rect x="24" y="234" width="224" height="310" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
-  <rect x="36" y="246" width="144" height="20" rx="5" fill="#e2e8f0"/>
-  <text x="108" y="260" font-size="10.5" font-weight="700" fill="#334155" text-anchor="middle">路径 A · 常规页单轮直通</text>
+  <path d="M1018,188 C1018,208 705,200 705,229" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <text x="905" y="226" font-size="10" font-weight="600" fill="#6b21a8" text-anchor="middle">是 · 巨页 (S1 R+A 分治)</text>
 
-  <rect x="38" y="280" width="196" height="62" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
-  <text x="50" y="300" font-size="11.5" font-weight="700" fill="#1e293b">整页上下文装配</text>
-  <text x="50" y="317" font-size="10" fill="#475569">• EntryContext (18K 基准预算)</text>
-  <text x="50" y="332" font-size="10" fill="#475569">• 全量前端 + 后端调用链</text>
+  <!-- Path A internal arrows -->
+  <path d="M136,337 L136,351" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M136,423 L136,437" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
 
-  <line x1="136" y1="342" x2="136" y2="366" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <!-- Path A -> Stage 5 (U=1 KV-Cache straight down) -->
+  <path d="M136,519 L136,653" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <text x="146" y="592" font-size="10" font-weight="600" fill="#6b21a8">透传 messages (≤140K)</text>
 
-  <rect x="38" y="370" width="196" height="66" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
-  <text x="50" y="390" font-size="11.5" font-weight="700" fill="#1e293b">单轮 ReAct + 双层 Critic</text>
-  <text x="50" y="407" font-size="10" fill="#475569">• 一次抽取规则、契约与库表</text>
-  <text x="50" y="423" font-size="10" fill="#475569">• Tier-1 确定性 + Tier-2 语义核验</text>
+  <!-- Path B: S1 -> Parallel Units -->
+  <path d="M515,384 L537,384" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
 
-  <line x1="136" y1="436" x2="136" y2="460" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <!-- Parallel Units internal arrows -->
+  <path d="M823,340 L841,340" fill="none" stroke="#a855f7" stroke-width="1.3" marker-end="url(#arrow-purple)"/>
+  <path d="M980,387 C980,404 690,388 690,399" fill="none" stroke="#a855f7" stroke-width="1.3" marker-end="url(#arrow-purple)"/>
+  <path d="M823,448 L841,448" fill="none" stroke="#ec4899" stroke-width="1.3" marker-end="url(#arrow-pink)"/>
 
-  <rect x="38" y="464" width="196" height="62" rx="8" fill="#f1f5f9" stroke="#94a3b8"/>
-  <text x="50" y="484" font-size="11.5" font-weight="700" fill="#1e293b">Stage-2 用例投射</text>
-  <text x="50" y="501" font-size="10" fill="#475569">• 直接产出整页 FeatureAsset</text>
-  <text x="50" y="516" font-size="10" font-weight="600" fill="#334155">→ 跳过 S4 合并，直达交付</text>
+  <!-- Path B -> Stage 4 Reduce -->
+  <path d="M835,519 L835,535" fill="none" stroke="#ec4899" stroke-width="1.5" marker-end="url(#arrow-pink)"/>
+  <text x="845" y="531" font-size="10" font-weight="600" fill="#9d174d">汇集 k 个 UnitSrsResult</text>
 
-  <!-- Right Main Container: Progressive Disclosure Pipeline -->
-  <rect x="268" y="234" width="868" height="310" rx="12" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.3"/>
-  <rect x="282" y="246" width="248" height="20" rx="5" fill="#ede9fe"/>
-  <text x="406" y="260" font-size="10.5" font-weight="700" fill="#5b21b6" text-anchor="middle">路径 B · 重型/多簇页渐进式分治（核心改造）</text>
+  <!-- Stage 4 Reduce -> Stage 5 TestCaseSynthesizer -->
+  <path d="M705,641 L705,653" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <text x="716" y="652" font-size="10" font-weight="600" fill="#6b21a8">全页 SRS PASS (全局 BR_xxx)</text>
 
-  <!-- S1: Behavior Decomposition -->
-  <rect x="282" y="280" width="236" height="246" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
-  <rect x="294" y="292" width="66" height="18" rx="4" fill="#ede9fe"/>
-  <text x="327" y="304" font-size="9.5" font-weight="700" fill="#5b21b6" text-anchor="middle">S1 拆解层</text>
-  <text x="294" y="328" font-size="12.5" font-weight="700" fill="#4c1d95">业务动作单元拆解</text>
+  <!-- Stage 5 -> Stage 6 Store -->
+  <path d="M580,753 L580,763" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
 
-  <text x="294" y="350" font-size="10.5" fill="#475569">• 仅读 S0 轻量索引，不灌入全量源码</text>
-  <text x="294" y="368" font-size="10.5" fill="#475569">• 按独立功能闭环划分为互斥单元</text>
-  <text x="294" y="384" font-size="10" fill="#64748b">  (如：列表查询 / 表单提交 / 状态流转 / 批量操作)</text>
-  <text x="294" y="404" font-size="10.5" fill="#475569">• 强绑定 S0 路由编号 route_ids</text>
-  <text x="294" y="420" font-size="9.5" fill="#64748b">  (漏路由与按钮按 api_ref/容器强归位，不漏不重)</text>
-  <text x="294" y="440" font-size="10.5" fill="#475569">• 提炼页面级共享上下文</text>
-  <text x="294" y="456" font-size="10" fill="#64748b">  (全局参数 / 跨组件联动 / 权限与字典)</text>
+  <!-- ==================== 3. Foreground Cards & Text ==================== -->
+  <!-- Band 1 Cards (y=114..183, h=69) -->
+  <rect x="38" y="114" width="316" height="69" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="52" y="134" font-size="12" font-weight="700" fill="#1e293b">1. 全仓源码 + CodeGraph + ISchemaExtractor</text>
+  <text x="52" y="152" font-size="10" fill="#475569">• 前端 SPI：Generic / Vue / Manifest，无截断按钮提取</text>
+  <text x="52" y="169" font-size="10" fill="#475569">• 后端 SPI：CTE 拓扑切片 + 可插拔 ORM 表结构提取</text>
 
-  <rect x="294" y="478" width="212" height="36" rx="6" fill="#f5f3ff" stroke="#ddd6fe"/>
-  <text x="400" y="494" font-size="10" font-weight="700" fill="#5b21b6" text-anchor="middle">输出：PageBehaviorPlan</text>
-  <text x="400" y="508" font-size="9.5" fill="#6d28d9" text-anchor="middle">互斥单元 U1..Uk + 共享上下文</text>
+  <rect x="404" y="114" width="344" height="69" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="418" y="134" font-size="12" font-weight="700" fill="#1e40af">2. 不可变 PageFacts + S0 索引 (~3–8KB)</text>
+  <text x="418" y="152" font-size="10" fill="#1e40af">• 预构建 route_index (R01..Rnn) 与 action_index (A01..Ann)</text>
+  <text x="418" y="169" font-size="10" fill="#1e40af">• 纯静态零 Prompt，按 (前端组件 × 后端模块) 预聚簇</text>
 
-  <!-- Arrow S1 -> Parallel Units -->
-  <line x1="518" y1="403" x2="562" y2="403" stroke="#4f46e5" stroke-width="1.6" marker-end="url(#arr-indigo)"/>
-  <rect x="520" y="381" width="40" height="16" rx="4" fill="#eef2ff"/>
-  <text x="540" y="392" font-size="9.5" font-weight="600" fill="#4338ca" text-anchor="middle">扇出并行</text>
+  <rect x="798" y="114" width="324" height="69" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="812" y="134" font-size="12" font-weight="700" fill="#b45309">3. ② ExecutionPlanner 复杂度门禁</text>
+  <text x="812" y="152" font-size="10" fill="#b45309">• 触发分治：大簇 ≥7 · 多簇且 ≥6 匹配切片</text>
+  <text x="812" y="169" font-size="10" fill="#b45309">• 或：网络调用 ≥12 · 入口代码 ≥10K 字符</text>
 
-  <!-- Parallel Units Sub-container (Expanded 4-step pipeline inside U1..Uk) -->
-  <rect x="566" y="276" width="556" height="254" rx="10" fill="#ffffff" stroke="#a78bfa" stroke-width="1.3" stroke-dasharray="5 3"/>
-  <rect x="578" y="286" width="254" height="20" rx="5" fill="#ede9fe"/>
-  <text x="705" y="300" font-size="10.5" font-weight="700" fill="#4c1d95" text-anchor="middle">并行动作单元深挖（每个单元 U1 .. Uk 独立执行）</text>
+  <!-- Path A Cards -->
+  <rect x="38" y="272" width="196" height="60" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="136" y="295" font-size="11.5" font-weight="700" fill="#1e293b" text-anchor="middle">全页 UnitScope</text>
+  <text x="136" y="314" font-size="10" fill="#475569" text-anchor="middle">18K 基准切片 · 零拆解开销</text>
 
-  <!-- Unit Step 1: Isolation & Dynamic Budget -->
-  <rect x="580" y="316" width="256" height="92" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
-  <text x="592" y="335" font-size="11.5" font-weight="700" fill="#1e3a8a">① 精确隔离 &amp; 动态区间预算</text>
-  <text x="592" y="353" font-size="10" fill="#1e40af">• 按 route_ids 取切片 + SourceBlockSpec 隔离</text>
-  <text x="592" y="369" font-size="10" fill="#1e40af">• 按钮骨架 unit_scope 隔离，严防兄弟单元串味</text>
-  <text x="592" y="385" font-size="10" fill="#1d4ed8">• 按真实代码行区间估算后端预算 (18K ~ 32K)</text>
-  <text x="592" y="400" font-size="9.5" fill="#3b82f6">  打破固定 18K 截断，深层业务实现与校验逻辑不再被砍</text>
+  <rect x="38" y="362" width="196" height="56" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.1"/>
+  <text x="136" y="384" font-size="11.5" font-weight="700" fill="#6b21a8" text-anchor="middle">③ SrsSynthesizer</text>
+  <text x="136" y="402" font-size="10" fill="#6b21a8" text-anchor="middle">ReAct + 只读 VerificationGate</text>
 
-  <!-- Arrow Step 1 -> Step 2 -->
-  <line x1="836" y1="362" x2="862" y2="362" stroke="#4f46e5" stroke-width="1.4" marker-end="url(#arr-indigo)"/>
+  <rect x="38" y="448" width="196" height="54" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.1"/>
+  <text x="136" y="470" font-size="11.5" font-weight="700" fill="#9d174d" text-anchor="middle">④ Reduce 快速透传</text>
+  <text x="136" y="488" font-size="10" fill="#9d174d" text-anchor="middle">跳过合并 · 水合附录 · 保留前缀</text>
 
-  <!-- Unit Step 2: Gap-driven Lazy Pull -->
-  <rect x="866" y="316" width="242" height="92" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
-  <text x="878" y="335" font-size="11.5" font-weight="700" fill="#4c1d95">② 缺口驱动按需取证 (ReAct)</text>
-  <text x="878" y="353" font-size="10" fill="#5b21b6">• 读取 unread_index_count 结构化未内联缺口</text>
-  <text x="878" y="369" font-size="10" fill="#5b21b6">• 缺口 ≥2 时按 min(max_steps-1, 4) 硬顶约束</text>
-  <text x="878" y="385" font-size="10" fill="#6d28d9">• 跳过 DTO 样板，直奔深层校验与状态流转</text>
-  <text x="878" y="400" font-size="9.5" fill="#7c3aed">  证据充分即止损，避免多轮空转</text>
+  <!-- Path B: S1 Card (x=286..510, y=268..500) -->
+  <rect x="286" y="268" width="224" height="232" rx="8" fill="#ffffff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="300" y="290" font-size="12" font-weight="700" fill="#6b21a8">② ExecutionPlanner (S1)</text>
+  <text x="300" y="312" font-size="10" fill="#475569">• 仅读 S0 轻量索引，不灌源码</text>
+  <text x="300" y="330" font-size="10" fill="#475569">• 100% 互斥分配 R01..Rnn</text>
+  <text x="300" y="348" font-size="10" fill="#475569">• 100% 互斥分配 A01..Ann</text>
+  <text x="300" y="366" font-size="10" fill="#64748b">  (api_ref → 文件 → 最小负载)</text>
+  <text x="300" y="384" font-size="10" fill="#64748b">  彻底删除中文拆句与 2-gram</text>
+  <text x="300" y="404" font-size="10" fill="#475569">• 提炼页面级 shared_context</text>
+  <rect x="298" y="438" width="200" height="46" rx="6" fill="#f3e8ff" stroke="#d8b4fe"/>
+  <text x="398" y="458" font-size="10.5" font-weight="700" fill="#6b21a8" text-anchor="middle">输出：ExecutionPlan</text>
+  <text x="398" y="474" font-size="9.5" fill="#6b21a8" text-anchor="middle">互斥 U1..Uk (R+A 强 ID 绑定)</text>
 
-  <!-- Arrow Step 2 -> Step 3 (down-left) -->
-  <path d="M 987 408 L 987 419 L 708 419 L 708 426" fill="none" stroke="#4f46e5" stroke-width="1.4" marker-end="url(#arr-indigo)"/>
+  <!-- Path B: Parallel Unit 4 Steps -->
+  <rect x="562" y="296" width="256" height="86" rx="7" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.1"/>
+  <text x="574" y="316" font-size="11" font-weight="700" fill="#1e40af">1. UnitProjector 强 ID 投影</text>
+  <text x="574" y="334" font-size="9.5" fill="#1e40af">• 按 R+A 精确隔离切片与按钮骨架</text>
+  <text x="574" y="350" font-size="9.5" fill="#1e40af">• 动态区间估算后端预算 (18K~32K)</text>
+  <text x="574" y="366" font-size="9.5" fill="#1e40af">• 严防兄弟单元按钮与切片串味</text>
 
-  <!-- Unit Step 3: Rule Ledger + Dual Critic -->
-  <rect x="580" y="428" width="256" height="90" rx="8" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.2"/>
-  <text x="592" y="447" font-size="11.5" font-weight="700" fill="#831843">③ 规则账本提取 + 双层 Critic 门禁</text>
-  <text x="592" y="465" font-size="10" fill="#9d174d">• 沉淀带 file:line 锚点的 SUCs / BR_xxx / API / 表</text>
-  <text x="592" y="481" font-size="10" fill="#9d174d">• 取消 4~12 压条上限，按真实代码逻辑如实提取</text>
-  <text x="592" y="497" font-size="10" fill="#be185d">• Tier-1 门禁 (锚点/单元按钮/空尾结构) + Tier-2 盲审</text>
-  <text x="592" y="512" font-size="9.5" fill="#db2777">  未过门禁 → 携带错误诊断定向重试</text>
+  <rect x="852" y="296" width="256" height="86" rx="7" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.1"/>
+  <text x="864" y="316" font-size="11" font-weight="700" fill="#6b21a8">2. AgentLoop 按需取证与合成</text>
+  <text x="864" y="334" font-size="9.5" fill="#6b21a8">• 独立 SourceLedger + 4 只读工具</text>
+  <text x="864" y="350" font-size="9.5" fill="#6b21a8">• 缺口驱动预算 (unread_index_count)</text>
+  <text x="864" y="366" font-size="9.5" fill="#6b21a8">• 默认不生成流程图 (可配开启)</text>
 
-  <!-- Arrow Step 3 -> Step 4 -->
-  <line x1="836" y1="473" x2="862" y2="473" stroke="#be185d" stroke-width="1.4" marker-end="url(#arr-rose)"/>
+  <rect x="562" y="408" width="256" height="80" rx="7" fill="#fce7f3" stroke="#ec4899" stroke-width="1.1"/>
+  <text x="574" y="428" font-size="11" font-weight="700" fill="#9d174d">3. 只读 VerificationGate 闭环</text>
+  <text x="574" y="446" font-size="9.5" fill="#9d174d">• Tier-1 强制闭环单元必覆按钮 A_id</text>
+  <text x="574" y="462" font-size="9.5" fill="#9d174d">• Tier-2 跨文件独立 body 批零误杀</text>
+  <text x="574" y="478" font-size="9.5" fill="#9d174d">• 驳回走 FeaturePatch 增量修补</text>
 
-  <!-- Unit Step 4: Stage-2 Test Projection -->
-  <rect x="866" y="428" width="242" height="90" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
-  <text x="878" y="447" font-size="11.5" font-weight="700" fill="#4c1d95">④ Stage-2 单元级用例投射</text>
-  <text x="878" y="465" font-size="10" fill="#5b21b6">• 直接基于已核验的动作与 BR_xxx 规则生成</text>
-  <text x="878" y="481" font-size="10" fill="#5b21b6">• 强相关规则串联进端到端场景，不漏测不凑数</text>
-  <rect x="878" y="490" width="218" height="21" rx="4" fill="#ede9fe"/>
-  <text x="987" y="504" font-size="9.5" font-weight="700" fill="#4c1d95" text-anchor="middle">产出：局部 FeatureAsset[1 .. k]</text>
+  <rect x="852" y="408" width="256" height="80" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.1"/>
+  <text x="864" y="428" font-size="11" font-weight="700" fill="#b45309">4. 单单元异常快速失败隔离</text>
+  <text x="864" y="446" font-size="9.5" fill="#b45309">• 非网关异常隔离重试 1 次 (direct_only)</text>
+  <text x="864" y="462" font-size="9.5" fill="#b45309">• 仍失败标 UNIT_EXECUTION_FAILED</text>
+  <text x="864" y="478" font-size="9.5" fill="#b45309">• 保留健康单元，绝不整页回退单轨</text>
 
-  <!-- ==================== Arrow Band 2 -> Band 3 ==================== -->
-  <!-- Progressive path down to S4 -->
-  <line x1="705" y1="544" x2="705" y2="574" stroke="#be185d" stroke-width="1.6" marker-end="url(#arr-rose)"/>
-  <rect x="714" y="550" width="142" height="16" rx="4" fill="#fdf2f8"/>
-  <text x="785" y="561" font-size="9.5" font-weight="600" fill="#9d174d" text-anchor="middle">汇集 k 个局部 FeatureAsset</text>
+  <!-- Band 3: Stage 4 Reduce 3 Sub-cards (y=574..624, h=50) -->
+  <rect x="288" y="574" width="270" height="50" rx="7" fill="#ffffff" stroke="#ec4899" stroke-width="1"/>
+  <text x="300" y="594" font-size="11" font-weight="700" fill="#9d174d">全字段递归 BR_xxx 重编号</text>
+  <text x="300" y="611" font-size="9.5" fill="#9d174d">同步重映射 semantic_verdicts 与 rule_lint</text>
 
-  <!-- Single-pass path straight down to Deliverables -->
-  <path d="M 136 544 L 136 694" fill="none" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-emerald)"/>
-  <rect x="44" y="612" width="184" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="0.8"/>
-  <text x="136" y="624" font-size="9.5" font-weight="600" fill="#047857" text-anchor="middle">整页 FeatureAsset 直接交付</text>
+  <rect x="572" y="574" width="270" height="50" rx="7" fill="#ffffff" stroke="#ec4899" stroke-width="1"/>
+  <text x="584" y="594" font-size="11" font-weight="700" fill="#9d174d">静态表并查集去重 + 附录水合</text>
+  <text x="584" y="611" font-size="9.5" fill="#9d174d">补齐权限、接口实证标记与静态物理表</text>
 
-  <!-- ==================== BAND 3A: S4 Deterministic Merge (y=578..668) ==================== -->
-  <rect x="268" y="578" width="868" height="90" rx="12" fill="#fdf2f8" stroke="#f9a8d4" stroke-width="1.3"/>
-  <rect x="282" y="588" width="236" height="20" rx="5" fill="#fce7f3"/>
-  <text x="400" y="602" font-size="10.5" font-weight="700" fill="#9d174d" text-anchor="middle">阶段三 · S4 确定性合并 (merge_unit_assets)</text>
+  <rect x="856" y="574" width="266" height="50" rx="7" fill="#ffffff" stroke="#ec4899" stroke-width="1"/>
+  <text x="868" y="594" font-size="11" font-weight="700" fill="#9d174d">O(1) 整页按钮守恒断言</text>
+  <text x="868" y="611" font-size="9.5" fill="#9d174d">数学保证全覆盖 · 彻底废除 S4 自愈旁路</text>
 
-  <!-- S4 Sub-card 1 -->
-  <rect x="282" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
-  <text x="294" y="633" font-size="11" font-weight="700" fill="#831843">全字段递归 BR_xxx 重编号</text>
-  <text x="294" y="649" font-size="9.5" fill="#be185d">覆盖 steps/form_fields/cases，禁跨单元回退</text>
+  <!-- Band 4: Stage 5 TestCaseSynthesizer 2 Cards (y=690..736, h=46) -->
+  <rect x="38" y="690" width="470" height="46" rx="7" fill="#ffffff" stroke="#a855f7" stroke-width="1.1"/>
+  <text x="52" y="709" font-size="11" font-weight="700" fill="#6b21a8">U=1 快路径：复用 Stage-1 KV-Cache 前缀 (≤140K)</text>
+  <text x="52" y="726" font-size="9.5" fill="#6b21a8">超 140K 自动走完整 serialize_srs_for_stage2（不丢按钮/表单/接口）</text>
 
-  <!-- S4 Sub-card 2 -->
-  <rect x="566" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
-  <text x="578" y="633" font-size="11" font-weight="700" fill="#831843">库表规范化去重 (Table Dedup)</text>
-  <text x="578" y="649" font-size="9.5" fill="#be185d">以静态切片 (table, entity) 真源锚定并查集去重</text>
+  <rect x="532" y="690" width="590" height="46" rx="7" fill="#ffffff" stroke="#a855f7" stroke-width="1.1"/>
+  <text x="546" y="709" font-size="11" font-weight="700" fill="#6b21a8">U&gt;1 并行用例合成：直接绑定全局定稿 BR_xxx + 弹性配额</text>
+  <text x="546" y="726" font-size="9.5" fill="#6b21a8">按子用例/按钮/规则/写接口弹性计算配额 · 统一重排 TC_001..TC_nnn · VerificationGate.evaluate_cases() 核验</text>
 
-  <!-- S4 Sub-card 3 -->
-  <rect x="850" y="616" width="272" height="42" rx="7" fill="#ffffff" stroke="#fbcfe8"/>
-  <text x="862" y="633" font-size="11" font-weight="700" fill="#831843">子用例、契约与用例全局组装</text>
-  <text x="862" y="649" font-size="9.5" fill="#be185d">子用例同名按钮去重、消编号冲突，输出一致资产</text>
+  <!-- Band 5: Stage 6 Store 3 Pills (y=797..827, h=30) -->
+  <rect x="38" y="797" width="388" height="30" rx="6" fill="#ffffff" stroke="#22c55e" stroke-width="1"/>
+  <text x="232" y="816" font-size="10.5" font-weight="700" fill="#166534" text-anchor="middle">features/&lt;功能名&gt;.md &amp; .json · all_test_cases.json · CSV</text>
 
-  <!-- Arrow S4 -> Deliverables -->
-  <line x1="705" y1="668" x2="705" y2="694" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-emerald)"/>
+  <rect x="442" y="797" width="330" height="30" rx="6" fill="#ffffff" stroke="#22c55e" stroke-width="1"/>
+  <text x="607" y="816" font-size="10.5" font-weight="700" fill="#166534" text-anchor="middle">progressive_index/&lt;功能名&gt;.md（S0/S1 审计快照）</text>
 
-  <!-- ==================== BAND 3B: Final Deliverables (y=698..782) ==================== -->
-  <rect x="24" y="698" width="1112" height="84" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.3"/>
-  <rect x="38" y="708" width="206" height="20" rx="5" fill="#d1fae5"/>
-  <text x="141" y="722" font-size="10.5" font-weight="700" fill="#065f46" text-anchor="middle">最终交付资产 (AssetRepository)</text>
-
-  <!-- Deliverable 1 -->
-  <rect x="38" y="734" width="406" height="38" rx="7" fill="#ffffff" stroke="#a7f3d0"/>
-  <text x="50" y="750" font-size="11" font-weight="700" fill="#065f46">features/&lt;功能名&gt;.md &amp; .json（双视图）</text>
-  <text x="50" y="765" font-size="9.5" fill="#047857">SRS 需求规格 + 接口契约 + 库表 + 规则账本 + 测试用例</text>
-
-  <!-- Deliverable 2 -->
-  <rect x="458" y="734" width="350" height="38" rx="7" fill="#ffffff" stroke="#a7f3d0"/>
-  <text x="470" y="750" font-size="11" font-weight="700" fill="#065f46">progressive_index/&lt;功能名&gt;.md</text>
-  <text x="470" y="765" font-size="9.5" fill="#047857">S0 轻量事实索引 + S1 单元拆解快照（可追溯审计）</text>
-
-  <!-- Deliverable 3 -->
-  <rect x="822" y="734" width="300" height="38" rx="7" fill="#ffffff" stroke="#a7f3d0"/>
-  <text x="834" y="750" font-size="11" font-weight="700" fill="#065f46">run_summary.json</text>
-  <text x="834" y="765" font-size="9.5" fill="#047857">门禁通过率、实证率、Token 与耗时统计</text>
+  <rect x="788" y="797" width="334" height="30" rx="6" fill="#ffffff" stroke="#22c55e" stroke-width="1"/>
+  <text x="955" y="816" font-size="10.5" font-weight="700" fill="#166534" text-anchor="middle">run_summary.json · drafts/&lt;hash&gt;.json（隔离墓碑）</text>
 </svg>

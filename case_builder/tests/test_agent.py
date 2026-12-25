@@ -2293,6 +2293,84 @@ def test_verification_gate_tier1_tier2_incremental_cache_excerpts_allow_tools_an
     assert asset_cases.model_dump() == snap_cases
 
 
+def test_include_flowchart_default_off_and_opt_in_on(tmp_path: Path):
+    """Default include_flowchart=False omits flowchart fields from both prompt and response_schema; True restores them."""
+    from case_builder.agent.prompts import build_srs_system_prompt
+    from case_builder.cli import build_parser
+    from case_builder.entities import SrsDraftOutput, SrsDraftWithFlowchartOutput
+    from case_builder.store.exporters import MarkdownExporter
+
+    prompt_off = build_srs_system_prompt(include_flowchart=False)
+    prompt_on = build_srs_system_prompt(include_flowchart=True)
+    assert "flow_mermaid" not in prompt_off and "need_flowchart" not in prompt_off
+    assert "flow_mermaid" in prompt_on and "need_flowchart" in prompt_on
+
+    schema_off = json.dumps(SrsDraftOutput.model_json_schema(), ensure_ascii=False)
+    schema_on = json.dumps(SrsDraftWithFlowchartOutput.model_json_schema(), ensure_ascii=False)
+    assert "flow_mermaid" not in schema_off and "need_flowchart" not in schema_off
+    assert "flow_mermaid" in schema_on and "need_flowchart" in schema_on
+
+    # CLI defaults to False and supports --include-flowchart opt-in
+    parser = build_parser()
+    assert parser.parse_args(["build", "--entry", "测试"]).include_flowchart is False
+    assert parser.parse_args(["build", "--entry", "测试", "--include-flowchart"]).include_flowchart is True
+
+    # End-to-end FeatureRunner -> SrsSynthesizer wiring verifies both prompt and response_schema sent to provider
+    repo = _make_sample_repo(tmp_path)
+    cfg = PipelineConfig(project_root=str(repo), client_dir=".", framework="generic", auto_index=False)
+    cb = ContextBuilder(cfg)
+    entry = cb.scan_entries()[0]
+
+    def _run_with(flag: bool):
+        captured: list[dict] = []
+
+        class InspectProvider:
+            def chat_turn(self, messages, **kwargs):
+                captured.append({"system": messages[0]["content"], "schema": kwargs.get("response_schema")})
+                uc: dict = {
+                    "use_case_name": "用户保存",
+                    "description": "校验用户名并保存",
+                    "actors": "具备当前菜单访问权限的已登录用户",
+                    "post_condition": "保存完成",
+                    "scene_type": "FORM",
+                    "buttons": [{"name": "保存", "logic": "提交保存"}],
+                    "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_001"}],
+                }
+                if flag:
+                    uc["need_flowchart"] = True
+                    uc["flow_mermaid"] = "flowchart TD\nA[输入] --> B[保存]"
+                return TurnResponse(parsed_dict={
+                    "feature_name": "用户页",
+                    "menu_path": entry.route_path,
+                    "api_endpoint": "POST /api/users/save",
+                    "summary": "用户表单页",
+                    "sub_use_cases": [uc],
+                    "business_rules": [{
+                        "rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI",
+                        "code_anchor": "src/pages/UserPage.tsx:1-5", "description": "用户名不超过 200 字符",
+                    }],
+                })
+
+        runner = FeatureRunner(InspectProvider(), max_steps=1, semantic_critic="off", include_flowchart=flag)
+        asset, report = runner.run(entry, cb, mode="srs")
+        assert report.passed
+        return asset, captured[0]
+
+    asset_off, call_off = _run_with(False)
+    assert call_off["schema"] is SrsDraftOutput
+    assert "flow_mermaid" not in call_off["system"]
+    md_off = tmp_path / "off.md"
+    MarkdownExporter.export_feature(asset_off, str(md_off))
+    assert "```mermaid" not in md_off.read_text(encoding="utf-8")
+
+    asset_on, call_on = _run_with(True)
+    assert call_on["schema"] is SrsDraftWithFlowchartOutput
+    assert "flow_mermaid" in call_on["system"]
+    md_on = tmp_path / "on.md"
+    MarkdownExporter.export_feature(asset_on, str(md_on))
+    assert "```mermaid" in md_on.read_text(encoding="utf-8")
+
+
 
 
 

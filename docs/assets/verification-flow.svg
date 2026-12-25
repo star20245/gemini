@@ -1,92 +1,102 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 472" width="980">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+  </style>
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b"/>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
     </marker>
-    <marker id="arr-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f43f5e"/>
+    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#ef4444"/>
     </marker>
-    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#22c55e"/>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
     </marker>
   </defs>
 
   <!-- Canvas -->
-  <rect width="960" height="420" fill="#ffffff"/>
+  <rect width="980" height="472" fill="#ffffff"/>
 
   <!-- Header -->
-  <text x="40" y="38" font-size="18" font-weight="700" fill="#0f172a">单轨实证与双层门禁流转</text>
-  <text x="40" y="58" font-size="11.5" fill="#64748b">静态上下文 → 复杂页 S0→S1 单元拆解 → ReAct 与双层门禁 → S4 合并与交付</text>
+  <text x="490" y="34" font-size="17" font-weight="700" fill="#1e293b" text-anchor="middle">v3.1 只读实证门禁与后置 Stage 2 流转图</text>
+  <text x="490" y="54" font-size="11" fill="#64748b" text-anchor="middle">UnitScope 投影 → Stage 1 ReAct 与只读 VerificationGate → Stage 4 Reduce 守恒 → 后置弹性 Stage 2 → 交付隔离</text>
 
-  <!-- ==================== Row 1: Main Pipeline Spine (y=102..172) ==================== -->
-  <!-- Step 1 -->
-  <rect x="36" y="102" width="152" height="68" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
-  <text x="112" y="131" font-size="12.5" font-weight="600" fill="#1e3a8a" text-anchor="middle">上下文装配</text>
-  <text x="112" y="150" font-size="10" fill="#3b82f6" text-anchor="middle">双通道 · 按钮骨架 · S0/S1</text>
+  <!-- ==================== 1. Background Group for VerificationGate ==================== -->
+  <!-- VerificationGate Group Box (x=586, y=74, w=376, h=106, right=962, bottom=180) -->
+  <rect x="586" y="74" width="376" height="106" rx="10" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.1" stroke-dasharray="6,4"/>
+  <text x="598" y="90" font-size="10.5" font-weight="600" fill="#9d174d">VerificationGate · 严格只读双层裁判 (agent/gate.py)</text>
 
-  <line x1="188" y1="136" x2="216" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- ==================== 2. Main Connectors ==================== -->
+  <!-- Row 1 horizontal arrows (gap = 26px: 192+5=197 -> 218-11=207) -->
+  <path d="M197,134 L207,134" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M387,134 L397,134" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M577,134 L587,134" fill="none" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M767,134 L777,134" fill="none" stroke="#ec4899" stroke-width="1.4" marker-end="url(#arrow-red)"/>
 
-  <!-- Step 2 -->
-  <rect x="220" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="296" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">EXPLORE</text>
-  <text x="296" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">并行单元独立账本与预算补查</text>
+  <!-- Row 3 horizontal arrows (Reduce -> Stage 2 -> Delivery) -->
+  <path d="M239,356 L253,356" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M485,356 L499,356" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
 
-  <line x1="372" y1="136" x2="400" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- PASS path from Tier-2 down-left to Reduce (smooth S-curve) -->
+  <path d="M846,173 C846,294 131,248 131,311" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <text x="490" y="294" font-size="10" font-weight="700" fill="#166534" text-anchor="middle">Stage 1 PASS（通过全部双层门禁）</text>
 
-  <!-- Step 3 -->
-  <rect x="404" y="102" width="152" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="480" y="131" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">DRAFT / PATCH</text>
-  <text x="480" y="150" font-size="10" fill="#7c3aed" text-anchor="middle">结构化 SRS · 局部补丁</text>
+  <!-- FAIL path from Tier-2 straight down to drafts/ -->
+  <path d="M894,173 L894,311" fill="none" stroke="#ef4444" stroke-width="1.5" marker-end="url(#arrow-red)"/>
+  <text x="906" y="256" font-size="10" font-weight="700" fill="#9d174d">FAIL / 异常</text>
 
-  <line x1="556" y1="136" x2="584" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- ==================== 3. Foreground Cards & Text ==================== -->
+  <!-- Row 1 Cards (y=100, h=68, bottom=168) -->
+  <rect x="28" y="100" width="164" height="68" rx="8" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.2"/>
+  <text x="110" y="129" font-size="12" font-weight="700" fill="#1e40af" text-anchor="middle">UnitScope 投影</text>
+  <text x="110" y="148" font-size="10" fill="#1e40af" text-anchor="middle">PageFacts · R+A 强 ID</text>
 
-  <!-- Step 4 -->
-  <rect x="588" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="664" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-1 确定性门禁</text>
-  <text x="664" y="150" font-size="10" fill="#db2777" text-anchor="middle">锚点 · 按钮门禁 · rule_lint</text>
+  <rect x="218" y="100" width="164" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="300" y="129" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">EXPLORE</text>
+  <text x="300" y="148" font-size="10" fill="#6b21a8" text-anchor="middle">SourceLedger · 4 只读工具</text>
 
-  <line x1="740" y1="136" x2="768" y2="136" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr)"/>
+  <rect x="408" y="100" width="164" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="490" y="129" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">DRAFT / PATCH</text>
+  <text x="490" y="148" font-size="10" fill="#6b21a8" text-anchor="middle">PromptRenderer · 可选流程图</text>
 
-  <!-- Step 5 -->
-  <rect x="772" y="102" width="152" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="848" y="131" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">Tier-2 语义盲审</text>
-  <text x="848" y="150" font-size="10" fill="#db2777" text-anchor="middle">零历史核验 · 区间诚实</text>
+  <rect x="598" y="100" width="164" height="68" rx="8" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="680" y="129" font-size="12" font-weight="700" fill="#9d174d" text-anchor="middle">Tier-1 确定性门禁</text>
+  <text x="680" y="148" font-size="10" fill="#9d174d" text-anchor="middle">锚点 · 单元按钮 · rule_lint</text>
 
-  <!-- ==================== Row 2: Feedback Loop (y=198..246) ==================== -->
-  <path d="M 664 170 L 664 222 L 296 222 L 296 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
-  <path d="M 848 170 L 848 222 L 480 222 L 480 174" fill="none" stroke="#f43f5e" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arr-rose)"/>
+  <rect x="788" y="100" width="164" height="68" rx="8" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="870" y="129" font-size="12" font-weight="700" fill="#9d174d" text-anchor="middle">Tier-2 语义盲审</text>
+  <text x="870" y="148" font-size="10" fill="#9d174d" text-anchor="middle">零历史 · 跨文件独立 body 批</text>
 
-  <rect x="356" y="208" width="248" height="26" rx="13" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="480" y="225" font-size="10.5" font-weight="600" fill="#be123c" text-anchor="middle">驳回自愈：缺源码回补查 · 矛盾走局部补丁</text>
+  <!-- Row 3 Cards (y=322, h=68, bottom=390) -->
+  <rect x="28" y="322" width="206" height="68" rx="8" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="131" y="350" font-size="12" font-weight="700" fill="#9d174d" text-anchor="middle">④ Reduce 归约守恒</text>
+  <text x="131" y="369" font-size="10" fill="#9d174d" text-anchor="middle">BR 重排 · 附录水合 · 按钮守恒</text>
 
-  <!-- ==================== Row 3: Outcomes (y=292..362) ==================== -->
-  <!-- PASS path from Tier-2 down to Stage 2 -->
-  <path d="M 848 222 L 848 264 L 244 264 L 244 288" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
-  <rect x="506" y="252" width="60" height="22" rx="11" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1"/>
-  <text x="536" y="267" font-size="10" font-weight="700" fill="#15803d" text-anchor="middle">PASS</text>
+  <rect x="264" y="322" width="216" height="68" rx="8" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.2"/>
+  <text x="372" y="350" font-size="12" font-weight="700" fill="#6b21a8" text-anchor="middle">⑤ 后置弹性 Stage 2</text>
+  <text x="372" y="369" font-size="10" fill="#6b21a8" text-anchor="middle">KV-Cache / 并行 · evaluate_cases</text>
 
-  <!-- FAIL path from Tier-2 down to drafts -->
-  <path d="M 848 222 L 848 288" fill="none" stroke="#f43f5e" stroke-width="1.4" marker-end="url(#arr-rose)"/>
-  <rect x="858" y="246" width="54" height="22" rx="11" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
-  <text x="885" y="261" font-size="10" font-weight="700" fill="#be123c" text-anchor="middle">FAIL</text>
+  <rect x="510" y="322" width="206" height="68" rx="8" fill="#d1fae5" stroke="#22c55e" stroke-width="1.2"/>
+  <text x="613" y="350" font-size="12" font-weight="700" fill="#166534" text-anchor="middle">⑥ 正式交付 (features/)</text>
+  <text x="613" y="369" font-size="10" fill="#166534" text-anchor="middle">Markdown · JSON · CSV · 字典</text>
 
-  <!-- Stage 2 Card -->
-  <rect x="136" y="292" width="216" height="68" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.2"/>
-  <text x="244" y="321" font-size="12.5" font-weight="600" fill="#4c1d95" text-anchor="middle">顺序 Stage 2 用例生成</text>
-  <text x="244" y="340" font-size="10" fill="#7c3aed" text-anchor="middle">复用前缀缓存 · 渐进页经 S4 合并</text>
+  <rect x="746" y="322" width="206" height="68" rx="8" fill="#fce7f3" stroke="#ec4899" stroke-width="1.2"/>
+  <text x="849" y="350" font-size="12" font-weight="700" fill="#9d174d" text-anchor="middle">⑥ 隔离舱 (drafts/)</text>
+  <text x="849" y="369" font-size="10" fill="#9d174d" text-anchor="middle">撤回旧版 · 留待 --resume 解封</text>
 
-  <line x1="352" y1="326" x2="404" y2="326" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <!-- ==================== 4. Cross-Layer Feedback Curves (Topmost) ==================== -->
+  <!-- Tier-1 -> EXPLORE smooth curve (apex y≈204) -->
+  <path d="M680,173 C680,214 300,214 300,179" fill="none" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow-red)"/>
+  <!-- Tier-2 -> DRAFT/PATCH smooth curve (apex y≈198) -->
+  <path d="M812,173 C812,206 490,206 490,179" fill="none" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="5,4" marker-end="url(#arrow-red)"/>
 
-  <!-- Formal Delivery Card -->
-  <rect x="408" y="292" width="240" height="68" rx="10" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.2"/>
-  <text x="528" y="321" font-size="12.5" font-weight="600" fill="#166534" text-anchor="middle">正式交付 (features/)</text>
-  <text x="528" y="340" font-size="10" fill="#15803d" text-anchor="middle">Markdown · JSON · CSV · 数据字典</text>
+  <!-- Feedback Label placed >=16px below the curve apex (y=222..244) -->
+  <rect x="332" y="220" width="316" height="24" rx="12" fill="#fff1f2" stroke="#fecdd3" stroke-width="1"/>
+  <text x="490" y="236" font-size="10" font-weight="600" fill="#9d174d" text-anchor="middle">驳回自愈：缺源码回 EXPLORE · 语义矛盾走局部 PATCH</text>
 
-  <!-- Quarantine Card -->
-  <rect x="728" y="292" width="196" height="68" rx="10" fill="#fdf2f8" stroke="#fbcfe8" stroke-width="1.2"/>
-  <text x="826" y="321" font-size="12.5" font-weight="600" fill="#831843" text-anchor="middle">隔离舱 (drafts/)</text>
-  <text x="826" y="340" font-size="10" fill="#db2777" text-anchor="middle">撤回旧版 · 留待 --resume 重试</text>
-
-  <!-- Footer Note -->
-  <text x="480" y="396" font-size="10.5" fill="#94a3b8" text-anchor="middle">单轮严格遵守 tools XOR json_schema；截断自动降思考重试，未通过门禁绝不污染正式交付</text>
+  <!-- Footer -->
+  <text x="490" y="440" font-size="10.5" fill="#64748b" text-anchor="middle">单轮严格遵守 tools XOR json_schema；截断自动降思考重试；未过门禁绝不污染 features/</text>
 </svg>

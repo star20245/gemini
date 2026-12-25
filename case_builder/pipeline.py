@@ -45,6 +45,7 @@ class PipelineOrchestrator:
         self.output_dir = os.path.abspath(config.output_dir or os.path.join(self.context.project_root, "output_cases"))
         self.mode = config.mode if config.mode in ("full", "srs") else "full"
         self.changed_since = (config.changed_since or "").strip() or None
+        self.include_flowchart = bool(config.include_flowchart or self.context.project_config.project.include_flowchart)
         self.runner = (
             FeatureRunner(
                 model_provider,
@@ -53,6 +54,7 @@ class PipelineOrchestrator:
                 semantic_critic=config.semantic_critic,
                 verifier_provider=verifier_provider,
                 include_user_rules=config.include_user_rules,
+                include_flowchart=self.include_flowchart,
                 progressive_policy=self.context.progressive_policy,
             )
             if model_provider is not None else None

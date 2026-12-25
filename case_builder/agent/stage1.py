@@ -9,7 +9,9 @@ from ..entities import (
     BehaviorUnitPlan,
     FeatureAsset,
     FeaturePatchOutput,
+    FeaturePatchWithFlowchartOutput,
     SrsDraftOutput,
+    SrsDraftWithFlowchartOutput,
     apply_feature_patch,
 )
 from ..llm.provider import IModelProvider
@@ -19,7 +21,7 @@ from .gate import VerificationGate, apply_verification_tiers
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult
 from .models import UnitSrsResult
-from .prompts import SRS_SYSTEM_PROMPT, SRS_TRUNCATION_RETRY_PROMPT, render_stage1_user_prompt
+from .prompts import SRS_TRUNCATION_RETRY_PROMPT, build_srs_system_prompt, render_stage1_user_prompt
 from .tools import LocalCodeGraphToolkit
 
 
@@ -53,11 +55,13 @@ class SrsSynthesizer:
         max_steps: int = 5,
         max_critic_retries: int = 1,
         include_user_rules: Optional[bool] = None,
+        include_flowchart: bool = False,
     ) -> None:
         self.provider = provider
         self.max_steps = max(1, int(max_steps))
         self.max_critic_retries = max(0, int(max_critic_retries))
         self.include_user_rules = include_user_rules
+        self.include_flowchart = bool(include_flowchart)
 
     def _compute_budgets(self, scope: UnitScope, *, direct_only: bool) -> tuple[int, bool, int, bool]:
         has_high = any(a.severity == "HIGH" for a in scope.anomalies)
@@ -123,6 +127,10 @@ class SrsSynthesizer:
             "patch_retries": 0,
         }
 
+        draft_schema = SrsDraftWithFlowchartOutput if self.include_flowchart else SrsDraftOutput
+        patch_schema = FeaturePatchWithFlowchartOutput if self.include_flowchart else FeaturePatchOutput
+        system_prompt = build_srs_system_prompt(include_flowchart=self.include_flowchart)
+
         def patch_merger(prev_draft: SrsDraftOutput, patch_obj: FeaturePatchOutput) -> SrsDraftOutput:
             base_asset: FeatureAsset = state["asset"] or _hydrate_entry_defaults(prev_draft.to_feature_asset(), scope)
             merged, changed_rules, body_changed = apply_feature_patch(base_asset, patch_obj)
@@ -132,7 +140,7 @@ class SrsSynthesizer:
             state["body_changed"] = bool((state["body_changed"] if has_unconsumed else False) or body_changed)
             state["from_patch"] = True
             state["patch_retries"] += 1
-            return SrsDraftOutput.model_validate(merged.model_dump())
+            return draft_schema.model_validate(merged.model_dump())
 
         def loop_gate(draft_obj: SrsDraftOutput, turn_no: int) -> GateResult:
             from_patch = bool(state["from_patch"])
@@ -168,19 +176,19 @@ class SrsSynthesizer:
         loop = AgentLoop(
             self.provider,
             toolkit.build_registry(),
-            SrsDraftOutput,
+            draft_schema,
             loop_gate,
             max_tool_turns=explore_budget,
             max_gate_retries=critic_budget,
             require_initial_tool=has_high and explore_budget > 0,
             start_with_tools=start_with_tools,
-            patch_schema=FeaturePatchOutput,
+            patch_schema=patch_schema,
             patch_merger=patch_merger,
             can_use_patch=lambda _out: bool(state["asset"] and state["asset"].business_rules),
             is_empty_output=lambda out: not getattr(out, "sub_use_cases", None) and not getattr(out, "business_rules", None),
             truncation_retry_prompt=SRS_TRUNCATION_RETRY_PROMPT,
         )
-        loop_res = loop.run(SRS_SYSTEM_PROMPT, init_prompt, disable_initial_reasoning=direct_only)
+        loop_res = loop.run(system_prompt, init_prompt, disable_initial_reasoning=direct_only)
         asset: FeatureAsset = state["asset"] or _hydrate_entry_defaults(loop_res.output.to_feature_asset(), scope)  # type: ignore[union-attr]
         critic: CriticReport = (
             loop_res.gate_result.payload

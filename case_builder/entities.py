@@ -246,15 +246,13 @@ class ButtonLogicSpec(LLMBaseModel):
     logic: str = Field(default="", description="操作逻辑")
 
 
-class SubUseCaseSpec(LLMBaseModel):
+class SubUseCaseCoreSpec(LLMBaseModel):
     use_case_name: str = Field(description="功能用例名称")
     description: str = Field(default="", description="用例描述")
     actors: str = Field(default="", description="参与者角色")
     priority: str = Field(default="中", description="优先级: 高 | 中 | 低")
     pre_condition: str = Field(default="用户已登录并具备对应功能权限", description="前置条件")
     post_condition: str = Field(default="", description="后置条件")
-    need_flowchart: bool = Field(default=False, description="是否需要流程图")
-    flow_mermaid: str = Field(default="", description="Mermaid 流程图")
     flow_steps: List[UseCaseFlowStep] = Field(default_factory=list, description="操作流程步骤表")
     scene_type: str = Field(default="FORM", description="FORM | LIST | CUSTOM_PAGE | BACKGROUND")
     form_fields: List[FormFieldSpec] = Field(default_factory=list, description="表单字段说明")
@@ -267,14 +265,19 @@ class SubUseCaseSpec(LLMBaseModel):
     non_functional_reqs: str = Field(default="无", description="非功能性需求说明")
 
 
+class SubUseCaseSpec(SubUseCaseCoreSpec):
+    need_flowchart: bool = Field(default=False, description="是否需要流程图")
+    flow_mermaid: str = Field(default="", description="Mermaid 流程图")
+
+
 class SrsDraftOutput(LLMBaseModel):
-    """LLM output schema for SRS-only mode (`--mode srs`)."""
+    """Default Stage-1 SRS output schema (excludes Mermaid flowchart fields unless opted in)."""
 
     feature_name: str = Field(default="", description="功能名称")
     menu_path: str = Field(default="", description="菜单或访问路径")
     api_endpoint: str = Field(default="", description="绑定的 API 端点")
     summary: str = Field(default="", description="1-2句话业务功能概述")
-    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
+    sub_use_cases: List[SubUseCaseCoreSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
     access_control: Optional[AccessControlSpec] = Field(default=None, description="角色权限与数据范围")
     table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="后端库表与实体映射")
     api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="接口契约明细")
@@ -284,14 +287,26 @@ class SrsDraftOutput(LLMBaseModel):
         return FeatureAsset.model_validate(self.model_dump())
 
 
+class SrsDraftWithFlowchartOutput(SrsDraftOutput):
+    """Opt-in Stage-1 SRS output schema including Mermaid flowchart fields (`--include-flowchart`)."""
+
+    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
+
+
 class FeaturePatchOutput(LLMBaseModel):
-    """Minimal incremental patch schema used on Critic/Semantic rejection retries."""
+    """Default incremental patch schema used on Critic/Semantic rejection retries (without flowchart fields)."""
 
     summary: Optional[str] = Field(default=None, description="仅需修正功能概述时填写")
     upsert_business_rules: List[DraftBusinessRuleEntity] = Field(default_factory=list, description="按 rule_id 覆盖或新增的规则（未修改勿重复）")
     remove_rule_ids: List[str] = Field(default_factory=list, description="需删除的无效/臆造 rule_id")
-    upsert_sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅正文矛盾时填写）")
+    upsert_sub_use_cases: List[SubUseCaseCoreSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅正文矛盾时填写）")
     remove_use_case_names: List[str] = Field(default_factory=list, description="需删除的旧子用例名称")
+
+
+class FeaturePatchWithFlowchartOutput(FeaturePatchOutput):
+    """Opt-in incremental patch schema including Mermaid flowchart fields (`--include-flowchart`)."""
+
+    upsert_sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅正文矛盾时填写）")
 
 
 _SUB_USE_CASE_DEFAULT_STRS = {
@@ -363,7 +378,7 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
                 if updates:
                     merged.sub_use_cases[u_map[uk]] = existing.model_copy(update=updates)
             else:
-                copy_u = nu.model_copy(deep=True)
+                copy_u = SubUseCaseSpec.model_validate(nu.model_dump())
                 if uk:
                     u_map[uk] = len(merged.sub_use_cases)
                 merged.sub_use_cases.append(copy_u)
@@ -375,6 +390,7 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
 class FeatureAsset(SrsDraftOutput):
     """Persisted feature asset with deterministic enrichments and verification metadata."""
 
+    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
     business_rules: List[BusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")
     test_cases: List[TestCaseEntity] = Field(default_factory=list, description="端到端测试用例")
     menu_breadcrumb: str = Field(default="", description="完整多级菜单路径")

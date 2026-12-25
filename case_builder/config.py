@@ -18,6 +18,7 @@ class ProjectSection(LLMBaseModel):
     client_dir: Optional[str] = None
     framework: Optional[str] = None
     manifest_path: Optional[str] = None
+    include_flowchart: bool = False
     include_patterns: List[str] = Field(default_factory=list)
     exclude_patterns: List[str] = Field(default_factory=list)
     ignore_path_patterns: List[str] = Field(default_factory=list)
@@ -147,4 +148,5 @@ class PipelineConfig(BaseModel):
     dict_file: Optional[str] = None
     context_file: Optional[str] = None
     include_user_rules: Optional[bool] = None
+    include_flowchart: bool = False
     progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)

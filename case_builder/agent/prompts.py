@@ -4,7 +4,13 @@ from __future__ import annotations
 import json
 
 from ..context.models import UnitScope
-from ..entities import FeatureAsset, PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+from ..entities import (
+    FeatureAsset,
+    PageBehaviorPlan,
+    SrsDraftOutput,
+    SrsDraftWithFlowchartOutput,
+    Stage2TestCasesOutput,
+)
 from ..llm.schema import render_pydantic_prompt_template
 
 USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
@@ -36,10 +42,19 @@ _SHARED_EXAMPLES = {
     "business_rules[].description": "只描述一个可被锚点源码直接证实的原子行为，所含数值/默认值/提示文案须出现在锚点行中",
 }
 
-_SRS_TPL = render_pydantic_prompt_template(
-    SrsDraftOutput, exclude_fields=("dict_code",),
-    field_examples=_SHARED_EXAMPLES, indent=None,
+_SRS_TPL_NO_FLOWCHART = render_pydantic_prompt_template(
+    SrsDraftOutput,
+    exclude_fields=("dict_code",),
+    field_examples=_SHARED_EXAMPLES,
+    indent=None,
 )
+_SRS_TPL_WITH_FLOWCHART = render_pydantic_prompt_template(
+    SrsDraftWithFlowchartOutput,
+    exclude_fields=("dict_code",),
+    field_examples=_SHARED_EXAMPLES,
+    indent=None,
+)
+_SRS_TPL = _SRS_TPL_NO_FLOWCHART
 _STAGE2_TPL = render_pydantic_prompt_template(
     Stage2TestCasesOutput,
     field_examples={
@@ -50,7 +65,7 @@ _STAGE2_TPL = render_pydantic_prompt_template(
     indent=None,
 )
 
-SRS_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品需求分析师与全栈架构专家。
+_SRS_SYSTEM_PROMPT_BODY = """你是一个具备自主源码调查能力的产品需求分析师与全栈架构专家。
 你的产出物是给产品经理与测试工程师阅读的【功能需求规格说明书（SRS）】与可追溯溯源资产。
 
 【自主取证与输出规范】
@@ -64,7 +79,16 @@ SRS_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品需�
 5. 确定性主键与交互真源复用：已锁定的 `api_contracts` 与 `table_schemas` 主键原样复用；若提供了【前端真实交互按钮清单】，所有可见操作按钮须按源码原样文案归入对应子用例的 `buttons` 表（含列表查询/重置、弹窗触发、跳转与关闭按钮），**严禁**将已注释按钮或仅在脚本定义但未在模板挂载的孤儿方法列入 `buttons` 表（仅可在规则或接口备注说明未挂载）。
 
 最终输出 JSON 结构（严格遵守字段名）：
-{_SRS_TPL}"""
+"""
+
+
+def build_srs_system_prompt(*, include_flowchart: bool = False) -> str:
+    """Build Stage-1 SRS system prompt with or without Mermaid flowchart fields in the JSON template."""
+    tpl = _SRS_TPL_WITH_FLOWCHART if include_flowchart else _SRS_TPL_NO_FLOWCHART
+    return f"{_SRS_SYSTEM_PROMPT_BODY}{tpl}"
+
+
+SRS_SYSTEM_PROMPT = build_srs_system_prompt(include_flowchart=False)
 
 SRS_TRUNCATION_RETRY_PROMPT = "上轮输出被截断，请大幅精简各字段描述（保留 6~15 条核心原子规则），重新输出以 `{` 开头的完整合法 JSON。"
 
@@ -232,5 +256,6 @@ class PromptRenderer:
 
     render_stage1_user_prompt = staticmethod(render_stage1_user_prompt)
     render_stage2_prompt = staticmethod(render_stage2_prompt)
+    build_srs_system_prompt = staticmethod(build_srs_system_prompt)
     build_s1_decompose_prompt = staticmethod(build_s1_decompose_prompt)
     serialize_srs_for_stage2 = staticmethod(serialize_srs_for_stage2)

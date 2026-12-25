@@ -42,6 +42,7 @@ project:
   client_dir: web                   # 前端相对子目录（manifest 模式下未显式指定时默认锚定仓库根目录）
   framework: vue                    # generic | vue | manifest
   manifest_path: .casebuilder/entries.json  # 可选：自定义声明式入口清单相对路径
+  include_flowchart: false          # 是否在 SRS 子用例中生成 Mermaid 流程图（默认关闭，CLI 可用 --include-flowchart 开启）
   include_patterns: ["/biz/"]       # 默认入口包含关键字
   exclude_patterns: ["/demo/"]      # 默认入口排除关键字
   ignore_path_patterns:             # 图谱切片与代码搜索忽略路径/通配符

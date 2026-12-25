@@ -84,6 +84,7 @@ def _make_build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-unit-workers", type=int, default=None, help="渐进式拆解单元并发数 (下限 1，默认 4 或读取 .casebuilder.yml)")
     p.add_argument("--max-units", type=int, default=None, help="渐进式拆解最大动作单元数 (下限 2，默认 8 或读取 .casebuilder.yml)")
     p.add_argument("--no-user-rules", action="store_true", default=False, help="隔离 ~/.casebuilder/rules/*.yml")
+    p.add_argument("--include-flowchart", action="store_true", default=False, help="在 SRS 子用例中生成 Mermaid 流程图 (默认关闭)")
     return p
 
 
@@ -183,6 +184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         changed_since=getattr(args, "changed_since", None),
         dict_file=args.dict_file, context_file=args.context_file,
         include_user_rules=False if getattr(args, "no_user_rules", False) else None,
+        include_flowchart=bool(getattr(args, "include_flowchart", False)),
         progressive=progressive,
     )
     orch = PipelineOrchestrator(cfg, model_provider=provider)

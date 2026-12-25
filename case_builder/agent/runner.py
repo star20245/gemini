@@ -39,6 +39,7 @@ class FeatureRunner:
         semantic_critic: str = "strict",
         verifier_provider: Optional[IModelProvider] = None,
         include_user_rules: Optional[bool] = None,
+        include_flowchart: bool = False,
         progressive_policy: Optional[ProgressivePolicy] = None,
     ) -> None:
         self.provider = provider
@@ -48,6 +49,7 @@ class FeatureRunner:
         norm_sem = (semantic_critic or "strict").strip().lower()
         self.semantic_critic = norm_sem if norm_sem in ("strict", "warn", "off") else "strict"
         self.include_user_rules = include_user_rules
+        self.include_flowchart = bool(include_flowchart)
         self.progressive_policy = progressive_policy or ProgressivePolicy()
         self.planner = ExecutionPlanner(provider, self.progressive_policy)
         self.stage1 = SrsSynthesizer(
@@ -55,6 +57,7 @@ class FeatureRunner:
             max_steps=self.max_steps,
             max_critic_retries=self.max_critic_retries,
             include_user_rules=self.include_user_rules,
+            include_flowchart=self.include_flowchart,
         )
         self.stage2 = TestCaseSynthesizer(provider, max_workers=self.progressive_policy.max_unit_workers)
 
