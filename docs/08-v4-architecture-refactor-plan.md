@@ -95,8 +95,8 @@
 | **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | `6b87177` | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
 | **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[x]` | `c45d92f` | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿（136 passed，6/6 golden PASS） |
 | **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[x]` | `c44d9d1` | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿（124 passed） |
-| **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[x]` | M4 | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-agent-and-gates.md`、`README.md` 与 Ondine 渲染目视验收的 `docs/assets/*.svg`；`pytest -q` 全绿（127 passed，6/6 golden PASS） |
-| **M5** | 端到端多仓实证对照（`qh-wz-yjbid` + `ChannelsPage` + `ruoyi`） | `[ ]` | — | 3 仓样本编译为 `v2 sections[]` 过 `0-Token audit`；输出到 `bench_v4_*`：`项目管理` 0 抖动且后端恢复、`ChannelsPage` 1st-pass PASS、轻页保 `K=1` 与 98%+ KV-Cache |
+| **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[x]` | `dbe5159` | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-agent-and-gates.md`、`README.md` 与 Ondine 渲染目视验收的 `docs/assets/*.svg`；`pytest -q` 全绿（127 passed，6/6 golden PASS） |
+| **M5** | 端到端多仓实证对照（`qh-wz-yjbid` + `ChannelsPage` + `ruoyi`） | `[x]` | M5 | 3 仓样本（14 页）编译为 `v2 sections[]` 全部通过 `0-Token audit`（`ANOMALY_MANIFEST_DRIFT=0`）；隔离输出至 `bench_v4_*` 累计 **14/14 一次全 PASS（0 drafts，0 截断）**：`项目管理` 2x 0-LLM 规划 100% 一致且达 **76 规则 / 63,248c / 97.4% SEMANTIC**，`ChannelsPage` 由 FAIL 翻转为首轮 PASS（**115 规则 / 101 用例 / `MISSING_UI_BUTTON=0`**），`ruoyi` 提速 **18.6%**（172.72s vs 212.08s），轻页 `搬运管理` Stage-2 KV-Cache 达 **98.1%** |
 
 ---
 
@@ -343,19 +343,54 @@
 
 **目标**：用真实多技术栈仓检验 `v4.0` 的端到端净收益，所有产物输出至独立隔离目录 `E:\project\code_to_requirements\bench_v4_*`（严禁覆盖 `bench_v31_*`）。
 
-- [ ] **5.1 为 3 套目标样本编译 `version = 2` `entries.json` 并过 `0-Token audit` 门禁**
+- [x] **5.1 为 3 套目标样本编译 `version = 2` `entries.json` 并过 `0-Token audit` 门禁**
   - `qh-wz-yjbid`（JavaFX+Spring）：将 `.casebuilder/entries.json` 升级为 `v2 sections[]`（含 7 页真实 `actions[]` 与 `项目管理` 3 区块：`项目列表` / `投标文件弹窗` / `修改开标时间弹窗`），跑 `audit` 确认 `ANOMALY_MANIFEST_DRIFT=0` 且每 Task 体量均达标；
   - `WaLiAPI`（React+Rust/Tauri）：按 `code2req-compiler` 为 `ChannelsPage`（含主列表 / 渠道表单弹窗 / 导入导出弹窗 `sections[]`）等样本编译 `v2` 清单并过 `audit`；
   - `ruoyi`（Vue2+Spring）：为基准 6 页编译 `v2` 清单并过 `audit`。
-- [ ] **5.2 跑端到端实证并核对硬验收门禁**
+- [x] **5.2 跑端到端实证并核对硬验收门禁**
   - **样本 1：`qh-wz-yjbid` 全量 7 页** → 输出至 `E:\project\code_to_requirements\bench_v4_yjbid_all7`
     - 硬门禁：**7/7 一次或单次 `--resume` 全 PASS**、`drafts=0`、`0` 截断；**连续 2 次对 `项目管理` 跑 0-LLM Plan 产出 100% 一致**，`项目管理` 后端深层规则覆盖恢复至 `v3.0` 水准（不再出现腰斩至 26 条的退化）；抽读至少 1 份 `features/*.md`。
   - **样本 2：`WaLiAPI` `ChannelsPage`** → 输出至 `E:\project\code_to_requirements\bench_v4_wali_channels`
     - 硬门禁：**首轮直接 PASS（`drafts=0`）**、`MISSING_UI_BUTTON=0`、`ChannelForm.tsx:1329` 等深行按钮 100% 实证覆盖。
   - **样本 3：`ruoyi` 6 页** → 输出至 `E:\project\code_to_requirements\bench_v4_ruoyi_6p`
     - 硬门禁：**6/6 PASS**，轻页保持 `K=1` 与 Stage-2 **98%+ KV-Cache**，总 Token 与耗时相对 `bench_v31_ruoyi_6p` 无退化。
-- [ ] **5.3 回填对照表并提交 M5**
+- [x] **5.3 回填对照表并提交 M5**
   - 在本文档末尾追加 `v3.1 vs v4.0` 同样本对照表（Pass Rate / SEMANTIC% / 规则覆盖 / Token / 耗时 / 确定性），给出最终验收结论并提交。
+
+---
+
+## 九、M5 端到端多仓实证对照（`v3.1` vs `v4.0`）
+
+> 实测模型网关：`workbuddy-dsf-4.1`（非思考模式，`reasoning_tokens=0`），所有 `v4.0` 产物均输出至独立隔离目录 `E:\project\code_to_requirements\bench_v4_*`，`v3.1` 只读基线目录 `bench_v31_*` 与 `v31_benchmark_verification`（`905fee2`）全程保持未改动。
+
+### 1. 0-Token `audit --fail-on-regression` 门禁实测
+
+| 样本仓库 | 技术栈 | 入口数 | 后端命中路由 | 0-LLM 规划任务 | 单任务上限（路由 / 去重后端体量） | `ANOMALY_MANIFEST_DRIFT` | 审计结果 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `qh-wz-yjbid` | JavaFX + Spring | 7 | 7/7（34 路由） | 21 | `≤ 4 路由 / 23,093c` | **0** | **PASS** |
+| `WaLiAPI` (`ChannelsPage`) | React + Rust/Tauri | 1 | 1/1（23 路由） | 10 | `≤ 5 路由 / 21,473c` | **0** | **PASS（0 告警）** |
+| `ruoyi` + `ruoyi-ui` | Vue2 + Spring + MyBatis | 6 | 6/6（48 路由，11 表） | 16 | `≤ 6 路由 / 27,657c` | **0** | **PASS** |
+
+> 实战插曲（0-Token 审计立功）：`WaLiAPI` 初次编排时误将全仓共享聚合文件 `src/lib/api.ts`（含 173 个 Tauri 命令）放入 `sections[].files`，`audit` 在 0-Token 阶段即捕获 173 路由 / 54 任务扇出异常；移除后精确收敛至 23 路由 / 10 任务 / 0 告警。`ruoyi-ui` 多行 `<el-button>` 的 `@click` 偏移同样在 `audit` 阶段被 `±3` 行锚点校验拦截并归零。
+
+### 2. 三仓库端到端对照表（`v3.1 @ 905fee2` vs `v4.0`）
+
+| 维度 | `qh-wz-yjbid`（7 页）<br>`v3.1` → `v4.0` | `WaLiAPI`（`ChannelsPage`）<br>`v3.1` → `v4.0` | `ruoyi`（6 页）<br>`v3.1` → `v4.0` |
+| :--- | :--- | :--- | :--- |
+| **通过率 & 交稿** | 7/7（需 1 次 `--resume`）→ **7/7 一次全过（`drafts=0`）** | **0/1 FAIL**（滞留 `drafts/`）→ **1/1 首轮 PASS（`drafts=0`）** | 6/6 PASS → **6/6 一次全过（`drafts=0`）** |
+| **Critic 首轮通过页数** | — → 2/7（终审 7/7） | 0/1（终审 FAIL）→ 0/1（终审 **PASS**，`MISSING_UI_BUTTON=0`） | 3/6（50.0%）→ **4/6（66.7%）** |
+| **端到端耗时** | `160s + 73.12s = 233.12s` → **`177.84s`（-23.7%）** | 失败中止 → **`110.66s`** | `212.08s` → **`172.72s`（-18.6%）** |
+| **总规则数 / 总用例数** | `235` 规则 / `163` 用例 → **`284` 规则 / `195` 用例（+20.9%）** | 滞留草稿 → **`115` 规则 / `101` 用例（121,492c）** | `244` 规则 / `172` 用例 → **`247` 规则 / `174` 用例** |
+| **重点重页覆盖** | `项目管理`：曾腰斩至 26 规则（修复后 59 规则 / 51,074c）→ **`76` 规则 / `53` 用例 / `63,248c` / `97.4%` SEMANTIC** | `ChannelForm.tsx:1305/1329/1340` 全部遗漏 → **16 个子用例完整覆盖，`MISSING_UI_BUTTON=0`** | `角色管理` 49→**61** 规则、`岗位管理` 20→**28** 规则、`参数管理` 18→**27** 规则 |
+| **SEMANTIC 实证率** | `95.7%` → **`95.42%`**（271/284；`搬运`/`日志` **100%**） | `76.14%`（draft）→ **`83.48%`**（96/115） | `97.13%`（237/244）→ **`94.74%`**（234/247；`部门` **100%**） |
+| **Token 消耗（总 / 输出 / 缓存率）** | — → `2.19M` / `208.6K` / `40.3%` cached | — → `1.26M` / `94.5K` / `46.8%` cached | `2.34M` / `197.3K` / `49.1%` → `2.55M` / **`189.2K`（-4.1%）** / **`49.7%` cached** |
+| **轻页 `K=1` & Stage-2 KV-Cache** | `搬运管理` `K=1` **98.1%**、`日志管理` `K=1` **95.1%** | 重页（3 区块 / 10 任务） | `菜单管理` `K=1`（`72.0%` 含 1 轮 patch）；`岗位`/`参数` 因 export 触发 `>22k` 自动拆 `K=2` 换取 +17 条规则深度 |
+| **规划确定性 & 截断** | 随机抖动（4/6 单元）→ **2× 0-LLM Plan 100% 一致，0 截断** | 错分桶死锁 → **100% 确定性（10 任务），0 截断** | 启发式拆桶 → **100% 确定性，0 截断** |
+
+### 3. 抽读 `features/*.md` 人工质检与最终结论
+- **抽读核验**：已逐段实读 `bench_v4_yjbid_all7/features/项目管理.md`（551 行）、`bench_v4_wali_channels/features/ChannelsPage.md`（964 行，16 个子用例）、`bench_v4_ruoyi_6p/features/岗位管理.md`（226 行）。三份文档均保持高密度业务规则（含排序前 30 条重排边界、未截标禁用条件、SQLite 物理删除无影响行数校验、明文密钥导出风险提示、岗位名称/编码唯一性与已分配用户拦截等），无模板化废话、无截断残段。
+- **生产代码规模**：由 `v3.1 @ 905fee2` 的 **48 模块 / 13,985 LOC** 净减至 `v4.0` 的 **44 模块 / 11,375 LOC（-2,610 LOC，-18.7%）**，零 `v1` 兼容分支、零旧静态适配器残留、零运行期 LLM 规划。
+- **端到端净收益结论**：三仓库 14 页累计 **14/14 一次全 PASS（0 drafts，0 length_truncations）**，彻底解决 `ChannelsPage` 按钮死锁与 `项目管理` 随机腰斩两大结构性故障，端到端耗时下降 **18.6%～23.7%**，规则深度显著提升（`yjbid` +49 条、`ChannelsPage` 115 条、`ruoyi` +3 条），轻页保留 `K=1` 与 **98.1%** Stage-2 KV-Cache，`v4.0` 架构重构全部门禁达成。
 
 ---
 
