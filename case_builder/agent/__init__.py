@@ -1,5 +1,6 @@
 """Clean Agent runtime: SourceLedger, Toolkit, Tier-1 Critic, Tier-2 SemanticVerifier, Planner, Merger, and Runner."""
 from .critic import CriticFinding, CriticReport, run_rule_lint, verify_asset
+from .gate import VerificationGate, apply_verification_tiers, compute_verification_tiers
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult, LoopResult
 from .merger import AssetMerger
@@ -26,6 +27,9 @@ __all__ = [
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",
+    "VerificationGate",
+    "apply_verification_tiers",
+    "compute_verification_tiers",
     "run_rule_lint",
     "verify_asset",
 ]

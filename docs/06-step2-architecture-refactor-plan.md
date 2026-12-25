@@ -56,8 +56,8 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | 里程碑 | 目标范围 | 状态 | Commit | 核心验收门禁 |
 | :--- | :--- | :---: | :---: | :--- |
 | **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `ce691b1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
-| **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[x]` | `M2` | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
-| **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[ ]` | — | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
+| **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[x]` | `3dbd5ae` | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
+| **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[x]` | `M3` | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
 | **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[ ]` | — | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
 | **M5** | ⑤ `stage2.py` 后置弹性用例 + L1 `FeatureRunner` + `pipeline.py` 接线 | `[ ]` | — | 删净 `FeatureInvestigator` 与递归标志；`runner.py <= 200L`；`pipeline.py` 吸收 Git 过滤 |
 | **M6** | 机械守卫收紧 + `docs/` 同步 + 全量验收 | `[ ]` | — | 新增防回流守卫全绿；`docs/01,02,05` 同步；全量 `pytest` + 6 黄金基准 PASS |
@@ -137,14 +137,14 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：消灭 `runner.py:536-625` 的 90 行局部 `gate` 闭包，把 Tier-1 Critic + Tier-2 SemanticVerifier 封装为纯只读、可独立单测的 `VerificationGate`。
 
-- [ ] **3.1 新建 `case_builder/agent/gate.py`**
+- [x] **3.1 新建 `case_builder/agent/gate.py`**
   - 定义 `VerificationGate` 类（初始化参数：`verifier_provider`, `semantic_critic`, `include_user_rules`, `loaded_rules`）：
     - `evaluate_srs(asset: FeatureAsset, scope: UnitScope, ledger: SourceLedger, *, turn_no: int, previous_sem: Optional[SemanticVerificationResult] = None, changed_rule_ids: Optional[Set[str]] = None, recheck_body: bool = True) -> Tuple[GateResult, Optional[SemanticVerificationResult]]`
       - 内部调用 `verify_asset(..., require_test_cases=False, is_unit_scope=scope.is_unit_scoped)` 与 `SemanticEvidenceVerifier.verify(...)`。
       - 严格只读：绝不原地修改 `asset` 字段（将原 `_apply_verification_tiers` 拆为纯函数 `compute_verification_tiers(asset, sem)` 由调用方按需应用，或由 `stage1.py` 在落状态前赋予）。
       - 保留增量语义缓存复用、盲审源码原文反馈与 `allow_tools` 判定（`_CODE_DISCOVERY_CODES`）。
     - `evaluate_cases(asset: FeatureAsset, scope: UnitScope, ledger: SourceLedger) -> List[CriticFinding]`（专用于 Stage 2 用例门禁）。
-- [ ] **3.2 接入 `runner.py` 并补充独立单测**
+- [x] **3.2 接入 `runner.py` 并补充独立单测**
   - 删掉 `runner.py:536-625` 局部 `gate` 闭包，改调用 `VerificationGate`。
   - 在 `test_agent.py` 新增 `VerificationGate` 单元测试（覆盖 Tier-1 拦截、Tier-2 增量复用、盲审原文反馈、`allow_tools` 分流与只读不变性）。
   - 运行 `pytest -q` 与 6 套黄金基准全绿。
@@ -262,4 +262,5 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | 2026-12-25 | Step 1 | `e764867` | 清净私有硬编码、修复 `field_config_files`、统一共享常量、缓存 `compute_fact_clusters`、参数化 `AgentLoop`（`133 passed`, 6/6 golden PASS） |
 | 2026-12-25 | Step 1.5 | `ad9c31e` | 清净 `custom.js`/`dicCode`/`.do` 遗留默认配置，为 `fixture_legacy_extend` 补齐显式 `.casebuilder.yml`（`133 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M1 | `ce691b1` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |
-| 2026-12-25 | M2 | `pending-hash` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M2 | `3dbd5ae` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M3 | `pending-hash` | 抽离严格只读实证裁判 `VerificationGate`（`agent/gate.py`），取代 `runner.py` 局部 `gate` 闭包并补齐独立单测（`135 passed`, 6/6 golden PASS） |

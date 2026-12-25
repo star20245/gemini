@@ -23,6 +23,7 @@ from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..llm.schema import format_validation_error
 from ..utils import clamp_budget
 from .critic import CriticFinding, CriticReport, find_missing_ui_actions, verify_asset
+from .gate import VerificationGate, apply_verification_tiers
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult
 from .merger import AssetMerger
@@ -40,15 +41,6 @@ from .verifier import SemanticEvidenceVerifier, SemanticVerificationResult
 
 logger = logging.getLogger(__name__)
 ProgressivePlanCallback = Callable[[str, PageBehaviorPlan], None]
-
-_CODE_DISCOVERY_CODES = frozenset({
-    "UNOBSERVED_ANCHOR",
-    "ANCHOR_LINE_UNOBSERVED",
-    "ANCHOR_LINE_OUT_OF_RANGE",
-    "MISSING_SOURCE_ANCHOR",
-    "HIGH_ANOMALY_ALL_INFERRED",
-    "EMPTY_RULES",
-})
 
 
 class FeatureInvestigator:
@@ -74,24 +66,6 @@ class FeatureInvestigator:
         self.include_user_rules = include_user_rules
         self.progressive_policy = progressive_policy or ProgressivePolicy()
         self.planner = ProgressivePlanner(provider, self.progressive_policy)
-
-    @staticmethod
-    def _apply_verification_tiers(
-        asset: FeatureAsset,
-        sem: Optional[SemanticVerificationResult],
-    ) -> None:
-        verdict_map = {
-            (v.rule_id or "").strip().upper(): v.verdict
-            for v in (sem.verdicts if sem else [])
-        }
-        for idx, rule in enumerate(asset.business_rules, 1):
-            rid = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
-            if (rule.anchor and rule.anchor.grounding == "inferred") or "契约推演" in (rule.code_anchor or ""):
-                rule.verification_tier = "INFERRED"
-            elif verdict_map.get(rid) == "SUPPORTED":
-                rule.verification_tier = "SEMANTIC"
-            else:
-                rule.verification_tier = "ANCHOR"
 
     @staticmethod
     def _facts_from_scope(scope: UnitScope) -> PageFacts:
@@ -379,11 +353,7 @@ class FeatureInvestigator:
                 asset.test_cases = list(
                     Stage2TestCasesOutput.model_validate(s2_turn.parsed_dict).test_cases
                 )
-                s2_issues = [
-                    f
-                    for f in verify_asset(asset, scope, ledger, require_test_cases=True).findings
-                    if f.stage == "STAGE2_CASES" and f.severity == "ISSUE"
-                ]
+                s2_issues = VerificationGate.evaluate_cases(asset, scope, ledger)
                 if not s2_issues:
                     s2_last_err = ""
                     break
@@ -537,6 +507,13 @@ class FeatureInvestigator:
             state["patch_retries"] += 1
             return SrsDraftOutput.model_validate(merged.model_dump())
 
+        verification_gate = VerificationGate(
+            self.verifier_provider,
+            semantic_critic=self.semantic_critic,
+            include_user_rules=self.include_user_rules,
+            loaded_rules=loaded_rules,
+        )
+
         def gate(draft_obj: SrsDraftOutput, turn_no: int) -> GateResult:
             from_patch = bool(state["from_patch"])
             state["from_patch"] = False
@@ -548,86 +525,24 @@ class FeatureInvestigator:
                 state["changed_rules"] = None
                 state["body_changed"] = True
 
-            rep = verify_asset(asset, scope, ledger, require_test_cases=False, is_unit_scope=bool(_unit_scope or scope.is_unit_scoped))
-            sem: Optional[SemanticVerificationResult] = None
-            if rep.passed and self.semantic_critic != "off":
-                sem = SemanticEvidenceVerifier.verify(
-                    asset,
-                    ledger,
-                    self.verifier_provider,
-                    mode=self.semantic_critic,
-                    supplemental_context=scope.supplemental_context,
-                    rules=loaded_rules,
-                    route_path=scope.entry.route_path,
-                    component_path=scope.entry.component_path,
-                    include_user_rules=self.include_user_rules,
-                    previous_result=state["sem"],
-                    changed_rule_ids=state["changed_rules"],
-                    recheck_body=bool(state["body_changed"]),
-                )
-                rep.merge(sem.findings)
-                state["sem"] = sem
+            prev_sem = state["sem"]
+            gate_res, active_sem = verification_gate.evaluate_srs(
+                asset,
+                scope,
+                ledger,
+                turn_no=turn_no,
+                previous_sem=prev_sem,
+                changed_rule_ids=state["changed_rules"],
+                recheck_body=bool(state["body_changed"]),
+                is_unit_scope=bool(_unit_scope or scope.is_unit_scoped),
+            )
+            if active_sem is not prev_sem:
+                state["sem"] = active_sem
                 state["changed_rules"] = None
                 state["body_changed"] = True
-
-            self._apply_verification_tiers(asset, sem or state["sem"])
+            apply_verification_tiers(asset, active_sem)
             state["asset"] = asset
-
-            active_sem = sem or state["sem"]
-            rec = {
-                "turn": turn_no,
-                "stage": "STAGE1_SRS",
-                "passed": rep.passed,
-                "grounding_score": rep.grounding_score,
-                "semantic_verified_ratio": active_sem.verified_ratio if active_sem else None,
-                "issues": list(rep.issues),
-                "warnings": list(rep.warnings),
-                "findings": [f.model_dump() for f in rep.findings],
-            }
-            if rep.passed:
-                return GateResult(passed=True, record=rec, payload=rep)
-
-            has_code_gap = any(
-                f.severity == "ISSUE" and f.code in _CODE_DISCOVERY_CODES
-                for f in rep.findings
-            )
-            has_sem_issue = any(
-                f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION")
-                for f in rep.findings
-            )
-            retry_kind: Literal["evidence", "semantic", "default"] = "semantic" if has_sem_issue else "evidence"
-            need_tools = bool(has_code_gap or (has_sem_issue and not (sem and sem.contradicted_excerpts)))
-
-            fb = "### [Critic 门禁驳回 - 请修正以下问题]\n" + "\n".join(f"- {iss}" for iss in rep.issues)
-            if sem and sem.contradicted_excerpts:
-                fb += (
-                    "\n\n#### [盲审器核对到的磁盘源码原文（可直接据此修正，无需重复读取）]\n"
-                    + "\n".join(list(sem.contradicted_excerpts.values())[:3])
-                )
-            if sem and sem.unverifiable_clauses:
-                fb += (
-                    "\n\n#### [未证实子句缺口]\n"
-                    + "\n".join(f"- {k}: {'; '.join(v)}" for k, v in list(sem.unverifiable_clauses.items())[:5])
-                )
-            if asset.business_rules:
-                if need_tools:
-                    fb += (
-                        "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码，"
-                        "然后仅返回需要修改或删除的局部补丁 JSON（upsert_business_rules / remove_rule_ids / upsert_sub_use_cases）。"
-                    )
-                else:
-                    fb += (
-                        "\n\n【增量修正模式】请只返回需要修改或删除的局部补丁 JSON"
-                        "（upsert_business_rules / remove_rule_ids / upsert_sub_use_cases），严禁重复输出未改动的条目。"
-                    )
-            return GateResult(
-                passed=False,
-                feedback=fb,
-                allow_tools=need_tools,
-                retry_kind=retry_kind,
-                record=rec,
-                payload=rep,
-            )
+            return gate_res
 
         loop = AgentLoop(
             self.provider,

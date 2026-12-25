@@ -2011,6 +2011,114 @@ def test_agent_loop_uses_generic_default_and_custom_truncation_retry_prompt():
     assert p2.seen_prompts[1] == "CUSTOM_TRUNC_HINT"
 
 
+def test_verification_gate_tier1_tier2_incremental_cache_excerpts_allow_tools_and_readonly(tmp_path: Path):
+    """VerificationGate handles Tier-1 block/allow_tools routing, Tier-2 blind excerpts & incremental cache, Stage-2 cases, and strict immutability."""
+    from case_builder.agent.gate import VerificationGate, compute_verification_tiers
+    from case_builder.context.models import UnitScope
+    from case_builder.entities import BusinessRuleEntity, SubUseCaseSpec, TestCaseEntity
+    from case_builder.frontend import ClientEntry, UIRules
+
+    repo = _make_sample_repo(tmp_path)
+    ridx = RepoIndex(str(repo))
+    ledger = SourceLedger(str(repo), str(repo), repo_index=ridx)
+    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
+    scope = UnitScope(
+        entry=ClientEntry(entry_id="u", entry_title="用户页", route_path="/UserPage", component_path="src/pages/UserPage.tsx"),
+        ui_rules=UIRules(),
+        source_corpus="export const MAX_LEN = 200;",
+    )
+
+    # 1. Tier-1 code-discovery gap (UNOBSERVED_ANCHOR) -> passed=False, allow_tools=True, retry_kind="evidence", never calls Tier-2
+    tier2_calls: list = []
+
+    class RecordingJudge(IModelProvider):
+        def __init__(self, responses):
+            self._responses = list(responses)
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            tier2_calls.append(json.loads(messages[-1]["content"]))
+            return self._responses.pop(0)
+
+    judge = RecordingJudge([
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "MAX_LEN = 200"},
+            {"rule_id": "BR_002", "verdict": "CONTRADICTED", "reason": "源码上限为200而非201", "evidence_quote": "name.length > MAX_LEN"},
+        ]}),
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "BR_002", "verdict": "SUPPORTED", "reason": "已修正为200", "evidence_quote": "MAX_LEN = 200"},
+        ]}),
+    ])
+    gate = VerificationGate(judge, semantic_critic="strict")
+
+    bad_t1 = FeatureAsset(
+        feature_name="用户页", menu_path="/UserPage",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="保存", description="保存用户", actors="已登录用户", post_condition="落库")],
+        business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="Ghost.tsx:1-2", description="幽灵文件")],
+    )
+    snap_t1 = bad_t1.model_dump()
+    res_t1, sem_t1 = gate.evaluate_srs(bad_t1, scope, ledger, turn_no=1)
+    assert res_t1.passed is False
+    assert res_t1.allow_tools is True
+    assert res_t1.retry_kind == "evidence"
+    assert sem_t1 is None and tier2_calls == []
+    assert bad_t1.model_dump() == snap_t1  # strictly read-only
+
+    # 2. Tier-1 structural error (non-code-gap) -> allow_tools=False
+    bad_struct = FeatureAsset(
+        feature_name="用户页", menu_path="/UserPage",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="保存", description="-", actors="已登录用户", post_condition="落库")],
+        business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/pages/UserPage.tsx:1-4", description="非空")],
+    )
+    res_struct, _ = gate.evaluate_srs(bad_struct, scope, ledger, turn_no=1)
+    assert res_struct.passed is False and res_struct.allow_tools is False
+
+    # 3. Tier-2 contradiction emits verbatim disk excerpt, sets allow_tools=False + retry_kind="semantic", and stays strictly read-only
+    asset_sem = FeatureAsset(
+        feature_name="用户页", menu_path="/UserPage",
+        sub_use_cases=[SubUseCaseSpec(use_case_name="保存", description="校验用户名", actors="已登录用户", post_condition="完成")],
+        business_rules=[
+            BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/pages/UserPage.tsx:1-4", description="用户名不能为空"),
+            BusinessRuleEntity(rule_id="BR_002", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/pages/UserPage.tsx:1-4", description="上限201字符"),
+        ],
+    )
+    snap_sem = asset_sem.model_dump()
+    res_s1, sem_s1 = gate.evaluate_srs(asset_sem, scope, ledger, turn_no=1)
+    assert res_s1.passed is False
+    assert res_s1.retry_kind == "semantic"
+    assert res_s1.allow_tools is False
+    assert "盲审器核对到的磁盘源码原文" in res_s1.feedback and "MAX_LEN = 200" in res_s1.feedback
+    assert asset_sem.model_dump() == snap_sem  # verification_tier was NOT mutated in place!
+    assert sem_s1 is not None
+    assert compute_verification_tiers(asset_sem, sem_s1) == {"BR_001": "SEMANTIC", "BR_002": "ANCHOR"}
+
+    # 4. Incremental Tier-2 reuse: only BR_002 changed -> BR_001 reused from cache, only BR_002 sent to judge
+    asset_fixed = asset_sem.model_copy(deep=True)
+    asset_fixed.business_rules[1].description = "上限200字符"
+    res_s2, sem_s2 = gate.evaluate_srs(
+        asset_fixed, scope, ledger, turn_no=2,
+        previous_sem=sem_s1, changed_rule_ids={"BR_002"}, recheck_body=False,
+    )
+    assert res_s2.passed is True
+    assert len(tier2_calls) == 2
+    assert [r["rule_id"] for r in tier2_calls[1]["rules"]] == ["BR_002"]
+    assert compute_verification_tiers(asset_fixed, sem_s2) == {"BR_001": "SEMANTIC", "BR_002": "SEMANTIC"}
+
+    # 5. evaluate_cases returns only STAGE2_CASES ISSUE findings and stays read-only
+    asset_cases = asset_fixed.model_copy(deep=True)
+    asset_cases.test_cases = [
+        TestCaseEntity(
+            case_id="TC_001", type="NEGATIVE", title="伪造输入", pre_condition="已登录",
+            input_and_steps="将 loading 设为 true", expected_ui="提示错误", expected_db="无变更",
+            related_rules=["BR_999"],
+        )
+    ]
+    snap_cases = asset_cases.model_dump()
+    s2_findings = gate.evaluate_cases(asset_cases, scope, ledger)
+    assert {f.code for f in s2_findings} == {"PSEUDO_UI_INPUT", "INVALID_RULE_REF"}
+    assert asset_cases.model_dump() == snap_cases
+
+
+
 
 
 
