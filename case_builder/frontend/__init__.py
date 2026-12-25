@@ -17,6 +17,7 @@ from .manifest import (
 )
 from .models import (
     ClientEntry,
+    ClientSectionSpec,
     IClientAdapter,
     NetworkCall,
     SourceBlockSpec,
@@ -215,6 +216,7 @@ def detect_client_framework(client_root: str, manifest_path: Optional[str] = Non
 __all__ = [
     "ClientAdapterRegistry",
     "ClientEntry",
+    "ClientSectionSpec",
     "DEFAULT_MANIFEST_REL_PATH",
     "GenericClientAdapter",
     "IClientAdapter",

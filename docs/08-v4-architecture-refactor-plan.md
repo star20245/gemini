@@ -91,8 +91,8 @@
 
 | 里程碑 | 目标范围 | 状态 | Commit | 核心验收门禁 |
 | :---: | :--- | :---: | :---: | :--- |
-| **M0** | 架构设计与实施计划定稿（本文档） | `[x]` | M0 | 文档自洽完整，已提交到 `refactor/v4-compile-first` |
-| **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[ ]` | — | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿 |
+| **M0** | 架构设计与实施计划定稿（本文档） | `[x]` | `867e048` | 文档自洽完整，已提交到 `refactor/v4-compile-first` |
+| **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | M1 | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
 | **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[ ]` | — | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿 |
 | **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[ ]` | — | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿 |
 | **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[ ]` | — | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-design.md` 与 `docs/assets/*.svg`（须渲染预览确认零重叠） |
@@ -232,10 +232,10 @@
 
 **目标**：建立唯一结构化协议底座，移除 `manifest.py` 的整页 24K 提前截断，保持现有其余模块可平滑衔接至 M2。
 
-- [ ] **1.1 扩展结构化前端模型（`case_builder/frontend/models.py`）**
+- [x] **1.1 扩展结构化前端模型（`case_builder/frontend/models.py`）**
   - 新增 `ClientSectionSpec(BaseModel)`：`section_id: str`、`title: str`、`files: List[str]`、`actions: List[UIActionSpec]`、`endpoints: List[NetworkCall]`。
   - 在 `ClientEntry` 中新增 `sections: List[ClientSectionSpec] = Field(default_factory=list)`；在 `UIActionSpec` 中新增 `section_id: str = ""`（在加载期直接写入精确归属，彻底摆脱字符串前缀反推）；在 `NetworkCall` 中新增 `section_id: str = ""`。
-- [ ] **1.2 重写 `case_builder/frontend/manifest.py` 为纯 `version = 2`**
+- [x] **1.2 重写 `case_builder/frontend/manifest.py` 为纯 `version = 2`**
   - 新增 `ManifestSectionSpec(LLMBaseModel)`：`section_id`, `title`, `files`, `actions`, `endpoints`。
   - `ManifestActionSpec` 将 `container` 改为 `position: str = ""`（纯展示用）；`ManifestEntrySpec` 移除顶层 `files / actions / endpoints`，改为必填非空 `sections: List[ManifestSectionSpec]`（校验 `section_id` 唯一、跨 section `(method, path)` 互斥、禁止重复）。
   - `ClientManifest` 校验 `version == 2`（直接拒绝 `version != 2`）。
@@ -245,9 +245,9 @@
     - **移除 `not has_declared_actions` 时回退 `ui_markup.extract_markup_actions` 的逻辑**（纯预编译下按钮唯一真源就是 `section.actions`）。
   - `extract_network_calls_with_unresolved` 直接遍历 `entry.sections[].endpoints` 输出带 `section_id` 的 `NetworkCall` 列表。
   - 升级 `validate_entry_integrity` 落地第六节全部 4 条机械校验（含 `local` 按钮 `source_file ∈ section.files` 与跨区块端点互斥）。
-- [ ] **1.3 同步编译 Skill 文档**
+- [x] **1.3 同步编译 Skill 文档**
   - 更新 `skills/code2req-compiler/references/manifest-schema.md` 和 `skills/code2req-compiler/SKILL.md` 为 `version = 2` 纯嵌套 `sections[]` 规范，强调：轻页写 1 个主视图 `section`，多弹窗/多子视图重页按客观界面区块写 N 个 `section`，绝不在编译器里编造运行期 `tasks`。
-- [ ] **1.4 M1 单测与门禁**
+- [x] **1.4 M1 单测与门禁**
   - 同步更新 `case_builder/tests/test_manifest_compiler.py`（及 `golden_fixtures/fixture_manifest_desktop/.casebuilder/entries.json`）至 `version = 2`，新增测试覆盖：拒绝 `v1`、`local` 按钮 `source_file` 越出 `section.files` 拦截、跨区块重复端点拦截、`section_id` 精确传递。
   - 运行 `pytest -q` 与 `python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 全绿后提交 M1。
 

@@ -522,19 +522,23 @@ def test_manifest_auto_anchors_project_root_with_sibling_web_dir_and_audit_drift
     manifest_file = cb_dir / "entries.json"
     manifest_file.write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "orders",
                 "entry_title": "订单管理",
                 "route_path": "/orders",
                 "component_path": "tool/views/OrderView.fxml",
-                "files": ["tool/OrderCtrl.java"],
-                "endpoints": [{
-                    "method": "POST",
-                    "path": "/orders/list",
-                    "callee_name": "loadOrders",
-                    "api_file": "tool/OrderCtrl.java",
-                    "source_line": 2,
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["tool/views/OrderView.fxml", "tool/OrderCtrl.java"],
+                    "endpoints": [{
+                        "method": "POST",
+                        "path": "/orders/list",
+                        "callee_name": "loadOrders",
+                        "api_file": "tool/OrderCtrl.java",
+                        "source_line": 2,
+                    }],
                 }],
             }],
         }),
@@ -559,19 +563,23 @@ def test_manifest_auto_anchors_project_root_with_sibling_web_dir_and_audit_drift
     # Introduce drift (missing file + bad line) -> single entry still escalates to HIGH cluster & fails diff
     manifest_file.write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "orders",
                 "entry_title": "订单管理",
                 "route_path": "/orders",
                 "component_path": "tool/views/OrderView.fxml",
-                "files": ["tool/DeletedCtrl.java"],
-                "endpoints": [{
-                    "method": "POST",
-                    "path": "/orders/list",
-                    "callee_name": "loadOrders",
-                    "api_file": "tool/OrderCtrl.java",
-                    "source_line": 99,
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["tool/views/OrderView.fxml", "tool/DeletedCtrl.java"],
+                    "endpoints": [{
+                        "method": "POST",
+                        "path": "/orders/list",
+                        "callee_name": "loadOrders",
+                        "api_file": "tool/OrderCtrl.java",
+                        "source_line": 99,
+                    }],
                 }],
             }],
         }),
@@ -598,13 +606,17 @@ def test_manifest_resume_invalidates_when_entries_json_changes(tmp_path: Path):
     def _write_manifest(extra_files):
         manifest_file.write_text(
             json.dumps({
-                "version": 1,
+                "version": 2,
                 "entries": [{
                     "entry_id": "app",
                     "entry_title": "应用主页",
                     "route_path": "/app",
                     "component_path": "views/App.fxml",
-                    "files": extra_files,
+                    "sections": [{
+                        "section_id": "main",
+                        "title": "主视图",
+                        "files": ["views/App.fxml", *extra_files],
+                    }],
                 }],
             }),
             encoding="utf-8",
@@ -658,13 +670,17 @@ def test_manifest_client_dir_fallback_to_project_root_and_search_client_hint(tmp
     (tmp_path / "tool" / "MainCtrl.java").write_text("class MainCtrl { void onRun() {} }\n", encoding="utf-8")
     (tmp_path / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "main",
                 "entry_title": "主界面",
                 "route_path": "/main",
                 "component_path": "tool/views/Main.fxml",
-                "files": ["tool/MainCtrl.java"],
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["tool/views/Main.fxml", "tool/MainCtrl.java"],
+                }],
             }],
         }),
         encoding="utf-8",

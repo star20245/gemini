@@ -254,26 +254,31 @@ def test_manifest_adapter_entries_ui_blocks_endpoints_and_sandbox(tmp_path: Path
     )
     (repo / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [
                 {
                     "entry_id": "job_center",
                     "entry_title": "任务中心",
                     "route_path": "/job_center",
                     "component_path": "client/views/MainView.fxml",
-                    "files": [
-                        "client/ctrl/MainCtrl.java",
-                        "../outside/secret.txt",
-                    ],
-                    "endpoints": [
-                        {
-                            "method": "post",
-                            "path": "/api/jobs/run",
-                            "callee_name": "onRun",
-                            "api_file": "client/ctrl/MainCtrl.java",
-                            "source_line": 3,
-                        }
-                    ],
+                    "sections": [{
+                        "section_id": "main",
+                        "title": "主视图",
+                        "files": [
+                            "client/views/MainView.fxml",
+                            "client/ctrl/MainCtrl.java",
+                            "../outside/secret.txt",
+                        ],
+                        "endpoints": [
+                            {
+                                "method": "post",
+                                "path": "/api/jobs/run",
+                                "callee_name": "onRun",
+                                "api_file": "client/ctrl/MainCtrl.java",
+                                "source_line": 3,
+                            }
+                        ],
+                    }],
                 }
             ],
         }),
@@ -339,10 +344,10 @@ def test_manifest_adapter_schema_validation_and_drift_detection(tmp_path: Path):
     # Duplicate component_path fails fast
     (cb_dir / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [
-                {"entry_id": "a", "entry_title": "A", "route_path": "/a", "component_path": "ui/Home.xaml"},
-                {"entry_id": "b", "entry_title": "B", "route_path": "/b", "component_path": "ui/Home.xaml"},
+                {"entry_id": "a", "entry_title": "A", "route_path": "/a", "component_path": "ui/Home.xaml", "sections": [{"section_id": "main", "files": ["ui/Home.xaml"]}]},
+                {"entry_id": "b", "entry_title": "B", "route_path": "/b", "component_path": "ui/Home.xaml", "sections": [{"section_id": "main", "files": ["ui/Home.xaml"]}]},
             ],
         }),
         encoding="utf-8",
@@ -353,19 +358,23 @@ def test_manifest_adapter_schema_validation_and_drift_detection(tmp_path: Path):
     # Drift detection: missing file + out-of-range line + hallucinated line
     (cb_dir / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [
                 {
                     "entry_id": "home",
                     "entry_title": "首页",
                     "route_path": "/home",
                     "component_path": "ui/Home.xaml",
-                    "files": ["ui/Home.cs", "ui/Missing.cs"],
-                    "endpoints": [
-                        {"method": "POST", "path": "/orders/list", "callee_name": "LoadOrders", "api_file": "ui/Home.cs", "source_line": 7},
-                        {"method": "POST", "path": "/orders/oob", "callee_name": "Oob", "api_file": "ui/Home.cs", "source_line": 99},
-                        {"method": "POST", "path": "/orders/fake", "callee_name": "FakeCall", "api_file": "ui/Home.cs", "source_line": 2},
-                    ],
+                    "sections": [{
+                        "section_id": "main",
+                        "title": "首页",
+                        "files": ["ui/Home.xaml", "ui/Home.cs", "ui/Missing.cs"],
+                        "endpoints": [
+                            {"method": "POST", "path": "/orders/list", "callee_name": "LoadOrders", "api_file": "ui/Home.cs", "source_line": 7},
+                            {"method": "POST", "path": "/orders/oob", "callee_name": "Oob", "api_file": "ui/Home.cs", "source_line": 99},
+                            {"method": "POST", "path": "/orders/fake", "callee_name": "FakeCall", "api_file": "ui/Home.cs", "source_line": 2},
+                        ],
+                    }],
                 }
             ],
         }),
@@ -399,8 +408,8 @@ def test_non_web_ui_markup_anchors_and_fence_language():
         assert fence_language_for_path(rel) == expected_lang
 
 
-def test_manifest_adapter_fair_total_budget_and_overflow_hint(tmp_path: Path):
-    """extract_ui_rules caps total inline budget via allocate_fair_budget, ignores backend_slicing cap, and hints overflow files."""
+def test_manifest_adapter_no_premature_load_truncation(tmp_path: Path):
+    """extract_ui_rules preserves all section files untruncated at load time so per-Task projection owns 24K budgeting."""
     from case_builder.config import ProjectConfig
     from case_builder.frontend import ManifestClientAdapter
 
@@ -415,33 +424,30 @@ def test_manifest_adapter_fair_total_budget_and_overflow_hint(tmp_path: Path):
 
     (tmp_path / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "heavy",
                 "entry_title": "重型桌面页",
                 "route_path": "/heavy",
                 "component_path": "src/Main.fxml",
-                "files": extra_files,
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/Main.fxml", *extra_files],
+                }],
             }],
         }),
         encoding="utf-8",
     )
 
-    # backend_slicing.max_single_snippet_chars must NOT leak into client snippet budgeting
     cfg = ProjectConfig.model_validate({"backend_slicing": {"max_single_snippet_chars": 200}})
     adapter = ManifestClientAdapter().with_dialect_profile(cfg)
     ui = adapter.extract_ui_rules(str(tmp_path), "src/Main.fxml")
 
-    assert len(ui.source_blocks) == ManifestClientAdapter.MAX_INLINE_FILES
     assert len(ui.aggregated_components) == 17
-    total_raw_chars = 0
-    for sb in ui.source_blocks:
-        lines = (tmp_path / sb.rel_path).read_text(encoding="utf-8").splitlines()
-        total_raw_chars += sum(len(ln) + 1 for ln in lines[sb.start_line - 1:sb.end_line])
-    assert total_raw_chars <= ManifestClientAdapter.MAX_TOTAL_SNIPPET_CHARS
-    # Each of the 16 files gets ~1500 chars (well above the unrelated backend 200-char setting)
-    assert total_raw_chars > 16 * 500
-    assert any("未内联" in sn and "Comp15.java" in sn and "Comp16.java" in sn for sn in ui.raw_snippets)
+    assert len(ui.source_blocks) == 18
+    assert all(sb.truncated is False for sb in ui.source_blocks)
+    assert all(sb.end_line >= 46 for sb in ui.source_blocks)
 
 
 def test_manifest_integrity_short_token_snake_const_and_missing_api_file(tmp_path: Path):
@@ -464,22 +470,26 @@ def test_manifest_integrity_short_token_snake_const_and_missing_api_file(tmp_pat
     )
     (tmp_path / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "check",
                 "entry_title": "校验测试",
                 "route_path": "/check",
                 "component_path": "ui/View.fxml",
-                "files": ["ui/Ctrl.java"],
-                "endpoints": [
-                    # Short tail 'id' / 'do' must NOT falsely match 'void'/'valid'/'window'/'todo' on line 2
-                    {"method": "GET", "path": "/api/order/id", "api_file": "ui/Ctrl.java", "source_line": 2},
-                    {"method": "POST", "path": "/api/job/do", "api_file": "ui/Ctrl.java", "source_line": 2},
-                    # SNAKE_CASE constant GET_BID_ITEM must match /item/getBidItem on line 7 without false positive
-                    {"method": "POST", "path": "/item/getBidItem", "api_file": "ui/Ctrl.java", "source_line": 7},
-                    # source_line > 0 without api_file must be flagged
-                    {"method": "POST", "path": "/item/orphan", "source_line": 10},
-                ],
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["ui/View.fxml", "ui/Ctrl.java"],
+                    "endpoints": [
+                        # Short tail 'id' / 'do' must NOT falsely match 'void'/'valid'/'window'/'todo' on line 2
+                        {"method": "GET", "path": "/api/order/id", "api_file": "ui/Ctrl.java", "source_line": 2},
+                        {"method": "POST", "path": "/api/job/do", "api_file": "ui/Ctrl.java", "source_line": 2},
+                        # SNAKE_CASE constant GET_BID_ITEM must match /item/getBidItem on line 7 without false positive
+                        {"method": "POST", "path": "/item/getBidItem", "api_file": "ui/Ctrl.java", "source_line": 7},
+                        # source_line > 0 without api_file must be flagged
+                        {"method": "POST", "path": "/item/orphan", "source_line": 10},
+                    ],
+                }],
             }],
         }),
         encoding="utf-8",
@@ -640,8 +650,8 @@ def test_generic_adapter_tsx_dead_import_pruning_and_jsx_buttons(tmp_path: Path)
     assert "死组件按钮" not in names
 
 
-def test_manifest_adapter_extracts_markup_buttons(tmp_path: Path):
-    """ManifestClientAdapter extracts active buttons from declarative markup files (e.g. FXML/XAML)."""
+def test_manifest_adapter_uses_only_declared_section_actions(tmp_path: Path):
+    """ManifestClientAdapter trusts declared section.actions strictly and does NOT fall back to heuristic ui_markup scanning."""
     from case_builder.frontend import ManifestClientAdapter
 
     (tmp_path / ".casebuilder").mkdir()
@@ -652,20 +662,25 @@ def test_manifest_adapter_extracts_markup_buttons(tmp_path: Path):
     )
     (tmp_path / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "upload",
                 "entry_title": "传输管理",
                 "route_path": "/upload",
                 "component_path": "ui/Main.fxml",
-                "files": [],
-                "endpoints": [],
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["ui/Main.fxml"],
+                    "actions": [],
+                    "endpoints": [],
+                }],
             }],
         }),
         encoding="utf-8",
     )
     rules = ManifestClientAdapter().extract_ui_rules(str(tmp_path), "ui/Main.fxml")
-    assert [a.name for a in rules.actions if a.status == "active"] == ["上传文件夹", "返 回"]
+    assert rules.actions == []
 
 
 def test_ui_markup_void_html_tags_do_not_hide_sibling_widget_buttons():

@@ -1,4 +1,4 @@
-"""Declarative manifest client adapter reading real source entries from `.casebuilder/entries.json`."""
+"""Declarative manifest client adapter reading pure v2 `sections[]` entries from `.casebuilder/entries.json`."""
 from __future__ import annotations
 
 import hashlib
@@ -9,13 +9,20 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
-from ..languages import UI_MARKUP_EXTS, fence_language_for_path
-from ..utils import LLMBaseModel, allocate_fair_budget, is_path_within, norm_rel_path, render_numbered_lines
+from ..languages import fence_language_for_path
+from ..utils import LLMBaseModel, is_path_within, norm_rel_path, render_numbered_lines
 from ..workspace.repo_index import RepoIndex
-from . import ui_markup
-from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, UIActionSpec, UIRules
+from .models import (
+    ClientEntry,
+    ClientSectionSpec,
+    IClientAdapter,
+    NetworkCall,
+    SourceBlockSpec,
+    UIActionSpec,
+    UIRules,
+)
 
 logger = logging.getLogger(__name__)
 DEFAULT_MANIFEST_REL_PATH = ".casebuilder/entries.json"
@@ -58,8 +65,18 @@ def has_client_manifest(client_root: str, manifest_path: Optional[str] = None) -
     return bool(resolve_manifest_paths(client_root, manifest_path=manifest_path))
 
 
+def _format_action_container(section_title: str, position: str) -> str:
+    title = (section_title or "").strip()
+    pos = (position or "").strip()
+    if title and pos:
+        return f"{title} > {pos}"
+    return title or pos
+
+
 class ManifestEndpointSpec(LLMBaseModel):
-    """One declarative backend endpoint invoked by a client entry."""
+    """One declarative backend endpoint invoked by a client section."""
+
+    model_config = ConfigDict(extra="forbid")
 
     method: str = Field(default="POST")
     path: str
@@ -81,29 +98,37 @@ class ManifestEndpointSpec(LLMBaseModel):
 class ManifestWidgetRefSpec(LLMBaseModel):
     """Shared reusable component pointer (never inlined into raw_snippets; read on demand)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     tag: str = Field(default="")
     rel_path: str
     summary: str = Field(default="")
 
     @model_validator(mode="after")
     def _normalize_fields(self) -> "ManifestWidgetRefSpec":
-        self.tag, self.rel_path, self.summary = (self.tag or "").strip(), _norm_rel(self.rel_path), (self.summary or "").strip()
+        self.tag, self.rel_path, self.summary = (
+            (self.tag or "").strip(),
+            _norm_rel(self.rel_path),
+            (self.summary or "").strip(),
+        )
         if not self.rel_path:
             raise ValueError("manifest widget_ref rel_path 不能为空")
         return self
 
 
 class ManifestActionSpec(LLMBaseModel):
-    """Declarative UI action from repo pre-compilation or runtime observation."""
+    """Declarative UI action belonging to a specific UI section."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
+    position: str = Field(default="")
     handler: str = Field(default="")
     permission: str = Field(default="")
     trigger_condition: str = Field(default="")
     api_ref: str = Field(default="")
     source_file: str = Field(default="")
     source_line: int = Field(default=0, ge=0)
-    container: str = Field(default="")
     status: str = Field(default="active")
     origin: str = Field(default="local")
     widget_tag: str = Field(default="")
@@ -113,7 +138,7 @@ class ManifestActionSpec(LLMBaseModel):
         self.name = (self.name or "").strip()
         if not self.name:
             raise ValueError("manifest action name 不能为空")
-        for attr in ("handler", "permission", "trigger_condition", "api_ref", "container", "widget_tag"):
+        for attr in ("position", "handler", "permission", "trigger_condition", "api_ref", "widget_tag"):
             setattr(self, attr, (getattr(self, attr) or "").strip())
         self.source_file = _norm_rel(self.source_file)
         self.status = (self.status or "active").strip().lower()
@@ -125,42 +150,82 @@ class ManifestActionSpec(LLMBaseModel):
         return self
 
 
+class ManifestSectionSpec(LLMBaseModel):
+    """One objective UI section (main view, dialog, drawer, tab, etc.) within a page entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    section_id: str
+    title: str = Field(default="")
+    files: List[str] = Field(default_factory=list)
+    actions: List[ManifestActionSpec] = Field(default_factory=list)
+    endpoints: List[ManifestEndpointSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "ManifestSectionSpec":
+        self.section_id = (self.section_id or "").strip()
+        if not self.section_id:
+            raise ValueError("manifest section 必须提供非空的 section_id")
+        self.title = (self.title or "").strip() or self.section_id
+        self.files = [nf for nf in dict.fromkeys(_norm_rel(f) for f in self.files) if nf]
+        return self
+
+
 class ManifestEntrySpec(LLMBaseModel):
-    """One business entry declaring its real primary view, companion files, widgets, actions, and endpoints."""
+    """One business entry declaring its primary view, shared widget refs, permissions, and objective `sections[]`."""
+
+    model_config = ConfigDict(extra="forbid")
 
     entry_id: str
     entry_title: str
     route_path: str
     component_path: str
     module: str = Field(default="manifest")
-    files: List[str] = Field(default_factory=list)
     widget_refs: List[ManifestWidgetRefSpec] = Field(default_factory=list)
-    actions: List[ManifestActionSpec] = Field(default_factory=list)
     permissions: List[str] = Field(default_factory=list)
-    endpoints: List[ManifestEndpointSpec] = Field(default_factory=list)
+    sections: List[ManifestSectionSpec]
     meta: Dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _normalize_fields(self) -> "ManifestEntrySpec":
-        self.entry_id, self.entry_title, self.route_path = (self.entry_id or "").strip(), (self.entry_title or "").strip(), (self.route_path or "").strip()
-        self.component_path, self.module = _norm_rel(self.component_path), (self.module or "manifest").strip() or "manifest"
+        self.entry_id = (self.entry_id or "").strip()
+        self.entry_title = (self.entry_title or "").strip()
+        self.route_path = (self.route_path or "").strip()
+        self.component_path = _norm_rel(self.component_path)
+        self.module = (self.module or "manifest").strip() or "manifest"
         if not (self.entry_id and self.entry_title and self.route_path and self.component_path):
             raise ValueError("manifest entry 必须提供非空的 entry_id / entry_title / route_path / component_path")
-        self.files = [nf for nf in dict.fromkeys(_norm_rel(f) for f in self.files) if nf and nf != self.component_path]
+        if not self.sections:
+            raise ValueError(f"manifest entry `{self.entry_id}` 必须声明非空 sections[]")
+        seen_sids: Set[str] = set()
+        for sec in self.sections:
+            if sec.section_id in seen_sids:
+                raise ValueError(f"manifest entry `{self.entry_id}` 存在重复 section_id: {sec.section_id}")
+            seen_sids.add(sec.section_id)
         self.permissions = [p for p in dict.fromkeys((x or "").strip() for x in self.permissions) if p]
         return self
 
+    def all_section_files(self) -> List[str]:
+        """Ordered deduplicated union of companion files across all sections (excluding component_path)."""
+        return [
+            nf
+            for nf in dict.fromkeys(f for sec in self.sections for f in sec.files)
+            if nf and nf != self.component_path
+        ]
+
 
 class ClientManifest(LLMBaseModel):
-    """Root schema for `.casebuilder/entries.json` and `.casebuilder/entries/*.json`."""
+    """Root schema for `.casebuilder/entries.json` and `.casebuilder/entries/*.json` (strictly version=2)."""
 
-    version: int = Field(default=1)
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(default=2)
     entries: List[ManifestEntrySpec] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_manifest(self) -> "ClientManifest":
-        if self.version != 1:
-            raise ValueError(f"不支持的 manifest version={self.version} (当前仅支持 version=1)")
+        if self.version != 2:
+            raise ValueError(f"不支持的 manifest version={self.version} (仅支持 version=2 纯嵌套 sections[] 协议)")
         seen: Dict[str, Set[str]] = {"entry_id": set(), "route_path": set(), "component_path": set()}
         for e in self.entries:
             for field, bucket in seen.items():
@@ -172,11 +237,8 @@ class ClientManifest(LLMBaseModel):
 
 
 class ManifestClientAdapter(IClientAdapter):
-    """Framework-agnostic client adapter backed by declarative `.casebuilder/entries.json`."""
+    """Framework-agnostic client adapter backed by pure v2 declarative `.casebuilder/entries.json`."""
 
-    MAX_SNIPPET_CHARS = 24000
-    MAX_TOTAL_SNIPPET_CHARS = 24000
-    MAX_INLINE_FILES = 16
     CALLSITE_LINE_WINDOW = 3
 
     def __init__(self, dialect_profile: Optional[Any] = None, repo_index: Optional[RepoIndex] = None, manifest_path: Optional[str] = None) -> None:
@@ -230,12 +292,14 @@ class ManifestClientAdapter(IClientAdapter):
                 raise ValueError(f"无法读取或解析清单文件 {full}: {exc}") from exc
             if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
                 raise ValueError(f"清单文件 {full} 顶层必须是含 entries 数组的 JSON 对象")
-            if data.get("version", 1) != 1:
-                raise ValueError(f"清单文件 {full} 不支持的 manifest version={data.get('version')} (当前仅支持 version=1)")
+            if data.get("version") != 2:
+                raise ValueError(
+                    f"清单文件 {full} 不支持的 manifest version={data.get('version')!r} (仅支持 version=2 纯嵌套 sections[] 协议)"
+                )
             merged_entries.extend(data["entries"])
             hasher.update(raw_text.encode("utf-8"))
 
-        manifest, fp = ClientManifest.model_validate({"version": 1, "entries": merged_entries}), hasher.hexdigest()[:12]
+        manifest, fp = ClientManifest.model_validate({"version": 2, "entries": merged_entries}), hasher.hexdigest()[:12]
         with self._lock:
             self._manifest_cache[cache_key] = (sig, manifest, fp)
         return manifest, fp
@@ -257,6 +321,36 @@ class ManifestClientAdapter(IClientAdapter):
         cand = os.path.normpath(os.path.join(client_abs, norm))
         return cand if is_path_within(client_abs, cand) else None
 
+    @staticmethod
+    def _to_ui_action(sec: ManifestSectionSpec, act: ManifestActionSpec) -> UIActionSpec:
+        return UIActionSpec(
+            name=act.name,
+            handler=act.handler,
+            permission=act.permission,
+            trigger_condition=act.trigger_condition,
+            api_ref=act.api_ref,
+            source_file=act.source_file,
+            source_line=act.source_line,
+            container=_format_action_container(sec.title, act.position),
+            section_id=sec.section_id,
+            status=act.status,
+            origin=act.origin,
+            widget_tag=act.widget_tag,
+        )
+
+    @classmethod
+    def _to_network_call(cls, client_root: str, sec: ManifestSectionSpec, ep: ManifestEndpointSpec) -> NetworkCall:
+        api_file = ep.api_file if (ep.api_file and cls._safe_abs(client_root, ep.api_file)) else ""
+        return NetworkCall(
+            method=ep.method,
+            path=ep.path,
+            callee_name=ep.callee_name,
+            api_file=api_file,
+            source_line=ep.source_line,
+            source="manifest",
+            section_id=sec.section_id,
+        )
+
     def content_fingerprint(self, client_root: str) -> str:
         _, fp = self._load_manifest(client_root)
         return fp
@@ -267,14 +361,29 @@ class ManifestClientAdapter(IClientAdapter):
         if manifest is None:
             logger.warning("[ManifestClientAdapter] 未找到清单文件 %s (root=%s)", self._effective_manifest_rel(), os.path.abspath(client_root))
             return []
-        return [
-            ClientEntry(
-                entry_id=item.entry_id, entry_title=item.entry_title, route_path=item.route_path,
-                component_path=item.component_path, module=item.module,
-                consumed_components=list(item.files), meta=dict(item.meta),
-            )
-            for item in manifest.entries
-        ]
+        entries: List[ClientEntry] = []
+        for item in manifest.entries:
+            sections = [
+                ClientSectionSpec(
+                    section_id=sec.section_id,
+                    title=sec.title,
+                    files=[rel for rel in sec.files if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)],
+                    actions=[self._to_ui_action(sec, act) for act in sec.actions],
+                    endpoints=[self._to_network_call(client_root, sec, ep) for ep in sec.endpoints],
+                )
+                for sec in item.sections
+            ]
+            entries.append(ClientEntry(
+                entry_id=item.entry_id,
+                entry_title=item.entry_title,
+                route_path=item.route_path,
+                component_path=item.component_path,
+                module=item.module,
+                consumed_components=item.all_section_files(),
+                sections=sections,
+                meta=dict(item.meta),
+            ))
+        return entries
 
     def extract_ui_rules(self, client_root: str, component_path: str) -> UIRules:
         rules = UIRules()
@@ -282,8 +391,12 @@ class ManifestClientAdapter(IClientAdapter):
         if entry is None:
             return rules
 
-        valid_extra = [rel for rel in entry.files if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)]
+        valid_extra = [
+            rel for rel in entry.all_section_files()
+            if (full := self._safe_abs(client_root, rel)) and os.path.isfile(full)
+        ]
         rules.aggregated_components = valid_extra
+
         seen_wr: Set[str] = set()
         for wr in entry.widget_refs:
             full_w = self._safe_abs(client_root, wr.rel_path)
@@ -296,43 +409,39 @@ class ManifestClientAdapter(IClientAdapter):
                 lc = len(w_lines) if w_lines is not None else 0
             rules.widget_refs.append({
                 "tag": wr.tag or os.path.splitext(os.path.basename(wr.rel_path))[0],
-                "rel_path": wr.rel_path, "lines": str(lc or ""), "summary": wr.summary,
+                "rel_path": wr.rel_path,
+                "lines": str(lc or ""),
+                "summary": wr.summary,
             })
 
-        has_declared_actions = bool(entry.actions)
-        if has_declared_actions:
-            rules.actions = [UIActionSpec(**act.model_dump()) for act in entry.actions]
+        # Pure pre-compiled ground truth: strictly collect declared actions from sections[] (no markup heuristic fallback)
+        rules.actions = [
+            self._to_ui_action(sec, act)
+            for sec in entry.sections
+            for act in sec.actions
+        ]
 
+        # Do NOT prematurely truncate page-wide files to 24K at load time;
+        # per-Task 24K fair-budget rendering is handled when projecting each Task.
         ordered_files = [(entry.component_path, "主入口源码"), *((rel, "关联源码") for rel in valid_extra)]
-        loaded: List[Tuple[str, str, List[str]]] = []
-        needs: Dict[str, int] = {}
-        for rel, title in ordered_files[: self.MAX_INLINE_FILES]:
+        for rel, title in ordered_files:
             full = self._safe_abs(client_root, rel)
             lines = self._read_lines(full) if (full and os.path.isfile(full)) else None
             if not lines:
                 continue
-            loaded.append((rel, title, lines))
-            needs[rel] = min(self.MAX_SNIPPET_CHARS, sum(len(ln) + 7 for ln in lines))
-
-        budgets = allocate_fair_budget(needs, self.MAX_TOTAL_SNIPPET_CHARS)
-        _markup_exts = (*UI_MARKUP_EXTS, ".html", ".vue", ".svelte", ".astro")
-        perm_dirs = list(getattr(getattr(self.dialect_profile, "ui_extraction", None), "permission_directives", None) or [])
-        for rel, title, lines in loaded:
-            if not has_declared_actions and rel.lower().endswith(_markup_exts):
-                rules.actions.extend(ui_markup.extract_markup_actions(
-                    "\n".join(lines), rel_path=rel, line_offset=1, permission_directives=perm_dirs, origin="local",
-                ))
-            budget = max(1, budgets.get(rel, self.MAX_SNIPPET_CHARS))
-            snippet, actual_end, truncated = render_numbered_lines(
-                lines, start_line=1, char_budget=budget,
-                truncation_hint="// ... (已截断，可按证据地图符号行号用 read_code_lines 定向补读)",
-            )
+            unbounded_budget = max(1, sum(len(ln) + 12 for ln in lines) + 64)
+            snippet, actual_end, truncated = render_numbered_lines(lines, start_line=1, char_budget=unbounded_budget)
             lang = fence_language_for_path(rel)
             rendered = f"### {title} ({rel})\n```{lang}\n{snippet}\n```"
             rules.raw_snippets.append(rendered)
             rules.source_blocks.append(SourceBlockSpec(
-                rel_path=rel, title=title, lang=lang, start_line=1, end_line=actual_end,
-                truncated=truncated, rendered_snippet=rendered,
+                rel_path=rel,
+                title=title,
+                lang=lang,
+                start_line=1,
+                end_line=actual_end,
+                truncated=truncated,
+                rendered_snippet=rendered,
             ))
 
         perms = list(entry.permissions)
@@ -340,12 +449,6 @@ class ManifestClientAdapter(IClientAdapter):
             if act.status == "active" and act.permission and act.permission not in perms:
                 perms.append(act.permission)
         rules.permissions = perms
-
-        if len(ordered_files) > self.MAX_INLINE_FILES:
-            omitted = [rel for rel, _ in ordered_files[self.MAX_INLINE_FILES:]]
-            rules.raw_snippets.append(
-                f"<!-- 另有 {len(omitted)} 个关联源码文件未内联 ({', '.join(omitted[:5])}{'...' if len(omitted) > 5 else ''})，请按证据地图用 read_code_lines 定向补读 -->"
-            )
         return rules
 
     def extract_network_calls_with_unresolved(self, client_root: str, component_path: str) -> Tuple[List[NetworkCall], Dict[str, List[str]]]:
@@ -354,13 +457,14 @@ class ManifestClientAdapter(IClientAdapter):
             return [], {}
         calls: List[NetworkCall] = []
         seen: Set[str] = set()
-        for ep in entry.endpoints:
-            api_file = ep.api_file if (ep.api_file and self._safe_abs(client_root, ep.api_file)) else ""
-            key = f"{ep.method}:{ep.path}:{api_file}:{ep.source_line}:{ep.callee_name}"
-            if key in seen:
-                continue
-            seen.add(key)
-            calls.append(NetworkCall(method=ep.method, path=ep.path, callee_name=ep.callee_name, api_file=api_file, source_line=ep.source_line, source="manifest"))
+        for sec in entry.sections:
+            for ep in sec.endpoints:
+                nc = self._to_network_call(client_root, sec, ep)
+                key = f"{nc.method}:{nc.path}:{nc.api_file}:{nc.source_line}:{nc.callee_name}:{nc.section_id}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                calls.append(nc)
         return calls, {}
 
     @staticmethod
@@ -375,7 +479,7 @@ class ManifestClientAdapter(IClientAdapter):
         return len(tok_compact) >= 4 and tok_compact in window_compact
 
     def validate_entry_integrity(self, client_root: str, component_path: str) -> List[str]:
-        """Deterministic drift & anti-hallucination verification against disk source files."""
+        """Deterministic v2 drift, section-ownership, endpoint-exclusivity, and anchor verification."""
         entry = self._find_entry(client_root, component_path)
         if entry is None:
             return [f"清单中未找到入口 `{_norm_rel(component_path)}`"]
@@ -413,29 +517,73 @@ class ManifestClientAdapter(IClientAdapter):
                 return
             if not tokens:
                 return
-            lo, hi = max(0, line_no - 1 - self.CALLSITE_LINE_WINDOW), min(len(lines), line_no + self.CALLSITE_LINE_WINDOW)
+            lo = max(0, line_no - 1 - self.CALLSITE_LINE_WINDOW)
+            hi = min(len(lines), line_no + self.CALLSITE_LINE_WINDOW)
             window_low = "\n".join(lines[lo:hi]).lower()
             window_compact = _ALNUM_RE.sub("", window_low)
             if not any(self._token_matches_window(tok, window_low, window_compact) for tok in tokens):
                 issues.append(f"{label}声明{loc_desc} `{rel_file}:{line_no}` 附近未匹配到{tok_desc} ({', '.join(tokens[:2])})")
 
+        # 2. File existence & sandbox checks
         _check_file(entry.component_path, "主入口")
-        for rel in entry.files:
-            _check_file(rel, "关联")
         for wr in entry.widget_refs:
             _check_file(wr.rel_path, f"共用组件 `{wr.tag or wr.rel_path}` 的 ")
 
-        for ep in entry.endpoints:
-            non_param = [s for s in ep.path.strip("/").split("/") if s and not s.startswith((":", "{", "$"))]
-            tail = non_param[-1] if non_param else ""
-            tokens = [tok.lower() for tok in (ep.callee_name, ep.path, tail) if tok and len(tok) >= 2]
-            _check_anchor(f"端点 `{ep.method} {ep.path}` ", "api_file", ep.api_file, ep.source_line, tokens, "调用点", "符号或路径片段")
+        ep_owner: Dict[Tuple[str, str], str] = {}
+        for sec in entry.sections:
+            for rel in sec.files:
+                _check_file(rel, f"区块 `{sec.section_id}` 关联")
 
-        for act in entry.actions:
-            if act.status == "active" and ("{{" in act.name or "}}" in act.name):
-                issues.append(f"操作按钮 `{act.name}` 保留了模板插值占位符（会导致下游按钮门禁跳过），请改为可读业务名称并保留真实 handler/source_line")
-            handler_sym = re.split(r"[\s(]", act.handler, maxsplit=1)[0].strip().split(".")[-1] if act.handler else ""
-            name_parts = [p.strip() for p in act.name.split("/") if p.strip()]
-            tokens = [t.lower() for t in dict.fromkeys((act.name, *name_parts, handler_sym, act.permission, act.widget_tag)) if t and len(t) >= 2]
-            _check_anchor(f"操作按钮 `{act.name}` ", "source_file", act.source_file, act.source_line, tokens, "位置", "文案或句柄")
+            # 4. Cross-section endpoint mutual exclusion & anchor check
+            for ep in sec.endpoints:
+                ep_key = (ep.method.upper(), ep.path)
+                prev_sec = ep_owner.get(ep_key)
+                if prev_sec is not None and prev_sec != sec.section_id:
+                    issues.append(
+                        f"端点 `{ep.method} {ep.path}` 在区块 `{prev_sec}` 与 `{sec.section_id}` 重复声明"
+                        "（同一入口内不同区块的端点必须严格互斥）"
+                    )
+                else:
+                    ep_owner[ep_key] = sec.section_id
+                non_param = [s for s in ep.path.strip("/").split("/") if s and not s.startswith((":", "{", "$"))]
+                tail = non_param[-1] if non_param else ""
+                tokens = [tok.lower() for tok in (ep.callee_name, ep.path, tail) if tok and len(tok) >= 2]
+                _check_anchor(
+                    f"区块 `{sec.section_id}` 端点 `{ep.method} {ep.path}` ",
+                    "api_file",
+                    ep.api_file,
+                    ep.source_line,
+                    tokens,
+                    "调用点",
+                    "符号或路径片段",
+                )
+
+            # 3. Action section-ownership & anchor closure
+            allowed_files = set(sec.files) | {entry.component_path}
+            for act in sec.actions:
+                if act.origin == "local" and act.source_file and act.source_file not in allowed_files:
+                    issues.append(
+                        f"区块 `{sec.section_id}` 操作按钮 `{act.name}` 的 source_file=`{act.source_file}` "
+                        "不在该区块 files[] 或主入口 component_path 范围内"
+                    )
+                if act.status == "active" and ("{{" in act.name or "}}" in act.name):
+                    issues.append(
+                        f"操作按钮 `{act.name}` 保留了模板插值占位符（会导致下游按钮门禁跳过），请改为可读业务名称并保留真实 handler/source_line"
+                    )
+                handler_sym = re.split(r"[\s(]", act.handler, maxsplit=1)[0].strip().split(".")[-1] if act.handler else ""
+                name_parts = [p.strip() for p in act.name.split("/") if p.strip()]
+                tokens = [
+                    t.lower()
+                    for t in dict.fromkeys((act.name, *name_parts, handler_sym, act.permission, act.widget_tag))
+                    if t and len(t) >= 2
+                ]
+                _check_anchor(
+                    f"区块 `{sec.section_id}` 操作按钮 `{act.name}` ",
+                    "source_file",
+                    act.source_file,
+                    act.source_line,
+                    tokens,
+                    "位置",
+                    "文案或句柄",
+                )
         return issues

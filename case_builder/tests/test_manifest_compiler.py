@@ -43,57 +43,62 @@ def test_manifest_declared_actions_widgets_permissions_and_drift_gate(tmp_path: 
     )
 
     manifest = {
-        "version": 1,
+        "version": 2,
         "entries": [{
             "entry_id": "catalog",
             "entry_title": "资产目录",
             "route_path": "/catalog",
             "component_path": "src/views/Catalog.vue",
-            "files": ["src/views/columns.ts"],
             "widget_refs": [{
                 "tag": "more-menu",
                 "rel_path": "src/components/MoreMenu.vue",
                 "summary": "接收 :items 数组渲染更多下拉项，通过 @command 回传父页",
             }],
             "permissions": ["catalog_view"],
-            "actions": [
-                {
-                    "name": "新建",
-                    "container": "工具栏",
-                    "handler": "openCreate",
-                    "permission": "catalog_add",
-                    "api_ref": "POST /catalog/create",
-                    "source_file": "src/views/Catalog.vue",
-                    "source_line": 4,
-                    "status": "active",
-                    "origin": "local",
-                },
-                {
-                    "name": "作废",
-                    "container": "操作列 > 更多",
-                    "handler": "handleVoid",
-                    "permission": "catalog_void",
-                    "trigger_condition": "row.status == 1",
-                    "source_file": "src/views/columns.ts",
-                    "source_line": 2,
-                    "status": "active",
-                    "origin": "widget",
-                    "widget_tag": "more-menu",
-                },
-                {
-                    "name": "动态报表导出",
-                    "container": "操作列 > 更多",
-                    "status": "active",
-                    "origin": "runtime",
-                },
-                {
-                    "name": "批量删除",
-                    "source_file": "src/views/Catalog.vue",
-                    "source_line": 5,
-                    "status": "commented",
-                    "origin": "local",
-                },
-            ],
+            "sections": [{
+                "section_id": "main_list",
+                "title": "主列表",
+                "files": ["src/views/Catalog.vue", "src/views/columns.ts"],
+                "actions": [
+                    {
+                        "name": "新建",
+                        "position": "工具栏",
+                        "handler": "openCreate",
+                        "permission": "catalog_add",
+                        "api_ref": "POST /catalog/create",
+                        "source_file": "src/views/Catalog.vue",
+                        "source_line": 4,
+                        "status": "active",
+                        "origin": "local",
+                    },
+                    {
+                        "name": "作废",
+                        "position": "操作列 > 更多",
+                        "handler": "handleVoid",
+                        "permission": "catalog_void",
+                        "trigger_condition": "row.status == 1",
+                        "source_file": "src/views/columns.ts",
+                        "source_line": 2,
+                        "status": "active",
+                        "origin": "widget",
+                        "widget_tag": "more-menu",
+                    },
+                    {
+                        "name": "动态报表导出",
+                        "position": "操作列 > 更多",
+                        "status": "active",
+                        "origin": "runtime",
+                    },
+                    {
+                        "name": "批量删除",
+                        "source_file": "src/views/Catalog.vue",
+                        "source_line": 5,
+                        "status": "commented",
+                        "origin": "local",
+                    },
+                ],
+                "endpoints": [],
+            }],
         }],
     }
     (tmp_path / ".casebuilder" / "entries.json").write_text(
@@ -103,12 +108,12 @@ def test_manifest_declared_actions_widgets_permissions_and_drift_gate(tmp_path: 
     adapter = ManifestClientAdapter()
     ui = adapter.extract_ui_rules(str(tmp_path), "src/views/Catalog.vue")
 
-    # 1. Declared actions used as ground truth (no duplicate heuristic extraction)
-    assert [(a.name, a.status, a.origin) for a in ui.actions] == [
-        ("新建", "active", "local"),
-        ("作废", "active", "widget"),
-        ("动态报表导出", "active", "runtime"),
-        ("批量删除", "commented", "local"),
+    # 1. Declared actions used as ground truth with section_id & formatted container
+    assert [(a.name, a.status, a.origin, a.section_id, a.container) for a in ui.actions] == [
+        ("新建", "active", "local", "main_list", "主列表 > 工具栏"),
+        ("作废", "active", "widget", "main_list", "主列表 > 操作列 > 更多"),
+        ("动态报表导出", "active", "runtime", "main_list", "主列表 > 操作列 > 更多"),
+        ("批量删除", "commented", "local", "main_list", "主列表"),
     ]
     # 2. Shared widget pointer preserved with summary, never inlined into raw_snippets
     assert len(ui.widget_refs) == 1
@@ -133,7 +138,7 @@ def test_manifest_declared_actions_widgets_permissions_and_drift_gate(tmp_path: 
     # 6. Drift gate catches missing widget_ref, missing source_file with line, out-of-range line, and mismatched line
     bad = json.loads(json.dumps(manifest))
     bad["entries"][0]["widget_refs"].append({"tag": "ghost-w", "rel_path": "src/components/Ghost.vue"})
-    bad["entries"][0]["actions"].extend([
+    bad["entries"][0]["sections"][0]["actions"].extend([
         {"name": "无文件有行号", "source_line": 5},
         {"name": "行号越界", "source_file": "src/views/Catalog.vue", "source_line": 999},
         {"name": "幻觉按钮", "source_file": "src/views/Catalog.vue", "source_line": 9},
@@ -305,10 +310,15 @@ def test_manifest_snippet_budget_uses_full_total_budget_for_few_files(tmp_path: 
     (tmp_path / "src" / "config.js").write_text(cfg_js, encoding="utf-8")
     (tmp_path / ".casebuilder" / "entries.json").write_text(
         json.dumps({
-            "version": 1,
+            "version": 2,
             "entries": [{
                 "entry_id": "d", "entry_title": "详情", "route_path": "/d",
-                "component_path": "src/Detail.vue", "files": ["src/config.js"],
+                "component_path": "src/Detail.vue",
+                "sections": [{
+                    "section_id": "main",
+                    "title": "主视图",
+                    "files": ["src/Detail.vue", "src/config.js"],
+                }],
             }],
         }),
         encoding="utf-8",
@@ -472,23 +482,33 @@ def test_manifest_sharded_entries_directory_and_mustache_action_gate(tmp_path: P
     shard_a = tmp_path / ".casebuilder" / "entries" / "mod_a.json"
     shard_b = tmp_path / ".casebuilder" / "entries" / "mod_b.json"
     shard_a.write_text(json.dumps({
-        "version": 1,
+        "version": 2,
         "entries": [{
             "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
             "component_path": "src/views/PageA.vue",
-            "actions": [
-                {"name": "{{ row.num }}", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
-            ],
+            "sections": [{
+                "section_id": "main",
+                "title": "主视图",
+                "files": ["src/views/PageA.vue"],
+                "actions": [
+                    {"name": "{{ row.num }}", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
+                ],
+            }],
         }],
     }, ensure_ascii=False), encoding="utf-8")
     shard_b.write_text(json.dumps({
-        "version": 1,
+        "version": 2,
         "entries": [{
             "entry_id": "page_b", "entry_title": "模块B", "route_path": "/b",
             "component_path": "src/views/PageB.vue",
-            "actions": [
-                {"name": "保存", "handler": "doSave", "source_file": "src/views/PageB.vue", "source_line": 2},
-            ],
+            "sections": [{
+                "section_id": "main",
+                "title": "主视图",
+                "files": ["src/views/PageB.vue"],
+                "actions": [
+                    {"name": "保存", "handler": "doSave", "source_file": "src/views/PageB.vue", "source_line": 2},
+                ],
+            }],
         }],
     }, ensure_ascii=False), encoding="utf-8")
 
@@ -505,23 +525,29 @@ def test_manifest_sharded_entries_directory_and_mustache_action_gate(tmp_path: P
 
     # Replacing mustache with semantic name + real handler passes drift gate cleanly
     shard_a.write_text(json.dumps({
-        "version": 1,
+        "version": 2,
         "entries": [{
             "entry_id": "page_a", "entry_title": "模块A", "route_path": "/a",
             "component_path": "src/views/PageA.vue",
-            "actions": [
-                {"name": "文件数量弹窗", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
-            ],
+            "sections": [{
+                "section_id": "main",
+                "title": "主视图",
+                "files": ["src/views/PageA.vue"],
+                "actions": [
+                    {"name": "文件数量弹窗", "handler": "openFiles", "source_file": "src/views/PageA.vue", "source_line": 2},
+                ],
+            }],
         }],
     }, ensure_ascii=False), encoding="utf-8")
     assert adapter.validate_entry_integrity(str(tmp_path), "src/views/PageA.vue") == []
 
     # Cross-file duplicate route_path is rejected on load
     shard_b.write_text(json.dumps({
-        "version": 1,
+        "version": 2,
         "entries": [{
             "entry_id": "page_b", "entry_title": "模块B", "route_path": "/a",
             "component_path": "src/views/PageB.vue",
+            "sections": [{"section_id": "main", "title": "主视图", "files": ["src/views/PageB.vue"]}],
         }],
     }, ensure_ascii=False), encoding="utf-8")
     try:
@@ -635,35 +661,135 @@ def test_apply_feature_patch_preserves_existing_lists_against_empty_schema_defau
     assert [b.name for b in merged2.sub_use_cases[0].buttons] == ["查询"]
 
 
-def test_manifest_fallback_permissions_and_this_handler_anchor(tmp_path: Path):
-    """Fallback ui_markup permissions merge into UIRules.permissions, and `this.fn()` handler passes drift gate."""
+def test_manifest_v2_rejects_v1_and_enforces_section_ownership_and_endpoint_exclusivity(tmp_path: Path):
+    """Manifest v2 rejects v1, enforces local action source_file inside section.files, blocks cross-section duplicate endpoints, and propagates section_id."""
+    import pytest
+
     (tmp_path / ".casebuilder").mkdir()
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "Fallback.vue").write_text(
-        "<template>\n  <x-button v-auth=\"'fb_export'\" @click=\"exportCsv\">导出</x-button>\n</template>\n",
+    (tmp_path / "src" / "Main.tsx").write_text(
+        "export function Main() {\n"
+        "  const onDel = () => invoke('delete_channel');\n"
+        "  return <button onClick={onDel}>删除</button>;\n"
+        "}\n",
         encoding="utf-8",
     )
-    (tmp_path / "src" / "Declared.vue").write_text(
-        "<template>\n  <x-button @click=\"doVoid(row)\">{{ dynamicLabel }}</x-button>\n</template>\n",
+    (tmp_path / "src" / "FormModal.tsx").write_text(
+        "export function FormModal() {\n"
+        "  const onSave = () => invoke('save_channel');\n"
+        "  return <button onClick={onSave}>保存</button>;\n"
+        "}\n",
         encoding="utf-8",
     )
-    (tmp_path / ".casebuilder" / "entries.json").write_text(
-        json.dumps({
-            "version": 1,
-            "entries": [
-                {"entry_id": "fb", "entry_title": "回退页", "route_path": "/fb", "component_path": "src/Fallback.vue"},
+    (tmp_path / "src" / "OtherModal.tsx").write_text(
+        "export function OtherModal() {\n"
+        "  return <button onClick={onOther}>导入</button>;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    manifest_file = tmp_path / ".casebuilder" / "entries.json"
+    adapter = ManifestClientAdapter()
+
+    # 1. Strictly reject version=1
+    manifest_file.write_text(json.dumps({
+        "version": 1,
+        "entries": [{
+            "entry_id": "c", "entry_title": "渠道", "route_path": "/c",
+            "component_path": "src/Main.tsx", "files": ["src/FormModal.tsx"],
+        }],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="version=2"):
+        adapter.discover_entries(str(tmp_path))
+
+    # 2. Strictly reject empty sections[] and duplicate section_id
+    manifest_file.write_text(json.dumps({
+        "version": 2,
+        "entries": [{
+            "entry_id": "c", "entry_title": "渠道", "route_path": "/c",
+            "component_path": "src/Main.tsx", "sections": [],
+        }],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="sections"):
+        adapter.discover_entries(str(tmp_path))
+
+    manifest_file.write_text(json.dumps({
+        "version": 2,
+        "entries": [{
+            "entry_id": "c", "entry_title": "渠道", "route_path": "/c",
+            "component_path": "src/Main.tsx",
+            "sections": [
+                {"section_id": "dup", "title": "A", "files": ["src/Main.tsx"]},
+                {"section_id": "dup", "title": "B", "files": ["src/FormModal.tsx"]},
+            ],
+        }],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="重复 section_id"):
+        adapter.discover_entries(str(tmp_path))
+
+    # 3. Clean v2 multi-section manifest propagates section_id on entries, UIActionSpec, and NetworkCall, and never falls back to ui_markup
+    clean_v2 = {
+        "version": 2,
+        "entries": [{
+            "entry_id": "channels",
+            "entry_title": "渠道管理",
+            "route_path": "/channels",
+            "component_path": "src/Main.tsx",
+            "sections": [
                 {
-                    "entry_id": "dec", "entry_title": "声明页", "route_path": "/dec", "component_path": "src/Declared.vue",
-                    "actions": [{"name": "动态作废", "handler": "this.doVoid(row)", "source_file": "src/Declared.vue", "source_line": 2}],
+                    "section_id": "main_list",
+                    "title": "主列表",
+                    "files": ["src/Main.tsx"],
+                    "actions": [{
+                        "name": "删除", "position": "操作列", "handler": "this.onDel(row)",
+                        "api_ref": "IPC delete_channel", "source_file": "src/Main.tsx", "source_line": 3,
+                    }],
+                    "endpoints": [{
+                        "method": "IPC", "path": "delete_channel", "api_file": "src/Main.tsx", "source_line": 2,
+                    }],
+                },
+                {
+                    "section_id": "form_modal",
+                    "title": "表单弹窗",
+                    "files": ["src/FormModal.tsx", "src/Main.tsx"],
+                    "actions": [{
+                        "name": "保存", "position": "弹窗底部", "handler": "onSave",
+                        "source_file": "src/FormModal.tsx", "source_line": 3,
+                    }],
+                    "endpoints": [{
+                        "method": "IPC", "path": "save_channel", "api_file": "src/FormModal.tsx", "source_line": 2,
+                    }],
                 },
             ],
-        }, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    adapter = ManifestClientAdapter()
-    fb_ui = adapter.extract_ui_rules(str(tmp_path), "src/Fallback.vue")
-    assert "fb_export" in fb_ui.permissions
-    assert adapter.validate_entry_integrity(str(tmp_path), "src/Declared.vue") == []
+        }],
+    }
+    manifest_file.write_text(json.dumps(clean_v2, ensure_ascii=False), encoding="utf-8")
+    entries = adapter.discover_entries(str(tmp_path))
+    assert len(entries) == 1
+    assert [s.section_id for s in entries[0].sections] == ["main_list", "form_modal"]
+    ui = adapter.extract_ui_rules(str(tmp_path), "src/Main.tsx")
+    assert [(a.name, a.section_id, a.container) for a in ui.actions] == [
+        ("删除", "main_list", "主列表 > 操作列"),
+        ("保存", "form_modal", "表单弹窗 > 弹窗底部"),
+    ]
+    calls, _ = adapter.extract_network_calls_with_unresolved(str(tmp_path), "src/Main.tsx")
+    assert [(c.path, c.section_id) for c in calls] == [
+        ("delete_channel", "main_list"),
+        ("save_channel", "form_modal"),
+    ]
+    assert adapter.validate_entry_integrity(str(tmp_path), "src/Main.tsx") == []
+
+    # 4. Catch local action source_file outside section.files AND cross-section duplicate (method, path)
+    bad_v2 = json.loads(json.dumps(clean_v2))
+    bad_v2["entries"][0]["sections"][0]["actions"].append({
+        "name": "导入", "handler": "onOther", "source_file": "src/OtherModal.tsx", "source_line": 2, "origin": "local",
+    })
+    bad_v2["entries"][0]["sections"][1]["endpoints"].append({
+        "method": "IPC", "path": "delete_channel", "api_file": "src/Main.tsx", "source_line": 2,
+    })
+    manifest_file.write_text(json.dumps(bad_v2, ensure_ascii=False), encoding="utf-8")
+    issues = adapter.validate_entry_integrity(str(tmp_path), "src/Main.tsx")
+    assert any("OtherModal.tsx" in m and "不在该区块 files[]" in m for m in issues)
+    assert any("delete_channel" in m and "重复声明" in m for m in issues)
 
 
 def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_noise(tmp_path: Path):
