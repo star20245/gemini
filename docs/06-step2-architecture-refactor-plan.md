@@ -55,8 +55,8 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 | 里程碑 | 目标范围 | 状态 | Commit | 核心验收门禁 |
 | :--- | :--- | :---: | :---: | :--- |
-| **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `M1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
-| **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[ ]` | — | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
+| **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `ce691b1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
+| **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[x]` | `M2` | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
 | **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[ ]` | — | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
 | **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[ ]` | — | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
 | **M5** | ⑤ `stage2.py` 后置弹性用例 + L1 `FeatureRunner` + `pipeline.py` 接线 | `[ ]` | — | 删净 `FeatureInvestigator` 与递归标志；`runner.py <= 200L`；`pipeline.py` 吸收 Git 过滤 |
@@ -109,25 +109,25 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：让 `context/` 回归 100% 纯静态上下文工程（零 Prompt、零 Git、零 `FeatureAsset`、零反向引用），并将全部 Prompt 渲染收口到 `agent/prompts.py`。
 
-- [ ] **2.1 重写 `case_builder/context/models.py`**
+- [x] **2.1 重写 `case_builder/context/models.py`**
   - 彻底删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`（不保留任何别名）。
   - 定义两个职责清晰的纯数据模型：
     - `PageFacts`（整页静态事实真源，不可变消费）：含 `entry`, `ui_rules`, `network_calls`, `backend_slices`, `anomalies`, `unresolved_api_imports`, `route_index: Dict[str, BackendSlice]`, `action_index: Dict[str, UIActionSpec]`, `dict_context_text`, `unresolved_dict_codes`, `referenced_dict_codes`, `known_roles`, `roles_text`, `menu_breadcrumb`, `menu_code`, `net_summary`, `_fact_clusters_cache`。
     - `UnitScope`（单单元投影视角，U=1 与 U=K 统一结构）：含 `unit_id`, `unit_name`, `is_unit_scoped: bool`, `entry`, `ui_rules`, `network_calls`, `backend_slices`, `anomalies`, `unresolved_api_imports`, `route_ids`, `action_ids`, `assigned_action_specs`, `frontend_focus`, `shared_context`, `sibling_units_summary`, `client_snippets_text`, `backend_slice_text`, `evidence_manifest_text`, `locked_skeleton_text`, `ui_action_skeleton_text`, `source_corpus`, `included_backend_ranges`, `supplemental_context`, `unread_index_count`, `truncated_snippet_count`, `dict_context_text`, `unresolved_dict_codes`, `referenced_dict_codes`, `known_roles`, `roles_text`, `menu_breadcrumb`, `menu_code`, `net_summary`。
   - 保留 SSOT 常量 `IMPLICIT_DIALOG_BUTTONS`、`MAX_ACTIVE_UI_BUTTONS`、`WRITE_ENDPOINT_STEMS` 与 `AnomalySignal`。
-- [ ] **2.2 净化 `case_builder/context/builder.py`**
+- [x] **2.2 净化 `case_builder/context/builder.py`**
   - 删除对 `FeatureAsset` / `AccessControlSpec` / `ApiContractEntity` 的导入与 `enrich_deterministic_appendix`（先暂迁至 `agent/merger.py::hydrate_appendix`，在 `pipeline.py` 直接调用）。
   - 删除 `_get_git_changed_files` / `_filter_entries_by_git_changes`（L276-339）及 `subprocess` 导入；将其移入 `pipeline.py`（或 `pipeline.py` 内独立私有辅助函数，消费 `ContextBuilder.extract_and_slice`）。
   - 将 `build_entry_context(entry)` 重命名为 `extract_page_facts(entry) -> PageFacts`（只提取结构化事实与预构建 `route_index` / `action_index`，不拼接 `user_prompt`）。
   - 删除 `ContextBuilder` 对 `ProgressiveProjector` 的双向耦合；提供无状态 `project_unit(facts: PageFacts, unit_plan: BehaviorUnitPlan, *, is_unit_scoped: bool, shared_context: str = "", sibling_summary: str = "") -> UnitScope`。
-- [ ] **2.3 重构 `case_builder/context/progressive.py` 为纯 `UnitProjector`**
+- [x] **2.3 重构 `case_builder/context/progressive.py` 为纯 `UnitProjector`**
   - 断掉对 `ContextBuilder` 实例的反向引用（改为显式传入 `formatter`, `normalizer`, `client_index`, `client_adapter`, `registered_routes`, `project_config`, `progressive_policy` 等轻量依赖）。
   - 删除 L553-605 的中文 Prompt 横幅与 `USER_PROMPT_TEMPLATE.format(...)` 渲染逻辑（只产出结构化 `UnitScope`）。
   - 删除 L441-475 的 5 级按钮猜测回退链：投影严格按 `unit_plan.action_ids`（强 ID）筛选活跃按钮；非活跃/全局挂载动作按 `origin` / `source_file` 保留。
-- [ ] **2.4 统一收口 `case_builder/agent/prompts.py`（`PromptRenderer`）**
+- [x] **2.4 统一收口 `case_builder/agent/prompts.py`（`PromptRenderer`）**
   - 接管 `USER_PROMPT_TEMPLATE`、整页/单元 Stage 1 User Prompt 渲染（`render_stage1_user_prompt(scope: UnitScope, *, writer_rules_text: str = "", start_with_tools: bool = True)`）、S1 拆解 Prompt（`build_s1_decompose_prompt`）、Stage 2 Prompt（`render_stage2_prompt`）与 `SRS_TRUNCATION_RETRY_PROMPT`。
   - 同步更新 `SourceLedger.from_unit_scope(scope, ...)`（取代 `from_entry_context`）及 `critic.py` / `verifier.py` / `audit.py` / 所有单测中的 `EntryContext` 引用。
-- [ ] **2.5 M2 测试与验收**
+- [x] **2.5 M2 测试与验收**
   - 确认全仓 `git grep EntryContext` 为 0 命中。
   - 运行 `pytest -q` 与 6 套黄金基准全绿。
 
@@ -261,4 +261,5 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | :--- | :--- | :--- | :--- |
 | 2026-12-25 | Step 1 | `e764867` | 清净私有硬编码、修复 `field_config_files`、统一共享常量、缓存 `compute_fact_clusters`、参数化 `AgentLoop`（`133 passed`, 6/6 golden PASS） |
 | 2026-12-25 | Step 1.5 | `ad9c31e` | 清净 `custom.js`/`dicCode`/`.do` 遗留默认配置，为 `fixture_legacy_extend` 补齐显式 `.casebuilder.yml`（`133 passed`, 6/6 golden PASS） |
-| 2026-12-25 | M1 | `pending-hash` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M1 | `ce691b1` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M2 | `pending-hash` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |

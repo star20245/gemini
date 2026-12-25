@@ -440,11 +440,11 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
         max_critic_retries=0,
     )
     orch = PipelineOrchestrator(cfg, model_provider=ProgressivePipelineProvider())
-    orig_build_ctx = orch.context.build_entry_context
+    orig_extract_facts = orch.context.extract_page_facts
 
-    def _heavy_ctx(entry):
-        ctx = orig_build_ctx(entry)
-        ctx.backend_slices = [
+    def _heavy_facts(entry):
+        facts = orig_extract_facts(entry)
+        facts.backend_slices = [
             BackendSlice(
                 route_id=f"r{i}",
                 route_method="POST",
@@ -456,13 +456,14 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
             )
             for i in range(10)
         ]
-        ctx.network_calls = [
+        facts.network_calls = [
             NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}")
-            for i, s in enumerate(ctx.backend_slices)
+            for i, s in enumerate(facts.backend_slices)
         ]
-        return ctx
+        facts.route_index = orch.context.projector.build_route_index(facts)
+        return facts
 
-    monkeypatch.setattr(orch.context, "build_entry_context", _heavy_ctx)
+    monkeypatch.setattr(orch.context, "extract_page_facts", _heavy_facts)
 
     entry = orch.scan_entries()[0]
     asset = orch.build_feature(entry)

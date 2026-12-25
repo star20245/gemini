@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from pydantic import BaseModel, Field
 
 from ..context.models import (
     IMPLICIT_DIALOG_BUTTONS,
     MAX_ACTIVE_UI_BUTTONS,
     WRITE_ENDPOINT_STEMS,
-    EntryContext,
+    PageFacts,
+    UnitScope,
 )
 from ..context.progressive import action_identity_key
 from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
@@ -148,12 +149,12 @@ def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
 
 def find_missing_ui_actions(
     asset: FeatureAsset,
-    ctx: EntryContext,
+    scope: Union[UnitScope, PageFacts],
     *,
     actions: Optional[Sequence[Any]] = None,
 ) -> List[Any]:
     """Return statically confirmed unconditional business UIActionSpec items missing from asset buttons."""
-    src_actions = ctx.ui_rules.actions if actions is None else actions
+    src_actions = scope.ui_rules.actions if actions is None else actions
     active_actions = [a for a in (src_actions or []) if a.status == "active" and (a.name or "").strip()]
     if not active_actions:
         return []
@@ -180,12 +181,12 @@ def find_missing_ui_actions(
 
 def check_missing_ui_buttons(
     asset: FeatureAsset,
-    ctx: EntryContext,
+    scope: Union[UnitScope, PageFacts],
     *,
     actions: Optional[Sequence[Any]] = None,
 ) -> List[CriticFinding]:
     """Enforce coverage of statically confirmed unconditional business UI buttons."""
-    missing_btns = find_missing_ui_actions(asset, ctx, actions=actions)
+    missing_btns = find_missing_ui_actions(asset, scope, actions=actions)
     if not missing_btns:
         return []
 
@@ -203,15 +204,16 @@ def check_missing_ui_buttons(
 
 def verify_asset(
     asset: FeatureAsset,
-    ctx: EntryContext,
+    scope: Union[UnitScope, PageFacts],
     ledger: SourceLedger,
     *,
     require_test_cases: bool = True,
-    is_unit_scope: bool = False,
+    is_unit_scope: Optional[bool] = None,
 ) -> CriticReport:
     """Run deterministic Tier-1 grounding, contract, and anti-hallucination checks."""
+    eff_unit_scope = bool(getattr(scope, "is_unit_scoped", False)) if is_unit_scope is None else bool(is_unit_scope)
     findings: List[CriticFinding] = []
-    has_high_anomalies = any(a.severity == "HIGH" for a in ctx.anomalies)
+    has_high_anomalies = any(a.severity == "HIGH" for a in scope.anomalies)
 
     # 1. Core non-empty checks
     if not asset.sub_use_cases and not asset.business_rules:
@@ -315,8 +317,8 @@ def verify_asset(
         findings.append(CriticFinding(code="HIGH_ANOMALY_ALL_INFERRED", message="存在高优先级静态盲区但全部规则均为契约推演，请先调只读工具补查真实源码。"))
 
     # 3. External backend honesty (unmatched backend must not forge backend line anchors)
-    has_matched_be = any(s.matched for s in ctx.backend_slices)
-    if ctx.backend_slices and not has_matched_be:
+    has_matched_be = any(s.matched for s in scope.backend_slices)
+    if scope.backend_slices and not has_matched_be:
         for rule in asset.business_rules:
             if rule.tier == "BACKEND_SERVICE" and re.search(BACKEND_LINE_REF_PATTERN, rule.code_anchor or ""):
                 if not any(ledger.match(r.file) is not None for r in CodeAnchor.references(rule.code_anchor or "")):
@@ -331,12 +333,12 @@ def verify_asset(
             findings.append(CriticFinding(code="INVALID_RULE_REF", stage="STAGE2_CASES", message=f"用例 {tc.case_id} 引用了不存在的规则编号: {', '.join(unknown_refs)}。"))
 
     # 5. Unresolved dictionary hallucination guard (WARNING, granular per field & rule)
-    if ctx.unresolved_dict_codes:
+    if scope.unresolved_dict_codes:
         warned_dict_keys: Set[Tuple[str, str]] = set()
         for uc in asset.sub_use_cases:
             for fld in uc.form_fields:
                 fld_txt = f"{fld.dict_code} {fld.business_rule}".strip()
-                for code in ctx.unresolved_dict_codes:
+                for code in scope.unresolved_dict_codes:
                     if (fld.dict_code == code or code in fld_txt) and HALLUCINATED_ENUM_RE.search(fld.business_rule or ""):
                         k = (code, f"field:{uc.use_case_name}:{fld.label}")
                         if k not in warned_dict_keys:
@@ -345,7 +347,7 @@ def verify_asset(
         for idx, r in enumerate(asset.business_rules, 1):
             rid = (r.rule_id or f"BR_{idx:03d}").strip()
             desc = r.description or ""
-            for code in ctx.unresolved_dict_codes:
+            for code in scope.unresolved_dict_codes:
                 if code in desc and HALLUCINATED_ENUM_RE.search(desc):
                     k = (code, f"rule:{rid}")
                     if k not in warned_dict_keys:
@@ -353,8 +355,8 @@ def verify_asset(
                         findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"规则 {rid} 引用的字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
 
     # 6. Actor grounding (WARNING, zero-hardcoding reverse corpus check including tool-read corpus)
-    corpus_lower = (ledger.get_source_corpus() or ctx.source_corpus or "").lower()
-    known_roles_lower = [r.strip().lower() for r in (ctx.known_roles or ()) if r and r.strip()]
+    corpus_lower = (ledger.get_source_corpus() or getattr(scope, "source_corpus", "") or "").lower()
+    known_roles_lower = [r.strip().lower() for r in (scope.known_roles or ()) if r and r.strip()]
     for uc in asset.sub_use_cases:
         act = (uc.actors or "").strip()
         if not act:
@@ -373,15 +375,15 @@ def verify_asset(
             break
 
     # 7. Critical write endpoints coverage (WARNING)
-    if ctx.network_calls and asset.api_contracts:
+    if scope.network_calls and asset.api_contracts:
         covered_eps = {" ".join(c.endpoint.split()).lower() for c in asset.api_contracts}
-        for nc in ctx.network_calls:
+        for nc in scope.network_calls:
             stem = (nc.path or "").strip("/").split("/")[-1].split(".")[0].lower()
             if stem in WRITE_ENDPOINT_STEMS and not any(nc.path.lower() in ep for ep in covered_eps):
                 findings.append(CriticFinding(code="MISSING_WRITE_ENDPOINT", severity="WARNING", message=f"关键写操作接口 `{nc.method} {nc.path}` 未出现在 api_contracts 中。"))
 
     # 7b. Deterministic UI button grounding (cross-stack, strictly consumes structured UIRules.actions)
-    if ctx.ui_rules.actions:
+    if scope.ui_rules.actions:
         output_btn_names = [
             (b.name or "").strip()
             for uc in asset.sub_use_cases
@@ -389,8 +391,8 @@ def verify_asset(
             if (b.name or "").strip()
         ]
         output_norms = [_norm_btn(n) for n in output_btn_names]
-        active_actions = [a for a in ctx.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
-        commented_actions = [a for a in ctx.ui_rules.actions if a.status == "commented" and (a.name or "").strip()]
+        active_actions = [a for a in scope.ui_rules.actions if a.status == "active" and (a.name or "").strip()]
+        commented_actions = [a for a in scope.ui_rules.actions if a.status == "commented" and (a.name or "").strip()]
         active_norms = [_norm_btn(a.name) for a in active_actions]
 
         # Reject commented-out buttons falsely listed as active visible buttons
@@ -405,11 +407,11 @@ def verify_asset(
                     message=f"操作按钮 `{hit}` 对应源码 `{ca.source_file}:{ca.source_line}` 中已被注释隐藏的按钮，请从 `buttons` 表中移除（如需说明可写入备注）。",
                 ))
 
-        # Full-page mode enforces all unconditional business buttons; unit mode enforces S1-assigned + api_ref-matched buttons
-        if not is_unit_scope and active_actions:
-            findings.extend(check_missing_ui_buttons(asset, ctx))
-        elif is_unit_scope and active_actions:
-            route_norm = ctx.route_normalizer or _ROUTE_NORMALIZER
+        # Full-page mode enforces all unconditional business buttons; unit mode enforces assigned_action_specs + api_ref-matched buttons
+        if not eff_unit_scope and active_actions:
+            findings.extend(check_missing_ui_buttons(asset, scope))
+        elif eff_unit_scope and active_actions:
+            route_norm = scope.route_normalizer or _ROUTE_NORMALIZER
             unit_bound_actions: List[Any] = []
             seen_bound: Set[Tuple[str, str, str, str, str, int]] = set()
 
@@ -419,17 +421,11 @@ def verify_asset(
                     seen_bound.add(k)
                     unit_bound_actions.append(act)
 
-            if ctx.assigned_action_specs:
-                for a in ctx.assigned_action_specs:
-                    if a.status == "active" and (a.name or "").strip():
-                        _add_bound(a)
-            elif ctx.assigned_action_names:
-                assigned_norms = {_norm_btn(n) for n in ctx.assigned_action_names if (n or "").strip()}
-                for a in active_actions:
-                    if _norm_btn(a.name) in assigned_norms:
-                        _add_bound(a)
+            for a in getattr(scope, "assigned_action_specs", None) or ():
+                if a.status == "active" and (a.name or "").strip():
+                    _add_bound(a)
 
-            if ctx.backend_slices:
+            if scope.backend_slices:
                 for a in active_actions:
                     if (a.api_ref or "").strip() and any(
                         route_norm.routes_match(
@@ -437,14 +433,14 @@ def verify_asset(
                             s.route_path or s.route_name or "",
                             method_b=s.route_method,
                         )
-                        for s in ctx.backend_slices
+                        for s in scope.backend_slices
                     ):
                         _add_bound(a)
             if unit_bound_actions:
-                findings.extend(check_missing_ui_buttons(asset, ctx, actions=unit_bound_actions))
+                findings.extend(check_missing_ui_buttons(asset, scope, actions=unit_bound_actions))
 
         # Warn on buttons in output not backed by any statically extracted active button
-        if active_actions and not ctx.ui_rules.unresolved_shells and output_btn_names:
+        if active_actions and not scope.ui_rules.unresolved_shells and output_btn_names:
             unverified_btns: List[str] = []
             for raw, rn in zip(output_btn_names, output_norms):
                 if rn in IMPLICIT_DIALOG_BUTTONS:

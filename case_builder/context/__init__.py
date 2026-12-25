@@ -1,4 +1,4 @@
-"""Context layer: portable project rules, lightweight prior catalog, and static entry context builder."""
+"""Context layer: portable project rules, lightweight prior catalog, static PageFacts/UnitScope, and UnitProjector."""
 from .builder import ContextBuilder, detect_anomalies
 from .catalog import (
     DictCatalog,
@@ -19,9 +19,10 @@ from .models import (
     MAX_ACTIVE_UI_BUTTONS,
     WRITE_ENDPOINT_STEMS,
     AnomalySignal,
-    EntryContext,
+    PageFacts,
+    UnitScope,
 )
-from .progressive import ProgressiveProjector
+from .progressive import UnitProjector, action_identity_key, build_action_index, normalize_action_id
 from .rules import (
     ENV_NO_USER_RULES,
     ProjectRule,
@@ -39,16 +40,19 @@ __all__ = [
     "DictDefinition",
     "DictItem",
     "ENV_NO_USER_RULES",
-    "EntryContext",
     "IMPLICIT_DIALOG_BUTTONS",
     "MAX_ACTIVE_UI_BUTTONS",
     "MenuNode",
-    "ProgressiveProjector",
+    "PageFacts",
     "ProjectRule",
     "RoleBinding",
     "RuleCondition",
     "SliceFormatter",
+    "UnitProjector",
+    "UnitScope",
     "WRITE_ENDPOINT_STEMS",
+    "action_identity_key",
+    "build_action_index",
     "detect_anomalies",
     "format_rules_prompt",
     "is_executable_kind",
@@ -57,5 +61,6 @@ __all__ = [
     "load_catalog",
     "load_rules",
     "match_rules",
+    "normalize_action_id",
     "should_include_user_rules",
 ]

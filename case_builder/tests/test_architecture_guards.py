@@ -95,8 +95,8 @@ def test_no_cross_layer_private_calls_or_text_gap_fallback():
     for fp in agent_files:
         text = fp.read_text(encoding="utf-8")
         assert "._is_write_slice" not in text, f"Cross-layer private call ._is_write_slice in {fp}"
-        assert "from ..context.builder import EntryContext" not in text, (
-            f"Agent module {fp} must import EntryContext from context.models, not context.builder"
+        assert "from ..context.builder import PageFacts" not in text and "from ..context.builder import UnitScope" not in text, (
+            f"Agent module {fp} must import PageFacts/UnitScope from context.models, not context.builder"
         )
         assert '"progressive_debug"' not in text and "'progressive_debug'" not in text, (
             f"Forbidden metadata sidechannel progressive_debug in {fp}"

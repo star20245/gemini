@@ -15,7 +15,7 @@ from ..workspace.graph_store import GraphStore
 from ..workspace.repo_index import RepoIndex
 
 if TYPE_CHECKING:
-    from ..context.models import EntryContext
+    from ..context.models import UnitScope
 
 
 class SourceLedger:
@@ -48,16 +48,16 @@ class SourceLedger:
         self._corpus_parts: List[str] = []
 
     @classmethod
-    def from_entry_context(
+    def from_unit_scope(
         cls,
-        ctx: EntryContext,
+        scope: UnitScope,
         *,
         project_root: Optional[str] = None,
         client_root: Optional[str] = None,
         repo_index: Optional[RepoIndex] = None,
         graph_store: Optional[GraphStore] = None,
     ) -> SourceLedger:
-        """Build and populate an initial SourceLedger from a static EntryContext."""
+        """Build and populate an initial SourceLedger from a static UnitScope."""
         ledger = cls(
             project_root,
             client_root,
@@ -65,7 +65,7 @@ class SourceLedger:
             graph_store=graph_store,
         )
         sb_files: Set[str] = set()
-        for sb in ctx.ui_rules.source_blocks:
+        for sb in scope.ui_rules.source_blocks:
             if not sb.rel_path:
                 continue
             sb_files.add(norm_rel_path(sb.rel_path))
@@ -75,15 +75,15 @@ class SourceLedger:
                 end_line=sb.end_line,
                 origin="initial",
             )
-        if ctx.entry.component_path and norm_rel_path(ctx.entry.component_path) not in sb_files:
-            ledger.register(ctx.entry.component_path, origin="initial")
-        for inc_file, inc_ranges in sorted(ctx.included_backend_ranges.items()):
+        if scope.entry.component_path and norm_rel_path(scope.entry.component_path) not in sb_files:
+            ledger.register(scope.entry.component_path, origin="initial")
+        for inc_file, inc_ranges in sorted(scope.included_backend_ranges.items()):
             if inc_ranges is None:
                 ledger.register(inc_file, origin="initial")
             else:
                 for s_ln, e_ln in inc_ranges:
                     ledger.register(inc_file, start_line=s_ln, end_line=e_ln, origin="initial")
-        ledger.record_corpus(ctx.source_corpus)
+        ledger.record_corpus(scope.source_corpus)
         return ledger
 
     def safe_resolve(self, file_path: str) -> Optional[str]:

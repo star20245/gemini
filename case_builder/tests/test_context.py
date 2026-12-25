@@ -86,14 +86,16 @@ def test_context_builder_end_to_end_on_generic_repo(tmp_path: Path):
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     entries = builder.scan_entries()
     assert len(entries) == 1
-    ctx = builder.build_entry_context(entries[0])
-    assert ctx.entry.route_path == "/OrdersPage"
-    assert len(ctx.network_calls) == 1
-    assert "/api/orders/create" in ctx.user_prompt
+    from case_builder.agent.prompts import render_stage1_user_prompt
+    facts = builder.extract_page_facts(entries[0])
+    scope = builder.project_unit(facts, is_unit_scoped=False)
+    assert facts.entry.route_path == "/OrdersPage"
+    assert len(facts.network_calls) == 1
+    assert "/api/orders/create" in render_stage1_user_prompt(scope)
 
 
 def _make_slice(route_id: str, method: str, path: str, ctrl_file: str, ctrl_line: int, call_tree: list, matched: bool = True):
-    from case_builder.workspace.graph_store import BackendSlice
+    from case_builder.workspace import BackendSlice
     return BackendSlice(
         route_id=route_id,
         route_name=f"{method} {path}",
@@ -107,7 +109,7 @@ def _make_slice(route_id: str, method: str, path: str, ctrl_file: str, ctrl_line
 
 
 def _make_node(depth: int, kind: str, name: str, file_path: str, start_line: int, end_line: int, code_snippet: str = ""):
-    from case_builder.workspace.graph_store import CallTreeNode
+    from case_builder.workspace import CallTreeNode
     return CallTreeNode(
         node_id=f"{file_path}:{start_line}:{name}",
         depth=depth, kind=kind, name=name,
@@ -338,29 +340,36 @@ def test_executable_methods_prioritized_over_dto_and_unit_context_isolation(tmp_
     chain1 = formatted.split("#### 链路 2：")[0]
     assert "action/MoveAction.java" in chain1
 
+    from case_builder.agent.prompts import render_stage1_user_prompt
+    from case_builder.entities import BehaviorUnitPlan
+
     entry = builder.scan_entries()[0]
-    ctx = builder.build_entry_context(entry)
-    ctx.backend_slices = [s_move, s_tree]
-    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
+    facts = builder.extract_page_facts(entry)
+    facts.backend_slices = [s_move, s_tree]
+    fact_idx = builder.projector.build_lightweight_fact_index(facts)
     assert "MoveAction.java:execute" in fact_idx
     assert "class MoveFileDto" not in fact_idx
 
-    route_index = builder.progressive.build_route_index(ctx)
+    route_index = builder.projector.build_route_index(facts)
     move_rid = next(rid for rid, sl in route_index.items() if sl.route_path == "/lib/moveFile")
-    u_ctx = builder.progressive.build_unit_context(
-        ctx,
-        unit_id="U1",
-        unit_name="文件移动",
-        route_ids=[move_rid],
-        frontend_files=["src/pages/LibPage.tsx"],
-        frontend_focus="移动弹窗",
+    u_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(
+            unit_id="U1",
+            unit_name="文件移动",
+            route_ids=[move_rid],
+            frontend_files=["src/pages/LibPage.tsx"],
+            frontend_focus="移动弹窗",
+        ),
+        is_unit_scoped=True,
         shared_context="klLibId 必填",
-        sibling_units_summary="U2:目录查询",
+        sibling_summary="U2:目录查询",
     )
-    assert len(u_ctx.backend_slices) == 1
-    assert u_ctx.backend_slices[0].route_path == "/lib/moveFile"
-    assert "业务动作单元 U1：文件移动" in u_ctx.user_prompt
-    assert "klLibId 必填" in u_ctx.user_prompt
+    assert len(u_scope.backend_slices) == 1
+    assert u_scope.backend_slices[0].route_path == "/lib/moveFile"
+    rendered = render_stage1_user_prompt(u_scope)
+    assert "业务动作单元 U1：文件移动" in rendered
+    assert "klLibId 必填" in rendered
 
 
 def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_unit(tmp_path):
@@ -393,7 +402,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
         _make_node(2, "method", "queryPage", "ExpireService.java", 40, 70, "void queryPage() { " + ("/* core business logic */ " * 15) + "}"),
         _make_node(3, "method", "firstString", "ExpireService.java", 90, 95, "String firstString() { return \"\"; }"),
     ])
-    leaf = builder.progressive.select_representative_leaf(s_expire)
+    leaf = builder.projector.select_representative_leaf(s_expire)
     assert leaf is not None and leaf.name == "queryPage"
 
     # Simulate truncated source_block ending at line 30 while callsite is at line 227
@@ -415,14 +424,13 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
     assert "过期复核" in outline and "handleExpireSubmit" in outline
 
     # Heavy unit (>6 routes) splits when total units < max_units
-    from case_builder.context.models import EntryContext
+    from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="大页", route_path="/big", component_path="src/views/BigExpire.vue"),
         ui_rules=ui,
         network_calls=[],
         backend_slices=[_make_slice(f"r{i}", "POST", f"/api/op{i}", "Ctrl.java", i + 1, []) for i in range(12)],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
     heavy_plan = PageBehaviorPlan(
         page_summary="测试",
@@ -433,7 +441,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
         ],
     )
     from case_builder.agent.planner import ProgressivePlanner
-    reconciled = ProgressivePlanner.reconcile_behavior_plan(heavy_plan, ctx)
+    reconciled = ProgressivePlanner.reconcile_behavior_plan(heavy_plan, facts)
     assert reconciled is not None
     assert len(reconciled.units) == 3
     assert all(len(u.route_ids) <= 6 for u in reconciled.units)
@@ -442,7 +450,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
 def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_path: Path):
     """RESTful prefix paths never bleed across units, same-path different-method routes never collide, and 1-cluster<=6 stays single-pass."""
     from case_builder.agent.runner import FeatureInvestigator
-    from case_builder.context.models import EntryContext
+    from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, NetworkCall, UIRules
     from case_builder.frontend.models import SourceBlockSpec
     from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
@@ -477,15 +485,14 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     assert any("apiDeletePlan" in p for p in del_ptrs), del_ptrs
     assert not any("apiCreatePlan" in p for p in del_ptrs), del_ptrs
 
-    # 2. _reconcile_behavior_plan preserves BOTH POST /kbHealth/plans and PUT /kbHealth/plans without collision
-    ctx = EntryContext(
+    # 2. reconcile_behavior_plan preserves BOTH POST /kbHealth/plans and PUT /kbHealth/plans without collision
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="方案", route_path="/plans", component_path="src/views/Plans.vue"),
         ui_rules=ui,
         network_calls=calls,
         backend_slices=[s_create, s_update, s_delete, s_list],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    route_index = builder.progressive.build_route_index(ctx)
+    route_index = builder.projector.build_route_index(facts)
     rid_by_ep = {(s.route_method, s.route_path): rid for rid, s in route_index.items()}
     plan = PageBehaviorPlan(
         page_summary="方案管理",
@@ -504,42 +511,41 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
         ],
     )
     from case_builder.agent.planner import ProgressivePlanner
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, route_index=route_index)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=route_index)
     assert rec is not None
     all_assigned = [r for u in rec.units for r in u.route_paths]
     assert "POST /kbHealth/plans" in all_assigned
     assert "PUT /kbHealth/plans" in all_assigned
     assert len(all_assigned) == 4
 
-    # 3. build_unit_context isolates U2 so POST /kbHealth/plans NEVER leaks into U2
-    u2_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U2", unit_name="列表与删除",
-        route_ids=rec.units[1].route_ids, frontend_files=["src/views/Plans.vue"],
+    # 3. project_unit isolates U2 so POST /kbHealth/plans NEVER leaks into U2
+    u2_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U2", unit_name="列表与删除", route_ids=rec.units[1].route_ids, frontend_files=["src/views/Plans.vue"]),
+        is_unit_scoped=True,
     )
-    u2_endpoints = {(s.route_method, s.route_path) for s in u2_ctx.backend_slices}
+    u2_endpoints = {(s.route_method, s.route_path) for s in u2_scope.backend_slices}
     assert u2_endpoints == {("GET", "/kbHealth/plans/list"), ("POST", "/kbHealth/plans/{id}/delete")}, u2_endpoints
 
     # 4. S0 structural cluster gate: 6 routes in 1 single controller does NOT decompose; 6 routes across 2 controllers DOES
     inv = FeatureInvestigator(None, max_steps=3, semantic_critic="off")
-    ctx_single_6 = EntryContext(
-        entry=ctx.entry, ui_rules=ui, network_calls=[],
+    facts_single_6 = PageFacts(
+        entry=facts.entry, ui_rules=ui, network_calls=[],
         backend_slices=[_make_slice(f"s{i}", "POST", f"/single/op{i}", "SingleCtrl.java", i + 1, []) for i in range(6)],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    assert not inv._should_decompose(ctx_single_6, builder)
+    assert not inv._should_decompose(facts_single_6, builder)
 
-    ctx_dual_6 = EntryContext(
-        entry=ctx.entry, ui_rules=ui, network_calls=[],
+    facts_dual_6 = PageFacts(
+        entry=facts.entry, ui_rules=ui, network_calls=[],
         backend_slices=[
             _make_slice(f"d{i}", "POST", f"/dual/op{i}", "CtrlA.java" if i < 3 else "CtrlB.java", i + 1, [])
             for i in range(6)
         ],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    assert inv._should_decompose(ctx_dual_6, builder)
+    assert inv._should_decompose(facts_dual_6, builder)
 
     # 5. Range-based dynamic backend budget scales smoothly with executable snippet volume and respects floor/ceiling
-    small_budget = builder.progressive.estimate_dynamic_backend_budget([s_create], ceiling=32_000)
+    small_budget = builder.projector.estimate_dynamic_backend_budget([s_create], ceiling=32_000)
     assert small_budget == builder.formatter.max_backend_slice_chars
     big_slices = [
         _make_slice(f"big{i}", "POST", f"/big/op{i}", "BigCtrl.java", 10, [
@@ -547,13 +553,13 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
         ])
         for i in range(6)
     ]
-    big_budget = builder.progressive.estimate_dynamic_backend_budget(big_slices, ceiling=32_000)
+    big_budget = builder.projector.estimate_dynamic_backend_budget(big_slices, ceiling=32_000)
     assert builder.formatter.max_backend_slice_chars < big_budget <= 32_000
 
 
 def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: Path):
     """Same-basename route files (Next.js route.ts / FastAPI views.py) must not collide in compute_fact_clusters."""
-    from case_builder.context.models import EntryContext
+    from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -563,19 +569,18 @@ def test_fact_clusters_use_normalized_paths_and_compact_module_labels(tmp_path: 
     s_users = _make_slice("r2", "GET", "/users/list", "app/api/users/route.ts", 5, [
         _make_node(0, "function", "GET", "app/api/users/route.ts", 5, 15, "export async function GET() {}"),
     ])
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="工作台", route_path="/home", component_path="src/pages/Home.tsx"),
         ui_rules=UIRules(),
         network_calls=[],
         backend_slices=[s_orders, s_users],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
-    clusters = builder.progressive.compute_fact_clusters(ctx)
+    clusters = builder.projector.compute_fact_clusters(facts)
     assert len(clusters) == 2
     assert ("src/pages/Home.tsx", "app/api/orders/route.ts") in clusters
     assert ("src/pages/Home.tsx", "app/api/users/route.ts") in clusters
 
-    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
+    fact_idx = builder.projector.build_lightweight_fact_index(facts)
     assert "`orders/route.ts`" in fact_idx
     assert "`users/route.ts`" in fact_idx
     assert "后端模块预聚簇" in fact_idx
@@ -605,7 +610,7 @@ def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritizatio
         _make_node(1, "function", "create_order", "orders/order_service.py", 1, 35, "def create_order(req):\n" + ("    # validate & persist order\n" * 18)),
         _make_node(2, "function", "format_ts", "common/time_util.py", 1, 4, "def format_ts(dt): return dt.isoformat()"),
     ])
-    leaf = builder.progressive.select_representative_leaf(s_two_tier)
+    leaf = builder.projector.select_representative_leaf(s_two_tier)
     assert leaf is not None and leaf.name == "create_order"
 
     # find_frontend_callsites prefers OrderView.tsx over matched_calls api_file (src/services/orderClient.ts)
@@ -618,9 +623,10 @@ def test_representative_leaf_two_tier_vs_three_tier_and_api_file_deprioritizatio
     assert ptrs and ptrs[0].startswith("`src/views/OrderView.tsx:2`"), ptrs
 
 
-def test_entry_context_structured_gap_counters(tmp_path: Path):
-    """format_backend_slices_detailed and build_unit_context track unread_index_count & truncated_snippet_count."""
-    from case_builder.context.models import EntryContext
+def test_unit_scope_structured_gap_counters(tmp_path: Path):
+    """format_backend_slices_detailed and project_unit track unread_index_count & truncated_snippet_count."""
+    from case_builder.context.models import PageFacts
+    from case_builder.entities import BehaviorUnitPlan
     from case_builder.frontend import ClientEntry, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -633,26 +639,30 @@ def test_entry_context_structured_gap_counters(tmp_path: Path):
         _make_node(2, "sql_mapper", "OrderMapper.xml", "mapper/OrderMapper.xml", 1, 100, "<select>" + ("SELECT 1;\n" * 60) + "</select>"),
     ])
 
-    # Structured counters populated on format_backend_slices_detailed and build_unit_context
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.vue"),
         ui_rules=UIRules(),
         network_calls=[],
         backend_slices=[s_big],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
     )
     _, _, unread_cnt, trunc_cnt = builder.formatter.format_backend_slices_detailed([s_big], max_slice_chars=500)
     assert unread_cnt >= 1
     assert trunc_cnt >= 2
 
-    u_ctx = builder.progressive.build_unit_context(ctx, unit_id="U1", unit_name="保存", route_ids=["R01"], frontend_files=[])
-    assert u_ctx.truncated_snippet_count >= 1
+    u_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U1", unit_name="保存", route_ids=["R01"], frontend_files=[]),
+        is_unit_scoped=True,
+    )
+    assert u_scope.truncated_snippet_count >= 1
 
 
 def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallback(tmp_path: Path, caplog):
-    """build_unit_context filters unresolved_api_imports by unit frontend usage and logs warning on empty-slice fallback."""
+    """project_unit filters unresolved_api_imports by unit frontend usage and logs warning on empty-slice fallback."""
     import logging
-    from case_builder.context.models import EntryContext
+    from case_builder.agent.prompts import render_stage1_user_prompt
+    from case_builder.context.models import PageFacts
+    from case_builder.entities import BehaviorUnitPlan
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.frontend.models import SourceBlockSpec
 
@@ -688,41 +698,42 @@ def test_unit_context_projects_unresolved_api_imports_and_warns_on_empty_fallbac
             "### 组件脚本 (src/views/ReportModal.vue)\n```javascript\nexportReport()\n```",
         ],
     )
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/views/OrderPanel.vue"),
         ui_rules=ui,
         network_calls=[],
         backend_slices=[s_order],
-        anomalies=[],
         unresolved_api_imports={
             "src/api/order.ts": ["submitOrder"],
             "src/api/report.ts": ["exportReport"],
         },
-        user_prompt="",
-        source_corpus="",
     )
 
-    u1 = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="订单提交",
-        route_ids=["R01"], frontend_files=["src/views/OrderPanel.vue"],
+    u1 = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U1", unit_name="订单提交", route_ids=["R01"], frontend_files=["src/views/OrderPanel.vue"]),
+        is_unit_scoped=True,
     )
     assert u1.unresolved_api_imports == {"src/api/order.ts": ["submitOrder"]}
     assert any(a.code == "ANOMALY_PARTIAL_API_LOSS" and "submitOrder" in a.message for a in u1.anomalies)
-    assert "exportReport" not in u1.user_prompt
+    assert "exportReport" not in render_stage1_user_prompt(u1)
 
     with caplog.at_level(logging.WARNING, logger="case_builder.context"):
-        u_miss = builder.progressive.build_unit_context(
-            ctx, unit_id="U2", unit_name="空路由无回退",
-            route_ids=["R99"], frontend_files=["src/views/OrderPanel.vue"],
+        u_miss = builder.project_unit(
+            facts,
+            BehaviorUnitPlan(unit_id="U2", unit_name="空路由无回退", route_ids=["R99"], frontend_files=["src/views/OrderPanel.vue"]),
+            is_unit_scoped=True,
         )
     assert len(u_miss.backend_slices) == 0
     assert any("保留空切片上下文" in rec.message for rec in caplog.records)
 
 
-def test_build_unit_context_handles_nested_parentheses_in_frontend_paths_and_s0_dynamic_threshold(tmp_path: Path):
+def test_project_unit_handles_nested_parentheses_in_frontend_paths_and_s0_dynamic_threshold(tmp_path: Path):
     """SourceBlockSpec.rendered_snippet isolates frontend paths with nested parentheses; S0 tag reads policy.max_routes_per_unit."""
+    from case_builder.agent.prompts import render_stage1_user_prompt
     from case_builder.config import ProgressivePolicy
-    from case_builder.context.models import EntryContext
+    from case_builder.context.models import PageFacts
+    from case_builder.entities import BehaviorUnitPlan
     from case_builder.frontend import ClientEntry, UIRules
     from case_builder.frontend.models import SourceBlockSpec
 
@@ -748,41 +759,41 @@ def test_build_unit_context_handles_nested_parentheses_in_frontend_paths_and_s0_
         ],
     )
     slices = [_make_slice(f"r{i}", "POST", f"/orders/op{i}", "OrderCtrl.java", i * 10, []) for i in range(1, 5)]
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path=p_order),
         ui_rules=ui,
         network_calls=[],
         backend_slices=slices,
-        anomalies=[],
-        unresolved_api_imports={},
-        user_prompt="",
-        source_corpus="",
     )
     builder = ContextBuilder(PipelineConfig(
         project_root=str(tmp_path),
         auto_index=False,
         progressive=ProgressivePolicy(max_routes_per_unit=3),
     ))
-    fact_idx = builder.progressive.build_lightweight_fact_index(ctx)
+    fact_idx = builder.projector.build_lightweight_fact_index(facts)
     # 4 routes > max_routes_per_unit(3) -> tagged as 大模块簇
     assert "大模块簇" in fact_idx
 
-    u_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="弹窗", route_ids=["R01"], frontend_files=[p_modal],
+    u_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U1", unit_name="弹窗", route_ids=["R01"], frontend_files=[p_modal]),
+        is_unit_scoped=True,
     )
-    assert "MODAL_ONLY_MARKER" in u_ctx.user_prompt
-    assert "ORDER_ONLY_MARKER" not in u_ctx.user_prompt
+    rendered = render_stage1_user_prompt(u_scope)
+    assert "MODAL_ONLY_MARKER" in rendered
+    assert "ORDER_ONLY_MARKER" not in rendered
 
 
 def test_context_module_exports_and_formatter_config(tmp_path: Path):
-    """Verify EntryContext identity, public exports, direct formatter config, and ProgressivePolicy ceiling."""
+    """Verify PageFacts/UnitScope identity, public exports, direct formatter config, and ProgressivePolicy ceiling."""
     from case_builder.config import ProgressivePolicy
-    from case_builder.context import EntryContext as PkgEntryContext
-    from case_builder.context import ProgressiveProjector, SliceFormatter, is_write_slice
+    from case_builder.context import PageFacts as PkgPageFacts, UnitScope as PkgUnitScope
+    from case_builder.context import SliceFormatter, UnitProjector, is_write_slice
     from case_builder.context.formatter import is_write_slice as formatter_is_write_slice
-    from case_builder.context.models import EntryContext as ModelsEntryContext
+    from case_builder.context.models import PageFacts as ModelsPageFacts, UnitScope as ModelsUnitScope
 
-    assert ModelsEntryContext is PkgEntryContext
+    assert ModelsPageFacts is PkgPageFacts
+    assert ModelsUnitScope is PkgUnitScope
     assert is_write_slice is formatter_is_write_slice
 
     s_post = _make_slice("r1", "POST", "/orders/create", "OrderCtrl.java", 10, [])
@@ -797,7 +808,7 @@ def test_context_module_exports_and_formatter_config(tmp_path: Path):
     )
     builder = ContextBuilder(cfg)
     assert isinstance(builder.formatter, SliceFormatter)
-    assert isinstance(builder.progressive, ProgressiveProjector)
+    assert isinstance(builder.projector, UnitProjector)
 
     # Direct formatter config mutation without ContextBuilder property proxy
     builder.formatter.max_backend_slice_chars = 6_000
@@ -814,7 +825,7 @@ def test_context_module_exports_and_formatter_config(tmp_path: Path):
         ])
         for i in range(12)
     ]
-    assert builder.progressive.estimate_dynamic_backend_budget(huge_slices) == 24_000
+    assert builder.projector.estimate_dynamic_backend_budget(huge_slices) == 24_000
 
 
 def test_slice_formatter_noise_only_uses_explicit_symbol_set_and_preserves_domain_models(tmp_path: Path):
@@ -839,9 +850,11 @@ def test_slice_formatter_noise_only_uses_explicit_symbol_set_and_preserves_domai
 
 
 def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_path: Path):
-    """UIActionSpec renders into Stage-1 skeleton, Evidence Manifest widget_refs, S0 fact index, and S2 unit context."""
+    """UIActionSpec renders into Stage-1 skeleton, Evidence Manifest widget_refs, S0 fact index, and S2 unit scope."""
+    from case_builder.agent.prompts import render_stage1_user_prompt
     from case_builder.context.formatter import SliceFormatter
-    from case_builder.context.models import EntryContext
+    from case_builder.context.models import PageFacts
+    from case_builder.entities import BehaviorUnitPlan
     from case_builder.frontend import ClientEntry, NetworkCall, UIActionSpec, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -867,7 +880,7 @@ def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_pat
 
     s_list = _make_slice("r1", "POST", "/item/list", "ItemCtrl.java", 10, [])
     s_add = _make_slice("r2", "POST", "/item/add", "ItemCtrl.java", 20, [])
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=entry,
         ui_rules=ui,
         network_calls=[
@@ -875,25 +888,23 @@ def test_ui_action_skeleton_evidence_manifest_and_progressive_projection(tmp_pat
             NetworkCall(method="POST", path="/item/add"),
         ],
         backend_slices=[s_list, s_add],
-        anomalies=[],
-        unresolved_api_imports={},
-        user_prompt="",
-        source_corpus="",
     )
-    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    s0 = builder.projector.build_lightweight_fact_index(facts)
     assert "### 前端活跃交互入口清单" in s0
     assert "「新建」" in s0 and "「查询」" in s0
     # Commented-out buttons must NOT pollute S0 active planning index, but MUST appear in S2 anti-hallucination skeleton
     assert "「批量删除」" not in s0
 
-    unit_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="项目新增", route_ids=["R01"],
-        frontend_files=["src/Item.vue"], frontend_focus="新建项目弹窗提交",
+    unit_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U1", unit_name="项目新增", route_ids=["R01"], frontend_files=["src/Item.vue"], frontend_focus="新建项目弹窗提交", action_ids=["A01"]),
+        is_unit_scoped=True,
     )
-    assert any(a.name == "新建" for a in unit_ctx.ui_rules.actions)
-    assert "前端真实交互按钮清单" in unit_ctx.user_prompt
-    assert "严禁把兄弟单元按钮塞入本单元" in unit_ctx.user_prompt
-    assert "「批量删除」" in unit_ctx.user_prompt
+    assert any(a.name == "新建" for a in unit_scope.ui_rules.actions)
+    rendered = render_stage1_user_prompt(unit_scope)
+    assert "前端真实交互按钮清单" in rendered
+    assert "严禁把兄弟单元按钮塞入本单元" in rendered
+    assert "「批量删除」" in rendered
 
 
 def test_backend_slice_numbered_lines_and_honest_truncation_range(tmp_path: Path):
@@ -927,8 +938,8 @@ def test_backend_slice_numbered_lines_and_honest_truncation_range(tmp_path: Path
 
 
 def test_compute_fact_clusters_caches_per_context_and_invalidates_on_mutation(tmp_path: Path, monkeypatch):
-    """ProgressiveProjector.compute_fact_clusters avoids redundant callsite scans and refreshes when slices change."""
-    from case_builder.context.models import EntryContext
+    """UnitProjector.compute_fact_clusters avoids redundant callsite scans and refreshes when slices change."""
+    from case_builder.context.models import PageFacts
     from case_builder.frontend.models import ClientEntry, NetworkCall, UIRules
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
@@ -942,26 +953,22 @@ def test_compute_fact_clusters_caches_per_context_and_invalidates_on_mutation(tm
 
     monkeypatch.setattr(builder.formatter, "find_frontend_callsites", _counting_find)
     s1 = _make_slice("r1", "POST", "/order/save", "OrderController.java", 10, [])
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/order", component_path="src/views/order.vue"),
         ui_rules=UIRules(),
         network_calls=[NetworkCall(method="POST", path="/order/save")],
         backend_slices=[s1],
-        anomalies=[],
-        unresolved_api_imports={},
-        user_prompt="",
-        source_corpus="",
     )
 
-    c1 = builder.progressive.compute_fact_clusters(ctx)
-    c2 = builder.progressive.compute_fact_clusters(ctx)
+    c1 = builder.projector.compute_fact_clusters(facts)
+    c2 = builder.projector.compute_fact_clusters(facts)
     assert c1 == c2
     assert call_count == 1
 
-    # Mutating ctx.backend_slices invalidates cache cleanly
+    # Mutating facts.backend_slices invalidates cache cleanly
     s2 = _make_slice("r2", "GET", "/order/list", "OrderController.java", 20, [])
-    ctx.backend_slices.append(s2)
-    c3 = builder.progressive.compute_fact_clusters(ctx)
+    facts.backend_slices.append(s2)
+    c3 = builder.projector.compute_fact_clusters(facts)
     assert sum(len(v) for v in c3.values()) == 2
     assert call_count == 3
 

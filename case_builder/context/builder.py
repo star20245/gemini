@@ -1,14 +1,14 @@
-"""Static project analysis, dual-channel slicing, anomaly detection, and prompt context assembly."""
+"""Pure static project analysis, dual-channel slicing, anomaly detection, and PageFacts/UnitScope construction."""
 from __future__ import annotations
 
 import hashlib
 import logging
 import os
 import re
-import subprocess
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import PipelineConfig, ProjectConfig, load_project_config
+from ..entities import BehaviorUnitPlan
 from ..frontend import (
     ClientAdapterRegistry,
     ClientEntry,
@@ -20,13 +20,12 @@ from ..frontend import (
     resolve_client_root,
     resolve_project_root,
 )
-from ..entities import AccessControlSpec, ApiContractEntity, FeatureAsset
 from ..utils import is_path_within, norm_rel_path
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 from .catalog import DictCatalog, load_catalog
 from .formatter import SliceFormatter
-from .models import AnomalySignal, EntryContext, USER_PROMPT_TEMPLATE
-from .progressive import ProgressiveProjector
+from .models import AnomalySignal, PageFacts, UnitScope
+from .progressive import UnitProjector
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +110,7 @@ def detect_anomalies(
 
 
 class ContextBuilder:
-    """Zero-LLM static analysis engine: discovers entries, slices backend via dual channels, and assembles prompts."""
+    """Zero-LLM static analysis engine: discovers entries, slices backend via dual channels, and produces PageFacts."""
 
     NOISE_BACKEND_SYMBOLS = frozenset({"success", "fail"})
     DEFAULT_MAX_BACKEND_SLICE_CHARS = 18000
@@ -176,7 +175,6 @@ class ContextBuilder:
         self.include_patterns = [p.strip() for p in (eff_inc or []) if p and p.strip()]
         self.exclude_patterns = [p.strip() for p in (eff_exc or []) if p and p.strip()]
         self.only_menu = config.only_menu
-        self.changed_since = (config.changed_since or "").strip() or None
         self.include_standalone = config.include_standalone
 
         self.noise_backend_symbols = frozenset(set(self.NOISE_BACKEND_SYMBOLS) | set(self.project_config.backend_slicing.noise_methods))
@@ -234,8 +232,19 @@ class ContextBuilder:
             max_single_snippet_chars=init_max_single_chars,
             to_project_rel=self._to_project_rel,
         )
-        self._detect_anomalies = detect_anomalies
-        self.progressive = ProgressiveProjector(self)
+        self.projector = UnitProjector(
+            formatter=self.formatter,
+            normalizer=self.normalizer,
+            client_root=self.client_root,
+            client_index=self.client_index,
+            client_adapter=self.client_adapter,
+            graph_store=self.graph_store,
+            registered_routes=self.registered_routes,
+            project_config=self.project_config,
+            progressive_policy=self.progressive_policy,
+            to_project_rel=self._to_project_rel,
+            detect_anomalies_fn=detect_anomalies,
+        )
 
     def _to_project_rel(self, client_rel: str) -> str:
         raw = norm_rel_path(client_rel)
@@ -269,77 +278,7 @@ class ContextBuilder:
                 e for e in entries
                 if self.catalog.match_menu_node(e.route_path, menu_code=str((e.meta or {}).get("menu_code", "")), entry_title=e.entry_title) is not None
             ]
-        if self.changed_since:
-            entries = self._filter_entries_by_git_changes(entries, self.changed_since)
         return entries
-
-    def _get_git_changed_files(self, git_ref: str) -> Set[str]:
-        changed: Set[str] = set()
-        git_root = self.project_root
-        try:
-            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=self.project_root, capture_output=True, text=True, timeout=10)
-            if top.returncode == 0 and top.stdout.strip():
-                git_root = os.path.abspath(top.stdout.strip())
-        except Exception:
-            pass
-        for cmd in (["git", "diff", "--name-only", git_ref], ["git", "status", "--porcelain"]):
-            try:
-                proc = subprocess.run(cmd, cwd=self.project_root, capture_output=True, text=True, timeout=15)
-                if proc.returncode != 0:
-                    continue
-                for line in (proc.stdout or "").splitlines():
-                    raw = line.rstrip("\r\n")
-                    if not raw.strip():
-                        continue
-                    s = raw[3:].strip().split(" -> ", 1)[-1].strip() if cmd[1] == "status" else raw.strip()
-                    norm = norm_rel_path(s.strip('"'))
-                    if norm:
-                        changed.add(norm)
-                        abs_p = os.path.abspath(os.path.join(git_root, norm.replace("/", os.sep)))
-                        rel_p = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
-                        if not rel_p.startswith(".."):
-                            changed.add(norm_rel_path(rel_p))
-            except Exception:
-                continue
-        return changed
-
-    def _filter_entries_by_git_changes(self, entries: List[ClientEntry], git_ref: str) -> List[ClientEntry]:
-        changed = self._get_git_changed_files(git_ref)
-        if not changed:
-            return []
-        client_pfx = os.path.relpath(self.client_root, self.project_root).replace("\\", "/")
-        client_pfx = "" if client_pfx in (".", "") else client_pfx.strip("/") + "/"
-
-        def _norm_c(rel: str) -> Set[str]:
-            r = norm_rel_path(rel)
-            return {r, f"{client_pfx}{r}"} if client_pfx else {r}
-
-        affected: List[ClientEntry] = []
-        for entry in entries:
-            files: Set[str] = set()
-            files.update(_norm_c(entry.component_path))
-            for c in entry.consumed_components:
-                files.update(_norm_c(c))
-            try:
-                ui, calls, slices, _, _ = self.extract_and_slice(entry)
-                for c in ui.aggregated_components:
-                    files.update(_norm_c(c))
-                for sb in ui.source_blocks:
-                    files.update(_norm_c(sb.rel_path))
-                for nc in calls:
-                    if nc.api_file:
-                        files.update(_norm_c(nc.api_file))
-                for bs in slices:
-                    if bs.controller_file:
-                        files.add(bs.controller_file.replace("\\", "/"))
-                    for node in bs.call_tree:
-                        if node.file_path:
-                            files.add(node.file_path.replace("\\", "/"))
-            except Exception:
-                pass
-            if any(cf in files or any(cf.endswith("/" + ef) or ef.endswith("/" + cf) for ef in files if ef) for cf in changed):
-                affected.append(entry)
-        return affected
 
     def _slice_cross_tier_target(self, tgt: Dict[str, Any], route_by_id: Dict[str, Dict[str, Any]]) -> Optional[BackendSlice]:
         if tgt.get("target_kind") == "route":
@@ -476,15 +415,10 @@ class ContextBuilder:
                 out.append(code)
         return out
 
-    def build_entry_context(self, entry: ClientEntry) -> EntryContext:
+    def extract_page_facts(self, entry: ClientEntry) -> PageFacts:
+        """Extract immutable whole-page static facts with pre-built route_index and action_index (zero Prompt assembly)."""
         ui_rules, calls, slices, anomalies, unresolved_apis = self.extract_and_slice(entry)
-        client_snippets = "\n\n".join(ui_rules.raw_snippets) if ui_rules.raw_snippets else "无额外脚本片段"
-        backend_text, included_ranges, unread_index_count, truncated_snippet_count = self.formatter.format_backend_slices_detailed(
-            slices, network_calls=calls, ui_rules=ui_rules
-        )
-        manifest = self.formatter.build_evidence_manifest(entry, ui_rules, calls, slices, unresolved_apis, set(included_ranges.keys()))
         net_summary = "; ".join(f"{c.method} {c.path}" for c in calls) or "无显式网络调用"
-
         menu_code = str((entry.meta or {}).get("menu_code", "") or "")
         breadcrumb = self.catalog.resolve_menu_breadcrumb(entry.route_path, menu_code=menu_code, entry_title=entry.entry_title)
         known_roles = self.catalog.resolve_roles_for_entry(entry.route_path, menu_code=menu_code, menu_name=entry.entry_title)
@@ -493,82 +427,41 @@ class ContextBuilder:
         dict_text = self.catalog.format_for_prompt(ref_dicts) if ref_dicts else ""
         unresolved_dicts = [c for c in ref_dicts if not (self.catalog.get(c) and self.catalog.get(c).items)]
 
-        prompt = USER_PROMPT_TEMPLATE.format(
-            feature_title=entry.entry_title, menu_path=entry.route_path, component_path=entry.component_path,
-            network_calls_summary=net_summary, evidence_manifest_text=manifest,
-            client_snippets_text=client_snippets, backend_slice_text=backend_text,
-        )
-        if skel := self.formatter.format_locked_skeleton(calls, slices):
-            prompt += f"\n\n【已锁定的确定性主键骨架 (禁止改名，仅补齐语义字段)】\n{skel}"
-        if ui_skel := self.formatter.format_ui_action_skeleton(ui_rules):
-            prompt += f"\n\n【前端真实交互按钮清单 (源自完整未截断模板/标记，严禁遗漏或虚构)】\n{ui_skel}"
-        if ui_rules.child_entry_refs:
-            nav = "\n".join(f"- `{r.get('entry_title', '')}` (`{r.get('route_path', '')}`) -> `{r.get('component_path', '')}`" for r in ui_rules.child_entry_refs[:15])
-            prompt += f"\n\n【嵌套独立子页面导航 (已独立建档，勿重复展开其内部细节)】\n{nav}"
-        if breadcrumb:
-            prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{breadcrumb}`"
-        if roles_text:
-            prompt += f"\n\n【参与者角色实证约束】\n{roles_text}"
-        if dict_text:
-            prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{dict_text}"
-
-        corpus = "\n\n".join(filter(None, [client_snippets, backend_text]))
-        return EntryContext(
-            entry=entry, ui_rules=ui_rules, network_calls=calls, backend_slices=slices,
-            anomalies=anomalies, unresolved_api_imports=unresolved_apis, user_prompt=prompt,
-            source_corpus=corpus, included_backend_ranges=included_ranges, dict_context_text=dict_text,
-            unresolved_dict_codes=unresolved_dicts, referenced_dict_codes=ref_dicts,
-            known_roles=known_roles, menu_breadcrumb=breadcrumb, menu_code=menu_code,
-            net_summary=net_summary, supplemental_context=self.client_adapter.extract_verification_context(corpus),
-            unread_index_count=unread_index_count, truncated_snippet_count=truncated_snippet_count,
+        facts = PageFacts(
+            entry=entry,
+            ui_rules=ui_rules,
+            network_calls=calls,
+            backend_slices=slices,
+            anomalies=anomalies,
+            unresolved_api_imports=unresolved_apis,
+            dict_context_text=dict_text,
+            unresolved_dict_codes=unresolved_dicts,
+            referenced_dict_codes=ref_dicts,
+            known_roles=known_roles,
+            roles_text=roles_text,
+            menu_breadcrumb=breadcrumb,
+            menu_code=menu_code,
+            net_summary=net_summary,
             route_normalizer=self.normalizer,
         )
+        facts.route_index = self.projector.build_route_index(facts)
+        facts.action_index = self.projector.build_action_index(facts)
+        return facts
 
-    def enrich_deterministic_appendix(self, asset: FeatureAsset, ctx: EntryContext) -> None:
-        if ctx.ui_rules.permissions:
-            if asset.access_control is None:
-                asset.access_control = AccessControlSpec(roles_or_permissions=list(ctx.ui_rules.permissions))
-            else:
-                existing = set(asset.access_control.roles_or_permissions)
-                asset.access_control.roles_or_permissions.extend(p for p in ctx.ui_rules.permissions if p not in existing)
-
-        if ctx.network_calls:
-            def _ek(ep: str) -> str:
-                return " ".join((ep or "").split()).upper()
-
-            by_ep = {_ek(c.endpoint): c for c in asset.api_contracts if _ek(c.endpoint)}
-            for nc in ctx.network_calls:
-                ep = f"{(nc.method or 'POST').upper()} {nc.path}".strip()
-                ek = _ek(ep)
-                if not ek:
-                    continue
-                is_m = self.formatter.is_call_matched_in_slices(nc.method, nc.path, ctx.backend_slices)
-                gtype = "源码实证" if is_m else "契约推演"
-                if ek in by_ep:
-                    if is_m or not by_ep[ek].grounding_type.strip():
-                        by_ep[ek].grounding_type = gtype
-                else:
-                    ac = ApiContractEntity(endpoint=ep, purpose=f"前端调用 {nc.callee_name}" if nc.callee_name else "关联业务接口", grounding_type=gtype)
-                    by_ep[ek] = ac
-                    asset.api_contracts.append(ac)
-
-        if ctx.backend_slices:
-            def _tk(name: str) -> str:
-                return re.split(r"[（(\s]", (name or "").strip(), 1)[0].strip().lower()
-
-            by_tbl = {_tk(t.table_name): t for t in asset.table_schemas if _tk(t.table_name)}
-            for bs in ctx.backend_slices:
-                for ts in bs.table_schemas:
-                    tk = _tk(ts.table_name)
-                    if not tk:
-                        continue
-                    if tk in by_tbl:
-                        cur = by_tbl[tk]
-                        cur.entity_name = cur.entity_name or ts.entity_name
-                        cur.primary_key = cur.primary_key or ts.primary_key
-                        cur.key_columns = cur.key_columns or list(ts.key_columns)
-                        cur.source_anchor = cur.source_anchor or ts.source_anchor
-                    else:
-                        copy_ts = ts.model_copy(deep=True)
-                        by_tbl[tk] = copy_ts
-                        asset.table_schemas.append(copy_ts)
+    def project_unit(
+        self,
+        facts: PageFacts,
+        unit_plan: Optional[BehaviorUnitPlan] = None,
+        *,
+        is_unit_scoped: bool = False,
+        shared_context: str = "",
+        sibling_summary: str = "",
+    ) -> UnitScope:
+        """Statelessly project `PageFacts` into a full-page or unit-scoped `UnitScope`."""
+        return self.projector.project_unit(
+            facts,
+            unit_plan,
+            is_unit_scoped=is_unit_scoped,
+            shared_context=shared_context,
+            sibling_summary=sibling_summary,
+        )

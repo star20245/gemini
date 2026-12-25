@@ -7,7 +7,7 @@ from pathlib import Path
 from case_builder.config import PipelineConfig
 from case_builder.context.builder import ContextBuilder
 from case_builder.context.formatter import SliceFormatter
-from case_builder.context.models import EntryContext
+from case_builder.context.models import PageFacts, UnitScope
 from case_builder.frontend import ClientEntry, ManifestClientAdapter, UIActionSpec, UIRules
 from case_builder.workspace import BackendSlice
 
@@ -147,7 +147,9 @@ def test_manifest_declared_actions_widgets_permissions_and_drift_gate(tmp_path: 
 
 
 def test_progressive_unit_context_retains_runtime_actions_without_source_file(tmp_path: Path):
-    """S2 ProgressiveProjector preserves origin='runtime' and source-less actions across unit projections."""
+    """S2 UnitProjector screens active actions by action_ids and retains origin='runtime' actions."""
+    from case_builder.entities import BehaviorUnitPlan
+
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     entry = ClientEntry(entry_id="e1", entry_title="目录", route_path="/cat", component_path="src/Cat.vue")
     ui = UIRules(actions=[
@@ -156,15 +158,13 @@ def test_progressive_unit_context_retains_runtime_actions_without_source_file(tm
         UIActionSpec(name="运行时更多按钮", origin="runtime"),
     ])
     s1 = BackendSlice(route_id="r1", route_method="POST", route_path="/cat/list", route_name="POST /cat/list", matched=True, controller_file="CatCtrl.java", controller_line=10)
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s1],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s1])
+    u_scope = builder.project_unit(
+        facts,
+        BehaviorUnitPlan(unit_id="U1", unit_name="列表", route_ids=["R01"], frontend_files=["src/Cat.vue"], frontend_focus="列表区", action_ids=["A01"]),
+        is_unit_scoped=True,
     )
-    u_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="列表", route_ids=["R01"],
-        frontend_files=["src/Cat.vue"], frontend_focus="列表区",
-    )
-    names = [a.name for a in u_ctx.ui_rules.actions]
+    names = [a.name for a in u_scope.ui_rules.actions]
     assert "新建" in names
     assert "运行时更多按钮" in names
     assert "子弹窗保存" not in names
@@ -253,11 +253,10 @@ def test_critic_tail_structure_over_25_buttons_short_verb_and_unit_api_ref():
         route_id="r1", route_method="POST", route_path="/item/exportAll", route_name="POST /item/exportAll",
         matched=True, controller_file="ItemCtrl.java", controller_line=10,
     )
-    ctx = EntryContext(
+    scope = UnitScope(
         entry=ClientEntry(entry_id="v", entry_title="详情", route_path="/v", component_path="src/View.vue"),
         ui_rules=UIRules(actions=actions),
-        network_calls=[], backend_slices=[export_slice], anomalies=[], unresolved_api_imports={},
-        user_prompt="", source_corpus="",
+        backend_slices=[export_slice],
     )
     ledger = SourceLedger()
     ledger.register("src/View.vue", start_line=1, end_line=60)
@@ -272,7 +271,7 @@ def test_critic_tail_structure_over_25_buttons_short_verb_and_unit_api_ref():
             ],
         )],
     )
-    miss = check_missing_ui_buttons(partial_asset, ctx)
+    miss = check_missing_ui_buttons(partial_asset, scope)
     assert len(miss) == 1
     assert "批量下载" in miss[0].message and "模板下载" in miss[0].message
     assert "确定" not in miss[0].message
@@ -289,7 +288,7 @@ def test_critic_tail_structure_over_25_buttons_short_verb_and_unit_api_ref():
             code_anchor="src/View.vue:41", description="点击批量下载触发导出",
         )],
     )
-    rep = verify_asset(hollow_uc_asset, ctx, ledger, require_test_cases=False, is_unit_scope=True)
+    rep = verify_asset(hollow_uc_asset, scope, ledger, require_test_cases=False, is_unit_scope=True)
     codes = {f.code for f in rep.findings}
     assert "EMPTY_SUB_USE_CASE_STRUCTURE" in codes
     assert "MISSING_UI_BUTTON" in codes
@@ -337,20 +336,7 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
         UIActionSpec(name="可研估算查看", container="工程列表 > 阶段单元格", source_file="src/Detail.vue", source_line=21),
         UIActionSpec(name="返回", container="顶部按钮栏", source_file="src/Detail.vue", source_line=5),
     ])
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_edit, s_files],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-    )
-    # Unit owning /proj/edit drops /proj/queryFiles action while retaining pure UI actions
-    u_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="工程编辑", route_ids=["R01"],
-        frontend_files=["src/Detail.vue"], frontend_focus="工程列表操作列编辑",
-    )
-    u_names = [a.name for a in u_ctx.ui_rules.actions]
-    assert "编辑" in u_names
-    assert "返回" in u_names
-    assert "可研估算文件列表" not in u_names
-
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_edit, s_files])
     # Planner assigns '可研估算查看' to U2 (阶段单元格查看) instead of U1 (工程列表编辑)
     plan = PageBehaviorPlan(
         page_summary="项目概况",
@@ -359,12 +345,12 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
             BehaviorUnitPlan(unit_id="U2", unit_name="工程列表阶段文件查看", route_ids=["R02"], frontend_files=["src/Detail.vue"], frontend_focus="工程列表阶段单元格的可研估算文件列表/查看"),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts)
     assert rec is not None
     assert "可研估算查看" not in rec.units[0].frontend_focus
     assert "可研估算查看" in rec.units[1].frontend_focus
     # Every unconditional business action is structurally partitioned into strong action_ids
-    aindex = builder.progressive.build_action_index(ctx)
+    aindex = builder.projector.build_action_index(facts)
     u0_names = [aindex[aid].name for aid in rec.units[0].action_ids]
     u1_names = [aindex[aid].name for aid in rec.units[1].action_ids]
     assert "编辑" in u0_names
@@ -372,18 +358,21 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
     assert "可研估算查看" in u1_names
     assert "返回" in (u0_names + u1_names)
 
+    # S2 strictly projects each unit's action_ids without sibling api_ref leakage
+    u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
+    u1_names_proj = [a.name for a in u1_scope.ui_rules.actions]
+    assert "编辑" in u1_names_proj
+    assert "可研估算文件列表" not in u1_names_proj
+
     # Unit-level Critic enforces S1-assigned pure-UI buttons without api_ref
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
+    from case_builder.agent.prompts import render_stage1_user_prompt
     from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec
 
-    u2_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U2", unit_name="工程列表阶段文件查看", route_ids=["R02"],
-        frontend_files=["src/Detail.vue"], frontend_focus=rec.units[1].frontend_focus,
-        assigned_action_ids=rec.units[1].action_ids,
-    )
-    assert "可研估算查看" in u2_ctx.assigned_action_names
-    assert "本单元必须覆盖的确定性操作按钮" in u2_ctx.user_prompt
+    u2_scope = builder.project_unit(facts, rec.units[1], is_unit_scoped=True)
+    assert "可研估算查看" in [a.name for a in u2_scope.assigned_action_specs]
+    assert "本单元必须覆盖的确定性操作按钮" in render_stage1_user_prompt(u2_scope)
     ledger = SourceLedger()
     ledger.register("src/Detail.vue", start_line=1, end_line=30)
     u2_missing_pure_ui = FeatureAsset(
@@ -397,7 +386,7 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
             code_anchor="src/Detail.vue:20", description="点击打开附件清单",
         )],
     )
-    rep_u2 = verify_asset(u2_missing_pure_ui, u2_ctx, ledger, require_test_cases=False, is_unit_scope=True)
+    rep_u2 = verify_asset(u2_missing_pure_ui, u2_scope, ledger, require_test_cases=False, is_unit_scope=True)
     assert any(f.code == "MISSING_UI_BUTTON" and "可研估算查看" in f.message for f in rep_u2.findings)
 
 
@@ -421,10 +410,9 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
         UIActionSpec(name="编辑", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=71),
         UIActionSpec(name="删除", api_ref="POST /proj/delete", source_file="src/Detail.vue", source_line=72),
     ])
-    ctx = EntryContext(
+    facts = PageFacts(
         entry=ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue"),
-        ui_rules=ui, network_calls=[], backend_slices=slices, anomalies=[], unresolved_api_imports={},
-        user_prompt="", source_corpus="",
+        ui_rules=ui, backend_slices=slices,
     )
     plan = PageBehaviorPlan(
         page_summary="项目概况",
@@ -437,7 +425,7 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
             BehaviorUnitPlan(unit_id="U2", unit_name="导出", route_ids=["R05"], frontend_files=["src/Detail.vue"], frontend_focus="批量导出"),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec is not None and len(rec.units) == 3
     u_a, u_b = rec.units[0], rec.units[1]
     assert "新建工程" in u_a.frontend_focus and "detail" not in u_a.frontend_focus.split("仅覆盖本分片")[0]
@@ -458,10 +446,7 @@ def test_overloaded_unit_split_scopes_frontend_focus_and_merger_dedups_buttons()
         )],
     )
     merged, _ = AssetMerger.merge_unit_assets(
-        EntryContext(
-            entry=ctx.entry, ui_rules=UIRules(), network_calls=[], backend_slices=[],
-            anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-        ),
+        PageFacts(entry=facts.entry),
         [(u_plan, a, CriticReport(passed=True))],
         PageBehaviorPlan(page_summary="测试", units=[u_plan]),
     )
@@ -562,14 +547,11 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
         UIActionSpec(name="删除", container="附件弹窗", api_ref="POST /api/biz/file/delete.do", handler="this.deleteFile(row)", source_file="src/View.vue", source_line=20),
     ])
     entry = ClientEntry(entry_id="e1", entry_title="详情", route_path="/detail", component_path="src/View.vue")
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_proj, s_file],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-        route_normalizer=norm,
-    )
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_proj, s_file], route_normalizer=norm)
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     builder.normalizer = norm
-    rindex = builder.progressive.build_route_index(ctx)
+    builder.projector.normalizer = norm
+    rindex = builder.projector.build_route_index(facts)
     proj_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/proj/delete")
     file_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/file/delete")
     plan = PageBehaviorPlan(
@@ -579,33 +561,25 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
             BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=[file_rid], frontend_files=["src/View.vue"]),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, route_index=rindex)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=rindex)
     assert rec is not None
-    aindex = builder.progressive.build_action_index(ctx)
+    aindex = builder.projector.build_action_index(facts)
     assert [aindex[aid].name for aid in rec.units[0].action_ids] == ["删除"]
     assert [aindex[aid].name for aid in rec.units[1].action_ids] == ["删除"]
 
-    u1_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="工程维护", route_ids=[proj_rid],
-        frontend_files=["src/View.vue"], assigned_action_ids=rec.units[0].action_ids,
-    )
+    u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
     # Sibling /file/delete action MUST be excluded even though both actions share the name '删除'
-    assert [a.api_ref for a in u1_ctx.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
+    assert [a.api_ref for a in u1_scope.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
 
-    # S2 build_unit_context also honors ctx.route_normalizer even when builder.normalizer has no prefixes/suffixes
+    # S2 project_unit also honors facts.route_normalizer even when builder.normalizer has no prefixes/suffixes
     builder_default = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    u1_ctx_from_ctx_norm = builder_default.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="工程维护", route_ids=[proj_rid],
-        frontend_files=["src/View.vue"], assigned_action_ids=rec.units[0].action_ids,
-    )
-    assert [a.api_ref for a in u1_ctx_from_ctx_norm.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
-    assert u1_ctx_from_ctx_norm.route_normalizer is norm
+    u1_scope_from_facts_norm = builder_default.project_unit(facts, rec.units[0], is_unit_scoped=True)
+    assert [a.api_ref for a in u1_scope_from_facts_norm.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
+    assert u1_scope_from_facts_norm.route_normalizer is norm
 
-    # Unit-scope critic enforces prefixed/suffixed api_ref match via ctx.route_normalizer even when assigned_action_names is empty
-    u1_ctx_no_assign = EntryContext(
-        entry=entry, ui_rules=u1_ctx.ui_rules, network_calls=[], backend_slices=[s_proj],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-        route_normalizer=norm,
+    # Unit-scope critic enforces prefixed/suffixed api_ref match via scope.route_normalizer even when assigned_action_specs is empty
+    u1_scope_no_assign = UnitScope(
+        entry=entry, ui_rules=u1_scope.ui_rules, backend_slices=[s_proj], route_normalizer=norm, is_unit_scoped=True,
     )
     ledger = SourceLedger()
     ledger.register("src/View.vue", start_line=1, end_line=30)
@@ -614,7 +588,7 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
         sub_use_cases=[SubUseCaseSpec(use_case_name="工程删除", description="删除工程", actors="已登录用户", buttons=[ButtonLogicSpec(name="刷新", logic="刷新")])],
         business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/View.vue:10", description="删除前确认")],
     )
-    rep = verify_asset(asset_miss, u1_ctx_no_assign, ledger, require_test_cases=False, is_unit_scope=True)
+    rep = verify_asset(asset_miss, u1_scope_no_assign, ledger, require_test_cases=False, is_unit_scope=True)
     assert any(f.code == "MISSING_UI_BUTTON" and "删除" in f.message for f in rep.findings)
 
 
@@ -737,12 +711,8 @@ def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_no
         UIActionSpec(name="已注释删除", container="旧工具栏", api_ref="POST /proj/delete", status="commented", source_file="src/Detail.vue", source_line=11),
         UIActionSpec(name="返回", container="顶部工具栏", source_file="src/Detail.vue", source_line=4),
     ])
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_del, s_del_get, s_files, s_sync, s_ext],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-        route_normalizer=norm,
-    )
-    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_del, s_del_get, s_files, s_sync, s_ext], route_normalizer=norm)
+    s0 = builder.projector.build_lightweight_fact_index(facts)
     del_line = next(ln for ln in s0.splitlines() if "`POST /proj/delete`" in ln)
     del_get_line = next(ln for ln in s0.splitlines() if "`GET /proj/delete`" in ln)
     files_line = next(ln for ln in s0.splitlines() if "`POST /proj/queryFiles`" in ln)
@@ -763,13 +733,12 @@ def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_no
     assert " | 绑定按钮: 「导出报表」(顶部工具栏)" in ext_line
 
     # Non-Manifest / no-api_ref entries emit zero '| 绑定按钮:' noise
-    ctx_plain = EntryContext(
+    facts_plain = PageFacts(
         entry=entry,
         ui_rules=UIRules(actions=[UIActionSpec(name="保存", container="底部", source_file="src/Detail.vue", source_line=9)]),
-        network_calls=[], backend_slices=[s_del], anomalies=[], unresolved_api_imports={},
-        user_prompt="", source_corpus="",
+        backend_slices=[s_del],
     )
-    s0_plain = builder.progressive.build_lightweight_fact_index(ctx_plain)
+    s0_plain = builder.projector.build_lightweight_fact_index(facts_plain)
     assert "绑定按钮:" not in s0_plain
 
 
@@ -797,22 +766,19 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
         UIActionSpec(name="阶段A导出", container="工程列表 > 阶段A", source_file="src/Detail.vue", source_line=22),
         UIActionSpec(name="阶段B导出", container="工程列表 > 阶段B", source_file="src/Detail.vue", source_line=42),
     ])
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=[s_a, s_b],
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-    )
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_a, s_b])
 
     # S0 action index assigns distinct A01..A04 IDs to same-name buttons in different containers
-    aindex = builder.progressive.build_action_index(ctx)
+    aindex = builder.projector.build_action_index(facts)
     assert list(aindex.keys()) == ["A01", "A02", "A03", "A04"]
     assert aindex["A01"].container == "工程列表 > 阶段A"
     assert aindex["A02"].container == "工程列表 > 阶段B"
-    s0 = builder.progressive.build_lightweight_fact_index(ctx)
+    s0 = builder.projector.build_lightweight_fact_index(facts)
     assert "A01:「查看」(工程列表 > 阶段A)" in s0
     assert "A02:「查看」(工程列表 > 阶段B)" in s0
 
     # S1 reconciles each same-name no-api_ref button into its matching unit by strong action_id
-    rindex = builder.progressive.build_route_index(ctx)
+    rindex = builder.projector.build_route_index(facts)
     ra = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageA/list")
     rb = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageB/list")
     plan = PageBehaviorPlan(
@@ -822,23 +788,18 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
             BehaviorUnitPlan(unit_id="U2", unit_name="阶段B管理", route_ids=[rb], frontend_files=["src/Detail.vue"], frontend_focus="工程列表阶段B查看与导出"),
         ],
     )
-    rec = ProgressivePlanner.reconcile_behavior_plan(plan, ctx, route_index=rindex, action_index=aindex)
+    rec = ProgressivePlanner.reconcile_behavior_plan(plan, facts, route_index=rindex, action_index=aindex)
     assert rec is not None
     assert rec.units[0].action_ids == ["A01", "A03"]
     assert rec.units[1].action_ids == ["A02", "A04"]
 
-    # S2 isolates U1 via action_ids + excluded_action_ids so U2's same-name '查看' is excluded
-    u1_ctx = builder.progressive.build_unit_context(
-        ctx, unit_id="U1", unit_name="阶段A管理", route_ids=[ra],
-        frontend_files=["src/Detail.vue"], frontend_focus=rec.units[0].frontend_focus,
-        assigned_action_ids=rec.units[0].action_ids,
-        excluded_action_ids=rec.units[1].action_ids,
-    )
-    assert [(a.name, a.container) for a in u1_ctx.ui_rules.actions] == [
+    # S2 isolates U1 strictly via unit.action_ids so U2's same-name '查看' is excluded
+    u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
+    assert [(a.name, a.container) for a in u1_scope.ui_rules.actions] == [
         ("查看", "工程列表 > 阶段A"),
         ("阶段A导出", "工程列表 > 阶段A"),
     ]
-    assert [(a.name, a.container) for a in u1_ctx.assigned_action_specs] == [
+    assert [(a.name, a.container) for a in u1_scope.assigned_action_specs] == [
         ("查看", "工程列表 > 阶段A"),
         ("阶段A导出", "工程列表 > 阶段A"),
     ]
@@ -857,7 +818,7 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
             code_anchor="src/Detail.vue:20", description="点击查看展示阶段A详情",
         )],
     )
-    rep = verify_asset(u1_miss, u1_ctx, ledger, require_test_cases=False, is_unit_scope=True)
+    rep = verify_asset(u1_miss, u1_scope, ledger, require_test_cases=False, is_unit_scope=True)
     miss_msgs = [f.message for f in rep.findings if f.code == "MISSING_UI_BUTTON"]
     assert len(miss_msgs) == 1
     assert "「查看」(工程列表 > 阶段A | src/Detail.vue:20)" in miss_msgs[0]
@@ -886,10 +847,7 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
         UIActionSpec(name="校验基础", container="基础信息弹窗 > 表单", api_ref="POST /proj/op3", source_file="src/Detail.vue", source_line=30),
         UIActionSpec(name="删除附件", container="附件管理弹窗 > 操作列", api_ref="POST /proj/op4", source_file="src/Detail.vue", source_line=40),
     ])
-    ctx_dlg = EntryContext(
-        entry=entry, ui_rules=dlg_ui, network_calls=[], backend_slices=dlg_slices,
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-    )
+    facts_dlg = PageFacts(entry=entry, ui_rules=dlg_ui, backend_slices=dlg_slices)
     plan_dlg = PageBehaviorPlan(
         page_summary="详情",
         units=[
@@ -901,7 +859,7 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
             BehaviorUnitPlan(unit_id="U2", unit_name="其他", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
         ],
     )
-    rec_dlg = ProgressivePlanner.reconcile_behavior_plan(plan_dlg, ctx_dlg, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec_dlg = ProgressivePlanner.reconcile_behavior_plan(plan_dlg, facts_dlg, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec_dlg is not None and len(rec_dlg.units) == 3
     pair_sets = [set(rec_dlg.units[0].route_ids), set(rec_dlg.units[1].route_ids)]
     assert {"R01", "R03"} in pair_sets and {"R02", "R04"} in pair_sets
@@ -919,10 +877,7 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
         BackendSlice(route_id="p4", route_method="POST", route_path="/proj/stage/save", route_name="POST /proj/stage/save", matched=True, controller_file="ProjCtrl.java", controller_line=40),
         BackendSlice(route_id="p5", route_method="POST", route_path="/proj/audit/log", route_name="POST /proj/audit/log", matched=True, controller_file="ProjCtrl.java", controller_line=50),
     ]
-    ctx_pfx = EntryContext(
-        entry=entry, ui_rules=UIRules(), network_calls=[], backend_slices=pfx_slices,
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-    )
+    facts_pfx = PageFacts(entry=entry, ui_rules=UIRules(), backend_slices=pfx_slices)
     plan_pfx = PageBehaviorPlan(
         page_summary="详情",
         units=[
@@ -930,7 +885,7 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
             BehaviorUnitPlan(unit_id="U2", unit_name="日志", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
         ],
     )
-    rec_pfx = ProgressivePlanner.reconcile_behavior_plan(plan_pfx, ctx_pfx, policy=ProgressivePolicy(max_routes_per_unit=3))
+    rec_pfx = ProgressivePlanner.reconcile_behavior_plan(plan_pfx, facts_pfx, policy=ProgressivePolicy(max_routes_per_unit=3))
     assert rec_pfx is not None and len(rec_pfx.units) == 3
     pfx_sets = [set(rec_pfx.units[0].route_ids), set(rec_pfx.units[1].route_ids)]
     assert {"R01", "R03"} in pfx_sets and {"R02", "R04"} in pfx_sets
@@ -949,15 +904,16 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
     )
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     entry = ClientEntry(entry_id="u", entry_title="用户页", route_path="/UserPage", component_path="src/pages/UserPage.tsx")
-    ctx = builder.build_entry_context(entry)
-    ctx.backend_slices = [
+    facts = builder.extract_page_facts(entry)
+    facts.backend_slices = [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
         for i in range(5)
     ] + [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
-    ledger = SourceLedger.from_entry_context(ctx, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+    scope = builder.project_unit(facts, is_unit_scoped=False)
+    ledger = SourceLedger.from_unit_scope(scope, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
     tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
 
     counts = {"u1": 0, "u2": 0}
@@ -998,7 +954,7 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
             return TurnResponse(parsed_dict={})
 
     inv = FeatureInvestigator(FlakyUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
-    asset, rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
+    asset, rep = inv.investigate(scope, tk, mode="srs", context_builder=builder, facts=facts)
     assert rep.passed is True
     assert asset.agent_metadata["stage1_mode"] == "progressive_units"
     assert asset.agent_metadata.get("unit_isolated_retries") == 1
@@ -1039,10 +995,8 @@ def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects
             UIActionSpec(name="已隐藏删除", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
         ],
     )
-    ctx = EntryContext(
-        entry=entry, ui_rules=ui, network_calls=[], backend_slices=slices,
-        anomalies=[], unresolved_api_imports={}, user_prompt="", source_corpus="",
-    )
+    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=slices)
+    scope = builder.project_unit(facts, is_unit_scoped=False)
 
     # 1. Direct unit test: AssetMerger.map_missing_actions_to_units honors strong Phase-1 A01..Ann IDs first
     plan_with_ids = PageBehaviorPlan(
@@ -1052,7 +1006,7 @@ def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects
             BehaviorUnitPlan(unit_id="U2", unit_name="目录树区", route_ids=["R06", "R07", "R08", "R09", "R10"], route_paths=["POST /api/tree/op5"], frontend_files=["src/View.vue"], action_ids=["A02", "A03"]),
         ],
     )
-    routed_strong = AssetMerger.map_missing_actions_to_units([ui.actions[2]], plan_with_ids, ctx)
+    routed_strong = AssetMerger.map_missing_actions_to_units([ui.actions[2]], plan_with_ids, facts)
     assert list(routed_strong.keys()) == [1]
 
     # Build a plan where '返回' was omitted from action_ids so both U1 & U2 pass unit Critic, triggering S4-only MISSING_UI_BUTTON
@@ -1096,11 +1050,11 @@ def test_s4_missing_ui_button_local_heal_preserves_existing_buttons_and_respects
                 return TurnResponse(parsed_dict={})
 
         inv = FeatureInvestigator(HealProvider(), max_steps=3, max_critic_retries=max_critic_retries, semantic_critic="off")
-        inv.planner.decompose_behavior_units = lambda _ctx, _cb: (plan_missing_unassigned, "S0")  # type: ignore[method-assign]
-        ledger = SourceLedger.from_entry_context(ctx, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
+        inv.planner.decompose_behavior_units = lambda _facts, _cb: (plan_missing_unassigned, "S0")  # type: ignore[method-assign]
+        ledger = SourceLedger.from_unit_scope(scope, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
         ledger.register("src/View.vue", start_line=1, end_line=6, origin="initial")
         tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
-        res_asset, res_rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
+        res_asset, res_rep = inv.investigate(scope, tk, mode="srs", context_builder=builder, facts=facts)
         return res_asset, res_rep, patch_calls
 
     # 2. Happy path: delta-only patch adds '返回' to U2 while preserving pre-existing '导出' -> S4 passes!

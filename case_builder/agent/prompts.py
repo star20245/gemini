@@ -1,10 +1,29 @@
-"""Prompt templates and serialization helpers for Stage-1 SRS, S1 decomposition, and Stage-2 test cases."""
+"""Unified prompt renderer and serialization helpers for Stage-1 SRS, S1 planning, and Stage-2 test cases."""
 from __future__ import annotations
 
 import json
 
+from ..context.models import UnitScope
 from ..entities import FeatureAsset, PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
 from ..llm.schema import render_pydantic_prompt_template
+
+USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
+
+### 1. 业务功能入口信息
+- **功能名称**: {feature_title}
+- **前端路由**: `{menu_path}`
+- **关联视图组件**: `{component_path}`
+- **触发的网络接口**: {network_calls_summary}
+
+### 2. 关联证据文件地图 (按需调工具精读)
+{evidence_manifest_text}
+
+### 3. 前端界面规则与关键源码切片
+{client_snippets_text}
+
+### 4. 后端 CodeGraph 拓扑调用链路切片
+{backend_slice_text}
+"""
 
 _SHARED_EXAMPLES = {
     "summary": "1-2句话业务功能概述（去代码变量名）",
@@ -47,19 +66,6 @@ SRS_SYSTEM_PROMPT = f"""你是一个具备自主源码调查能力的产品需�
 最终输出 JSON 结构（严格遵守字段名）：
 {_SRS_TPL}"""
 
-
-def _build_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -> str:
-    scope_line = f"（仅覆盖本动作单元：{unit_scope}）" if unit_scope else ""
-    return f"""请基于上述已核实的 SRS 需求规格与 `business_rules`，生成 **{min_cases}~{max_cases} 条** 覆盖 `POSITIVE | NEGATIVE | BOUNDARY | SECURITY` 适用维度的端到端测试用例{scope_line}。
-要求：
-1. 独立操作全覆盖：每个子用例、每个独立操作按钮（`buttons`）与核心写操作均应有至少 1 条核心正向用例覆盖，不得遗漏独立按钮；
-2. 组合压缩、拒绝注水：将强相关规则（如同一表单的多项必填校验、同一弹窗的联动规则）组合进同一条端到端用例；仅在存在真实校验、状态分支或明确权限标识时补写异常/边界/安全用例，严禁为每个按钮机械凑四类或微变体重复凑数；
-3. 有对应业务规则时通过 `related_rules` 精准关联真实 `BR_xxx`（若某操作无直接对应规则则留空 `[]`，严禁硬凑无关编号）；严禁把内部 UI/loading 状态变量当作用户输入，保持描述精炼；
-4. 严格按以下 JSON 字段名输出（禁止更改或遗漏任何字段名）：
-{_STAGE2_TPL}"""
-
-
-STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
 SRS_TRUNCATION_RETRY_PROMPT = "上轮输出被截断，请大幅精简各字段描述（保留 6~15 条核心原子规则），重新输出以 `{` 开头的完整合法 JSON。"
 
 _S1_PLAN_TPL = render_pydantic_prompt_template(
@@ -70,19 +76,117 @@ _S1_PLAN_TPL = render_pydantic_prompt_template(
 )
 
 
+def render_stage1_user_prompt(
+    scope: UnitScope,
+    *,
+    writer_rules_text: str = "",
+    start_with_tools: bool = True,
+) -> str:
+    """Render Stage-1 user prompt from a pure `UnitScope` (unified for full-page and progressive unit scopes)."""
+    prefix = ""
+    if scope.is_unit_scoped:
+        banner = [
+            f"【渐进式披露 · 业务动作单元 {scope.unit_id}：{scope.unit_name}】",
+            f"- 你只负责本单元归属的功能与接口：{scope.net_summary or '无显式网络调用'}",
+            "- **严禁**为其他单元归属的接口或功能编写子用例、业务规则或测试用例；仅针对本单元输出完整、精确、无幻觉的局部 SRS、规则与契约。",
+            "- **子用例与规则凝练要求**：本单元仅产出 **1~3 个**高内聚子用例（同弹窗/同流程的查询、详情、提交或同组行操作请合理合并，禁止把单个简单按钮铺成独立长章节）；`business_rules` 按本单元各接口及深层业务逻辑的真实校验、状态流转、写库与异常分支如实提炼（不设条数压缩上限，严禁跳过任何写接口的深层业务实现），**严禁**编造仅描述“入口层接收参数并透传委派给下游模块，不含额外校验”的低价值规则，遇到委派层请直读下游核心实现。",
+        ]
+        if scope.frontend_focus:
+            banner.append(
+                f"- 前端聚焦区域：{scope.frontend_focus}（若本单元聚焦的前端代码段被截断，请优先调 `read_code_lines` 精读该区域，确保列表列/表单字段/弹窗文案 100% 源自源码）"
+            )
+        if scope.assigned_action_specs:
+            lbls = [
+                f"「{a.name.strip()}」({a.container.strip()})" if (a.container or "").strip() else f"「{a.name.strip()}」"
+                for a in scope.assigned_action_specs
+            ]
+            banner.append(
+                f"- **本单元必须覆盖的确定性操作按钮**（须全部列入本单元子用例 `buttons` 表，严格沿用原名）：{'、'.join(lbls)}"
+            )
+        if scope.shared_context:
+            banner.append(f"- 页面级共享状态与上下文：\n{scope.shared_context}")
+        if scope.sibling_units_summary:
+            banner.append(f"- 其他单元已负责范围（勿重复覆盖）：{scope.sibling_units_summary}")
+        prefix = "\n".join(banner) + "\n\n"
+
+    feature_title = (
+        f"{scope.entry.entry_title} — {scope.unit_name}"
+        if (scope.is_unit_scoped and scope.unit_name)
+        else scope.entry.entry_title
+    )
+    prompt = prefix + USER_PROMPT_TEMPLATE.format(
+        feature_title=feature_title,
+        menu_path=scope.entry.route_path,
+        component_path=scope.entry.component_path,
+        network_calls_summary=scope.net_summary or "无显式网络调用",
+        evidence_manifest_text=scope.evidence_manifest_text,
+        client_snippets_text=scope.client_snippets_text or "无额外脚本片段",
+        backend_slice_text=scope.backend_slice_text,
+    )
+    if scope.locked_skeleton_text:
+        hdr = "本单元已锁定的确定性主键骨架" if scope.is_unit_scoped else "已锁定的确定性主键骨架"
+        prompt += f"\n\n【{hdr} (禁止改名，仅补齐语义字段)】\n{scope.locked_skeleton_text}"
+    if scope.ui_action_skeleton_text:
+        hdr = (
+            "本单元涉及的前端真实交互按钮清单 (仅输出归属本单元职责的按钮，严禁塞入兄弟单元按钮或虚构未挂载按钮)"
+            if scope.is_unit_scoped
+            else "前端真实交互按钮清单 (源自完整未截断模板/标记，严禁遗漏或虚构)"
+        )
+        prompt += f"\n\n【{hdr}】\n{scope.ui_action_skeleton_text}"
+    if not scope.is_unit_scoped and scope.ui_rules.child_entry_refs:
+        nav = "\n".join(
+            f"- `{r.get('entry_title', '')}` (`{r.get('route_path', '')}`) -> `{r.get('component_path', '')}`"
+            for r in scope.ui_rules.child_entry_refs[:15]
+        )
+        prompt += f"\n\n【嵌套独立子页面导航 (已独立建档，勿重复展开其内部细节)】\n{nav}"
+    if scope.menu_breadcrumb:
+        prompt += f"\n\n【菜单归属层级】\n- 完整菜单路径: `{scope.menu_breadcrumb}`"
+    if scope.roles_text:
+        prompt += f"\n\n【参与者角色实证约束】\n{scope.roles_text}"
+    if scope.dict_context_text:
+        prompt += f"\n\n【业务字典上下文 (已解析枚举与来源标注)】\n{scope.dict_context_text}"
+    if writer_rules_text:
+        prompt += f"\n\n{writer_rules_text}"
+    if scope.anomalies:
+        an_lines = "\n".join(f"- [{a.code}] ({a.severity}) {a.message}" for a in scope.anomalies)
+        hint = "请先调只读工具补查缺失/截断源码再输出 JSON。" if start_with_tools else "已提供核心切片，请直接输出完整结构化 JSON。"
+        prompt += f"\n\n### [静态异常探测提示]\n{an_lines}\n{hint}"
+    if not start_with_tools:
+        prompt += (
+            "\n\n【直接输出模式】本轮工具调用已关闭，请直接依据上述真实源码输出以 `{` 开头的完整合法 JSON，"
+            "严禁输出解释正文或工具调用请求。"
+        )
+    return prompt
+
+
+def render_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -> str:
+    scope_line = f"（仅覆盖本动作单元：{unit_scope}）" if unit_scope else ""
+    return f"""请基于上述已核实的 SRS 需求规格与 `business_rules`，生成 **{min_cases}~{max_cases} 条** 覆盖 `POSITIVE | NEGATIVE | BOUNDARY | SECURITY` 适用维度的端到端测试用例{scope_line}。
+要求：
+1. 独立操作全覆盖：每个子用例、每个独立操作按钮（`buttons`）与核心写操作均应有至少 1 条核心正向用例覆盖，不得遗漏独立按钮；
+2. 组合压缩、拒绝注水：将强相关规则（如同一表单的多项必填校验、同一弹窗的联动规则）组合进同一条端到端用例；仅在存在真实校验、状态分支或明确权限标识时补写异常/边界/安全用例，严禁为每个按钮机械凑四类或微变体重复凑数；
+3. 有对应业务规则时通过 `related_rules` 精准关联真实 `BR_xxx`（若某操作无直接对应规则则留空 `[]`，严禁硬凑无关编号）；严禁把内部 UI/loading 状态变量当作用户输入，保持描述精炼；
+4. 严格按以下 JSON 字段名输出（禁止更改或遗漏任何字段名）：
+{_STAGE2_TPL}"""
+
+
+STAGE2_FOLLOWUP_PROMPT = render_stage2_prompt(6, 12)
+
+
 def build_s1_decompose_prompt(max_routes_per_unit: int = 6) -> str:
     cap = max(1, int(max_routes_per_unit))
     return f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端模块预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
 
 【通用拆解原则】
 1. `route_ids` 必须严格引用输入索引中的 S0 路由编号（如 `["R01", "R02"]`），**所有后端路由编号必须 100% 分配到各单元，禁止编造、遗漏或跨单元重复**；
-2. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
+2. `action_ids` 必须引用输入索引中的 S0 活跃按钮编号（如 `["A01", "A02"]`），**所有可见业务操作按钮（含无直连后端路由的纯跳转与弹窗入口按钮）必须 100% 互斥分配到各单元，禁止跨单元重复或遗漏**；
+3. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
    - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
    - **独立模块原子簇**：标注为「独立模块原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
    - **大模块簇**：标注为「大模块簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~{cap} 条强关联路由）；
-3. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
-4. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；若 S0 列出了前端活跃交互入口清单，须确保每个可见按钮（含无直连后端路由的纯跳转与弹窗打开按钮）都明确分配到至少一个单元的 `frontend_focus` 中；
-5. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
+4. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
+5. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
+6. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
 {_S1_PLAN_TPL}"""
 
 
@@ -116,3 +220,17 @@ def serialize_srs_for_stage2(asset: FeatureAsset) -> str:
         ],
     }
     return json.dumps(payload, ensure_ascii=False)
+
+
+class PromptRenderer:
+    """Namespace facade unifying Stage-1, S1 planning, and Stage-2 prompt rendering."""
+
+    SRS_SYSTEM_PROMPT = SRS_SYSTEM_PROMPT
+    SRS_TRUNCATION_RETRY_PROMPT = SRS_TRUNCATION_RETRY_PROMPT
+    STAGE2_FOLLOWUP_PROMPT = STAGE2_FOLLOWUP_PROMPT
+    USER_PROMPT_TEMPLATE = USER_PROMPT_TEMPLATE
+
+    render_stage1_user_prompt = staticmethod(render_stage1_user_prompt)
+    render_stage2_prompt = staticmethod(render_stage2_prompt)
+    build_s1_decompose_prompt = staticmethod(build_s1_decompose_prompt)
+    serialize_srs_for_stage2 = staticmethod(serialize_srs_for_stage2)

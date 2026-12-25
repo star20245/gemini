@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from ..config import ProgressivePolicy
 from ..context.formatter import is_write_slice
-from ..context.models import EntryContext
+from ..context.models import PageFacts, UnitScope
 from ..context.rules import format_rules_prompt, load_rules, match_rules
 from ..entities import (
     BehaviorUnitPlan,
@@ -31,7 +31,8 @@ from .prompts import (
     SRS_SYSTEM_PROMPT,
     SRS_TRUNCATION_RETRY_PROMPT,
     STAGE2_FOLLOWUP_PROMPT,
-    _build_stage2_prompt,
+    render_stage1_user_prompt,
+    render_stage2_prompt,
     serialize_srs_for_stage2,
 )
 from .tools import LocalCodeGraphToolkit
@@ -92,25 +93,45 @@ class FeatureInvestigator:
             else:
                 rule.verification_tier = "ANCHOR"
 
-    def _should_decompose(self, ctx: EntryContext, context_builder: Optional[Any]) -> bool:
-        return self.planner.should_decompose(ctx, context_builder, max_steps=self.max_steps)
+    @staticmethod
+    def _facts_from_scope(scope: UnitScope) -> PageFacts:
+        return PageFacts(
+            entry=scope.entry,
+            ui_rules=scope.ui_rules,
+            network_calls=scope.network_calls,
+            backend_slices=scope.backend_slices,
+            anomalies=scope.anomalies,
+            unresolved_api_imports=scope.unresolved_api_imports,
+            dict_context_text=scope.dict_context_text,
+            unresolved_dict_codes=scope.unresolved_dict_codes,
+            referenced_dict_codes=scope.referenced_dict_codes,
+            known_roles=scope.known_roles,
+            roles_text=scope.roles_text,
+            menu_breadcrumb=scope.menu_breadcrumb,
+            menu_code=scope.menu_code,
+            net_summary=scope.net_summary,
+            route_normalizer=scope.route_normalizer,
+        )
+
+    def _should_decompose(self, facts: PageFacts, context_builder: Optional[Any]) -> bool:
+        return self.planner.should_decompose(facts, context_builder, max_steps=self.max_steps)
 
     def _investigate_progressive(
         self,
-        ctx: EntryContext,
+        facts: PageFacts,
         toolkit: LocalCodeGraphToolkit,
         context_builder: Any,
         *,
         mode: str = "full",
         on_progressive_plan: Optional[ProgressivePlanCallback] = None,
     ) -> Optional[Tuple[FeatureAsset, CriticReport]]:
-        plan, fact_index = self.planner.decompose_behavior_units(ctx, context_builder)
+        plan, fact_index = self.planner.decompose_behavior_units(facts, context_builder)
         if plan is None or len(plan.units) < 2:
             return None
 
         logger.info(
             "[Progressive] [%s] S1 拆解为 %d 个业务动作单元: %s",
-            ctx.entry.entry_title,
+            facts.entry.entry_title,
             len(plan.units),
             " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_ids)}路由)" for u in plan.units),
         )
@@ -120,33 +141,26 @@ class FeatureInvestigator:
             except Exception as exc:
                 logger.warning(
                     "[Progressive] [%s] on_progressive_plan 回调异常，已忽略: %s",
-                    ctx.entry.entry_title,
+                    facts.entry.entry_title,
                     exc,
                 )
 
-        def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport, EntryContext, SourceLedger]:
+        def _run_unit(u_idx: int) -> Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport, UnitScope, SourceLedger]:
             u = plan.units[u_idx]
             siblings = "; ".join(f"{s.unit_id}:{s.unit_name}" for j, s in enumerate(plan.units) if j != u_idx)
-            u_ctx = context_builder.progressive.build_unit_context(
-                ctx,
-                unit_id=u.unit_id,
-                unit_name=u.unit_name,
-                route_ids=u.route_ids,
-                frontend_files=u.frontend_files,
-                frontend_focus=u.frontend_focus,
+            u_scope = context_builder.project_unit(
+                facts,
+                u,
+                is_unit_scoped=True,
                 shared_context=plan.shared_context,
-                sibling_units_summary=siblings,
-                assigned_action_ids=u.action_ids,
-                excluded_action_ids=[
-                    aid for j, s in enumerate(plan.units) if j != u_idx for aid in (s.action_ids or [])
-                ],
+                sibling_summary=siblings,
             )
-            write_cnt = sum(1 for s in u_ctx.backend_slices if is_write_slice(s))
+            write_cnt = sum(1 for s in u_scope.backend_slices if is_write_slice(s))
             unit_max = max(4, min(12, write_cnt + 4))
             unit_min = max(3, min(unit_max - 2, (write_cnt + 1) // 2 + 2))
             for unit_attempt in range(2):
-                u_ledger = SourceLedger.from_entry_context(
-                    u_ctx,
+                u_ledger = SourceLedger.from_unit_scope(
+                    u_scope,
                     project_root=context_builder.project_root,
                     client_root=context_builder.client_root,
                     repo_index=context_builder.repo_index,
@@ -163,7 +177,7 @@ class FeatureInvestigator:
                 )
                 try:
                     u_asset, u_rep = self.investigate(
-                        u_ctx,
+                        u_scope,
                         u_toolkit,
                         mode=mode,
                         context_builder=None,
@@ -174,21 +188,21 @@ class FeatureInvestigator:
                     )
                     if unit_attempt > 0:
                         u_asset.agent_metadata["unit_isolated_retried"] = True
-                    return u, u_asset, u_rep, u_ctx, u_ledger
+                    return u, u_asset, u_rep, u_scope, u_ledger
                 except GatewayRequestError:
                     raise
                 except Exception as exc:
                     if unit_attempt == 0:
                         logger.warning(
                             "[Progressive] [%s] 动作单元 %s (%s) 首轮执行异常，执行单单元隔离重试（直出+降思考）: %s",
-                            ctx.entry.entry_title, u.unit_id, u.unit_name, exc,
+                            facts.entry.entry_title, u.unit_id, u.unit_name, exc,
                         )
                         continue
                     raise
             raise RuntimeError(f"动作单元 {u.unit_id} 重试耗尽")
 
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]] = []
-        unit_runtime: List[Tuple[EntryContext, SourceLedger]] = []
+        unit_runtime: List[Tuple[UnitScope, SourceLedger]] = []
         with ThreadPoolExecutor(max_workers=min(self.progressive_policy.max_unit_workers, len(plan.units))) as pool:
             futs = [
                 (plan.units[idx], pool.submit(contextvars.copy_context().run, _run_unit, idx))
@@ -204,7 +218,7 @@ class FeatureInvestigator:
                 except Exception as exc:
                     logger.warning(
                         "[Progressive] [%s] 动作单元 %s (%s) 执行失败，安全回退单轨模式: %s",
-                        ctx.entry.entry_title, u_plan.unit_id, u_plan.unit_name, exc,
+                        facts.entry.entry_title, u_plan.unit_id, u_plan.unit_name, exc,
                     )
                     return None
 
@@ -212,8 +226,8 @@ class FeatureInvestigator:
             for obs in (u_asset.agent_metadata or {}).get("observed_files") or []:
                 toolkit.ledger.register(obs, origin="tool")
 
-        merged_asset, merged_critic = AssetMerger.merge_unit_assets(ctx, unit_results, plan)
-        merged_asset, merged_critic = self._heal_s4_missing_ui_buttons(ctx, plan, unit_results, unit_runtime, merged_asset, merged_critic)
+        merged_asset, merged_critic = AssetMerger.merge_unit_assets(facts, unit_results, plan)
+        merged_asset, merged_critic = self._heal_s4_missing_ui_buttons(facts, plan, unit_results, unit_runtime, merged_asset, merged_critic)
         retried_cnt = sum(1 for _, ua, _ in unit_results if (ua.agent_metadata or {}).get("unit_isolated_retried"))
         if retried_cnt > 0:
             merged_asset.agent_metadata["unit_isolated_retries"] = retried_cnt
@@ -221,10 +235,10 @@ class FeatureInvestigator:
 
     def _heal_s4_missing_ui_buttons(
         self,
-        ctx: EntryContext,
+        facts: PageFacts,
         plan: PageBehaviorPlan,
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
-        unit_runtime: List[Tuple[EntryContext, SourceLedger]],
+        unit_runtime: List[Tuple[UnitScope, SourceLedger]],
         merged_asset: FeatureAsset,
         merged_critic: CriticReport,
     ) -> Tuple[FeatureAsset, CriticReport]:
@@ -234,18 +248,18 @@ class FeatureInvestigator:
         issue_codes = {f.code for f in merged_critic.findings if f.severity == "ISSUE"}
         if issue_codes != {"MISSING_UI_BUTTON"}:
             return merged_asset, merged_critic
-        missing_actions = find_missing_ui_actions(merged_asset, ctx)
+        missing_actions = find_missing_ui_actions(merged_asset, facts)
         if not (0 < len(missing_actions) <= 8):
             return merged_asset, merged_critic
 
-        target_map = AssetMerger.map_missing_actions_to_units(missing_actions, plan, ctx)
+        target_map = AssetMerger.map_missing_actions_to_units(missing_actions, plan, facts)
         targets = sorted(target_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:2]
         updated = list(unit_results)
         healed_any = False
 
         for u_idx, acts in targets:
             u_plan, u_asset, _ = updated[u_idx]
-            u_ctx, u_ledger = unit_runtime[u_idx]
+            u_scope, u_ledger = unit_runtime[u_idx]
             if not u_asset.sub_use_cases:
                 continue
             uc_lines = "\n".join(
@@ -265,7 +279,7 @@ class FeatureInvestigator:
                 f"当前已有子用例：\n{uc_lines}\n\n"
                 f"以下源码确认可见按钮在合并门禁中被遗漏，请严格沿用原名将其补入最匹配的已有子用例 `buttons` 表（严禁修改或删除无关字段）：\n"
                 f"{miss_lines}\n\n"
-                f"参考本单元已观察源码片段（截断）：\n{(u_ctx.source_corpus or '')[:12000]}"
+                f"参考本单元已观察源码片段（截断）：\n{(u_scope.source_corpus or '')[:12000]}"
             )
             heal_msgs = [
                 {"role": "system", "content": "你是严谨的需求规格修补助手。仅返回合法的 FeaturePatchOutput JSON（只填 `upsert_sub_use_cases`，每个子用例只需写 `use_case_name` 和需补齐的 `buttons`），严禁编造源码不存在的行为。"},
@@ -283,20 +297,20 @@ class FeatureInvestigator:
                     continue
                 patched, changed_rules, body_changed = apply_feature_patch(u_asset, patch_obj)
                 healed = AssetMerger.merge_healed_sub_use_case_buttons(u_asset, patched)
-                if len(find_missing_ui_actions(healed, u_ctx, actions=acts)) >= len(acts):
+                if len(find_missing_ui_actions(healed, u_scope, actions=acts)) >= len(acts):
                     continue
-                healed_rep = verify_asset(healed, u_ctx, u_ledger, require_test_cases=False, is_unit_scope=True)
+                healed_rep = verify_asset(healed, u_scope, u_ledger, require_test_cases=False, is_unit_scope=True)
                 if healed_rep.passed and self.semantic_critic != "off":
                     sem = SemanticEvidenceVerifier.verify(
                         healed, u_ledger, self.verifier_provider,
-                        mode=self.semantic_critic, supplemental_context=u_ctx.supplemental_context,
-                        route_path=ctx.entry.route_path, component_path=ctx.entry.component_path,
+                        mode=self.semantic_critic, supplemental_context=u_scope.supplemental_context,
+                        route_path=facts.entry.route_path, component_path=facts.entry.component_path,
                         include_user_rules=self.include_user_rules,
                         changed_rule_ids=changed_rules, recheck_body=body_changed,
                     )
                     healed_rep.merge(sem.findings)
                 if not healed_rep.passed:
-                    logger.warning("[Progressive] [%s] S4 局部补齐未通过单元门禁，放弃补丁: %s", ctx.entry.entry_title, healed_rep.issues[:2])
+                    logger.warning("[Progressive] [%s] S4 局部补齐未通过单元门禁，放弃补丁: %s", facts.entry.entry_title, healed_rep.issues[:2])
                     continue
                 healed.agent_metadata = dict(u_asset.agent_metadata or {})
                 healed.agent_metadata["patch_retries"] = int(healed.agent_metadata.get("patch_retries") or 0) + 1
@@ -306,18 +320,18 @@ class FeatureInvestigator:
             except GatewayRequestError:
                 raise
             except Exception as exc:
-                logger.warning("[Progressive] [%s] S4 按钮局部自愈异常，保留原始合并结果: %s", ctx.entry.entry_title, exc)
+                logger.warning("[Progressive] [%s] S4 按钮局部自愈异常，保留原始合并结果: %s", facts.entry.entry_title, exc)
 
         if not healed_any:
             return merged_asset, merged_critic
-        remerged_asset, remerged_critic = AssetMerger.merge_unit_assets(ctx, updated, plan)
+        remerged_asset, remerged_critic = AssetMerger.merge_unit_assets(facts, updated, plan)
         remerged_asset.agent_metadata["s4_button_heal_applied"] = True
         return remerged_asset, remerged_critic
 
     def _run_stage2(
         self,
         asset: FeatureAsset,
-        ctx: EntryContext,
+        scope: UnitScope,
         ledger: SourceLedger,
         critic: CriticReport,
         loop_messages: List[Dict[str, Any]],
@@ -326,7 +340,7 @@ class FeatureInvestigator:
         unit_scope: str,
     ) -> None:
         if case_budget is not None:
-            s2_prompt = _build_stage2_prompt(case_budget[0], case_budget[1], unit_scope)
+            s2_prompt = render_stage2_prompt(case_budget[0], case_budget[1], unit_scope)
         else:
             s2_prompt = STAGE2_FOLLOWUP_PROMPT
 
@@ -367,7 +381,7 @@ class FeatureInvestigator:
                 )
                 s2_issues = [
                     f
-                    for f in verify_asset(asset, ctx, ledger, require_test_cases=True).findings
+                    for f in verify_asset(asset, scope, ledger, require_test_cases=True).findings
                     if f.stage == "STAGE2_CASES" and f.severity == "ISSUE"
                 ]
                 if not s2_issues:
@@ -418,20 +432,22 @@ class FeatureInvestigator:
 
     def investigate(
         self,
-        ctx: EntryContext,
+        scope: UnitScope,
         toolkit: LocalCodeGraphToolkit,
         *,
         mode: str = "full",
         context_builder: Optional[Any] = None,
+        facts: Optional[PageFacts] = None,
         on_progressive_plan: Optional[ProgressivePlanCallback] = None,
         _allow_decompose: bool = True,
         _case_budget: Optional[Tuple[int, int]] = None,
         _unit_scope: str = "",
         _retry_direct: bool = False,
     ) -> Tuple[FeatureAsset, CriticReport]:
-        if _allow_decompose and self._should_decompose(ctx, context_builder):
+        eff_facts = facts if facts is not None else self._facts_from_scope(scope)
+        if _allow_decompose and self._should_decompose(eff_facts, context_builder):
             prog = self._investigate_progressive(
-                ctx,
+                eff_facts,
                 toolkit,
                 context_builder,
                 mode=mode,
@@ -446,19 +462,18 @@ class FeatureInvestigator:
             loaded_rules,
             role="writer",
             files=list(ledger.get_observed_files()),
-            source_corpus=ctx.source_corpus,
-            route_path=ctx.entry.route_path,
-            component_path=ctx.entry.component_path,
+            source_corpus=scope.source_corpus,
+            route_path=scope.entry.route_path,
+            component_path=scope.entry.component_path,
         )
         writer_block = format_rules_prompt(writer_rules, role="writer")
-        init_prompt = ctx.user_prompt + (f"\n\n{writer_block}" if writer_block else "")
 
-        has_high = any(a.severity == "HIGH" for a in ctx.anomalies)
-        has_med = any(a.severity == "MEDIUM" for a in ctx.anomalies)
-        has_trunc = any(a.code == "ANOMALY_TRUNCATED_SOURCE" for a in ctx.anomalies)
-        trunc_hits = max(0, int(ctx.truncated_snippet_count))
-        unread_idx_hits = max(0, int(ctx.unread_index_count))
-        heavy_low = (has_trunc and (trunc_hits >= 1 or len(ctx.backend_slices) >= 3)) or unread_idx_hits >= 2
+        has_high = any(a.severity == "HIGH" for a in scope.anomalies)
+        has_med = any(a.severity == "MEDIUM" for a in scope.anomalies)
+        has_trunc = any(a.code == "ANOMALY_TRUNCATED_SOURCE" for a in scope.anomalies)
+        trunc_hits = max(0, int(scope.truncated_snippet_count))
+        unread_idx_hits = max(0, int(scope.unread_index_count))
+        heavy_low = (has_trunc and (trunc_hits >= 1 or len(scope.backend_slices) >= 3)) or unread_idx_hits >= 2
 
         raw_explore = 0 if self.max_steps == 1 else (self.max_steps - 1)
         if has_high:
@@ -477,24 +492,11 @@ class FeatureInvestigator:
 
         start_with_tools = False if _retry_direct else bool(explore_budget > 0 and (has_high or has_med or heavy_low))
         critic_budget = 0 if self.max_steps == 1 else self.max_critic_retries
-
-        if ctx.anomalies:
-            an_lines = "\n".join(
-                f"- [{a.code}] ({a.severity}) {a.message}"
-                for a in ctx.anomalies
-            )
-            hint = (
-                "请先调只读工具补查缺失/截断源码再输出 JSON。"
-                if start_with_tools
-                else "已提供核心切片，请直接输出完整结构化 JSON。"
-            )
-            init_prompt += f"\n\n### [静态异常探测提示]\n{an_lines}\n{hint}"
-
-        if not start_with_tools:
-            init_prompt += (
-                "\n\n【直接输出模式】本轮工具调用已关闭，请直接依据上述真实源码输出以 `{` 开头的完整合法 JSON，"
-                "严禁输出解释正文或工具调用请求。"
-            )
+        init_prompt = render_stage1_user_prompt(
+            scope,
+            writer_rules_text=writer_block,
+            start_with_tools=start_with_tools,
+        )
 
         state: Dict[str, Any] = {
             "asset": None,
@@ -507,21 +509,21 @@ class FeatureInvestigator:
 
         def _hydrate_entry_defaults(asset: FeatureAsset) -> FeatureAsset:
             if not (asset.feature_name or "").strip():
-                asset.feature_name = ctx.entry.entry_title or ctx.entry.route_path or "未命名功能"
+                asset.feature_name = scope.entry.entry_title or scope.entry.route_path or "未命名功能"
             if not (asset.menu_path or "").strip():
                 asset.menu_path = str(
-                    ctx.entry.meta.get("menu_breadcrumb")
-                    or ctx.entry.entry_title
-                    or ctx.entry.route_path
+                    scope.entry.meta.get("menu_breadcrumb")
+                    or scope.entry.entry_title
+                    or scope.entry.route_path
                     or ""
                 )
             if not (asset.api_endpoint or "").strip():
                 if asset.api_contracts:
                     asset.api_endpoint = asset.api_contracts[0].endpoint
-                elif ctx.network_calls:
-                    asset.api_endpoint = f"{ctx.network_calls[0].method} {ctx.network_calls[0].path}".strip()
+                elif scope.network_calls:
+                    asset.api_endpoint = f"{scope.network_calls[0].method} {scope.network_calls[0].path}".strip()
                 else:
-                    asset.api_endpoint = ctx.entry.route_path or ""
+                    asset.api_endpoint = scope.entry.route_path or ""
             return asset
 
         def patch_merger(prev_draft: SrsDraftOutput, patch_obj: FeaturePatchOutput) -> SrsDraftOutput:
@@ -546,7 +548,7 @@ class FeatureInvestigator:
                 state["changed_rules"] = None
                 state["body_changed"] = True
 
-            rep = verify_asset(asset, ctx, ledger, require_test_cases=False, is_unit_scope=bool(_unit_scope))
+            rep = verify_asset(asset, scope, ledger, require_test_cases=False, is_unit_scope=bool(_unit_scope or scope.is_unit_scoped))
             sem: Optional[SemanticVerificationResult] = None
             if rep.passed and self.semantic_critic != "off":
                 sem = SemanticEvidenceVerifier.verify(
@@ -554,10 +556,10 @@ class FeatureInvestigator:
                     ledger,
                     self.verifier_provider,
                     mode=self.semantic_critic,
-                    supplemental_context=ctx.supplemental_context,
+                    supplemental_context=scope.supplemental_context,
                     rules=loaded_rules,
-                    route_path=ctx.entry.route_path,
-                    component_path=ctx.entry.component_path,
+                    route_path=scope.entry.route_path,
+                    component_path=scope.entry.component_path,
                     include_user_rules=self.include_user_rules,
                     previous_result=state["sem"],
                     changed_rule_ids=state["changed_rules"],
@@ -653,7 +655,7 @@ class FeatureInvestigator:
         if mode == "full" and critic.passed and not asset.test_cases:
             self._run_stage2(
                 asset,
-                ctx,
+                scope,
                 ledger,
                 critic,
                 loop_res.messages,
@@ -674,7 +676,7 @@ class FeatureInvestigator:
             "tool_calls_count": len(loop_res.tool_history),
             "tool_queried_files": sorted(ledger.get_tool_queried_files()),
             "observed_files": sorted(ledger.get_observed_files()),
-            "anomalies_detected": [a.model_dump() for a in ctx.anomalies],
+            "anomalies_detected": [a.model_dump() for a in scope.anomalies],
             "critic_passed": critic.passed,
             "critic_gate_version": critic.gate_version,
             "critic_first_pass": bool(loop_res.gate_history and loop_res.gate_history[0].get("passed")),

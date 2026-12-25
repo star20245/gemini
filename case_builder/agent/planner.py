@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
-from ..context.models import IMPLICIT_DIALOG_BUTTONS, EntryContext
+from ..context.models import IMPLICIT_DIALOG_BUTTONS, PageFacts
 from ..context.progressive import build_action_index
 from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
@@ -102,7 +102,7 @@ class ProgressivePlanner:
 
     def should_decompose(
         self,
-        ctx: EntryContext,
+        facts: PageFacts,
         context_builder: Optional[Any],
         *,
         max_steps: int,
@@ -110,12 +110,12 @@ class ProgressivePlanner:
         policy = self.policy
         if not policy.enabled or context_builder is None or max_steps <= 1:
             return False
-        matched = [s for s in ctx.backend_slices if s.matched]
-        if len(ctx.network_calls) >= policy.MIN_NETWORK_CALLS:
+        matched = [s for s in facts.backend_slices if s.matched]
+        if len(facts.network_calls) >= policy.MIN_NETWORK_CALLS:
             return True
         if len(matched) < policy.MIN_MATCHED_SLICES:
             return False
-        clusters = context_builder.progressive.compute_fact_clusters(ctx)
+        clusters = context_builder.projector.compute_fact_clusters(facts)
         matched_clusters = [
             [s for s, _ in items if s.matched]
             for items in clusters.values()
@@ -139,7 +139,7 @@ class ProgressivePlanner:
     @staticmethod
     def reconcile_behavior_plan(
         plan: PageBehaviorPlan,
-        ctx: EntryContext,
+        facts: PageFacts,
         *,
         route_index: Optional[Dict[str, BackendSlice]] = None,
         action_index: Optional[Dict[str, Any]] = None,
@@ -147,16 +147,16 @@ class ProgressivePlanner:
         normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically guarantee 100% non-overlapping S0 route_id assignment and balanced non-empty units."""
-        route_norm = normalizer or ctx.route_normalizer or _ROUTE_NORMALIZER
+        route_norm = normalizer or facts.route_normalizer or _ROUTE_NORMALIZER
         effective_action_index = (
             dict(action_index)
             if action_index is not None
-            else build_action_index(ctx.ui_rules.actions)
+            else (dict(facts.action_index) if facts.action_index else build_action_index(facts.ui_rules.actions))
         )
         effective_index: Dict[str, BackendSlice] = (
             dict(route_index)
             if route_index is not None
-            else {f"R{idx:02d}": s for idx, s in enumerate(ctx.backend_slices, 1)}
+            else (dict(facts.route_index) if facts.route_index else {f"R{idx:02d}": s for idx, s in enumerate(facts.backend_slices, 1)})
         )
         if not effective_index:
             return None
@@ -172,7 +172,7 @@ class ProgressivePlanner:
 
         assigned: Set[str] = set()
         clean_units: List[BehaviorUnitPlan] = []
-        default_fe = [ctx.entry.component_path] if ctx.entry.component_path else []
+        default_fe = [facts.entry.component_path] if facts.entry.component_path else []
 
         for u in plan.units:
             kept_ids: List[str] = []
@@ -464,10 +464,10 @@ class ProgressivePlanner:
             units=clean_units,
         )
 
-    def decompose_behavior_units(self, ctx: EntryContext, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
-        fact_index = context_builder.progressive.build_lightweight_fact_index(ctx)
-        route_index = context_builder.progressive.build_route_index(ctx)
-        action_index = context_builder.progressive.build_action_index(ctx)
+    def decompose_behavior_units(self, facts: PageFacts, context_builder: Any) -> Tuple[Optional[PageBehaviorPlan], str]:
+        fact_index = context_builder.projector.build_lightweight_fact_index(facts)
+        route_index = context_builder.projector.build_route_index(facts)
+        action_index = context_builder.projector.build_action_index(facts)
         system_prompt = build_s1_decompose_prompt(self.policy.max_routes_per_unit)
         msgs = [
             {"role": "system", "content": system_prompt},
@@ -506,7 +506,7 @@ class ProgressivePlanner:
             raw_plan = PageBehaviorPlan.model_validate(turn.parsed_dict)
             return self.reconcile_behavior_plan(
                 raw_plan,
-                ctx,
+                facts,
                 route_index=route_index,
                 action_index=action_index,
                 policy=self.policy,

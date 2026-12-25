@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from ..context.models import EntryContext
+from ..context.formatter import SliceFormatter
+from ..context.models import PageFacts
 from ..context.progressive import action_identity_key, build_action_index
 from ..entities import (
     AccessControlSpec,
@@ -33,19 +34,12 @@ class AssetMerger:
     def rewrite_br_refs(text: str, id_map: Dict[str, str]) -> str:
         if not text:
             return text
-        if not id_map:
-            cleaned = _BR_ID_RE.sub("", text)
-        else:
-            def _repl(m: re.Match[str]) -> str:
-                tok = m.group(0).upper()
-                return id_map.get(tok, "")
-            cleaned = _BR_ID_RE.sub(_repl, text)
+        cleaned = _BR_ID_RE.sub("", text) if not id_map else _BR_ID_RE.sub(lambda m: id_map.get(m.group(0).upper(), ""), text)
         if cleaned == text:
             return text
         cleaned = re.sub(r"[（(]\s*[)）]", "", cleaned)
         cleaned = re.sub(r"(?:[,，、;；]\s*){2,}", ", ", cleaned)
-        cleaned = re.sub(r"^\s*[,，、;；]+\s*|\s*[,，、;；]+\s*$", "", cleaned)
-        return cleaned.strip()
+        return re.sub(r"^\s*[,，、;；]+\s*|\s*[,，、;；]+\s*$", "", cleaned).strip()
 
     @classmethod
     def rewrite_br_refs_recursive(cls, value: Any, id_map: Dict[str, str]) -> Any:
@@ -70,32 +64,23 @@ class AssetMerger:
         if not a:
             return 0
         path_only = a.split(":", 1)[0]
-        if (
-            path_only.endswith((".sql", ".prisma", ".xml"))
-            or "/migrations/" in f"/{path_only}"
-            or "/alembic/" in f"/{path_only}"
-            or path_only.rsplit("/", 1)[-1].startswith("schema.")
-        ):
+        if path_only.endswith((".sql", ".prisma", ".xml")) or "/migrations/" in f"/{path_only}" or "/alembic/" in f"/{path_only}" or path_only.rsplit("/", 1)[-1].startswith("schema."):
             return 3
-        if any(
-            tok in f"/{path_only}"
-            for tok in ("entity", "model", "schema", "domain", "repository", "repo", "mapper", "dao", "table", "orm")
-        ):
+        if any(tok in f"/{path_only}" for tok in ("entity", "model", "schema", "domain", "repository", "repo", "mapper", "dao", "table", "orm")):
             return 2
         return 1
 
     @classmethod
-    def table_canonical_rank(
-        cls,
-        ts: TableSchemaEntity,
-        *,
-        static_table_names: Optional[Set[str]] = None,
-    ) -> Tuple[int, int, int, int, int, str]:
+    def table_canonical_rank(cls, ts: TableSchemaEntity, *, static_table_names: Optional[Set[str]] = None) -> Tuple[int, int, int, int, int, str]:
         raw_tn, is_ascii, _ = cls.table_stem_info(ts)
-        in_static = 1 if (static_table_names and raw_tn in static_table_names) else 0
-        is_snake = 1 if (is_ascii and "_" in raw_tn) else 0
-        anchor_w = cls.anchor_persistence_weight(ts.source_anchor or "")
-        return (in_static, 1 if is_ascii else 0, is_snake, anchor_w, len(raw_tn), raw_tn)
+        return (
+            1 if (static_table_names and raw_tn in static_table_names) else 0,
+            1 if is_ascii else 0,
+            1 if (is_ascii and "_" in raw_tn) else 0,
+            cls.anchor_persistence_weight(ts.source_anchor or ""),
+            len(raw_tn),
+            raw_tn,
+        )
 
     @classmethod
     def _build_static_anchor_maps(
@@ -296,15 +281,57 @@ class AssetMerger:
             merged.append(acc)
         return merged
 
+    @staticmethod
+    def hydrate_appendix(asset: FeatureAsset, facts: PageFacts, formatter: SliceFormatter) -> None:
+        """Deterministically hydrate permissions, API contract grounding, and static table schemas onto a verified asset."""
+        if facts.ui_rules.permissions:
+            if asset.access_control is None:
+                asset.access_control = AccessControlSpec(roles_or_permissions=list(facts.ui_rules.permissions))
+            else:
+                existing = set(asset.access_control.roles_or_permissions)
+                asset.access_control.roles_or_permissions.extend(p for p in facts.ui_rules.permissions if p not in existing)
+        if facts.network_calls:
+            by_ep = {" ".join((c.endpoint or "").split()).upper(): c for c in asset.api_contracts if (c.endpoint or "").strip()}
+            for nc in facts.network_calls:
+                ep = f"{(nc.method or 'POST').upper()} {nc.path}".strip()
+                ek = " ".join(ep.split()).upper()
+                if not ek:
+                    continue
+                is_m = formatter.is_call_matched_in_slices(nc.method, nc.path, facts.backend_slices)
+                gtype = "源码实证" if is_m else "契约推演"
+                if ek in by_ep:
+                    if is_m or not by_ep[ek].grounding_type.strip():
+                        by_ep[ek].grounding_type = gtype
+                else:
+                    ac = ApiContractEntity(endpoint=ep, purpose=f"前端调用 {nc.callee_name}" if nc.callee_name else "关联业务接口", grounding_type=gtype)
+                    by_ep[ek] = ac
+                    asset.api_contracts.append(ac)
+        if facts.backend_slices:
+            _tk = lambda name: re.split(r"[（(\s]", (name or "").strip(), 1)[0].strip().lower()
+            by_tbl = {_tk(t.table_name): t for t in asset.table_schemas if _tk(t.table_name)}
+            for bs in facts.backend_slices:
+                for ts in bs.table_schemas:
+                    if not (tk := _tk(ts.table_name)):
+                        continue
+                    if tk in by_tbl:
+                        cur = by_tbl[tk]
+                        cur.entity_name = cur.entity_name or ts.entity_name
+                        cur.primary_key = cur.primary_key or ts.primary_key
+                        cur.key_columns = cur.key_columns or list(ts.key_columns)
+                        cur.source_anchor = cur.source_anchor or ts.source_anchor
+                    else:
+                        by_tbl[tk] = ts.model_copy(deep=True)
+                        asset.table_schemas.append(by_tbl[tk])
+
     @classmethod
     def merge_unit_assets(
         cls,
-        ctx: EntryContext,
+        facts: PageFacts,
         unit_results: List[Tuple[BehaviorUnitPlan, FeatureAsset, CriticReport]],
         plan: PageBehaviorPlan,
     ) -> Tuple[FeatureAsset, CriticReport]:
         """S4: Deterministic 0-LLM merge of Behavior Unit assets with collision-free BR & TC renumbering."""
-        static_tables = [ts for bs in (ctx.backend_slices or []) for ts in (bs.table_schemas or [])]
+        static_tables = [ts for bs in (facts.backend_slices or []) for ts in (bs.table_schemas or [])]
 
         merged_rules: List[BusinessRuleEntity] = []
         rule_dedup: Dict[Tuple[str, str], str] = {}
@@ -426,10 +453,10 @@ class AssetMerger:
         first_asset = unit_results[0][1]
         summary = plan.page_summary or first_asset.summary
         merged_asset = FeatureAsset(
-            feature_name=ctx.entry.entry_title or first_asset.feature_name,
-            menu_path=ctx.entry.route_path or first_asset.menu_path,
-            menu_breadcrumb=ctx.menu_breadcrumb or first_asset.menu_breadcrumb,
-            api_endpoint=ctx.net_summary or first_asset.api_endpoint,
+            feature_name=facts.entry.entry_title or first_asset.feature_name,
+            menu_path=facts.entry.route_path or first_asset.menu_path,
+            menu_breadcrumb=facts.menu_breadcrumb or first_asset.menu_breadcrumb,
+            api_endpoint=facts.net_summary or first_asset.api_endpoint,
             summary=summary,
             sub_use_cases=merged_ucs,
             access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
@@ -504,8 +531,8 @@ class AssetMerger:
         }
         merged_critic.rule_lint_summary = merged_rule_lint
         merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
-        if ctx.ui_rules.actions:
-            merged_critic.merge(check_missing_ui_buttons(merged_asset, ctx))
+        if facts.ui_rules.actions:
+            merged_critic.merge(check_missing_ui_buttons(merged_asset, facts))
         sem_ratio = round(sum(r * w for r, w in sem_ratios) / sum(w for _, w in sem_ratios), 4) if sem_ratios else None
         valid_global_ids = {r.rule_id.upper() for r in merged_rules}
         covered_ids = {str(r).strip().upper() for tc in merged_tcs for r in (tc.related_rules or [])} & valid_global_ids
@@ -524,7 +551,7 @@ class AssetMerger:
             "tool_calls_count": len(tools_all),
             "tool_queried_files": sorted(queried_all),
             "observed_files": sorted(observed_all),
-            "anomalies_detected": [a.model_dump() for a in ctx.anomalies],
+            "anomalies_detected": [a.model_dump() for a in facts.anomalies],
             "critic_passed": merged_critic.passed,
             "critic_gate_version": merged_critic.gate_version,
             "critic_first_pass": first_pass_all,
@@ -545,18 +572,18 @@ class AssetMerger:
     def map_missing_actions_to_units(
         missing_actions: Sequence[Any],
         plan: PageBehaviorPlan,
-        ctx: EntryContext,
+        facts: PageFacts,
     ) -> Dict[int, List[Any]]:
         """Deterministically route S4 missing UIActionSpec items back to owning Behavior Units."""
         if not missing_actions or not plan.units:
             return {}
-        action_index = build_action_index(ctx.ui_rules.actions)
+        action_index = build_action_index(facts.ui_rules.actions)
         aid_by_key = {action_identity_key(act): aid for aid, act in action_index.items()}
         unit_by_aid: Dict[str, int] = {}
         for uidx, u in enumerate(plan.units):
             for aid in (u.action_ids or []):
                 unit_by_aid.setdefault(aid.strip().upper(), uidx)
-        route_norm = ctx.route_normalizer or PathNormalizer()
+        route_norm = facts.route_normalizer or PathNormalizer()
         routed: Dict[int, List[Any]] = {}
 
         for act in missing_actions:

@@ -5,14 +5,15 @@ import datetime
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from .agent import FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+from .agent import AssetMerger, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
 from .config import PipelineConfig
-from .context import ContextBuilder, EntryContext
+from .context import ContextBuilder, UnitScope
 from .entities import CRITIC_GATE_VERSION, FeatureAsset, PageBehaviorPlan
 from .frontend import ClientEntry
 from .llm import (
@@ -23,7 +24,7 @@ from .llm import (
     telemetry_entry_scope,
 )
 from .store import AssetRepository, DeliveryRejected
-from .utils import atomic_write_json, atomic_write_text
+from .utils import atomic_write_json, atomic_write_text, norm_rel_path
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class PipelineOrchestrator:
         self.context = ContextBuilder(config)
         self.output_dir = os.path.abspath(config.output_dir or os.path.join(self.context.project_root, "output_cases"))
         self.mode = config.mode if config.mode in ("full", "srs") else "full"
+        self.changed_since = (config.changed_since or "").strip() or None
         self.investigator = (
             FeatureInvestigator(
                 model_provider,
@@ -67,14 +69,85 @@ class PipelineOrchestrator:
         return self.context.client_root
 
     def scan_entries(self) -> List[ClientEntry]:
-        return self.context.scan_entries()
+        entries = self.context.scan_entries()
+        if self.changed_since:
+            entries = self._filter_entries_by_git_changes(entries, self.changed_since)
+        return entries
+
+    def _get_git_changed_files(self, git_ref: str) -> Set[str]:
+        changed: Set[str] = set()
+        git_root = self.project_root
+        try:
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=self.project_root, capture_output=True, text=True, timeout=10)
+            if top.returncode == 0 and top.stdout.strip():
+                git_root = os.path.abspath(top.stdout.strip())
+        except Exception:
+            pass
+        for cmd in (["git", "diff", "--name-only", git_ref], ["git", "status", "--porcelain"]):
+            try:
+                proc = subprocess.run(cmd, cwd=self.project_root, capture_output=True, text=True, timeout=15)
+                if proc.returncode != 0:
+                    continue
+                for line in (proc.stdout or "").splitlines():
+                    raw = line.rstrip("\r\n")
+                    if not raw.strip():
+                        continue
+                    s = raw[3:].strip().split(" -> ", 1)[-1].strip() if cmd[1] == "status" else raw.strip()
+                    norm = norm_rel_path(s.strip('"'))
+                    if norm:
+                        changed.add(norm)
+                        abs_p = os.path.abspath(os.path.join(git_root, norm.replace("/", os.sep)))
+                        rel_p = os.path.relpath(abs_p, self.project_root).replace("\\", "/")
+                        if not rel_p.startswith(".."):
+                            changed.add(norm_rel_path(rel_p))
+            except Exception:
+                continue
+        return changed
+
+    def _filter_entries_by_git_changes(self, entries: List[ClientEntry], git_ref: str) -> List[ClientEntry]:
+        changed = self._get_git_changed_files(git_ref)
+        if not changed:
+            return []
+        client_pfx = os.path.relpath(self.client_root, self.project_root).replace("\\", "/")
+        client_pfx = "" if client_pfx in (".", "") else client_pfx.strip("/") + "/"
+
+        def _norm_c(rel: str) -> Set[str]:
+            r = norm_rel_path(rel)
+            return {r, f"{client_pfx}{r}"} if client_pfx else {r}
+
+        affected: List[ClientEntry] = []
+        for entry in entries:
+            files: Set[str] = set()
+            files.update(_norm_c(entry.component_path))
+            for c in entry.consumed_components:
+                files.update(_norm_c(c))
+            try:
+                ui, calls, slices, _, _ = self.context.extract_and_slice(entry)
+                for c in ui.aggregated_components:
+                    files.update(_norm_c(c))
+                for sb in ui.source_blocks:
+                    files.update(_norm_c(sb.rel_path))
+                for nc in calls:
+                    if nc.api_file:
+                        files.update(_norm_c(nc.api_file))
+                for bs in slices:
+                    if bs.controller_file:
+                        files.add(bs.controller_file.replace("\\", "/"))
+                    for node in bs.call_tree:
+                        if node.file_path:
+                            files.add(node.file_path.replace("\\", "/"))
+            except Exception:
+                pass
+            if any(cf in files or any(cf.endswith("/" + ef) or ef.endswith("/" + cf) for ef in files if ef) for cf in changed):
+                affected.append(entry)
+        return affected
 
     def reexport_assets(self) -> List[FeatureAsset]:
         return self.repository.reexport_all()
 
-    def _build_ledger(self, ctx: EntryContext) -> SourceLedger:
-        return SourceLedger.from_entry_context(
-            ctx,
+    def _build_ledger(self, scope: UnitScope) -> SourceLedger:
+        return SourceLedger.from_unit_scope(
+            scope,
             project_root=self.project_root,
             client_root=self.client_root,
             repo_index=self.context.repo_index,
@@ -106,8 +179,9 @@ class PipelineOrchestrator:
         if self.investigator is None:
             raise ValueError("构建需求规格与测试用例需要配置模型提供者")
         with telemetry_entry_scope(entry.entry_id):
-            ctx = self.context.build_entry_context(entry)
-            ledger = self._build_ledger(ctx)
+            facts = self.context.extract_page_facts(entry)
+            scope = self.context.project_unit(facts, is_unit_scoped=False)
+            ledger = self._build_ledger(scope)
             toolkit = LocalCodeGraphToolkit(
                 project_root=self.project_root,
                 client_root=self.client_root,
@@ -118,39 +192,40 @@ class PipelineOrchestrator:
                 focus_dir=os.path.dirname(entry.component_path or ""),
             )
             asset, critic = self.investigator.investigate(
-                ctx,
+                scope,
                 toolkit,
                 mode=self.mode,
                 context_builder=self.context,
+                facts=facts,
                 on_progressive_plan=lambda fact_index, plan: self._write_progressive_index(entry, fact_index, plan),
             )
 
         if critic.passed:
-            self.context.enrich_deterministic_appendix(asset, ctx)
+            AssetMerger.hydrate_appendix(asset, facts, self.context.formatter)
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
-        if ctx.menu_breadcrumb:
-            asset.menu_breadcrumb = ctx.menu_breadcrumb
-        if ctx.network_calls:
-            asset.api_endpoint = ctx.net_summary
+        if facts.menu_breadcrumb:
+            asset.menu_breadcrumb = facts.menu_breadcrumb
+        if facts.network_calls:
+            asset.api_endpoint = facts.net_summary
         elif not asset.api_endpoint:
-            asset.api_endpoint = ctx.net_summary
+            asset.api_endpoint = facts.net_summary
 
         hash_files = (
             set(ledger.get_observed_files())
             | set(asset.agent_metadata.get("observed_files") or [])
-            | set(ctx.ui_rules.aggregated_components)
-            | {nc.api_file for nc in ctx.network_calls if nc.api_file}
+            | set(facts.ui_rules.aggregated_components)
+            | {nc.api_file for nc in facts.network_calls if nc.api_file}
         )
         asset.agent_metadata["evidence_hashes"] = self.context.repo_index.compute_hashes(
             hash_files, extra_roots=(self.client_root,)
         )
         asset.agent_metadata["profile_hash"] = self.context.profile_hash
-        if ctx.menu_code:
-            asset.agent_metadata["menu_code"] = ctx.menu_code
-        if ctx.referenced_dict_codes:
-            asset.agent_metadata["referenced_dict_codes"] = ctx.referenced_dict_codes
+        if facts.menu_code:
+            asset.agent_metadata["menu_code"] = facts.menu_code
+        if facts.referenced_dict_codes:
+            asset.agent_metadata["referenced_dict_codes"] = facts.referenced_dict_codes
 
         logger.info(
             "[%s] steps=%s | tools=%s | Critic=%s (grounding=%.2f)",
