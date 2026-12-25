@@ -91,6 +91,53 @@ class SemanticEvidenceVerifier:
     MAX_BATCH_CHARS = 18000
     MAX_ANCHORS_PER_RULE = 6
     MAX_LINES_PER_RULE = 96
+    BODY_REF_EXCERPT_CHARS = 1200
+
+    @staticmethod
+    def _trim_excerpt_by_lines(text: str, limit: int) -> str:
+        if not text or len(text) <= limit:
+            return text
+        cut = text[:limit]
+        nl = cut.rfind("\n")
+        return cut[:nl] if nl > 0 else cut
+
+    @classmethod
+    def _select_body_reference_items(
+        cls,
+        items: Sequence[RuleEvidenceItem],
+        *,
+        max_chars: int = MAX_BATCH_CHARS,
+    ) -> List[RuleEvidenceItem]:
+        """Select bounded cross-file reference excerpts round-robin by anchor file so SRS_BODY sees every file."""
+        buckets: Dict[str, List[RuleEvidenceItem]] = {}
+        for it in items:
+            refs = [r for r in CodeAnchor.references(it.anchor_str) if r.file and r.grounding != "inferred"]
+            fkey = refs[0].file.replace("\\", "/").lower() if refs else it.rule_id.lower()
+            buckets.setdefault(fkey, []).append(it)
+
+        selected: List[RuleEvidenceItem] = []
+        used_chars = 0
+        queues = list(buckets.values())
+        depth = 0
+        while queues:
+            next_queues: List[List[RuleEvidenceItem]] = []
+            for q in queues:
+                if depth >= len(q):
+                    continue
+                it = q[depth]
+                bounded = it.model_copy(
+                    update={"code_excerpt": cls._trim_excerpt_by_lines(it.code_excerpt, cls.BODY_REF_EXCERPT_CHARS)}
+                )
+                cost = len(bounded.anchor_str) + len(bounded.code_excerpt) + 120
+                if selected and used_chars + cost > max_chars:
+                    continue
+                selected.append(bounded)
+                used_chars += cost
+                if depth + 1 < len(q):
+                    next_queues.append(q)
+            queues = next_queues
+            depth += 1
+        return selected
 
     @staticmethod
     def _merge_anchor_refs(refs: List[CodeAnchor], gap: int = 4) -> List[CodeAnchor]:
@@ -247,7 +294,18 @@ class SemanticEvidenceVerifier:
         judge_rules_block = format_rules_prompt(judge_rules, role="judge")
         res.applied_judge_rules = [r.id for r in judge_rules]
         srs_claims = cls._extract_srs_claims(asset) if need_body_check else []
-        batches = cls._pack_batches(items_to_check) if items_to_check else ([items[:12]] if srs_claims else [])
+        rule_batches = cls._pack_batches(items_to_check) if items_to_check else []
+        batch0_covers_all = bool(rule_batches and len(rule_batches) == 1 and len(rule_batches[0]) == len(items))
+        tasks: List[Tuple[str, List[RuleEvidenceItem], bool, bool]] = []
+        if srs_claims and batch0_covers_all:
+            tasks.append(("1/1", rule_batches[0], False, True))
+        else:
+            for b_idx, batch in enumerate(rule_batches):
+                tasks.append((f"{b_idx + 1}/{len(rule_batches)}", batch, False, False))
+            if srs_claims:
+                body_refs = cls._select_body_reference_items(items)
+                if body_refs:
+                    tasks.append(("body", body_refs, True, True))
         item_by_id = {it.rule_id.upper(): it for it in items}
 
         all_verdicts: List[RuleSemanticVerdict] = [reused_verdicts[it.rule_id.upper()] for it in items if it.rule_id.upper() in reused_verdicts]
@@ -269,7 +327,11 @@ class SemanticEvidenceVerifier:
             }
             if body_only:
                 payload["rules_reference"] = [
-                    {"rule_id": it.rule_id, "code_anchor": it.anchor_str, "code_excerpt": it.code_excerpt[:700]}
+                    {
+                        "rule_id": it.rule_id,
+                        "code_anchor": it.anchor_str,
+                        "code_excerpt": cls._trim_excerpt_by_lines(it.code_excerpt, cls.BODY_REF_EXCERPT_CHARS),
+                    }
                     for it in batch
                 ]
             if unobs := cls._unobserved_spans_for_items(batch, ledger):
@@ -316,7 +378,9 @@ class SemanticEvidenceVerifier:
             # Still failed after reasoning_effort="none" retry: split mixed rules+body, then bisect rules
             if include_body and not body_only and srs_claims:
                 rv, rf = _execute_resilient(f"{label}:rules", batch, body_only=False, include_body=False)
-                bv, bf = _execute_resilient(f"{label}:body", items[:12], body_only=True, include_body=True)
+                bv, bf = _execute_resilient(
+                    f"{label}:body", cls._select_body_reference_items(items), body_only=True, include_body=True
+                )
                 return rv + bv, rf + bf
             if not body_only and len(batch) > 1:
                 mid = len(batch) // 2
@@ -335,18 +399,15 @@ class SemanticEvidenceVerifier:
                     ))
             return degraded_verdicts, findings
 
-        def _run_one_batch(b_idx: int, batch: List[RuleEvidenceItem]) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
-            body_only = not items_to_check
-            return _execute_resilient(f"{b_idx + 1}/{len(batches)}", batch, body_only=body_only, include_body=(b_idx == 0 and bool(srs_claims)))
+        def _run_task(task: Tuple[str, List[RuleEvidenceItem], bool, bool]) -> Tuple[List[RuleSemanticVerdict], List[CriticFinding]]:
+            label, batch, body_only, include_body = task
+            return _execute_resilient(label, batch, body_only=body_only, include_body=include_body)
 
-        if len(batches) <= 1:
-            batch_results = [_run_one_batch(0, batches[0])] if batches else []
+        if len(tasks) <= 1:
+            batch_results = [_run_task(tasks[0])] if tasks else []
         else:
-            with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
-                futs = [
-                    pool.submit(contextvars.copy_context().run, _run_one_batch, b_idx, batch)
-                    for b_idx, batch in enumerate(batches)
-                ]
+            with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                futs = [pool.submit(contextvars.copy_context().run, _run_task, task) for task in tasks]
                 batch_results = [fut.result() for fut in futs]
 
         for b_verdicts, b_findings in batch_results:

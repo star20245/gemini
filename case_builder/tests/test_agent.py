@@ -418,6 +418,145 @@ def test_v3_02_body_contradiction_cannot_be_bypassed_by_rule_only_patch(tmp_path
     assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in res2.findings)
 
 
+def test_verifier_incremental_body_check_keeps_unchanged_file_evidence(tmp_path: Path):
+    """Incremental PATCH recheck must not judge whole-unit srs_claims solely against the 1 modified rule."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "CreateSvc.ts").write_text(
+        "export function createAccount(m: any) {\n  if (m.level == null) { m.level = 2; }\n  m.status = '1';\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "UpdateSvc.ts").write_text(
+        "export function updateAccount(m: any) {\n  m.level = 4;\n  if (m.isAdmin) { m.level = 1; }\n}\n",
+        encoding="utf-8",
+    )
+    ledger = SourceLedger(str(tmp_path), str(tmp_path))
+    ledger.register("src/CreateSvc.ts", start_line=1, end_line=4, origin="initial")
+    ledger.register("src/UpdateSvc.ts", start_line=1, end_line=4, origin="initial")
+
+    asset = FeatureAsset.model_validate({
+        "feature_name": "账号页",
+        "menu_path": "/accounts",
+        "api_endpoint": "POST /accounts",
+        "sub_use_cases": [{
+            "use_case_name": "新增与更新账号",
+            "scene_type": "FORM",
+            "case_business_rules": "新增默认级别 2 且状态为 1；更新默认级别 4，管理员为 1。",
+        }],
+        "business_rules": [
+            {
+                "rule_id": "BR_001", "rule_type": "STATE_TRANSITION", "tier": "BACKEND_SERVICE",
+                "code_anchor": "src/CreateSvc.ts:1-4", "description": "新增时默认 level=2 且 status='1'",
+            },
+            {
+                "rule_id": "BR_002", "rule_type": "STATE_TRANSITION", "tier": "BACKEND_SERVICE",
+                "code_anchor": "src/UpdateSvc.ts:1-4", "description": "更新时默认 level=4，管理员为 1",
+            },
+        ],
+    })
+
+    # First pass: both rules fit in 1 complete batch -> single combined call (0 extra calls)
+    first_payloads: list[dict] = []
+
+    class RecordingProvider:
+        def __init__(self, payloads_out: list[dict], responses: list[dict]):
+            self.payloads_out = payloads_out
+            self.responses = list(responses)
+            self._lock = __import__("threading").Lock()
+
+        def chat_turn(self, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            with self._lock:
+                self.payloads_out.append(payload)
+                if payload.get("rules"):
+                    ids = [r["rule_id"] for r in payload["rules"]]
+                    resp = next((r for r in self.responses if r.get("_kind") == "rules"), self.responses[0])
+                    return TurnResponse(parsed_dict=resp["body"](ids))
+                resp = next((r for r in self.responses if r.get("_kind") == "body"), self.responses[0])
+                return TurnResponse(parsed_dict=resp["body"]([]))
+
+    p1 = RecordingProvider(first_payloads, [{
+        "_kind": "rules",
+        "body": lambda _ids: {"verdicts": [
+            {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "m.level = 2"},
+            {"rule_id": "BR_002", "verdict": "CONTRADICTED", "reason": "bad", "evidence_quote": "m.level = 4"},
+        ]},
+    }])
+    prev_res = SemanticEvidenceVerifier.verify(asset, ledger, p1, mode="strict")
+    assert len(first_payloads) == 1
+    assert "srs_claims" in first_payloads[0]
+
+    # Incremental recheck: BR_001 cached, only BR_002 changed -> SRS_BODY runs in dedicated body_only batch with BOTH files
+    inc_payloads: list[dict] = []
+    p2 = RecordingProvider(inc_payloads, [
+        {"_kind": "rules", "body": lambda ids: {"verdicts": [{"rule_id": i, "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": "m.level = 4"} for i in ids]}},
+        {"_kind": "body", "body": lambda _ids: {"verdicts": []}},
+    ])
+    res2 = SemanticEvidenceVerifier.verify(
+        asset, ledger, p2, mode="strict",
+        previous_result=prev_res, changed_rule_ids={"BR_002"}, recheck_body=True,
+    )
+    assert res2.contradicted_count == 0
+    assert len(inc_payloads) == 2
+    rule_call = next(p for p in inc_payloads if p.get("rules"))
+    body_call = next(p for p in inc_payloads if not p.get("rules"))
+    assert [r["rule_id"] for r in rule_call["rules"]] == ["BR_002"]
+    assert "srs_claims" not in rule_call
+    assert "srs_claims" in body_call
+    ref_ids = {r["rule_id"] for r in body_call.get("rules_reference", [])}
+    assert ref_ids == {"BR_001", "BR_002"}
+
+
+def test_verifier_multibatch_body_check_samples_across_all_files(tmp_path: Path):
+    """When first-pass rules exceed one batch, SRS_BODY runs separately and round-robin samples every anchor file."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "FileA.ts").write_text("\n".join(f"export const a{i} = {i};" for i in range(1, 25)) + "\n", encoding="utf-8")
+    (tmp_path / "src" / "FileB.ts").write_text("export function createRule() { return 2; }\n", encoding="utf-8")
+    ledger = SourceLedger(str(tmp_path), str(tmp_path))
+    ledger.register("src/FileA.ts", start_line=1, end_line=24, origin="initial")
+    ledger.register("src/FileB.ts", start_line=1, end_line=1, origin="initial")
+
+    rules = [
+        {
+            "rule_id": f"BR_{i:03d}", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE",
+            "code_anchor": f"src/FileA.ts:{i}-{i}", "description": f"常量 a{i} 等于 {i}",
+        }
+        for i in range(1, 13)
+    ] + [{
+        "rule_id": "BR_013", "rule_type": "STATE_TRANSITION", "tier": "BACKEND_SERVICE",
+        "code_anchor": "src/FileB.ts:1-1", "description": "createRule 返回 2",
+    }]
+    asset = FeatureAsset.model_validate({
+        "feature_name": "多批页", "menu_path": "/multi", "api_endpoint": "POST /multi",
+        "sub_use_cases": [{"use_case_name": "综合", "scene_type": "FORM", "case_business_rules": "createRule 返回 2"}],
+        "business_rules": rules,
+    })
+
+    seen_payloads: list[dict] = []
+    lock = __import__("threading").Lock()
+
+    class MultiBatchProvider:
+        def chat_turn(self, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            with lock:
+                seen_payloads.append(payload)
+            verdicts = [
+                {"rule_id": r["rule_id"], "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": r["code_anchor"]}
+                for r in payload.get("rules", [])
+            ]
+            return TurnResponse(parsed_dict={"verdicts": verdicts})
+
+    res = SemanticEvidenceVerifier.verify(asset, ledger, MultiBatchProvider(), mode="strict")
+    assert res.checked_count == 13 and res.supported_count == 13
+    rule_calls = [p for p in seen_payloads if p.get("rules")]
+    body_calls = [p for p in seen_payloads if not p.get("rules")]
+    assert len(rule_calls) == 2
+    assert all("srs_claims" not in p for p in rule_calls)
+    assert len(body_calls) == 1
+    ref_anchors = [r["code_anchor"] for r in body_calls[0].get("rules_reference", [])]
+    assert any("FileA.ts" in a for a in ref_anchors)
+    assert any("FileB.ts" in a for a in ref_anchors)
+
+
 def test_v3_03_multi_anchor_unobserved_spans_tracked_per_file(tmp_path: Path):
     """V3-03: Cross-file multi-anchor excerpts track visible spans per file independently."""
     (tmp_path / "src").mkdir()
