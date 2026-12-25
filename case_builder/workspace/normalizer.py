@@ -35,7 +35,7 @@ class PathNormalizer:
     ):
         self.prefixes = list(global_prefixes) if global_prefixes is not None else ["/api/v1", "/api/v2", "/api", "/gateway", "/service"]
         self.context_paths = list(context_paths) if context_paths is not None else ["/backend"]
-        self.strip_suffixes = list(strip_suffixes) if strip_suffixes is not None else [".do", ".action"]
+        self.strip_suffixes = list(strip_suffixes) if strip_suffixes is not None else []
 
     @classmethod
     def from_project(

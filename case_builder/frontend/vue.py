@@ -17,10 +17,9 @@ from .models import ClientEntry, IClientAdapter, NetworkCall, SourceBlockSpec, U
 logger = logging.getLogger(__name__)
 
 _BASE_DICT_FNS = {"loadDict", "queryDictByCode", "queryDict", "getDict", "getDicts", "fetchDict"}
-_BASE_DICT_KEYS = {"dicCode", "dictCode", "dictType", "dictName", "dict_code", "dict_type", "dict_name"}
-_BASE_LIST_KEYS = {"codeList", "dictCodes", "dictCodeList", "dicCodes", "dicts"}
+_BASE_DICT_KEYS = {"dictCode", "dictType", "dictName", "dict_code", "dict_type", "dict_name"}
+_BASE_LIST_KEYS = {"codeList", "dictCodes", "dictCodeList", "dicts"}
 _UI_LIB_PREFIXES = ("el-", "a-", "n-", "t-", "van-", "vxe-", "router-", "keep-alive", "transition")
-_DEFAULT_INLINE_CONFIG_FILES = ("custom.js", "custom.ts")
 
 
 class VueAdapter(IClientAdapter):
@@ -604,9 +603,15 @@ class VueAdapter(IClientAdapter):
                 rules.permissions.append(pc)
 
         existing_upper = {c.upper() for c in rules.referenced_dict_codes}
+        tpl_attr_keys = {"dictCode", "dictType", "dictName", "dict-type", "dict-code", "dict-name"} | extra_keys
+        for k in list(extra_keys):
+            kebab = self._camel_to_kebab(k)
+            if kebab and kebab != k:
+                tpl_attr_keys.add(kebab)
+        tpl_attr_pat = "|".join(re.escape(k) for k in sorted(tpl_attr_keys, key=len, reverse=True))
         tpl_dicts = [
             m.group(1).strip()
-            for m in re.finditer(r"""(?<!:)\b(?:dicCode|dictCode|dictType|dictName|dict-type|dict-code|dict-name)\s*=\s*['"]([A-Za-z0-9_$.:-]{2,})['"]""", text)
+            for m in re.finditer(rf"""(?<!:)\b(?:{tpl_attr_pat})\s*=\s*['"]([A-Za-z0-9_$.:-]{{2,}})['"]""", text)
         ]
         for dc in [*ast_dicts, *tpl_dicts]:
             if dc and dc.upper() not in existing_upper:
@@ -644,7 +649,7 @@ class VueAdapter(IClientAdapter):
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
         seen: Set[str] = set()
         configured_cfgs = [f.strip() for f in (getattr(ui_d, "field_config_files", None) or []) if f and f.strip()]
-        inline_cfgs = list(dict.fromkeys([*_DEFAULT_INLINE_CONFIG_FILES, *configured_cfgs]))
+        inline_cfgs = list(dict.fromkeys(configured_cfgs))
         extra_cfgs = list(dict.fromkeys([*inline_cfgs, "config.js", "rules.js"]))
 
         # Pre-collect valid components and allocate template budgets fairly (no single file starves siblings)

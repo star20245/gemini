@@ -80,7 +80,7 @@ Layer 0  (公共底座与领域契约)                       └──▶ config
 `IClientAdapter` 定义 3 个核心方法（`discover_entries`、`extract_ui_rules`、`extract_network_calls_with_unresolved`）及可选扩展钩子：
 
 * **`GenericClientAdapter`（默认 Web 跨栈底座）**：支持 React、Next.js、Vue、Svelte、Astro 及任意 JS/TS 工程；自动解析 `tsconfig.json` / `jsconfig.json`（含 JSONC 注释与尾逗号）中的 `baseUrl` 与 `paths` 别名，按目录层级生成唯一路由（`pages/`、`views/`、`screens/`），并通过 `js_ast` 执行死导入剪枝、JSX/TSX 按钮 AST 提取及共享 API 封装调用追踪。
-* **`VueAdapter`（存量加速层）**：针对 Vue 2/3 企业存量项目保留路由树展开、路由边界隔离（嵌套独立子路由不混入父页）、双 `<script>` + `<script setup>` 合并、同级 `custom.js` 配置聚合、`x-page` / `<component :is="...">` 动态薄壳穿透、按活跃模板执行死 `.vue` 导入剪枝，并通过 `ui_markup.py` 对完整未截断模板与全局复用组件提取 `UIActionSpec`（透传外层弹窗/容器标题，不内联千行复用组件源码）。
+* **`VueAdapter`（存量加速层）**：针对 Vue 2/3 企业存量项目保留路由树展开、路由边界隔离（嵌套独立子路由不混入父页）、双 `<script>` + `<script setup>` 合并、按 `ui_extraction.field_config_files` 显式配置的同级配置文件聚合、按 `ui_extraction.shell_component_tags` 与 `<component :is="...">` 的动态薄壳穿透、按活跃模板执行死 `.vue` 导入剪枝，并通过 `ui_markup.py` 对完整未截断模板与全局复用组件提取 `UIActionSpec`（透传外层弹窗/容器标题，不内联千行复用组件源码）。
 * **`ManifestClientAdapter`（通用声明式入口底座）**：读取目标仓 `.casebuilder/entries.json`（可在 `.casebuilder.yml` 通过 `project.manifest_path` 自定义），以零框架硬编码的方式直连真实源码文件与可选后端端点列表，通吃 JavaFX / Qt / WPF / Android / iOS 及非标准动态路由工程；自动对 `.fxml`/`.xaml`/`.html` 等声明式标记提取 `UIActionSpec` 按钮清单；内置路径沙箱、文件存在性、行号范围与调用点锚定校验（漂移时触发 `HIGH` 级 `ANOMALY_MANIFEST_DRIFT` 门禁），并将清单指纹并入 `profile_hash` 联动 `--resume` 增量重跑。**红线：严禁通过有损转译壳（如生成假 `.vue`）接入，避免伪源码污染 `SourceLedger` 真源账本。**
 
 ---

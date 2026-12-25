@@ -86,7 +86,8 @@ def test_resolve_client_root_picks_frontend_subdir(tmp_path: Path):
 
 
 def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(tmp_path: Path):
-    """P2: VueAdapter covers route boundary isolation, dual <script>, custom.js, x-page shell, and dead-import pruning."""
+    """P2: VueAdapter covers route boundary isolation, dual <script>, explicit field_config_files, shell, and dead-import pruning."""
+    from case_builder.config import ProjectConfig
     from case_builder.frontend import VueAdapter
 
     (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"vue": "^3.4.0"}}), encoding="utf-8")
@@ -141,7 +142,7 @@ def test_vue_adapter_route_boundary_dual_script_custom_js_shell_and_dead_import(
         encoding="utf-8",
     )
 
-    adapter = VueAdapter()
+    adapter = VueAdapter(dialect_profile=ProjectConfig(ui_extraction={"field_config_files": ["custom.js"]}))
     entries = adapter.discover_entries(str(tmp_path))
     by_route = {e.route_path: e for e in entries}
     assert "/demo" in by_route and "/demo/detail" in by_route
@@ -722,20 +723,37 @@ def test_generic_adapter_preserves_sfc_template_only_imports_and_dedups_required
 
 
 def test_vue_adapter_custom_js_preserves_leading_blank_line_numbers(tmp_path: Path):
-    """VueAdapter preserves exact 1-based line numbers for sibling custom.js when leading blank lines exist."""
+    """VueAdapter preserves exact 1-based line numbers for explicitly configured field_config_files and skips unconfigured custom.js."""
+    from case_builder.config import ProjectConfig
     from case_builder.frontend import VueAdapter
 
     view_dir = tmp_path / "src" / "views" / "demo"
     view_dir.mkdir(parents=True)
-    (view_dir / "index.vue").write_text("<template><div>demo</div></template><script>export default {}</script>\n", encoding="utf-8")
-    (view_dir / "custom.js").write_text("\n\n\nexport const fields = [{ prop: 'name', required: true }];\n", encoding="utf-8")
+    (view_dir / "index.vue").write_text(
+        "<template><my-select dicCode='LEGACY_TPL_DICT' /></template><script>export default {}</script>\n",
+        encoding="utf-8",
+    )
+    (view_dir / "custom.js").write_text(
+        "\n\n\nexport const fields = [{ prop: 'name', required: true, dicCode: 'LEGACY_JS_DICT' }];\n",
+        encoding="utf-8",
+    )
 
-    rules = VueAdapter().extract_ui_rules(str(tmp_path), "src/views/demo/index.vue")
+    # Default adapter must NOT silently inline custom.js or guess legacy dicCode
+    default_rules = VueAdapter().extract_ui_rules(str(tmp_path), "src/views/demo/index.vue")
+    assert not any(sb.rel_path.endswith("custom.js") for sb in default_rules.source_blocks)
+    assert "LEGACY_TPL_DICT" not in default_rules.referenced_dict_codes
+    assert "LEGACY_JS_DICT" not in default_rules.referenced_dict_codes
+
+    # Explicit .casebuilder.yml dialect config enables both custom.js inlining and dicCode scanning (script + template)
+    cfg = ProjectConfig(ui_extraction={"field_config_files": ["custom.js"], "dict_code_arg_keys": ["dicCode"]})
+    rules = VueAdapter(dialect_profile=cfg).extract_ui_rules(str(tmp_path), "src/views/demo/index.vue")
     cfg_blocks = [sb for sb in rules.source_blocks if sb.rel_path.endswith("custom.js")]
     assert len(cfg_blocks) == 1
     assert cfg_blocks[0].start_line == 4
     assert cfg_blocks[0].end_line == 4
     assert "4: export const fields" in cfg_blocks[0].rendered_snippet
+    assert "LEGACY_TPL_DICT" in rules.referenced_dict_codes
+    assert "LEGACY_JS_DICT" in rules.referenced_dict_codes
 
 
 def test_vue_adapter_inlines_configured_field_config_files_and_dotted_dict_calls(tmp_path: Path):

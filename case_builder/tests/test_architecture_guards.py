@@ -349,6 +349,14 @@ def test_no_private_customization_or_duplicate_shared_constants_in_production():
         '"/facade"',
         "views/business",
         "probecontroller",
+        "custom.js",
+        "custom.ts",
+        "dicCode",
+        "dicCodes",
+        '".do"',
+        "'.do'",
+        '".action"',
+        "'.action'",
     )
     for py in sorted(ROOT.rglob("*.py")):
         if "tests" in py.parts or "__pycache__" in py.parts:

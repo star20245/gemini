@@ -385,6 +385,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
     comp = tmp_path / "src" / "views" / "BigExpire.vue"
     comp.parent.mkdir(parents=True, exist_ok=True)
     comp.write_text("\n".join(big_vue_lines), encoding="utf-8")
+    (tmp_path / ".casebuilder.yml").write_text("version: 1\nrouting:\n  strip_suffixes: ['.do']\n", encoding="utf-8")
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False, framework="vue"))
     s_expire = _make_slice("r_exp", "POST", "/libFile/expire/queryPage", "ExpireCtrl.java", 10, [

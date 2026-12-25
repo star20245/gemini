@@ -32,7 +32,11 @@ def test_path_normalizer_prefixes_suffixes_and_params(tmp_path: Path):
     )
     (tmp_path / "application.yml").write_text("server:\n  servlet:\n    context-path: /erp\n", encoding="utf-8")
 
-    norm = PathNormalizer.from_project(str(tmp_path))
+    default_norm = PathNormalizer.from_project(str(tmp_path))
+    assert default_norm.strip_suffixes == []
+    assert "/order/save.do" not in default_norm.generate_candidate_paths("/order/save")
+
+    norm = PathNormalizer.from_project(str(tmp_path), extra_strip_suffixes=[".do"])
     routes = [
         {"id": "r1", "method": "POST", "path": "/erp/order/save", "file_path": "OrderController.java", "start_line": 10},
         {"id": "r2", "method": "GET", "path": "/order/{id}/detail", "file_path": "OrderController.java", "start_line": 20},
@@ -41,7 +45,7 @@ def test_path_normalizer_prefixes_suffixes_and_params(tmp_path: Path):
     hit1 = norm.find_best_route_match("/gw-api/order/save.do", "POST", routes)
     assert hit1 is not None and hit1["id"] == "r1"
 
-    hit2 = norm.find_best_route_match("/api/order/${orderId}/detail", "GET", routes)
+    hit2 = default_norm.find_best_route_match("/api/order/${orderId}/detail", "GET", routes)
     assert hit2 is not None and hit2["id"] == "r2"
 
 

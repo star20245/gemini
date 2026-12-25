@@ -214,7 +214,7 @@ def _ingest_snapshot_dicts(payload, catalog: DictCatalog) -> None:
     elif isinstance(payload, list):
         grouped: Dict[str, DictDefinition] = {}
         for r in payload:
-            if not isinstance(r, dict) or not (dc := str(r.get("dict_code") or r.get("dictCode") or r.get("dict_type") or r.get("dicCode") or "").strip()):
+            if not isinstance(r, dict) or not (dc := str(r.get("dict_code") or r.get("dictCode") or r.get("dict_type") or "").strip()):
                 continue
             val = str(next((r[k] for k in ("value", "item_value", "itemValue", "dict_value") if r.get(k) is not None), "")).strip()
             lbl = str(r.get("label") or r.get("item_name") or r.get("itemName") or r.get("dict_label") or val).strip()
