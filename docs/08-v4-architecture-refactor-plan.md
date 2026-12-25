@@ -92,8 +92,8 @@
 | 里程碑 | 目标范围 | 状态 | Commit | 核心验收门禁 |
 | :---: | :--- | :---: | :---: | :--- |
 | **M0** | 架构设计与实施计划定稿（本文档） | `[x]` | `867e048` | 文档自洽完整，已提交到 `refactor/v4-compile-first` |
-| **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | M1 | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
-| **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[ ]` | — | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿 |
+| **M1** | `version = 2` 纯嵌套 `sections[]` 协议 + `0-Token` 门禁 + 去掉加载期 24K 提前截断 + Compiler Skill 同步 | `[x]` | `6b87177` | `ManifestEntrySpec` 仅接受 `version=2` 纯嵌套 `sections[]`；4 条机械校验落盘；加载期不提前截断前端；`pytest -q` 全绿（138 passed，6/6 golden PASS） |
+| **M2** | 删除 S0/LLM 规划/180 行补丁 → 0-LLM 物理 `ExecutionPlanner` + 按 Task 24K 渲染 + `origin_file` + `gate.py` 10 行解锁 | `[x]` | M2 | `planner.py` 断开 `IModelProvider`；删除 `PageBehaviorPlan` / `reconcile_plan` / `should_decompose` / S0 Markdown / `compute_fact_clusters`；`project_unit()` 按单 Task 渲染前端 24K；`gate.py` 补未读按钮解锁；`pytest -q` 全绿（136 passed，6/6 golden PASS） |
 | **M3** | 彻底删除前端静态猜测器（-2,621 LOC）+ `config`/`audit`/`cli` 收敛 + 6 套黄金基准迁 `v2` | `[ ]` | — | 删除 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 与前端方言配置；`audit.py` 接入 0-LLM 规划器；6 套 `golden_fixtures` 迁 `v2` 并 **6/6 PASS** + `pytest -q` 全绿 |
 | **M4** | 机械守卫升级 + 仓库文档与正式 SVG 同步 | `[ ]` | — | 升级 `test_architecture_guards.py` 全部防回归守卫；更新 `docs/01-architecture.md`、`docs/02-design.md` 与 `docs/assets/*.svg`（须渲染预览确认零重叠） |
 | **M5** | 端到端多仓实证对照（`qh-wz-yjbid` + `ChannelsPage` + `ruoyi`） | `[ ]` | — | 3 仓样本编译为 `v2 sections[]` 过 `0-Token audit`；输出到 `bench_v4_*`：`项目管理` 0 抖动且后端恢复、`ChannelsPage` 1st-pass PASS、轻页保 `K=1` 与 98%+ KV-Cache |
@@ -257,19 +257,19 @@
 
 **目标**：彻底切除 S0 摘要、LLM 规划器与 180 行对账补丁，落地 100% 确定性 0-LLM 物理任务规划与按 Task 前端渲染，并修复 `graph_store.py` 和 `gate.py` 两处底层缺陷。
 
-- [ ] **2.1 清理配置与领域实体（`config.py` / `entities.py` / `agent/models.py` / `agent/prompts.py`）**
+- [x] **2.1 清理配置与领域实体（`config.py` / `entities.py` / `agent/models.py` / `agent/prompts.py`）**
   - `config.py`：`ProgressivePolicy` 删除 5 个 `ClassVar` 魔法阈值（`MIN_MATCHED_SLICES` / `LARGE_CLUSTER_MIN` / `MIN_NETWORK_CALLS` / `ALT_MIN_SLICES` / `ALT_MIN_D0_CHARS`）与死板上限 `max_units`；新增 `max_unit_exec_chars: int = Field(default=22_000, ge=4_000)`，保留 `enabled`, `max_routes_per_unit=6`, `max_unit_workers=4`, `unit_backend_budget_ceiling=32_000`。
   - `entities.py`：删除 `PageBehaviorPlan`；在 `BehaviorUnitPlan` 中新增 `section_id: str = ""` 与 `is_primary_subtask: bool = True`（供超载单区块拆主/从子任务时向 Prompt 说明是否覆盖弹窗通用 UI 与无接口按钮）。
   - `agent/models.py`：`ExecutionPlan` 删除 `page_summary`、`shared_context`、`fact_index_markdown`，精简为 `is_progressive: bool` + `units: List[BehaviorUnitPlan]`。
   - `agent/prompts.py`：彻底删除 `_S1_PLAN_TPL` 与 `build_s1_decompose_prompt`（及 `PromptRenderer.build_s1_decompose_prompt`）；在 `render_stage1_user_prompt` 中移除 `shared_context` 横幅，对 `not is_primary_subtask` 的超载区块从子任务追加 1 句明确职责提示（“本任务为该区块的重后端接口子任务，区块共用布局与无接口通用按钮已由主子任务覆盖，请聚焦所分配接口的后端业务规则、接口契约与物理表，勿重复展开通用 UI”）；**严禁改动 `_SRS_SYSTEM_PROMPT_BODY` 的规则粒度指导**。
-- [ ] **2.2 瘦身 `case_builder/context/progressive.py`（删除 S0 + 按 Task 独享 24K 渲染前端）**
+- [x] **2.2 瘦身 `case_builder/context/progressive.py`（删除 S0 + 按 Task 独享 24K 渲染前端）**
   - 整块删除 `select_representative_leaf`、`compute_fact_clusters`、`build_lightweight_fact_index`、`_fact_clusters_signature` 及 `PageFacts._fact_clusters_cache`。
   - 新增静态工具方法 `compute_slice_exec_nodes(s: BackendSlice, max_single: int) -> Dict[Tuple[str, int, int], int]` 与 `dedup_exec_chars(slices, max_single) -> int`（提取去重可执行非 XML 节点字符映射，供 `ExecutionPlanner` 与 `estimate_dynamic_backend_budget` 共享唯一真源）。
   - `build_route_index(facts)` 改为按 `entry.sections` 顺序（或 `backend_slices` 确定性顺序）编号 `R01..Rnn`（不再调用 `compute_fact_clusters`）。
   - **改造 `project_unit()` 为按 Task 独立渲染前端 24K**：
     - 给定该 Task 的 `frontend_files`（即所属 `section.files` ∪ 必检按钮 `source_file`），直接通过 `self.client_index.read_lines(rel)` 读取磁盘源码，按 `allocate_fair_budget(needs, MAX_TOTAL_SNIPPET_CHARS=24000)` 为**本 Task 独享完整 24K 预算**调用 `render_numbered_lines` 生成 `SourceBlockSpec` 与 `rendered_snippet`；
     - 这样无论整页有 12 个还是 20 个文件，每个 Task 只渲染自己的 1~4 个文件，几乎 100% 完整全文直出，彻底消除提前砍成 60 行导致的反复 `read_code_lines` 补读。
-- [ ] **2.3 重写 `case_builder/agent/planner.py` 为 0-LLM 物理 `ExecutionPlanner`（~150 LOC）**
+- [x] **2.3 重写 `case_builder/agent/planner.py` 为 0-LLM 物理 `ExecutionPlanner`（~150 LOC）**
   - 彻底移除 `IModelProvider`、`GatewayRequestError`、`llm_call_stage`、`PageBehaviorPlan`、`build_s1_decompose_prompt` 导入，`__init__(self, policy: Optional[ProgressivePolicy] = None)` 不再接收 `provider`。
   - 彻底删除 `should_decompose()`、`reconcile_plan()`、`unit_capacity_bounds()`。
   - 实现 3 条 100% 确定性调度规则 `plan(facts: PageFacts, projector: UnitProjector) -> ExecutionPlan`：
@@ -282,11 +282,11 @@
        - 文件与按钮闭环：拆出的所有子任务**整套保留该区块的 `sec.files`**；有 `api_ref` 且命中某子桶路由的按钮跟对应子桶走；**该区块内无 `api_ref`（或跨子桶）的通用按钮全部归第 1 个主子任务（`is_primary_subtask=True`）**，其余子任务标 `is_primary_subtask=False`。
        - 若整页未提供 `sections`（M2 阶段尚未删除旧适配器时临时兜底，M3 删净旧适配器后所有入口必有 `sections`），将整页视作单个隐式 `section` 走同一套规则 ③。
   - 同步更新 `agent/runner.py`（不再向 `ExecutionPlanner` 传 `provider`、不再写 `S0` 调试或 `shared_context`）。
-- [ ] **2.4 修复 CodeGraph 跨层起点丢源（`case_builder/workspace/graph_store.py:290-303`）**
+- [x] **2.4 修复 CodeGraph 跨层起点丢源（`case_builder/workspace/graph_store.py:290-303`）**
   - 在 `discover_cross_tier_targets()` 的 `WITH RECURSIVE fe` 中增加第 0 跳起点文件列 `origin_file`（`SELECT id, 0, file_path FROM nodes WHERE file_path IN (...)` 并沿递归透传 `fe.origin_file`），在返回字典中补充 `"origin_file": norm_rel_path(origin_file)`。
-- [ ] **2.5 修复 `gate.py` 未读按钮行死锁（`case_builder/agent/gate.py:124-135`）**
+- [x] **2.5 修复 `gate.py` 未读按钮行死锁（`case_builder/agent/gate.py:124-135`）**
   - 新增只读判定：若存在 `severity == "ISSUE"` 且 `code == "MISSING_UI_BUTTON"` 的 finding，检查 `scope.assigned_action_specs`（或 `scope.ui_rules.actions`）中被报告缺失的 `local` 按钮的 `(source_file, source_line)` 是否尚未覆盖在 `ledger.observed_ranges` 内；若有任意缺失按钮行未读过，则置 `has_code_gap = True`（从而放开 `allow_tools = True` 允许 Agent 定向 `read_code_lines` 补读）。
-- [ ] **2.6 M2 单测与门禁**
+- [x] **2.6 M2 单测与门禁**
   - 在 `test_agent.py` 中重写 Planner 单元测试（覆盖：轻页 `K=1`、多区块 1:1 映射、单区块超 22k 按共享代码最小增量拆主/从子任务、单路由 >22k 独占防死循环、纯 UI 区块、0 LLM 调用断言）与 `gate.py` 未读 `MISSING_UI_BUTTON` 解锁 `allow_tools=True` 单测；在 `test_workspace.py` 补 `origin_file` 透传单测；在 `test_context.py` 补按 Task 独享 24K 渲染单测。
   - 运行 `pytest -q` 与 6 套黄金基准全绿后提交 M2。
 

@@ -331,49 +331,50 @@ def test_manifest_snippet_budget_uses_full_total_budget_for_few_files(tmp_path: 
     assert by_rel["src/config.js"].end_line == 71
 
 
-def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_path: Path):
-    """S1 ExecutionPlanner honors explicit action_ids + deterministic fallback, and S2 strictly isolates unit action_ids."""
+def test_progressive_api_ref_scoping_and_section_planner_assignment(tmp_path: Path):
+    """0-LLM ExecutionPlanner assigns actions by section_id cleanly, and project_unit isolates unit action_ids."""
     from case_builder.agent.planner import ExecutionPlanner
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.config import ProgressivePolicy
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    entry = ClientEntry(entry_id="e1", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue")
+    entry = ClientEntry(
+        entry_id="e1", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue",
+        sections=[
+            ClientSectionSpec(section_id="edit_sec", title="工程编辑闭环", files=["src/Detail.vue"]),
+            ClientSectionSpec(section_id="file_sec", title="工程列表阶段文件查看", files=["src/Detail.vue"]),
+        ],
+    )
     s_edit = BackendSlice(route_id="r1", route_method="POST", route_path="/proj/edit", route_name="POST /proj/edit", matched=True, controller_file="ProjCtrl.java", controller_line=10)
     s_files = BackendSlice(route_id="r2", route_method="POST", route_path="/proj/queryFiles", route_name="POST /proj/queryFiles", matched=True, controller_file="ProjCtrl.java", controller_line=30)
     ui = UIRules(actions=[
-        UIActionSpec(name="编辑", container="工程列表 > 操作列", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=10),
-        UIActionSpec(name="可研估算文件列表", container="工程列表 > 阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
-        UIActionSpec(name="可研估算查看", container="工程列表 > 阶段单元格", source_file="src/Detail.vue", source_line=21),
-        UIActionSpec(name="返回", container="顶部按钮栏", source_file="src/Detail.vue", source_line=5),
+        UIActionSpec(name="编辑", section_id="edit_sec", container="工程编辑闭环 > 操作列", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=10),
+        UIActionSpec(name="可研估算文件列表", section_id="file_sec", container="工程列表阶段文件查看 > 阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
+        UIActionSpec(name="可研估算查看", section_id="file_sec", container="工程列表阶段文件查看 > 阶段单元格", source_file="src/Detail.vue", source_line=21),
+        UIActionSpec(name="返回", section_id="edit_sec", container="工程编辑闭环 > 顶部按钮栏", source_file="src/Detail.vue", source_line=5),
     ])
-    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_edit, s_files])
+    calls = [
+        NetworkCall(method="POST", path="/proj/edit", section_id="edit_sec"),
+        NetworkCall(method="POST", path="/proj/queryFiles", section_id="file_sec"),
+    ]
+    facts = PageFacts(entry=entry, ui_rules=ui, network_calls=calls, backend_slices=[s_edit, s_files])
     aindex = builder.projector.build_action_index(facts)
-    # S1 binds pure-UI '可研估算查看' (A03) explicitly to U2 while leaving api_ref-bound & nav actions for deterministic reconciliation
-    plan = PageBehaviorPlan(
-        page_summary="项目概况",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="工程编辑闭环", route_ids=["R01"], frontend_files=["src/Detail.vue"], action_ids=[]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="工程列表阶段文件查看", route_ids=["R02"], frontend_files=["src/Detail.vue"], action_ids=["A03"]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, facts, action_index=aindex)
-    assert rec is not None
+    rec = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=1)).plan(facts, builder.projector)
+    assert rec.is_progressive is True and len(rec.units) == 2
     u0_names = [aindex[aid].name for aid in rec.units[0].action_ids]
     u1_names = [aindex[aid].name for aid in rec.units[1].action_ids]
-    assert "编辑" in u0_names
-    assert "可研估算文件列表" in u1_names
-    assert "可研估算查看" in u1_names
-    assert "返回" in (u0_names + u1_names)
+    assert "编辑" in u0_names and "返回" in u0_names
+    assert "可研估算文件列表" in u1_names and "可研估算查看" in u1_names
     assert len(rec.units[0].action_ids) + len(rec.units[1].action_ids) == 4
     assert set(rec.units[0].action_ids).isdisjoint(set(rec.units[1].action_ids))
 
-    # S2 strictly projects each unit's action_ids without sibling api_ref leakage
+    # Unit projection strictly isolates each unit's action_ids without sibling leakage
     u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
     u1_names_proj = [a.name for a in u1_scope.ui_rules.actions]
     assert "编辑" in u1_names_proj
     assert "可研估算文件列表" not in u1_names_proj
 
-    # Unit-level Critic enforces S1-assigned pure-UI buttons without api_ref
+    # Unit-level Critic enforces assigned pure-UI buttons without api_ref
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
     from case_builder.agent.prompts import render_stage1_user_prompt
@@ -400,13 +401,14 @@ def test_progressive_api_ref_scoping_and_full_container_planner_assignment(tmp_p
 
 
 def test_overloaded_unit_split_partitions_action_ids_and_merger_dedups_buttons():
-    """Splitting an overloaded unit partitions both route_ids and action_ids cleanly, and S4 deduplicates same-name buttons per UC."""
+    """Splitting an overloaded section partitions both route_ids and action_ids cleanly, and S4 deduplicates same-name buttons per UC."""
     from case_builder.agent.critic import CriticReport
     from case_builder.agent.merger import AssetMerger
     from case_builder.agent.models import ExecutionPlan, UnitSrsResult
     from case_builder.agent.planner import ExecutionPlanner
     from case_builder.config import ProgressivePolicy
-    from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
+    from case_builder.entities import BehaviorUnitPlan, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
 
     slices = [
         BackendSlice(route_id="r1", route_method="POST", route_path="/proj/add", route_name="POST /proj/add", matched=False),
@@ -416,30 +418,23 @@ def test_overloaded_unit_split_partitions_action_ids_and_merger_dedups_buttons()
         BackendSlice(route_id="r5", route_method="POST", route_path="/item/export", route_name="POST /item/export", matched=True, controller_file="ItemCtrl.java", controller_line=50),
     ]
     ui = UIRules(actions=[
-        UIActionSpec(name="新建工程", api_ref="POST /proj/add", source_file="src/Detail.vue", source_line=8),
-        UIActionSpec(name="编辑", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=71),
-        UIActionSpec(name="删除", api_ref="POST /proj/delete", source_file="src/Detail.vue", source_line=72),
-        UIActionSpec(name="详情查看", api_ref="POST /item/detail", source_file="src/Detail.vue", source_line=80),
+        UIActionSpec(name="新建工程", section_id="main", api_ref="POST /proj/add", source_file="src/Detail.vue", source_line=8),
+        UIActionSpec(name="编辑", section_id="main", api_ref="POST /proj/edit", source_file="src/Detail.vue", source_line=71),
+        UIActionSpec(name="删除", section_id="main", api_ref="POST /proj/delete", source_file="src/Detail.vue", source_line=72),
+        UIActionSpec(name="详情查看", section_id="main", api_ref="POST /item/detail", source_file="src/Detail.vue", source_line=80),
     ])
     facts = PageFacts(
-        entry=ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue"),
-        ui_rules=ui, backend_slices=slices,
+        entry=ClientEntry(
+            entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue",
+            sections=[ClientSectionSpec(section_id="main", title="主视图", files=["src/Detail.vue"])],
+        ),
+        ui_rules=ui,
+        network_calls=[NetworkCall(method="POST", path=s.route_path, section_id="main") for s in slices],
+        backend_slices=slices,
     )
-    plan = PageBehaviorPlan(
-        page_summary="项目概况",
-        units=[
-            BehaviorUnitPlan(
-                unit_id="U1", unit_name="详情加载与工程增删改", route_ids=["R01", "R02", "R03", "R04"],
-                frontend_files=["src/Detail.vue"], action_ids=["A01", "A02", "A03", "A04"],
-            ),
-            BehaviorUnitPlan(unit_id="U2", unit_name="导出", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, facts, policy=ProgressivePolicy(max_routes_per_unit=3))
-    assert rec is not None and len(rec.units) == 3
-    u_a, u_b = rec.units[0], rec.units[1]
-    assert set(u_a.action_ids) == {"A01", "A02", "A03"}
-    assert set(u_b.action_ids) == {"A04"}
+    rec = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=3)).plan(facts)
+    assert rec.is_progressive is True and len(rec.units) == 2
+    assert {frozenset(u.action_ids) for u in rec.units} == {frozenset({"A01", "A02", "A03"}), frozenset({"A04"})}
 
     # S4 merger deduplicates repeated button names inside a single sub-use-case while preserving distinct logic
     u_plan = BehaviorUnitPlan(unit_id="U1", unit_name="测试", route_ids=["R01"])
@@ -457,7 +452,7 @@ def test_overloaded_unit_split_partitions_action_ids_and_merger_dedups_buttons()
     )
     merged, _, _ = AssetMerger.merge_and_hydrate(
         PageFacts(entry=facts.entry),
-        ExecutionPlan(is_progressive=True, page_summary="测试", shared_context="", units=[u_plan]),
+        ExecutionPlan(is_progressive=True, units=[u_plan]),
         [UnitSrsResult(u_plan, a, CriticReport(passed=True))],
     )
     btns = merged.sub_use_cases[0].buttons
@@ -562,48 +557,47 @@ def test_route_normalizer_propagates_to_planner_and_critic_and_same_name_buttons
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
     from case_builder.agent.planner import ExecutionPlanner
-    from case_builder.entities import BehaviorUnitPlan, BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, PageBehaviorPlan, SubUseCaseSpec
+    from case_builder.config import ProgressivePolicy
+    from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, FeatureAsset, SubUseCaseSpec
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
     from case_builder.workspace import PathNormalizer
 
     norm = PathNormalizer(global_prefixes=["/api/biz"], strip_suffixes=[".do"])
     s_proj = BackendSlice(route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete", matched=True, controller_file="ProjCtrl.java", controller_line=10)
     s_file = BackendSlice(route_id="r2", route_method="POST", route_path="/file/delete", route_name="POST /file/delete", matched=True, controller_file="FileCtrl.java", controller_line=10)
     ui = UIRules(actions=[
-        UIActionSpec(name="删除", container="工程列表", api_ref="POST /api/biz/proj/delete.do", handler="this.deleteProj(row)", source_file="src/View.vue", source_line=10),
-        UIActionSpec(name="删除", container="附件弹窗", api_ref="POST /api/biz/file/delete.do", handler="this.deleteFile(row)", source_file="src/View.vue", source_line=20),
+        UIActionSpec(name="删除", section_id="proj_sec", container="工程列表", api_ref="POST /api/biz/proj/delete.do", handler="this.deleteProj(row)", source_file="src/View.vue", source_line=10),
+        UIActionSpec(name="删除", section_id="file_sec", container="附件弹窗", api_ref="POST /api/biz/file/delete.do", handler="this.deleteFile(row)", source_file="src/View.vue", source_line=20),
     ])
-    entry = ClientEntry(entry_id="e1", entry_title="详情", route_path="/detail", component_path="src/View.vue")
-    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_proj, s_file], route_normalizer=norm)
+    entry = ClientEntry(
+        entry_id="e1", entry_title="详情", route_path="/detail", component_path="src/View.vue",
+        sections=[
+            ClientSectionSpec(section_id="proj_sec", title="工程维护", files=["src/View.vue"]),
+            ClientSectionSpec(section_id="file_sec", title="附件维护", files=["src/View.vue"]),
+        ],
+    )
+    calls = [
+        NetworkCall(method="POST", path="/api/biz/proj/delete.do", section_id="proj_sec"),
+        NetworkCall(method="POST", path="/api/biz/file/delete.do", section_id="file_sec"),
+    ]
+    facts = PageFacts(entry=entry, ui_rules=ui, network_calls=calls, backend_slices=[s_proj, s_file], route_normalizer=norm)
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     builder.normalizer = norm
     builder.projector.normalizer = norm
-    rindex = builder.projector.build_route_index(facts)
-    proj_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/proj/delete")
-    file_rid = next(rid for rid, sl in rindex.items() if sl.route_path == "/file/delete")
-    plan = PageBehaviorPlan(
-        page_summary="详情",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="工程维护", route_ids=[proj_rid], frontend_files=["src/View.vue"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="附件维护", route_ids=[file_rid], frontend_files=["src/View.vue"]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, facts, route_index=rindex)
-    assert rec is not None
+    rec = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=1)).plan(facts, builder.projector)
+    assert rec.is_progressive is True and len(rec.units) == 2
     aindex = builder.projector.build_action_index(facts)
     assert [aindex[aid].name for aid in rec.units[0].action_ids] == ["删除"]
     assert [aindex[aid].name for aid in rec.units[1].action_ids] == ["删除"]
 
     u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
-    # Sibling /file/delete action MUST be excluded even though both actions share the name '删除'
     assert [a.api_ref for a in u1_scope.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
 
-    # S2 project_unit also honors facts.route_normalizer even when builder.normalizer has no prefixes/suffixes
     builder_default = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
     u1_scope_from_facts_norm = builder_default.project_unit(facts, rec.units[0], is_unit_scoped=True)
     assert [a.api_ref for a in u1_scope_from_facts_norm.ui_rules.actions] == ["POST /api/biz/proj/delete.do"]
     assert u1_scope_from_facts_norm.route_normalizer is norm
 
-    # Unit-scope critic enforces prefixed/suffixed api_ref match via scope.route_normalizer even when assigned_action_specs is empty
     u1_scope_no_assign = UnitScope(
         entry=entry, ui_rules=u1_scope.ui_rules, backend_slices=[s_proj], route_normalizer=norm, is_unit_scoped=True,
     )
@@ -792,134 +786,52 @@ def test_manifest_v2_rejects_v1_and_enforces_section_ownership_and_endpoint_excl
     assert any("delete_channel" in m and "重复声明" in m for m in issues)
 
 
-def test_s0_fact_index_back_annotates_api_ref_bound_buttons_with_cap_and_zero_noise(tmp_path: Path):
-    """S0 route lines annotate matched/external routes with api_ref-bound buttons+containers (capped at 3) and add zero noise without api_ref."""
-    from case_builder.workspace import PathNormalizer
-
-    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    norm = PathNormalizer(global_prefixes=["/api/biz"], strip_suffixes=[".do"])
-    entry = ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue")
-
-    s_del = BackendSlice(
-        route_id="r1", route_method="POST", route_path="/proj/delete", route_name="POST /proj/delete",
-        matched=True, controller_file="ProjCtrl.java", controller_line=10,
-    )
-    s_del_get = BackendSlice(
-        route_id="r4", route_method="GET", route_path="/proj/delete", route_name="GET /proj/delete",
-        matched=True, controller_file="ProjCtrl.java", controller_line=20,
-    )
-    s_files = BackendSlice(
-        route_id="r2", route_method="POST", route_path="/proj/queryFiles", route_name="POST /proj/queryFiles",
-        matched=True, controller_file="ProjCtrl.java", controller_line=30,
-    )
-    s_sync = BackendSlice(
-        route_id="r5", route_method="POST", route_path="/proj/sync", route_name="POST /proj/sync",
-        matched=True, controller_file="ProjCtrl.java", controller_line=40,
-    )
-    s_ext = BackendSlice(
-        route_id="r3", route_method="POST", route_path="/ext/export", route_name="POST /ext/export",
-        matched=False,
-    )
-    ui = UIRules(actions=[
-        UIActionSpec(name="删除", container="工程列表 > 操作列", api_ref="POST /api/biz/proj/delete.do", source_file="src/Detail.vue", source_line=10),
-        # Implicit dialog button listed first must be deprioritized below business buttons and not crowd out top 3
-        UIActionSpec(name="确定", container="阶段弹窗", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=19),
-        UIActionSpec(name="阶段1文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
-        # Duplicate (name, container) on the same route must dedup without inflating the '等N项' count
-        UIActionSpec(name="阶段1文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=20),
-        UIActionSpec(name="阶段2文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=21),
-        UIActionSpec(name="阶段3文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=22),
-        UIActionSpec(name="阶段4文件", container="阶段单元格", api_ref="POST /proj/queryFiles", source_file="src/Detail.vue", source_line=23),
-        # Fallback to <widget_tag> when container is empty, and omit parentheses when both are empty
-        UIActionSpec(name="更多同步", container="", widget_tag="more-menu", api_ref="POST /proj/sync", source_file="src/Detail.vue", source_line=30),
-        UIActionSpec(name="立即同步", container="", widget_tag="", api_ref="POST /proj/sync", source_file="src/Detail.vue", source_line=31),
-        UIActionSpec(name="导出报表", container="顶部工具栏", api_ref="POST /ext/export", source_file="src/Detail.vue", source_line=5),
-        UIActionSpec(name="已注释删除", container="旧工具栏", api_ref="POST /proj/delete", status="commented", source_file="src/Detail.vue", source_line=11),
-        UIActionSpec(name="返回", container="顶部工具栏", source_file="src/Detail.vue", source_line=4),
-    ])
-    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_del, s_del_get, s_files, s_sync, s_ext], route_normalizer=norm)
-    s0 = builder.projector.build_lightweight_fact_index(facts)
-    del_line = next(ln for ln in s0.splitlines() if "`POST /proj/delete`" in ln)
-    del_get_line = next(ln for ln in s0.splitlines() if "`GET /proj/delete`" in ln)
-    files_line = next(ln for ln in s0.splitlines() if "`POST /proj/queryFiles`" in ln)
-    sync_line = next(ln for ln in s0.splitlines() if "`POST /proj/sync`" in ln)
-    ext_line = next(ln for ln in s0.splitlines() if "`POST /ext/export`" in ln)
-
-    assert " | 绑定按钮: 「删除」(工程列表 > 操作列)" in del_line
-    assert "已注释删除" not in del_line
-    # Same-path different-method isolation: POST action must NOT annotate GET route
-    assert "绑定按钮:" not in del_get_line
-    # Business buttons outrank implicit '确定'; duplicate '阶段1文件' deduped so total stays 5 (4 business + 确定)
-    assert "阶段1文件" in files_line and "阶段2文件" in files_line and "阶段3文件" in files_line
-    assert files_line.count("阶段1文件") == 1
-    assert "阶段4文件" not in files_line and "确定" not in files_line and "等5项" in files_line
-    # Widget tag fallback and bare button rendering
-    assert " | 绑定按钮: 「更多同步」(<more-menu>), 「立即同步」" in sync_line
-    assert "「立即同步」()" not in sync_line
-    assert " | 绑定按钮: 「导出报表」(顶部工具栏)" in ext_line
-
-    # Non-Manifest / no-api_ref entries emit zero '| 绑定按钮:' noise
-    facts_plain = PageFacts(
-        entry=entry,
-        ui_rules=UIRules(actions=[UIActionSpec(name="保存", container="底部", source_file="src/Detail.vue", source_line=9)]),
-        backend_slices=[s_del],
-    )
-    s0_plain = builder.projector.build_lightweight_fact_index(facts_plain)
-    assert "绑定按钮:" not in s0_plain
-
-
 def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp_path: Path):
-    """S0->S1->S2->Critic strong action_ids ('A01'..'Ann') isolate same-name no-api_ref buttons across containers."""
+    """0-LLM section planning + strong action_ids ('A01'..'Ann') isolate same-name no-api_ref buttons across sections."""
     from case_builder.agent.critic import verify_asset
     from case_builder.agent.ledger import SourceLedger
     from case_builder.agent.planner import ExecutionPlanner
+    from case_builder.config import ProgressivePolicy
     from case_builder.entities import (
-        BehaviorUnitPlan,
         BusinessRuleEntity,
         ButtonLogicSpec,
         FeatureAsset,
-        PageBehaviorPlan,
         SubUseCaseSpec,
     )
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
 
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    entry = ClientEntry(entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue")
+    entry = ClientEntry(
+        entry_id="d", entry_title="项目概况", route_path="/detail", component_path="src/Detail.vue",
+        sections=[
+            ClientSectionSpec(section_id="sec_a", title="阶段A管理", files=["src/Detail.vue"]),
+            ClientSectionSpec(section_id="sec_b", title="阶段B管理", files=["src/Detail.vue"]),
+        ],
+    )
     s_a = BackendSlice(route_id="r1", route_method="POST", route_path="/stageA/list", route_name="POST /stageA/list", matched=True, controller_file="StageCtrl.java", controller_line=10)
     s_b = BackendSlice(route_id="r2", route_method="POST", route_path="/stageB/list", route_name="POST /stageB/list", matched=True, controller_file="StageCtrl.java", controller_line=30)
     ui = UIRules(actions=[
-        UIActionSpec(name="查看", container="工程列表 > 阶段A", source_file="src/Detail.vue", source_line=20),
-        UIActionSpec(name="查看", container="工程列表 > 阶段B", source_file="src/Detail.vue", source_line=40),
-        UIActionSpec(name="阶段A导出", container="工程列表 > 阶段A", source_file="src/Detail.vue", source_line=22),
-        UIActionSpec(name="阶段B导出", container="工程列表 > 阶段B", source_file="src/Detail.vue", source_line=42),
+        UIActionSpec(name="查看", section_id="sec_a", container="工程列表 > 阶段A", source_file="src/Detail.vue", source_line=20),
+        UIActionSpec(name="查看", section_id="sec_b", container="工程列表 > 阶段B", source_file="src/Detail.vue", source_line=40),
+        UIActionSpec(name="阶段A导出", section_id="sec_a", container="工程列表 > 阶段A", source_file="src/Detail.vue", source_line=22),
+        UIActionSpec(name="阶段B导出", section_id="sec_b", container="工程列表 > 阶段B", source_file="src/Detail.vue", source_line=42),
     ])
-    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=[s_a, s_b])
+    calls = [
+        NetworkCall(method="POST", path="/stageA/list", section_id="sec_a"),
+        NetworkCall(method="POST", path="/stageB/list", section_id="sec_b"),
+    ]
+    facts = PageFacts(entry=entry, ui_rules=ui, network_calls=calls, backend_slices=[s_a, s_b])
 
-    # S0 action index assigns distinct A01..A04 IDs to same-name buttons in different containers
     aindex = builder.projector.build_action_index(facts)
     assert list(aindex.keys()) == ["A01", "A02", "A03", "A04"]
     assert aindex["A01"].container == "工程列表 > 阶段A"
     assert aindex["A02"].container == "工程列表 > 阶段B"
-    s0 = builder.projector.build_lightweight_fact_index(facts)
-    assert "A01:「查看」(工程列表 > 阶段A)" in s0
-    assert "A02:「查看」(工程列表 > 阶段B)" in s0
 
-    # S1 honors explicit strong action_ids to isolate same-name no-api_ref buttons across containers
-    rindex = builder.projector.build_route_index(facts)
-    ra = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageA/list")
-    rb = next(rid for rid, sl in rindex.items() if sl.route_path == "/stageB/list")
-    plan = PageBehaviorPlan(
-        page_summary="项目概况",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="阶段A管理", route_ids=[ra], frontend_files=["src/Detail.vue"], action_ids=["A01", "A03"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="阶段B管理", route_ids=[rb], frontend_files=["src/Detail.vue"], action_ids=["A02", "A04"]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, facts, route_index=rindex, action_index=aindex)
-    assert rec is not None
+    rec = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=1)).plan(facts, builder.projector)
+    assert rec.is_progressive is True
     assert rec.units[0].action_ids == ["A01", "A03"]
     assert rec.units[1].action_ids == ["A02", "A04"]
 
-    # S2 isolates U1 strictly via unit.action_ids so U2's same-name '查看' is excluded
     u1_scope = builder.project_unit(facts, rec.units[0], is_unit_scoped=True)
     assert [(a.name, a.container) for a in u1_scope.ui_rules.actions] == [
         ("查看", "工程列表 > 阶段A"),
@@ -930,7 +842,6 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
         ("阶段A导出", "工程列表 > 阶段A"),
     ]
 
-    # Unit-scope Critic enforces U1's strong assigned_action_specs and reports container + location on miss
     ledger = SourceLedger()
     ledger.register("src/Detail.vue", start_line=1, end_line=50)
     u1_miss = FeatureAsset(
@@ -951,66 +862,29 @@ def test_action_id_strong_binding_isolates_same_name_buttons_without_api_ref(tmp
     assert "阶段B" not in miss_msgs[0]
 
 
-def test_overloaded_unit_smart_split_by_container_and_path_prefix():
-    """Single-controller overloaded units split along api_ref UI container boundaries first, then static path prefixes, partitioning action_ids cleanly."""
+def test_overloaded_section_smart_split_by_path_prefix():
+    """Single-controller overloaded section splits along static path prefixes cleanly."""
     from case_builder.agent.planner import ExecutionPlanner
     from case_builder.config import ProgressivePolicy
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
 
-    entry = ClientEntry(entry_id="d", entry_title="详情", route_path="/detail", component_path="src/Detail.vue")
-
-    # 1. Single controller with interleaved routes from 2 distinct dialogs -> Tier-2 container split keeps each dialog intact
-    dlg_slices = [
-        BackendSlice(route_id="r1", route_method="POST", route_path="/proj/op1", route_name="POST /proj/op1", matched=True, controller_file="ProjCtrl.java", controller_line=10),
-        BackendSlice(route_id="r2", route_method="POST", route_path="/proj/op2", route_name="POST /proj/op2", matched=True, controller_file="ProjCtrl.java", controller_line=20),
-        BackendSlice(route_id="r3", route_method="POST", route_path="/proj/op3", route_name="POST /proj/op3", matched=True, controller_file="ProjCtrl.java", controller_line=30),
-        BackendSlice(route_id="r4", route_method="POST", route_path="/proj/op4", route_name="POST /proj/op4", matched=True, controller_file="ProjCtrl.java", controller_line=40),
-        BackendSlice(route_id="r5", route_method="POST", route_path="/proj/op5", route_name="POST /proj/op5", matched=True, controller_file="ProjCtrl.java", controller_line=50),
-    ]
-    dlg_ui = UIRules(actions=[
-        UIActionSpec(name="保存基础", container="基础信息弹窗 > 底部", api_ref="POST /proj/op1", source_file="src/Detail.vue", source_line=10),
-        UIActionSpec(name="上传附件", container="附件管理弹窗 > 工具栏", api_ref="POST /proj/op2", source_file="src/Detail.vue", source_line=20),
-        UIActionSpec(name="校验基础", container="基础信息弹窗 > 表单", api_ref="POST /proj/op3", source_file="src/Detail.vue", source_line=30),
-        UIActionSpec(name="删除附件", container="附件管理弹窗 > 操作列", api_ref="POST /proj/op4", source_file="src/Detail.vue", source_line=40),
-    ])
-    facts_dlg = PageFacts(entry=entry, ui_rules=dlg_ui, backend_slices=dlg_slices)
-    plan_dlg = PageBehaviorPlan(
-        page_summary="详情",
-        units=[
-            BehaviorUnitPlan(
-                unit_id="U1", unit_name="综合编辑", route_ids=["R01", "R02", "R03", "R04"],
-                frontend_files=["src/Detail.vue"], action_ids=["A01", "A02", "A03", "A04"],
-            ),
-            BehaviorUnitPlan(unit_id="U2", unit_name="其他", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
-        ],
+    entry = ClientEntry(
+        entry_id="d", entry_title="详情", route_path="/detail", component_path="src/Detail.vue",
+        sections=[ClientSectionSpec(section_id="main", title="文件与阶段", files=["src/Detail.vue"])],
     )
-    rec_dlg = ExecutionPlanner.reconcile_plan(plan_dlg, facts_dlg, policy=ProgressivePolicy(max_routes_per_unit=3))
-    assert rec_dlg is not None and len(rec_dlg.units) == 3
-    pair_sets = [set(rec_dlg.units[0].route_ids), set(rec_dlg.units[1].route_ids)]
-    assert {"R01", "R03"} in pair_sets and {"R02", "R04"} in pair_sets
-    base_u = next(u for u in rec_dlg.units[:2] if set(u.route_ids) == {"R01", "R03"})
-    att_u = next(u for u in rec_dlg.units[:2] if set(u.route_ids) == {"R02", "R04"})
-    assert set(base_u.action_ids) == {"A01", "A03"}
-    assert set(att_u.action_ids) == {"A02", "A04"}
-
-    # 2. Single controller with no UI actions, interleaved sub-module paths (/proj/file/* vs /proj/stage/*) -> Tier-3 prefix split
     pfx_slices = [
         BackendSlice(route_id="p1", route_method="POST", route_path="/proj/file/list", route_name="POST /proj/file/list", matched=True, controller_file="ProjCtrl.java", controller_line=10),
         BackendSlice(route_id="p2", route_method="POST", route_path="/proj/stage/list", route_name="POST /proj/stage/list", matched=True, controller_file="ProjCtrl.java", controller_line=20),
         BackendSlice(route_id="p3", route_method="POST", route_path="/proj/file/upload", route_name="POST /proj/file/upload", matched=True, controller_file="ProjCtrl.java", controller_line=30),
         BackendSlice(route_id="p4", route_method="POST", route_path="/proj/stage/save", route_name="POST /proj/stage/save", matched=True, controller_file="ProjCtrl.java", controller_line=40),
-        BackendSlice(route_id="p5", route_method="POST", route_path="/proj/audit/log", route_name="POST /proj/audit/log", matched=True, controller_file="ProjCtrl.java", controller_line=50),
     ]
-    facts_pfx = PageFacts(entry=entry, ui_rules=UIRules(), backend_slices=pfx_slices)
-    plan_pfx = PageBehaviorPlan(
-        page_summary="详情",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="文件与阶段", route_ids=["R01", "R02", "R03", "R04"], frontend_files=["src/Detail.vue"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="日志", route_ids=["R05"], frontend_files=["src/Detail.vue"]),
-        ],
+    facts_pfx = PageFacts(
+        entry=entry, ui_rules=UIRules(),
+        network_calls=[NetworkCall(method="POST", path=s.route_path, section_id="main") for s in pfx_slices],
+        backend_slices=pfx_slices,
     )
-    rec_pfx = ExecutionPlanner.reconcile_plan(plan_pfx, facts_pfx, policy=ProgressivePolicy(max_routes_per_unit=3))
-    assert rec_pfx is not None and len(rec_pfx.units) == 3
+    rec_pfx = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=3)).plan(facts_pfx)
+    assert rec_pfx.is_progressive is True and len(rec_pfx.units) == 2
     pfx_sets = [set(rec_pfx.units[0].route_ids), set(rec_pfx.units[1].route_ids)]
     assert {"R01", "R03"} in pfx_sets and {"R02", "R04"} in pfx_sets
 
@@ -1018,7 +892,8 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
 def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallback(tmp_path: Path):
     """When one parallel unit fails transiently, FeatureRunner retries it once in-place (direct_only=True) without re-running healthy units."""
     from case_builder.agent import FeatureRunner
-    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
+    from case_builder.entities import SrsDraftOutput
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
     from case_builder.llm import IModelProvider, TurnResponse
 
     (tmp_path / "src" / "pages").mkdir(parents=True)
@@ -1027,7 +902,13 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
         encoding="utf-8",
     )
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    entry = ClientEntry(entry_id="u", entry_title="用户页", route_path="/UserPage", component_path="src/pages/UserPage.tsx")
+    entry = ClientEntry(
+        entry_id="u", entry_title="用户页", route_path="/UserPage", component_path="src/pages/UserPage.tsx",
+        sections=[
+            ClientSectionSpec(section_id="file_sec", title="文件操作", files=["src/pages/UserPage.tsx"]),
+            ClientSectionSpec(section_id="tree_sec", title="目录树操作", files=["src/pages/UserPage.tsx"]),
+        ],
+    )
     facts = builder.extract_page_facts(entry)
     facts.backend_slices = [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
@@ -1036,6 +917,10 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
+    facts.network_calls = [
+        NetworkCall(method="POST", path=s.route_path, section_id=("file_sec" if i < 5 else "tree_sec"))
+        for i, s in enumerate(facts.backend_slices)
+    ]
     facts.route_index = builder.projector.build_route_index(facts)
 
     counts = {"u1": 0, "u2": 0}
@@ -1043,20 +928,10 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
 
     class FlakyUnitProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
-            if response_schema is PageBehaviorPlan:
-                return TurnResponse(parsed_dict={
-                    "page_summary": "用户管理页",
-                    "shared_context": "",
-                    "units": [
-                        {"unit_id": "U1", "unit_name": "文件操作", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                        {"unit_id": "U2", "unit_name": "目录树操作", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                    ],
-                })
             if response_schema is SrsDraftOutput:
                 joined = "\n".join(str(m.get("content") or "") for m in messages)
                 if "业务动作单元 U2" in joined:
                     counts["u2"] += 1
-                    # Exhaust AgentLoop's internal format_retries (2 calls) on attempt 0 so _run_unit triggers isolated retry
                     if counts["u2"] <= 2:
                         raise ValueError("transient schema failure on U2")
                     u2_retry_meta.append((reasoning_effort, tools))
@@ -1085,7 +960,7 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
 
 
 def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_path: Path):
-    """Plan partitions 100% R+A -> unit Stage-1 gate heals missing assigned buttons inside AgentLoop -> Reduce asserts O(1) conservation."""
+    """0-LLM Plan partitions 100% R+A -> unit Stage-1 gate heals missing assigned buttons inside AgentLoop -> Reduce asserts O(1) conservation."""
     from case_builder.agent import (
         AssetMerger,
         ExecutionPlanner,
@@ -1094,7 +969,8 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
         SrsSynthesizer,
         VerificationGate,
     )
-    from case_builder.entities import FeaturePatchOutput, PageBehaviorPlan, SrsDraftOutput
+    from case_builder.entities import FeaturePatchOutput, SrsDraftOutput
+    from case_builder.frontend import ClientSectionSpec, NetworkCall
     from case_builder.llm import IModelProvider, TurnResponse
 
     (tmp_path / "src").mkdir()
@@ -1108,7 +984,13 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
         encoding="utf-8",
     )
     builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
-    entry = ClientEntry(entry_id="v", entry_title="视图页", route_path="/view", component_path="src/View.vue")
+    entry = ClientEntry(
+        entry_id="v", entry_title="视图页", route_path="/view", component_path="src/View.vue",
+        sections=[
+            ClientSectionSpec(section_id="file_sec", title="文件区", files=["src/View.vue"]),
+            ClientSectionSpec(section_id="tree_sec", title="目录树区", files=["src/View.vue"]),
+        ],
+    )
     slices = [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
         for i in range(5)
@@ -1116,30 +998,24 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
+    calls = [
+        NetworkCall(method="POST", path=s.route_path, section_id=("file_sec" if i < 5 else "tree_sec"))
+        for i, s in enumerate(slices)
+    ]
     ui = UIRules(actions=[
-        UIActionSpec(name="查询", container="文件列表区", api_ref="POST /api/file/op0", source_file="src/View.vue", source_line=2),
-        UIActionSpec(name="导出", container="目录树区", api_ref="POST /api/tree/op5", source_file="src/View.vue", source_line=3),
-        UIActionSpec(name="返回", container="目录树区", source_file="src/View.vue", source_line=4),
-        UIActionSpec(name="已隐藏删除", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
+        UIActionSpec(name="查询", section_id="file_sec", container="文件列表区", api_ref="POST /api/file/op0", source_file="src/View.vue", source_line=2),
+        UIActionSpec(name="导出", section_id="tree_sec", container="目录树区", api_ref="POST /api/tree/op5", source_file="src/View.vue", source_line=3),
+        UIActionSpec(name="返回", section_id="tree_sec", container="目录树区", source_file="src/View.vue", source_line=4),
+        UIActionSpec(name="已隐藏删除", section_id="tree_sec", container="目录树区", status="commented", source_file="src/View.vue", source_line=5),
     ])
-    facts = PageFacts(entry=entry, ui_rules=ui, backend_slices=slices)
+    facts = PageFacts(entry=entry, ui_rules=ui, network_calls=calls, backend_slices=slices)
 
-    # 1. ExecutionPlanner reconciles 100% of mandatory action_ids even when S1 omits '返回' (A03)
-    class PlanAndUnitProvider(IModelProvider):
+    class UnitProvider(IModelProvider):
         def __init__(self):
             self.u2_patched = False
 
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             joined = "\n".join(str(m.get("content") or "") for m in messages)
-            if response_schema is PageBehaviorPlan:
-                return TurnResponse(parsed_dict={
-                    "page_summary": "视图页",
-                    "shared_context": "",
-                    "units": [
-                        {"unit_id": "U1", "unit_name": "文件区", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/View.vue"], "action_ids": ["A01"]},
-                        {"unit_id": "U2", "unit_name": "目录树区", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/View.vue"], "action_ids": ["A02"]},
-                    ],
-                })
             if response_schema is FeaturePatchOutput:
                 self.u2_patched = True
                 return TurnResponse(parsed_dict={
@@ -1153,7 +1029,6 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
                 })
             if response_schema is SrsDraftOutput:
                 if "业务动作单元 U2" in joined:
-                    # Initially omit '返回' -> unit VerificationGate catches MISSING_UI_BUTTON and triggers unit-local Patch
                     d = {
                         "feature_name": "目录树区", "menu_path": "/view", "api_endpoint": "POST /api/tree/op5",
                         "sub_use_cases": [{
@@ -1174,15 +1049,12 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
                 return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
             return TurnResponse(parsed_dict={})
 
-    prov = PlanAndUnitProvider()
-    planner = ExecutionPlanner(prov)
-    plan = planner.plan(facts, builder.projector, max_steps=3)
+    prov = UnitProvider()
+    plan = ExecutionPlanner().plan(facts, builder.projector)
     assert plan.is_progressive is True
-    # 100% mutually exclusive R+A coverage guaranteed at Plan stage
     all_aids = [aid for u in plan.units for aid in u.action_ids]
     assert set(all_aids) == {"A01", "A02", "A03"} and len(all_aids) == 3
 
-    # 2. Run Stage 1 SrsSynthesizer per unit -> missing button closed inside unit AgentLoop Patch
     stage1 = SrsSynthesizer(prov, max_steps=3, max_critic_retries=1)
     gate = VerificationGate(prov, semantic_critic="off")
     results = []
@@ -1193,7 +1065,6 @@ def test_unit_stage1_button_closure_and_merge_conservation_replaces_s4_heal(tmp_
         u_tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=u_ledger)
         results.append(stage1.synthesize_unit(u_scope, u, u_tk, gate, mode="srs"))
 
-    # 3. Stage 4 Reduce merges with 0 LLM and passes O(1) button conservation automatically
     merged, merged_rep, _ = AssetMerger.merge_and_hydrate(facts, plan, results, formatter=builder.formatter)
     assert merged_rep.passed is True
     all_out_btns = {b.name for uc in merged.sub_use_cases for b in uc.buttons}

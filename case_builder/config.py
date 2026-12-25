@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from typing import ClassVar, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, Field
@@ -50,18 +50,11 @@ class BackendSlicingSection(LLMBaseModel):
 
 
 class ProgressivePolicy(LLMBaseModel):
-    """Single source of truth for progressive disclosure budgets, concurrency, and trigger gates."""
-
-    # Internal trigger gate constants (not exposed as user configuration fields)
-    MIN_MATCHED_SLICES: ClassVar[int] = 6
-    LARGE_CLUSTER_MIN: ClassVar[int] = 7
-    MIN_NETWORK_CALLS: ClassVar[int] = 12
-    ALT_MIN_SLICES: ClassVar[int] = 6
-    ALT_MIN_D0_CHARS: ClassVar[int] = 10_000
+    """Single source of truth for 0-LLM physical task planning limits and unit concurrency."""
 
     enabled: bool = True
-    max_units: int = Field(default=8, ge=2)
     max_routes_per_unit: int = Field(default=6, ge=1)
+    max_unit_exec_chars: int = Field(default=22_000, ge=4_000)
     max_unit_workers: int = Field(default=4, ge=1)
     unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
 

@@ -384,7 +384,7 @@ class AssetMerger:
             menu_path=facts.entry.route_path or first_asset.menu_path,
             menu_breadcrumb=facts.menu_breadcrumb or first_asset.menu_breadcrumb,
             api_endpoint=facts.net_summary or first_asset.api_endpoint,
-            summary=plan.page_summary or first_asset.summary,
+            summary=first_asset.summary,
             sub_use_cases=merged_ucs,
             access_control=AccessControlSpec(roles_or_permissions=perms, data_scope="；".join(data_scopes)) if (perms or data_scopes) else None,
             table_schemas=cls.deduplicate_tables(raw_tables, static_tables=static_tables),

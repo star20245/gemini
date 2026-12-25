@@ -299,19 +299,17 @@ def test_cli_progressive_args_propagate_to_config_and_runner(tmp_path: Path, mon
         "--entry", "Orders",
         "--no-auto-index",
         "--max-unit-workers", "2",
-        "--max-units", "6",
     ])
     assert len(captured) == 1
     orch = captured[-1]
     assert orch.config.progressive.max_unit_workers == 2
-    assert orch.config.progressive.max_units == 6
     assert orch.runner is not None
     assert orch.runner.progressive_policy.max_unit_workers == 2
-    assert orch.runner.progressive_policy.max_units == 6
+    assert orch.runner.progressive_policy.max_unit_exec_chars == 22_000
 
     # 1b. ProgressivePolicy loads from .casebuilder.yml and CLI flags selectively override it
     (tmp_path / ".casebuilder.yml").write_text(
-        "version: 1\nprogressive:\n  enabled: false\n  max_units: 5\n  max_routes_per_unit: 4\n  max_unit_workers: 3\n  unit_backend_budget_ceiling: 20000\n",
+        "version: 1\nprogressive:\n  enabled: false\n  max_routes_per_unit: 4\n  max_unit_exec_chars: 16000\n  max_unit_workers: 3\n  unit_backend_budget_ceiling: 20000\n",
         encoding="utf-8",
     )
     cli.main([
@@ -319,36 +317,32 @@ def test_cli_progressive_args_propagate_to_config_and_runner(tmp_path: Path, mon
         "--project", str(tmp_path),
         "--entry", "Orders",
         "--no-auto-index",
-        "--max-units", "7",
+        "--max-unit-workers", "2",
     ])
     orch_yml = captured[-1]
     assert orch_yml.runner is not None
     assert orch_yml.runner.progressive_policy.enabled is False
-    assert orch_yml.runner.progressive_policy.max_units == 7
     assert orch_yml.runner.progressive_policy.max_routes_per_unit == 4
-    assert orch_yml.runner.progressive_policy.max_unit_workers == 3
+    assert orch_yml.runner.progressive_policy.max_unit_exec_chars == 16000
+    assert orch_yml.runner.progressive_policy.max_unit_workers == 2
     assert orch_yml.runner.progressive_policy.unit_backend_budget_ceiling == 20000
     (tmp_path / ".casebuilder.yml").unlink()
 
-    # 2. Out-of-range low values clamp to lower bounds (max_unit_workers >= 1, max_units >= 2)
+    # 2. Out-of-range low values clamp to lower bounds (max_unit_workers >= 1)
     cli.main([
         "all",
         "--project", str(tmp_path),
         "--no-auto-index",
         "--max-unit-workers", "0",
-        "--max-units", "1",
     ])
     orch_clamped = captured[-1]
     assert orch_clamped.config.progressive.max_unit_workers == 1
-    assert orch_clamped.config.progressive.max_units == 2
     assert orch_clamped.runner is not None
     assert orch_clamped.runner.progressive_policy.max_unit_workers == 1
-    assert orch_clamped.runner.progressive_policy.max_units == 2
 
     # 3. scan / export subcommands do not fail when build-only progressive flags are absent
     cli.main(["scan", "--project", str(tmp_path)])
     assert captured[-1].config.progressive.max_unit_workers == 4
-    assert captured[-1].config.progressive.max_units == 8
     cli.main(["export", "--project", str(tmp_path)])
     assert captured[-1].config.progressive.max_unit_workers == 4
 
@@ -356,8 +350,8 @@ def test_cli_progressive_args_propagate_to_config_and_runner(tmp_path: Path, mon
 def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidechannel(tmp_path: Path, monkeypatch):
     """progressive_index/<entry>.md is persisted via on_progressive_plan callback with no progressive_debug in agent_metadata."""
     from case_builder.workspace import BackendSlice
-    from case_builder.frontend.models import NetworkCall
-    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.frontend.models import ClientSectionSpec, NetworkCall
+    from case_builder.entities import SrsDraftOutput, Stage2TestCasesOutput
 
     (tmp_path / "src" / "pages").mkdir(parents=True)
     (tmp_path / "src" / "pages" / "Orders.tsx").write_text(
@@ -378,27 +372,6 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
             *,
             response_schema: Optional[type[BaseModel]] = None,
         ) -> TurnResponse:
-            if response_schema is PageBehaviorPlan:
-                return TurnResponse(parsed_dict={
-                    "page_summary": "订单综合工作台",
-                    "shared_context": "共享租户ID与订单状态枚举",
-                    "units": [
-                        {
-                            "unit_id": "U1",
-                            "unit_name": "订单查询",
-                            "route_ids": ["R01", "R02", "R03", "R04", "R05"],
-                            "frontend_files": ["src/pages/Orders.tsx"],
-                            "frontend_focus": "列表筛选区",
-                        },
-                        {
-                            "unit_id": "U2",
-                            "unit_name": "订单审批",
-                            "route_ids": ["R06", "R07", "R08", "R09", "R10"],
-                            "frontend_files": ["src/pages/Orders.tsx"],
-                            "frontend_focus": "审批弹窗",
-                        },
-                    ],
-                })
             if response_schema is SrsDraftOutput:
                 user_msg = messages[-1]["content"]
                 is_u1 = "业务动作单元 U1" in user_msg
@@ -444,6 +417,12 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
 
     def _heavy_facts(entry):
         facts = orig_extract_facts(entry)
+        facts.entry = facts.entry.model_copy(update={
+            "sections": [
+                ClientSectionSpec(section_id="sec_order", title="订单查询", files=["src/pages/Orders.tsx"]),
+                ClientSectionSpec(section_id="sec_audit", title="订单审批", files=["src/pages/Orders.tsx"]),
+            ]
+        })
         facts.backend_slices = [
             BackendSlice(
                 route_id=f"r{i}",
@@ -457,7 +436,7 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
             for i in range(10)
         ]
         facts.network_calls = [
-            NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}")
+            NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}", section_id=("sec_order" if i < 5 else "sec_audit"))
             for i, s in enumerate(facts.backend_slices)
         ]
         facts.route_index = orch.context.projector.build_route_index(facts)
@@ -474,11 +453,10 @@ def test_pipeline_writes_progressive_index_via_callback_without_metadata_sidecha
     idx_file = out_dir / "progressive_index" / "Orders.md"
     assert idx_file.is_file()
     content = idx_file.read_text(encoding="utf-8")
-    assert "## S1 业务动作拆解结果" in content
-    assert "共享租户ID与订单状态枚举" in content
+    assert "0-LLM 物理任务规划结果" in content
     assert "`U1` **订单查询**" in content
     assert "`U2` **订单审批**" in content
-    assert "前端聚焦: 列表筛选区" in content
+    assert "src/pages/Orders.tsx" in content
 
 
 def test_manifest_auto_anchors_project_root_with_sibling_web_dir_and_audit_drift_gate(tmp_path: Path):

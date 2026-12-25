@@ -867,7 +867,7 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
             return TurnResponse(parsed_dict=s2_ok)
 
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="用户页")
-    plan = ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1])
+    plan = ExecutionPlan(is_progressive=False, units=[u1])
     gate = VerificationGate(None, semantic_critic="off")
     s2_synth = TestCaseSynthesizer(S2GuardProvider())
     s2_rep = s2_synth.run(
@@ -1017,22 +1017,21 @@ def test_consecutive_patches_accumulate_changed_rules_and_body_changed(tmp_path:
 
 
 def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_path: Path):
-    """Regular pages skip S1 decomposition; heavy pages decompose, reconcile 100% routes, and merge without BR collisions."""
+    """Regular pages stay K=1 (0 LLM); heavy pages split via 0-LLM ExecutionPlanner and merge without BR collisions."""
     from case_builder.workspace import BackendSlice
-    from case_builder.frontend.models import NetworkCall
-    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.frontend.models import ClientSectionSpec, NetworkCall
+    from case_builder.entities import SrsDraftOutput, Stage2TestCasesOutput
 
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
     entry = builder.scan_entries()[0]
-    ctx = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
 
-    # 1. Small page must NOT trigger S1 decomposition
+    # 1. Small page stays K=1 (is_progressive=False) with 0 LLM calls
     runner_small = FeatureRunner(FakeProvider([]), max_steps=3, semantic_critic="off")
     facts = builder.extract_page_facts(entry)
-    assert not runner_small.planner.should_decompose(facts, builder.projector, max_steps=3)
+    assert runner_small.planner.plan(facts, builder.projector).is_progressive is False
 
-    # 2. Heavy page with 10 matched slices triggers S1 decomposition
+    # 2. Heavy page with 2 sections (5 routes each = 10 routes > 6) splits 0-LLM 1:1 per section
     facts.backend_slices = [
         BackendSlice(
             route_id=f"r{i}",
@@ -1045,25 +1044,23 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
         )
         for i in range(10)
     ]
-    facts.network_calls = [NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}") for i, s in enumerate(facts.backend_slices)]
+    facts.network_calls = [
+        NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}", section_id=("sec_file" if i < 5 else "sec_tree"))
+        for i, s in enumerate(facts.backend_slices)
+    ]
+    facts.entry = facts.entry.model_copy(update={
+        "sections": [
+            ClientSectionSpec(section_id="sec_file", title="文件操作", files=["src/pages/UserPage.tsx"]),
+            ClientSectionSpec(section_id="sec_tree", title="目录维护", files=["src/pages/UserPage.tsx"]),
+        ]
+    })
     facts.route_index = builder.projector.build_route_index(facts)
 
     class ProgressiveProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
-            if response_schema is PageBehaviorPlan:
-                # Deliberately omit R05 and duplicate R01 across units to verify reconcile_behavior_plan
-                return TurnResponse(parsed_dict={
-                    "page_summary": "文件与目录工作台",
-                    "shared_context": "共享知识库 ID",
-                    "units": [
-                        {"unit_id": "U1", "unit_name": "文件操作", "route_ids": ["R01", "R02", "R03", "R04"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                        {"unit_id": "U2", "unit_name": "目录维护", "route_ids": ["R01", "R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                    ],
-                })
             if response_schema is SrsDraftOutput:
                 user_msg = messages[-1]["content"]
                 if "业务动作单元 U1" in user_msg:
-                    # Unit 1 has BR_001 and shared BR_002
                     d = {
                         "feature_name": "文件操作", "menu_path": "/UserPage", "api_endpoint": "/api/file/op0",
                         "sub_use_cases": [{"use_case_name": "文件子用例", "scene_type": "FORM", "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_001, BR_002"}], "buttons": [{"name": "提交", "logic": "op0"}]}],
@@ -1076,8 +1073,6 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                         ],
                     }
                     return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
-                # Unit 2 has duplicate shared rule as BR_001 and its own BR_002 -> tests collision-free remapping (BR_001->BR_002, BR_002->BR_003 without chaining!)
-                # Also put BR_002 in form_fields to verify full-field rewrite without cross-unit collision
                 d = {
                     "feature_name": "目录维护", "menu_path": "/UserPage", "api_endpoint": "/api/tree/op5",
                     "sub_use_cases": [{
@@ -1103,7 +1098,6 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     return TurnResponse(parsed_dict={"test_cases": [
                         {"case_id": "TC_001", "type": "POSITIVE", "title": "U1用例", "pre_condition": "已登录", "input_and_steps": "提交", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001"]},
                     ]})
-                # Post-Reduce Stage 2 receives globally renumbered BR_002 & BR_003 for U2
                 assert "BR_002" in full_txt and "BR_003" in full_txt
                 return TurnResponse(parsed_dict={"test_cases": [
                     {"case_id": "TC_001", "type": "POSITIVE", "title": "U2用例", "pre_condition": "已登录", "input_and_steps": "保存", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_002", "BR_003"]},
@@ -1115,19 +1109,14 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     assert report.passed
     assert asset.agent_metadata["stage1_mode"] == "progressive_units"
     assert asset.agent_metadata["behavior_units"] == 2
-    # Shared rule deduplicated -> 3 global BRs total
     assert [r.rule_id for r in asset.business_rules] == ["BR_001", "BR_002", "BR_003"]
-    # Unit 2 flow_step BR_001, BR_002 MUST map cleanly to BR_002, BR_003
     assert asset.sub_use_cases[1].flow_steps[0].business_rule == "BR_002, BR_003"
-    # Unit 2 form_fields BR_002 MUST ALSO be rewritten to BR_003!
     assert asset.sub_use_cases[1].form_fields[0].business_rule == "必填（BR_003）"
-    # Direct unit test: unmapped phantom BR_009 must be stripped, never collide with other units
     from case_builder.agent.merger import AssetMerger
     assert AssetMerger.rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
     assert AssetMerger.rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
     assert [tc.case_id for tc in asset.test_cases] == ["TC_001", "TC_002"]
     assert asset.test_cases[1].related_rules == ["BR_002", "BR_003"]
-    # Prefixed physical table + unprefixed stem + Chinese alias with same entity merge into 1 canonical row
     assert len(asset.table_schemas) == 1
     assert asset.table_schemas[0].table_name == "sys_demo_item"
 
@@ -1180,7 +1169,7 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
         GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off",
         progressive_policy=ProgressivePolicy(max_unit_workers=2),
     )
-    assert runner1.progressive_policy.max_unit_workers == 2 and runner1.progressive_policy.max_units == 8
+    assert runner1.progressive_policy.max_unit_workers == 2 and runner1.progressive_policy.max_unit_exec_chars == 22_000
     res1 = runner1.stage1.synthesize_unit(ctx1, BehaviorUnitPlan(unit_id="U1", unit_name="用户页"), tk1, VerificationGate(None, semantic_critic="off"), mode="srs")
     assert res1.critic.passed
     assert res1.asset.agent_metadata["explore_steps"] == 1
@@ -1235,7 +1224,7 @@ def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"])
-    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, units=[u1, u2])
 
     a1 = FeatureAsset(feature_name="A", menu_path="/orders", api_endpoint="/a", table_schemas=[t_prefixed, t_item])
     a2 = FeatureAsset(feature_name="B", menu_path="/orders", api_endpoint="/b", table_schemas=[t_unprefixed])
@@ -1268,7 +1257,7 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_paths=["/a"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="编辑", route_paths=["/b"])
-    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset.model_validate({
@@ -1306,45 +1295,134 @@ def test_merge_unit_assets_preserves_generic_same_title_test_cases_across_units(
     assert len(merged.test_cases) == 5
 
 
-def test_reconcile_behavior_plan_route_ids_and_rpc_event_backfill():
-    """reconcile_behavior_plan binds route_ids deterministically and backfills HTTP/RPC/EVENT display routes; prompts stay neutral."""
+def test_zero_llm_planner_light_multisection_overload_solo_and_pure_ui():
+    """0-LLM ExecutionPlanner enforces light K=1, 1:1 section mapping, CodeGraph min-increment split, solo >22k route, and pure-UI section with 0 LLM calls."""
     from case_builder.agent.planner import ExecutionPlanner
-    from case_builder.agent.prompts import _SHARED_EXAMPLES, build_s1_decompose_prompt
-    from case_builder.context.models import PageFacts
-    from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
-    from case_builder.workspace import BackendSlice
+    from case_builder.agent.prompts import _SHARED_EXAMPLES, render_stage1_user_prompt
+    from case_builder.config import ProgressivePolicy
+    from case_builder.context.models import PageFacts, UnitScope
+    from case_builder.frontend import ClientEntry, ClientSectionSpec, NetworkCall, UIActionSpec, UIRules
+    from case_builder.workspace import BackendSlice, CallTreeNode
 
-    s1_default_prompt = build_s1_decompose_prompt()
-    assert "控制器" not in s1_default_prompt
-    assert ".do" not in s1_default_prompt
     assert ".do" not in json.dumps(_SHARED_EXAMPLES, ensure_ascii=False)
-    assert "route_ids" in s1_default_prompt
-    assert "1~4 条强关联路由" in build_s1_decompose_prompt(4)
 
-    ctx = PageFacts(
-        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
-        ui_rules=UIRules(),
+    def _mk_slice(rid: str, method: str, path: str, ctrl: str, nodes: list) -> BackendSlice:
+        return BackendSlice(
+            route_id=rid, route_method=method, route_path=path, route_name=f"{method} {path}",
+            matched=True, controller_file=ctrl, controller_line=10, call_tree=nodes,
+        )
+
+    def _mk_node(fp: str, s: int, e: int, size: int) -> CallTreeNode:
+        return CallTreeNode(node_id=f"{fp}:{s}-{e}", depth=1, kind="method", name=f"fn_{s}", file_path=fp, start_line=s, end_line=e, code_snippet="x" * size)
+
+    # 1. Light page (<=6 routes & <=22k dedup exec chars across 2 sections) -> collapses cleanly to K=1
+    light_entry = ClientEntry(
+        entry_id="light", entry_title="轻页", route_path="/light", component_path="src/Light.tsx",
+        sections=[
+            ClientSectionSpec(section_id="s1", title="主列表", files=["src/Light.tsx"]),
+            ClientSectionSpec(section_id="s2", title="编辑弹窗", files=["src/LightModal.tsx"]),
+        ],
+    )
+    light_facts = PageFacts(
+        entry=light_entry,
+        ui_rules=UIRules(actions=[UIActionSpec(name="查询", section_id="s1", source_file="src/Light.tsx", source_line=5)]),
+        network_calls=[
+            NetworkCall(method="GET", path="/light/list", section_id="s1"),
+            NetworkCall(method="POST", path="/light/save", section_id="s2"),
+        ],
         backend_slices=[
-            BackendSlice(route_id="r1", route_method="POST", route_path="/erp/order/save", route_name="POST /erp/order/save", matched=True, controller_file="orders/handler.go", controller_line=10),
-            BackendSlice(route_id="r2", route_method="RPC", route_path="OrderService.create", route_name="RPC OrderService.create", matched=True, controller_file="rpc/order.go", controller_line=20),
-            BackendSlice(route_id="r3", route_method="EVENT", route_path="order:paid", route_name="EVENT order:paid", matched=True, controller_file="events/order.go", controller_line=30),
+            _mk_slice("r1", "GET", "/light/list", "LightCtrl.java", [_mk_node("LightSvc.java", 1, 20, 2000)]),
+            _mk_slice("r2", "POST", "/light/save", "LightCtrl.java", [_mk_node("LightSvc.java", 30, 60, 2500)]),
         ],
     )
-    plan = PageBehaviorPlan(
-        page_summary="订单与事件",
-        shared_context="",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="订单保存", route_ids=["r1"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="RPC与事件", route_ids=["R02", "R03"]),
+    p_light = ExecutionPlanner().plan(light_facts)
+    assert p_light.is_progressive is False and len(p_light.units) == 1
+
+    # 2. Multi-section heavy page (>6 routes) -> 1:1 section mapping + pure-UI section preserved
+    multi_entry = ClientEntry(
+        entry_id="multi", entry_title="多区块页", route_path="/multi", component_path="src/Multi.tsx",
+        sections=[
+            ClientSectionSpec(section_id="list", title="主列表", files=["src/Multi.tsx"]),
+            ClientSectionSpec(section_id="form", title="表单弹窗", files=["src/Form.tsx", "src/Multi.tsx"]),
+            ClientSectionSpec(section_id="pure_ui", title="快捷键说明弹窗", files=["src/HelpModal.tsx"]),
         ],
     )
-    rec = ExecutionPlanner.reconcile_plan(plan, ctx)
-    assert rec is not None
-    assert rec.units[0].route_ids == ["R01"]
-    assert rec.units[0].route_paths == ["POST /erp/order/save"]
-    assert rec.units[1].route_ids == ["R02", "R03"]
-    assert rec.units[1].route_paths == ["RPC OrderService.create", "EVENT order:paid"]
+    multi_slices = [
+        _mk_slice(f"r{i}", "POST", f"/multi/op{i}", "MultiCtrl.java", [_mk_node("Svc.java", i * 10, i * 10 + 9, 1000)])
+        for i in range(1, 9)
+    ]
+    multi_calls = [
+        NetworkCall(method="POST", path=f"/multi/op{i}", section_id=("list" if i <= 4 else "form"))
+        for i in range(1, 9)
+    ]
+    multi_ui = UIRules(actions=[
+        UIActionSpec(name="刷新", section_id="list", api_ref="POST /multi/op1", source_file="src/Multi.tsx", source_line=10),
+        UIActionSpec(name="保存", section_id="form", source_file="src/Form.tsx", source_line=20),
+        UIActionSpec(name="复制快捷键", section_id="pure_ui", source_file="src/HelpModal.tsx", source_line=12),
+    ])
+    p_multi = ExecutionPlanner().plan(PageFacts(entry=multi_entry, ui_rules=multi_ui, network_calls=multi_calls, backend_slices=multi_slices))
+    assert p_multi.is_progressive is True
+    assert [(u.section_id, len(u.route_ids), u.is_primary_subtask) for u in p_multi.units] == [
+        ("list", 4, True),
+        ("form", 4, True),
+        ("pure_ui", 0, True),
+    ]
+    assert len(p_multi.units[2].action_ids) == 1
+
+    # 3. Single overloaded section (>max_unit_exec_chars) splits by CodeGraph minimal incremental cost;
+    #    all sub-tasks retain section.files, api_ref buttons follow route bucket, generic buttons stay on primary sub-task 0
+    shared_a = [_mk_node("SvcA.java", 1, 50, 3500), _mk_node("SvcA.java", 60, 110, 3500)]
+    shared_b = [_mk_node("SvcB.java", 1, 50, 3500), _mk_node("SvcB.java", 60, 110, 3500)]
+    ov_entry = ClientEntry(
+        entry_id="ov", entry_title="重区块", route_path="/ov", component_path="src/Ov.tsx",
+        sections=[ClientSectionSpec(section_id="heavy", title="重弹窗", files=["src/Ov.tsx", "src/OvModal.tsx"])],
+    )
+    ov_slices = [
+        _mk_slice("a1", "POST", "/ov/op1", "SameCtrl.java", [*shared_a, _mk_node("SameCtrl.java", 10, 20, 800)]),
+        _mk_slice("b1", "POST", "/ov/op2", "SameCtrl.java", [*shared_b, _mk_node("SameCtrl.java", 30, 40, 800)]),
+        _mk_slice("a2", "POST", "/ov/op3", "SameCtrl.java", [*shared_a, _mk_node("SameCtrl.java", 50, 60, 800)]),
+        _mk_slice("b2", "POST", "/ov/op4", "SameCtrl.java", [*shared_b, _mk_node("SameCtrl.java", 70, 80, 800)]),
+    ]
+    ov_calls = [NetworkCall(method="POST", path=s.route_path, section_id="heavy") for s in ov_slices]
+    ov_ui = UIRules(actions=[
+        UIActionSpec(name="执行A1", section_id="heavy", api_ref="POST /ov/op1", source_file="src/OvModal.tsx", source_line=10),
+        UIActionSpec(name="执行B1", section_id="heavy", api_ref="POST /ov/op2", source_file="src/OvModal.tsx", source_line=20),
+        UIActionSpec(name="通用保存", section_id="heavy", source_file="src/OvModal.tsx", source_line=30),
+    ])
+    ov_facts = PageFacts(entry=ov_entry, ui_rules=ov_ui, network_calls=ov_calls, backend_slices=ov_slices)
+    p_ov = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=6, max_unit_exec_chars=10_000)).plan(ov_facts)
+    assert p_ov.is_progressive is True and len(p_ov.units) == 2
+    # Routes sharing SvcA cluster together, routes sharing SvcB cluster together
+    assert {frozenset(u.route_paths) for u in p_ov.units} == {
+        frozenset({"POST /ov/op1", "POST /ov/op3"}),
+        frozenset({"POST /ov/op2", "POST /ov/op4"}),
+    }
+    assert p_ov.units[0].is_primary_subtask is True and p_ov.units[1].is_primary_subtask is False
+    assert all(u.frontend_files == ["src/Ov.tsx", "src/OvModal.tsx"] for u in p_ov.units)
+    # Generic button '通用保存' (A03) stays on primary sub-task 0; secondary sub-task renders secondary boundary prompt
+    assert "A03" in p_ov.units[0].action_ids and "A03" not in p_ov.units[1].action_ids
+    sec_prompt = render_stage1_user_prompt(UnitScope(
+        entry=ov_entry, unit_id="U2", unit_name=p_ov.units[1].unit_name,
+        is_unit_scoped=True, is_primary_subtask=False,
+    ))
+    assert "重后端接口子任务" in sec_prompt
+
+    # 4. Single route itself exceeding max_unit_exec_chars gets its own solo bucket without infinite recursion
+    huge_nodes = [_mk_node(f"Huge{i}.java", 1, 50, 3500) for i in range(4)]  # 14,000 > 10,000
+    solo_slices = [
+        _mk_slice("h1", "POST", "/ov/huge", "SameCtrl.java", huge_nodes),
+        _mk_slice("h2", "POST", "/ov/tiny", "SameCtrl.java", [_mk_node("Tiny.java", 1, 10, 1000)]),
+    ]
+    solo_facts = PageFacts(
+        entry=ov_entry, ui_rules=UIRules(),
+        network_calls=[NetworkCall(method="POST", path=s.route_path, section_id="heavy") for s in solo_slices],
+        backend_slices=solo_slices,
+    )
+    p_solo = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=6, max_unit_exec_chars=10_000)).plan(solo_facts)
+    assert p_solo.is_progressive is True and len(p_solo.units) == 2
+    assert [u.route_paths for u in p_solo.units] == [["POST /ov/huge"], ["POST /ov/tiny"]]
+    # Determinism: repeated calls produce identical units
+    assert ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=6, max_unit_exec_chars=10_000)).plan(solo_facts) == p_solo
 
 
 def test_source_ledger_from_unit_scope_preserves_spans_and_excludes_unread_api_files(tmp_path: Path):
@@ -1457,8 +1535,6 @@ def test_table_dedup_union_find_transitivity_across_all_permutations():
     rep = CriticReport(passed=True, grounding_score=1.0)
     plan = ExecutionPlan(
         is_progressive=True,
-        page_summary="meta",
-        shared_context="",
         units=[
             BehaviorUnitPlan(unit_id="U1", unit_name="A", route_paths=["/a"]),
             BehaviorUnitPlan(unit_id="U2", unit_name="B", route_paths=["/b"]),
@@ -1527,7 +1603,7 @@ def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="A", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="B", route_ids=["R01"])
-    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
     a1 = FeatureAsset(feature_name="A", menu_path="/docs", api_endpoint="/a", table_schemas=[t_llm_prefixed, t_llm_zh])
     a2 = FeatureAsset(feature_name="B", menu_path="/docs", api_endpoint="/b", table_schemas=[t_llm_short])
@@ -1539,7 +1615,7 @@ def test_table_dedup_static_slice_ground_truth_and_no_column_overlap_false_merge
 
     # ProgressivePolicy only exposes the 5 public configuration fields
     assert set(ProgressivePolicy.model_fields.keys()) == {
-        "enabled", "max_units", "max_routes_per_unit", "max_unit_workers", "unit_backend_budget_ceiling",
+        "enabled", "max_routes_per_unit", "max_unit_exec_chars", "max_unit_workers", "unit_backend_budget_ceiling",
     }
 
 
@@ -1557,7 +1633,7 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="新建", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="审批", route_ids=["R02"])
-    plan = ExecutionPlan(is_progressive=True, page_summary="s", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset.model_validate({
@@ -1594,7 +1670,8 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
 def test_progressive_unit_failure_isolates_without_single_track_fallback(tmp_path: Path, caplog):
     """When one parallel unit still fails after isolated retry, FeatureRunner keeps K-1 healthy units, marks FAIL for drafts/, and NEVER falls back to single-track."""
     import logging
-    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.entities import SrsDraftOutput, Stage2TestCasesOutput
+    from case_builder.frontend.models import ClientSectionSpec, NetworkCall
     from case_builder.workspace import BackendSlice
 
     repo = _make_sample_repo(tmp_path)
@@ -1608,6 +1685,16 @@ def test_progressive_unit_failure_isolates_without_single_track_fallback(tmp_pat
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
+    facts.network_calls = [
+        NetworkCall(method="POST", path=s.route_path, section_id=("file_sec" if i < 5 else "tree_sec"))
+        for i, s in enumerate(facts.backend_slices)
+    ]
+    facts.entry = facts.entry.model_copy(update={
+        "sections": [
+            ClientSectionSpec(section_id="file_sec", title="正常单元", files=["src/pages/UserPage.tsx"]),
+            ClientSectionSpec(section_id="tree_sec", title="故障单元", files=["src/pages/UserPage.tsx"]),
+        ]
+    })
     facts.route_index = builder.projector.build_route_index(facts)
 
     u1_draft = {
@@ -1623,15 +1710,6 @@ def test_progressive_unit_failure_isolates_without_single_track_fallback(tmp_pat
             if response_schema is Stage2TestCasesOutput:
                 stage2_called = True
                 return TurnResponse(parsed_dict={"test_cases": []})
-            if response_schema is PageBehaviorPlan:
-                return TurnResponse(parsed_dict={
-                    "page_summary": "页面",
-                    "shared_context": "",
-                    "units": [
-                        {"unit_id": "U1", "unit_name": "正常单元", "route_ids": ["R01", "R02", "R03", "R04", "R05"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                        {"unit_id": "U2", "unit_name": "故障单元", "route_ids": ["R06", "R07", "R08", "R09", "R10"], "frontend_files": ["src/pages/UserPage.tsx"]},
-                    ],
-                })
             if response_schema is SrsDraftOutput:
                 if any("业务动作单元 U2" in str(m.get("content") or "") for m in messages):
                     raise ValueError("simulated unit schema exhaustion")
@@ -1695,89 +1773,62 @@ def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_co
     assert res.asset.agent_metadata["explore_steps"] == 0
 
 
-def test_planner_reconcile_filters_unmapped_routes_and_empty_units():
-    """ExecutionPlanner.reconcile_plan drops unmapped/empty units and falls back to None when < 2 valid units remain."""
-    from case_builder.agent import ExecutionPlanner
-    from case_builder.context.models import PageFacts
-    from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
-    from case_builder.workspace import BackendSlice
+def test_gate_unlocks_allow_tools_when_missing_ui_button_points_to_unread_line(tmp_path: Path):
+    """VerificationGate opens allow_tools=True when MISSING_UI_BUTTON references a local button whose (source_file, source_line) was not yet observed."""
+    from case_builder.agent.gate import VerificationGate
+    from case_builder.context.models import UnitScope
+    from case_builder.entities import BusinessRuleEntity, ButtonLogicSpec, SubUseCaseSpec
+    from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
 
-    ctx = PageFacts(
-        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
-        ui_rules=UIRules(),
-        backend_slices=[
-            BackendSlice(route_id="r1", route_method="POST", route_path="/orders/create", route_name="POST /orders/create", matched=True, controller_file="OrderCtrl.java", controller_line=10),
-            BackendSlice(route_id="r2", route_method="DELETE", route_path="/orders/remove", route_name="DELETE /orders/remove", matched=True, controller_file="OrderCtrl.java", controller_line=20),
-        ],
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "ChannelForm.tsx").write_text(
+        "\n".join(f"// line {i}" for i in range(1, 201)) + "\n",
+        encoding="utf-8",
     )
+    ridx = RepoIndex(str(tmp_path))
+    ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx)
+    ledger.register("src/ChannelForm.tsx", start_line=1, end_line=40, origin="initial")
 
-    # Case 1: Only 1 unit maps to real S0 route_ids, other unit has only invalid IDs -> returns None (single-pass fallback)
-    plan_one_valid = PageBehaviorPlan(
-        page_summary="订单",
-        shared_context="",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_ids=["R01"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉路由", route_ids=["R99", "BAD_ID"]),
-        ],
+    deep_btn = UIActionSpec(
+        name="保存渠道", source_file="src/ChannelForm.tsx", source_line=180, origin="local",
     )
-    assert ExecutionPlanner.reconcile_plan(plan_one_valid, ctx) is None
-
-    # Case 2: 2 valid units + 1 phantom unit + duplicate & invalid IDs -> phantom dropped, 2 surviving units non-empty
-    plan_two_valid = PageBehaviorPlan(
-        page_summary="订单",
-        shared_context="",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="创建", route_ids=["R01", "R99"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="幻觉空单元", route_ids=["R88"]),
-            BehaviorUnitPlan(unit_id="U3", unit_name="删除", route_ids=["R01", "R02"]),
-        ],
+    shallow_btn = UIActionSpec(
+        name="重置表单", source_file="src/ChannelForm.tsx", source_line=20, origin="local",
     )
-    rec = ExecutionPlanner.reconcile_plan(plan_two_valid, ctx)
-    assert rec is not None
-    assert [u.unit_id for u in rec.units] == ["U1", "U2"]
-    assert rec.units[0].route_ids == ["R01"]
-    assert rec.units[0].route_paths == ["POST /orders/create"]
-    assert rec.units[1].route_ids == ["R02"]
-    assert rec.units[1].route_paths == ["DELETE /orders/remove"]
-
-
-def test_reconcile_omitted_route_prefers_smaller_unit_in_same_module_and_respects_policy_cap():
-    """Omitted route_ids break ties by -len(unit.route_ids) (smaller unit wins) and split honors policy.max_routes_per_unit."""
-    from case_builder.agent.planner import ExecutionPlanner
-    from case_builder.config import ProgressivePolicy
-    from case_builder.context.models import PageFacts
-    from case_builder.frontend import ClientEntry, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
-    from case_builder.workspace import BackendSlice
-
-    # 5 routes in same controller & same /orders prefix: U1 has 3 routes, U2 has 1 route, R05 omitted -> R05 MUST go to U2
-    ctx = PageFacts(
-        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/orders", component_path="src/Orders.tsx"),
-        ui_rules=UIRules(),
-        backend_slices=[
-            BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/orders/op{i}", route_name=f"POST /orders/op{i}", matched=True, controller_file="OrderCtrl.java", controller_line=i * 10)
-            for i in range(1, 6)
-        ],
+    base_asset = FeatureAsset(
+        feature_name="渠道表单", menu_path="/channels",
+        sub_use_cases=[SubUseCaseSpec(
+            use_case_name="表单维护", description="维护渠道", actors="已登录用户", post_condition="保存完成",
+            buttons=[ButtonLogicSpec(name="刷新", logic="刷新")],
+        )],
+        business_rules=[BusinessRuleEntity(
+            rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI",
+            code_anchor="src/ChannelForm.tsx:1-20", description="表单基础校验",
+        )],
     )
-    plan = PageBehaviorPlan(
-        page_summary="订单",
-        shared_context="",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="大单元", route_ids=["R01", "R02", "R03"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="小单元", route_ids=["R04"]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=4))
-    assert rec is not None
-    assert rec.units[0].route_ids == ["R01", "R02", "R03"]
-    assert rec.units[1].route_ids == ["R04", "R05"]
+    gate = VerificationGate(None, semantic_critic="off")
 
-    # With max_routes_per_unit=2, U1 (3 routes) splits deterministically
-    rec_split = ExecutionPlanner.reconcile_plan(plan, ctx, policy=ProgressivePolicy(max_routes_per_unit=2))
-    assert rec_split is not None
-    assert len(rec_split.units) == 3
-    assert all(len(u.route_ids) <= 2 for u in rec_split.units)
+    # Case 1: Missing button at unread line 180 -> allow_tools MUST unlock (True)
+    scope_unread = UnitScope(
+        entry=ClientEntry(entry_id="c", entry_title="渠道", route_path="/channels", component_path="src/ChannelForm.tsx"),
+        ui_rules=UIRules(actions=[deep_btn]),
+        assigned_action_specs=[deep_btn],
+        is_unit_scoped=True,
+    )
+    res_unread, _ = gate.evaluate_srs(base_asset, scope_unread, ledger, turn_no=1)
+    assert res_unread.passed is False
+    assert res_unread.allow_tools is True
+
+    # Case 2: Missing button at already-observed line 20 -> allow_tools stays False (no wasted tool turn)
+    scope_read = UnitScope(
+        entry=ClientEntry(entry_id="c", entry_title="渠道", route_path="/channels", component_path="src/ChannelForm.tsx"),
+        ui_rules=UIRules(actions=[shallow_btn]),
+        assigned_action_specs=[shallow_btn],
+        is_unit_scoped=True,
+    )
+    res_read, _ = gate.evaluate_srs(base_asset, scope_read, ledger, turn_no=1)
+    assert res_read.passed is False
+    assert res_read.allow_tools is False
 
 
 def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
@@ -1866,40 +1917,44 @@ def test_critic_ui_button_grounding_commented_missing_and_unit_scope():
     assert not any(f.code in ("COMMENTED_BUTTON_LISTED", "MISSING_UI_BUTTON", "UNVERIFIED_UI_BUTTON") for f in rep_good.findings)
 
 
-def test_reconcile_plan_enforces_100pct_mutually_exclusive_action_ids_without_chinese_scoring():
-    """Omitted mandatory action_ids are deterministically partitioned by api_ref -> source_file -> min-load (zero Chinese 2-gram scoring)."""
+def test_zero_llm_planner_partitions_mandatory_actions_by_section_id_without_chinese_scoring():
+    """0-LLM ExecutionPlanner assigns 100% of mandatory action_ids cleanly via section_id without Chinese 2-gram scoring."""
     from case_builder.agent.planner import ExecutionPlanner
+    from case_builder.config import ProgressivePolicy
     from case_builder.context.models import PageFacts
-    from case_builder.frontend import ClientEntry, UIActionSpec, UIRules
-    from case_builder.entities import BehaviorUnitPlan, PageBehaviorPlan
+    from case_builder.frontend import ClientEntry, ClientSectionSpec, NetworkCall, UIActionSpec, UIRules
     from case_builder.workspace import BackendSlice
 
+    entry = ClientEntry(
+        entry_id="e1", entry_title="分析详情", route_path="/detail", component_path="src/Detail.vue",
+        sections=[
+            ClientSectionSpec(section_id="detail_main", title="详情初始化与返回", files=["src/Detail.vue"]),
+            ClientSectionSpec(section_id="import_modal", title="工程数据导入", files=["src/Upload.vue", "src/Detail.vue"]),
+        ],
+    )
     ctx = PageFacts(
-        entry=ClientEntry(entry_id="e1", entry_title="分析详情", route_path="/detail", component_path="src/Detail.vue"),
+        entry=entry,
         ui_rules=UIRules(actions=[
-            UIActionSpec(name="返回", source_file="src/Detail.vue", source_line=5),
-            UIActionSpec(name="指标分析", source_file="src/Detail.vue", source_line=70),
-            UIActionSpec(name="上传文件", source_file="src/Upload.vue", source_line=12, container="导入工程数据", api_ref="POST /detail/import", origin="widget", widget_tag="my-upload"),
-            UIActionSpec(name="确定", source_file="src/Detail.vue", source_line=90),
+            UIActionSpec(name="返回", section_id="detail_main", source_file="src/Detail.vue", source_line=5),
+            UIActionSpec(name="指标分析", section_id="detail_main", source_file="src/Detail.vue", source_line=70),
+            UIActionSpec(name="上传文件", section_id="import_modal", source_file="src/Upload.vue", source_line=12, container="工程数据导入", api_ref="POST /detail/import", origin="widget", widget_tag="my-upload"),
+            UIActionSpec(name="确定", section_id="detail_main", source_file="src/Detail.vue", source_line=90),
         ]),
+        network_calls=[
+            NetworkCall(method="GET", path="/detail/info", section_id="detail_main"),
+            NetworkCall(method="POST", path="/detail/import", section_id="import_modal"),
+        ],
         backend_slices=[
             BackendSlice(route_id="r1", route_method="GET", route_path="/detail/info", route_name="GET /detail/info", matched=True, controller_file="DetailCtrl.java", controller_line=10),
             BackendSlice(route_id="r2", route_method="POST", route_path="/detail/import", route_name="POST /detail/import", matched=True, controller_file="DetailCtrl.java", controller_line=40),
         ],
     )
-    plan = PageBehaviorPlan(
-        page_summary="详情页",
-        units=[
-            BehaviorUnitPlan(unit_id="U1", unit_name="详情初始化与返回", route_ids=["R01"], frontend_files=["src/Detail.vue"], action_ids=["A01"]),
-            BehaviorUnitPlan(unit_id="U2", unit_name="工程数据导入", route_ids=["R02"], frontend_files=["src/Upload.vue"], action_ids=[]),
-        ],
-    )
-    rec = ExecutionPlanner.reconcile_plan(plan, ctx)
-    assert rec is not None
-    # A01('返回') honored in U1; A03('上传文件') routed to U2 by api_ref & file; A02('指标分析') routed to U1 by source_file; implicit A04('确定') excluded
-    assert rec.units[0].action_ids == ["A01", "A02"]
-    assert rec.units[1].action_ids == ["A03"]
-    all_aids = rec.units[0].action_ids + rec.units[1].action_ids
+    plan = ExecutionPlanner(ProgressivePolicy(max_routes_per_unit=1)).plan(ctx)
+    assert plan.is_progressive is True and len(plan.units) == 2
+    # A01('返回'), A02('指标分析') in detail_main; A03('上传文件') in import_modal; implicit '确定' excluded
+    assert plan.units[0].action_ids == ["A01", "A02"]
+    assert plan.units[1].action_ids == ["A03"]
+    all_aids = plan.units[0].action_ids + plan.units[1].action_ids
     assert len(all_aids) == len(set(all_aids)) == 3
 
 
@@ -1921,7 +1976,7 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
     )
     u1 = BehaviorUnitPlan(unit_id="U1", unit_name="查询", route_ids=["R01"])
     u2 = BehaviorUnitPlan(unit_id="U2", unit_name="新增", route_ids=["R02"])
-    plan = ExecutionPlan(is_progressive=True, page_summary="项目管理", shared_context="", units=[u1, u2])
+    plan = ExecutionPlan(is_progressive=True, units=[u1, u2])
     rep = CriticReport(passed=True, grounding_score=1.0)
 
     a1 = FeatureAsset(
@@ -1938,7 +1993,7 @@ def test_merger_enforces_full_page_missing_ui_button_gate():
     assert any(f.code == "MISSING_UI_BUTTON" and "导出" in f.message for f in rep_bad.findings)
 
     # U=1 fast-path skips multi-unit merge and preserves Stage-1 messages verbatim for KV-Cache
-    single_plan = ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1])
+    single_plan = ExecutionPlan(is_progressive=False, units=[u1])
     msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
     single_asset, single_rep, shared_single = AssetMerger.merge_and_hydrate(
         ctx, single_plan, [UnitSrsResult(u1, a1, rep, messages=msgs)],

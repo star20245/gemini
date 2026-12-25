@@ -82,7 +82,6 @@ def _make_build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true", default=False, help="断点续跑")
     p.add_argument("--workers", type=int, default=3, help="并发线程数")
     p.add_argument("--max-unit-workers", type=int, default=None, help="渐进式拆解单元并发数 (下限 1，默认 4 或读取 .casebuilder.yml)")
-    p.add_argument("--max-units", type=int, default=None, help="渐进式拆解最大动作单元数 (下限 2，默认 8 或读取 .casebuilder.yml)")
     p.add_argument("--no-user-rules", action="store_true", default=False, help="隔离 ~/.casebuilder/rules/*.yml")
     p.add_argument("--include-flowchart", action="store_true", default=False, help="在 SRS 子用例中生成 Mermaid 流程图 (默认关闭)")
     return p
@@ -165,9 +164,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     raw_unit_workers = getattr(args, "max_unit_workers", None)
     if raw_unit_workers is not None:
         prog_kwargs["max_unit_workers"] = max(1, int(raw_unit_workers))
-    raw_max_units = getattr(args, "max_units", None)
-    if raw_max_units is not None:
-        prog_kwargs["max_units"] = max(2, int(raw_max_units))
     progressive = ProgressivePolicy(**prog_kwargs)
     cfg = PipelineConfig(
         project_root=args.project, client_dir=args.client_dir, framework=args.framework,

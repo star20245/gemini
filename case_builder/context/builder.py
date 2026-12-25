@@ -454,7 +454,6 @@ class ContextBuilder:
         unit_plan: Optional[BehaviorUnitPlan] = None,
         *,
         is_unit_scoped: bool = False,
-        shared_context: str = "",
         sibling_summary: str = "",
     ) -> UnitScope:
         """Statelessly project `PageFacts` into a full-page or unit-scoped `UnitScope`."""
@@ -462,6 +461,5 @@ class ContextBuilder:
             facts,
             unit_plan,
             is_unit_scoped=is_unit_scoped,
-            shared_context=shared_context,
             sibling_summary=sibling_summary,
         )

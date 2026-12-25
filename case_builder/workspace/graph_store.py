@@ -284,15 +284,15 @@ class GraphStore:
                 fe_langs = tuple(dict.fromkeys((*self.FRONTEND_TRAVERSAL_LANGS, *sorted(seed_langs))))
                 l_ph = ",".join(["?"] * len(fe_langs))
                 sql = f"""
-                WITH RECURSIVE fe(node_id, depth) AS (
-                    SELECT id, 0 FROM nodes WHERE file_path IN ({f_ph})
+                WITH RECURSIVE fe(node_id, depth, origin_file) AS (
+                    SELECT id, 0, file_path FROM nodes WHERE file_path IN ({f_ph})
                     UNION
-                    SELECT e.target, fe.depth + 1 FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
+                    SELECT e.target, fe.depth + 1, fe.origin_file FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
                     WHERE fe.depth < ? AND e.kind IN ('calls', 'references') AND t.kind NOT IN ('file', 'route')
                       AND (e.metadata IS NULL OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
                       AND LOWER(COALESCE(t.language, '')) IN ({l_ph})
                 )
-                SELECT fe.depth, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
+                SELECT fe.depth, fe.origin_file, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
                 FROM fe JOIN edges e ON e.source = fe.node_id JOIN nodes s ON e.source = s.id JOIN nodes t ON e.target = t.id
                 WHERE json_extract(e.metadata, '$.tier') = ? ORDER BY fe.depth ASC, t.file_path ASC, t.start_line ASC
                 """
@@ -302,7 +302,7 @@ class GraphStore:
                 ).fetchall()
 
             results, seen = [], set()
-            for fd, sf, sn, sl, tid, tk, tn, tf, ts, te, tl, rmeta in rows:
+            for fd, ofile, sf, sn, sl, tid, tk, tn, tf, ts, te, tl, rmeta in rows:
                 if not tid or tid in seen:
                     continue
                 ntf = (tf or "").replace("\\", "/")
@@ -320,6 +320,7 @@ class GraphStore:
                     "target_id": tid, "target_kind": str(tk or ""), "target_name": str(tn or ""),
                     "target_file": ntf, "target_start_line": int(ts or 1), "target_end_line": int(te or ts or 1),
                     "target_language": str(tl or "").lower(), "source_file": (sf or "").replace("\\", "/"),
+                    "origin_file": norm_rel_path(ofile or ""),
                     "source_symbol": str(sn or ""), "source_line": int(sl or 0),
                     "channel": str(meta.get("channel") or "rpc").strip().lower(),
                     "synthesized_by": str(meta.get("synthesizedBy") or "cross-tier").strip(),

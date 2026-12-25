@@ -13,18 +13,15 @@ from .verifier import SemanticVerificationResult
 
 @dataclass
 class ExecutionPlan:
-    """Unified execution plan produced by Stage 2 (Plan) for both U=1 fast-path and U=K heavy pages."""
+    """Unified execution plan produced by 0-LLM Plan stage for both K=1 fast-path and K>1 heavy pages."""
 
     is_progressive: bool
-    page_summary: str
-    shared_context: str
     units: List[BehaviorUnitPlan]
-    fact_index_markdown: str = ""
 
 
 @dataclass
 class UnitSrsResult:
-    """Immutable handoff produced by Stage 3 (Stage 1 SRS synthesis) for each execution unit."""
+    """Immutable handoff produced by Stage 1 SRS synthesis for each execution unit."""
 
     unit_plan: BehaviorUnitPlan
     asset: FeatureAsset

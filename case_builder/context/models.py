@@ -46,9 +46,6 @@ class PageFacts:
     menu_code: str = ""
     net_summary: str = ""
     route_normalizer: Optional[PathNormalizer] = None
-    _fact_clusters_cache: Optional[Tuple[Any, Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]]] = field(
-        default=None, repr=False, compare=False
-    )
 
 
 @dataclass
@@ -58,6 +55,8 @@ class UnitScope:
     entry: ClientEntry
     unit_id: str = "U1"
     unit_name: str = ""
+    section_id: str = ""
+    is_primary_subtask: bool = True
     is_unit_scoped: bool = False
     ui_rules: UIRules = field(default_factory=UIRules)
     network_calls: List[NetworkCall] = field(default_factory=list)
@@ -68,7 +67,6 @@ class UnitScope:
     action_ids: List[str] = field(default_factory=list)
     assigned_action_specs: List[UIActionSpec] = field(default_factory=list)
     frontend_focus: str = ""
-    shared_context: str = ""
     sibling_units_summary: str = ""
     client_snippets_text: str = ""
     backend_slice_text: str = ""

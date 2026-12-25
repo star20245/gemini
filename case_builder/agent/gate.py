@@ -7,7 +7,7 @@ from ..context.models import PageFacts, UnitScope
 from ..context.rules import ProjectRule
 from ..entities import FeatureAsset
 from ..llm.provider import IModelProvider
-from .critic import CriticFinding, verify_asset
+from .critic import CriticFinding, find_missing_ui_actions, verify_asset
 from .ledger import SourceLedger
 from .loop import GateResult
 from .verifier import SemanticEvidenceVerifier, SemanticVerificationResult
@@ -52,6 +52,34 @@ def apply_verification_tiers(
     for idx, rule in enumerate(asset.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
         rule.verification_tier = tiers.get(rid, "ANCHOR")
+
+
+def _has_unread_missing_button_source(
+    asset: FeatureAsset,
+    scope: UnitScope,
+    ledger: SourceLedger,
+    eff_unit_scope: bool,
+) -> bool:
+    """Return True when any missing local UI button points to a (source_file, source_line) not yet observed in ledger."""
+    actions_to_check = (
+        list(scope.assigned_action_specs)
+        if (eff_unit_scope and scope.assigned_action_specs)
+        else list(scope.ui_rules.actions)
+    )
+    for act in find_missing_ui_actions(asset, scope, actions=actions_to_check):
+        if getattr(act, "origin", "local") != "local":
+            continue
+        sf = (getattr(act, "source_file", "") or "").strip()
+        sl = int(getattr(act, "source_line", 0) or 0)
+        if not sf or sl <= 0:
+            continue
+        matched = ledger.match(sf)
+        if matched is None:
+            return True
+        obs_ok, _ = ledger.is_range_observed(matched, sl, sl)
+        if not obs_ok:
+            return True
+    return False
 
 
 class VerificationGate:
@@ -124,6 +152,11 @@ class VerificationGate:
             f.severity == "ISSUE" and f.code in CODE_DISCOVERY_CODES
             for f in rep.findings
         )
+        if not has_code_gap and any(
+            f.severity == "ISSUE" and f.code == "MISSING_UI_BUTTON"
+            for f in rep.findings
+        ):
+            has_code_gap = _has_unread_missing_button_source(asset, scope, ledger, eff_unit_scope)
         has_sem_issue = any(
             f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION")
             for f in rep.findings

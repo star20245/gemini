@@ -1,4 +1,4 @@
-"""Unified prompt renderer and serialization helpers for Stage-1 SRS, S1 planning, and Stage-2 test cases."""
+"""Unified prompt renderer and serialization helpers for Stage-1 SRS and Stage-2 test cases."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,6 @@ import json
 from ..context.models import UnitScope
 from ..entities import (
     FeatureAsset,
-    PageBehaviorPlan,
     SrsDraftOutput,
     SrsDraftWithFlowchartOutput,
     Stage2TestCasesOutput,
@@ -92,13 +91,6 @@ SRS_SYSTEM_PROMPT = build_srs_system_prompt(include_flowchart=False)
 
 SRS_TRUNCATION_RETRY_PROMPT = "上轮输出被截断，请大幅精简各字段描述（保留 6~15 条核心原子规则），重新输出以 `{` 开头的完整合法 JSON。"
 
-_S1_PLAN_TPL = render_pydantic_prompt_template(
-    PageBehaviorPlan,
-    exclude_fields=("route_paths",),
-    field_examples={"units[].route_ids": ["R01", "R02"], "units[].action_ids": ["A01", "A02"]},
-    indent=None,
-)
-
 
 def render_stage1_user_prompt(
     scope: UnitScope,
@@ -127,8 +119,11 @@ def render_stage1_user_prompt(
             banner.append(
                 f"- **本单元必须覆盖的确定性操作按钮**（须全部列入本单元子用例 `buttons` 表，严格沿用原名）：{'、'.join(lbls)}"
             )
-        if scope.shared_context:
-            banner.append(f"- 页面级共享状态与上下文：\n{scope.shared_context}")
+        if not scope.is_primary_subtask:
+            banner.append(
+                "- **从子任务职责边界**：本任务为该区块的重后端接口子任务，区块共用布局与无接口通用按钮已由主子任务覆盖，"
+                "请聚焦所分配接口的后端业务规则、接口契约与物理表，勿重复展开通用 UI。"
+            )
         if scope.sibling_units_summary:
             banner.append(f"- 其他单元已负责范围（勿重复覆盖）：{scope.sibling_units_summary}")
         prefix = "\n".join(banner) + "\n\n"
@@ -197,23 +192,6 @@ def render_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -
 STAGE2_FOLLOWUP_PROMPT = render_stage2_prompt(6, 12)
 
 
-def build_s1_decompose_prompt(max_routes_per_unit: int = 6) -> str:
-    cap = max(1, int(max_routes_per_unit))
-    return f"""你是资深全栈系统架构师。请基于给定的页面轻量事实索引（前端文件大纲 + 按前端调用组件×后端模块预聚簇的路由地图），将该复杂页面按**独立功能闭环**拆分为若干个互不重叠的高内聚动作单元，并提炼页面级共享上下文。
-
-【通用拆解原则】
-1. `route_ids` 必须严格引用输入索引中的 S0 路由编号（如 `["R01", "R02"]`），**所有后端路由编号必须 100% 分配到各单元，禁止编造、遗漏或跨单元重复**；
-2. `action_ids` 必须引用输入索引中的 S0 活跃按钮编号（如 `["A01", "A02"]`），**所有可见业务操作按钮（含无直连后端路由的纯跳转与弹窗入口按钮）必须 100% 互斥分配到各单元，禁止跨单元重复或遗漏**；
-3. **严格遵守确定性边界，区分“组件/实现内聚”与“跨组件数据联动”**：
-   - **独立子组件簇**：标注为「独立子组件簇」的路由必须单独成单元，**严禁与主入口视图的路由混装**；子组件与主视图之间的数据联动关系（如点击节点触发列表刷新）请写入 `shared_context`；
-   - **独立模块原子簇**：标注为「独立模块原子簇」的路由应保持完整，仅可与存在明确前置/后续调用闭环的关联路由合并，**严禁与无关功能拼盘**；若整页仅为单个不可分割的原子闭环，可直接输出 1 个单元（系统将自动回退单轮）；
-   - **大模块簇**：标注为「大模块簇」的路由请按前端弹窗、表单或读写交互闭环自然拆分为多个纯净单元（每单元尽量 1~{cap} 条强关联路由）；
-4. `shared_context` 提炼跨单元共享的全局参数、模式开关、跨组件联动关系、公共权限或字典；
-5. `frontend_files` 仅列出本单元实际涉及的前端文件相对路径（独立子组件单元不要塞入主入口文件，主入口单元也不要塞入无关子组件），`frontend_focus` 说明该单元聚焦的界面区块、弹窗、函数或行号区间；
-6. 严格按以下 JSON 字段名输出单个合法 JSON 对象：
-{_S1_PLAN_TPL}"""
-
-
 def serialize_srs_for_stage2(asset: FeatureAsset) -> str:
     """Serialize verified SRS asset into compact JSON for standalone Stage-2 fallback (>140k prefix)."""
     payload = {
@@ -247,7 +225,7 @@ def serialize_srs_for_stage2(asset: FeatureAsset) -> str:
 
 
 class PromptRenderer:
-    """Namespace facade unifying Stage-1, S1 planning, and Stage-2 prompt rendering."""
+    """Namespace facade unifying Stage-1 and Stage-2 prompt rendering."""
 
     SRS_SYSTEM_PROMPT = SRS_SYSTEM_PROMPT
     SRS_TRUNCATION_RETRY_PROMPT = SRS_TRUNCATION_RETRY_PROMPT
@@ -257,5 +235,4 @@ class PromptRenderer:
     render_stage1_user_prompt = staticmethod(render_stage1_user_prompt)
     render_stage2_prompt = staticmethod(render_stage2_prompt)
     build_srs_system_prompt = staticmethod(build_srs_system_prompt)
-    build_s1_decompose_prompt = staticmethod(build_s1_decompose_prompt)
     serialize_srs_for_stage2 = staticmethod(serialize_srs_for_stage2)

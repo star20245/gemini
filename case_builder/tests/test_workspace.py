@@ -449,5 +449,42 @@ def test_graph_store_custom_schema_extractor_spi_for_non_java_stack(tmp_path: Pa
     assert bslice.table_schemas[0].entity_name == "OrderModel"
 
 
+def test_discover_cross_tier_targets_propagates_origin_file_across_multi_hop_fe(tmp_path: Path):
+    """discover_cross_tier_targets propagates hop-0 UI `origin_file` through recursive FE calls to cross-tier edges."""
+    import json
+    import sqlite3
+
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("fe:page", "function", "ChannelModal", "ChannelModal", "src/components/ChannelForm.tsx", "typescript", 10, 50),
+            ("fe:api", "function", "createChannel", "createChannel", "src/api/channels.ts", "typescript", 12, 18),
+            ("be:cmd", "function", "create_channel", "create_channel", "src-tauri/src/channels.rs", "rust", 40, 80),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("fe:page", "fe:api", "calls", None),
+            ("fe:api", "be:cmd", "calls", json.dumps({"tier": GraphStore.CROSS_TIER_CLIENT_TO_SERVER, "channel": "ipc", "command": "create_channel"})),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    targets = store.discover_cross_tier_targets(["src/components/ChannelForm.tsx"], max_fe_depth=4)
+    assert len(targets) == 1
+    assert targets[0]["source_file"] == "src/api/channels.ts"
+    assert targets[0]["origin_file"] == "src/components/ChannelForm.tsx"
+    assert targets[0]["fe_depth"] == 1
+    assert targets[0]["path"] == "create_channel"
+
+
 
 

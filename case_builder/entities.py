@@ -174,39 +174,17 @@ class Stage2TestCasesOutput(LLMBaseModel):
 
 
 class BehaviorUnitPlan(LLMBaseModel):
-    """S1 Behavior Decomposer unit: a cohesive subset of S0 route IDs & UI focus for independent evidence pull."""
+    """0-LLM physical execution task unit: a cohesive subset of route IDs, UI files, and actions."""
 
     unit_id: str = Field(default="U1", description="动作单元编号 (如 U1, U2)")
     unit_name: str = Field(description="高内聚业务动作单元名称")
-    route_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 路由编号清单 (如 ['R01', 'R02'])")
+    section_id: str = Field(default="", description="归属的客观界面区块标识")
+    is_primary_subtask: bool = Field(default=True, description="是否为该区块主子任务（覆盖区块共用 UI 与无接口按钮）")
+    route_ids: List[str] = Field(default_factory=list, description="归属本单元的路由编号清单 (如 ['R01', 'R02'])")
     route_paths: List[str] = Field(default_factory=list, description="展示用路由路径清单 (由系统按 route_ids 确定性回填)")
     frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
     frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
-    action_ids: List[str] = Field(default_factory=list, description="归属本单元的 S0 按钮编号清单 (如 ['A01', 'A02'])")
-
-
-class PageBehaviorPlan(LLMBaseModel):
-    """S1 Behavior Decomposer output for heavy pages: shared state + cohesive behavior units."""
-
-    page_summary: str = Field(default="", description="整页 1-2 句话业务功能总述")
-    shared_context: str = Field(default="", description="跨动作单元共享的页面上下文 (路由参数、全局模式开关、组件联动、公共字典与权限)")
-    units: List[BehaviorUnitPlan] = Field(default_factory=list, description="互不重叠的高内聚业务动作单元列表")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_shared_context(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            sc = data.get("shared_context")
-            if isinstance(sc, dict):
-                lines = [f"{k}: {', '.join(str(x) for x in v) if isinstance(v, list) else v}" for k, v in sc.items()]
-                out = dict(data)
-                out["shared_context"] = "\n".join(lines)
-                return out
-            if isinstance(sc, list):
-                out = dict(data)
-                out["shared_context"] = "\n".join(str(x) for x in sc)
-                return out
-        return data
+    action_ids: List[str] = Field(default_factory=list, description="归属本单元的按钮编号清单 (如 ['A01', 'A02'])")
 
 
 class UseCaseFlowStep(LLMBaseModel):

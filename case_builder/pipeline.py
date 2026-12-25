@@ -147,24 +147,23 @@ class PipelineOrchestrator:
     def reexport_assets(self) -> List[FeatureAsset]:
         return self.repository.reexport_all()
 
-    def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: ExecutionPlan) -> None:
-        if not fact_index:
+    def _write_progressive_index(self, entry: ClientEntry, plan: ExecutionPlan) -> None:
+        if not plan.units:
             return
         try:
             dbg_dir = os.path.join(self.output_dir, "progressive_index")
             os.makedirs(dbg_dir, exist_ok=True)
             safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", entry.entry_title or entry.entry_id).strip("_") or "entry"
-            s1_lines = ["\n## S1 业务动作拆解结果"]
-            if plan.shared_context:
-                s1_lines.append(f"- 共享上下文: {plan.shared_context}")
+            lines = [f"# 0-LLM 物理任务规划结果: {entry.entry_title} (`{entry.route_path}`)", ""]
             for u in plan.units:
-                s1_lines.append(f"- `{u.unit_id}` **{u.unit_name}** ({len(u.route_paths)} 路由): {', '.join(u.route_paths)}")
-                if u.frontend_focus:
-                    s1_lines.append(f"  - 前端聚焦: {u.frontend_focus}")
-            atomic_write_text(
-                os.path.join(dbg_dir, f"{safe_name}.md"),
-                fact_index.rstrip() + "\n" + "\n".join(s1_lines) + "\n",
-            )
+                role = "主" if u.is_primary_subtask else "从"
+                sec_tag = f" | section=`{u.section_id}`" if u.section_id else ""
+                lines.append(
+                    f"- `{u.unit_id}` **{u.unit_name}** [{role}{sec_tag}] ({len(u.route_paths)} 路由 / {len(u.action_ids)} 按钮): {', '.join(u.route_paths) or '纯UI'}"
+                )
+                if u.frontend_files:
+                    lines.append(f"  - 前端文件: {', '.join(u.frontend_files)}")
+            atomic_write_text(os.path.join(dbg_dir, f"{safe_name}.md"), "\n".join(lines) + "\n")
         except OSError:
             pass
 
@@ -178,7 +177,7 @@ class PipelineOrchestrator:
                 self.context,
                 mode=self.mode,
                 facts=facts,
-                on_progressive_plan=lambda fact_index, plan: self._write_progressive_index(entry, fact_index, plan),
+                on_progressive_plan=lambda plan: self._write_progressive_index(entry, plan),
             )
 
         if not asset.feature_name or asset.feature_name == "功能名称":

@@ -24,7 +24,7 @@ from .stage2 import TestCaseSynthesizer
 from .tools import LocalCodeGraphToolkit
 
 logger = logging.getLogger(__name__)
-ProgressivePlanCallback = Callable[[str, ExecutionPlan], None]
+ProgressivePlanCallback = Callable[[ExecutionPlan], None]
 
 
 class FeatureRunner:
@@ -51,7 +51,7 @@ class FeatureRunner:
         self.include_user_rules = include_user_rules
         self.include_flowchart = bool(include_flowchart)
         self.progressive_policy = progressive_policy or ProgressivePolicy()
-        self.planner = ExecutionPlanner(provider, self.progressive_policy)
+        self.planner = ExecutionPlanner(self.progressive_policy)
         self.stage1 = SrsSynthesizer(
             provider,
             max_steps=self.max_steps,
@@ -107,7 +107,7 @@ class FeatureRunner:
             u: BehaviorUnitPlan = plan.units[u_idx]
             siblings = "; ".join(f"{s.unit_id}:{s.unit_name}" for j, s in enumerate(plan.units) if j != u_idx)
             u_scope = context_builder.project_unit(
-                facts, u, is_unit_scoped=True, shared_context=plan.shared_context, sibling_summary=siblings,
+                facts, u, is_unit_scoped=True, sibling_summary=siblings,
             )
             last_exc: Optional[Exception] = None
             last_ledger: Optional[SourceLedger] = None
@@ -179,18 +179,18 @@ class FeatureRunner:
     ) -> Tuple[FeatureAsset, CriticReport]:
         """Flat 5-stage orchestration: Context -> Plan -> Stage 1 -> Reduce -> Stage 2."""
         eff_facts = facts if facts is not None else context_builder.extract_page_facts(entry)
-        plan = self.planner.plan(eff_facts, context_builder.projector, max_steps=self.max_steps)
+        plan = self.planner.plan(eff_facts, context_builder.projector)
 
         if plan.is_progressive:
             logger.info(
-                "[FeatureRunner] [%s] S1 拆解为 %d 个业务动作单元: %s",
+                "[FeatureRunner] [%s] 0-LLM 物理规划为 %d 个执行任务: %s",
                 eff_facts.entry.entry_title,
                 len(plan.units),
                 " | ".join(f"{u.unit_id}:{u.unit_name}({len(u.route_ids)}路由/{len(u.action_ids)}按钮)" for u in plan.units),
             )
             if on_progressive_plan is not None:
                 try:
-                    on_progressive_plan(plan.fact_index_markdown, plan)
+                    on_progressive_plan(plan)
                 except Exception as exc:
                     logger.warning("[FeatureRunner] [%s] on_progressive_plan 回调异常，已忽略: %s", eff_facts.entry.entry_title, exc)
 
