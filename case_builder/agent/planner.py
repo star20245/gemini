@@ -6,8 +6,8 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
-from ..context.models import IMPLICIT_DIALOG_BUTTONS, PageFacts
-from ..context.progressive import UnitProjector, build_action_index, normalize_action_id
+from ..context.models import PageFacts
+from ..context.progressive import UnitProjector, build_action_index, is_mandatory_action, normalize_action_id
 from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..frontend import UIActionSpec
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
@@ -35,12 +35,6 @@ def _normalize_route_id(raw_id: str, valid_ids: Dict[str, BackendSlice]) -> Opti
     return None
 
 
-def _is_mandatory_action(act: UIActionSpec) -> bool:
-    raw = (act.name or "").strip()
-    norm = re.sub(r"\s+", "", raw).lower()
-    return bool(norm and norm not in IMPLICIT_DIALOG_BUTTONS and "{{" not in raw and "}}" not in raw and not (act.trigger_condition or "").strip())
-
-
 def _path_segments(s: BackendSlice) -> List[str]:
     return [seg for seg in (s.route_path or s.route_name or "").strip().lower().split("/") if seg]
 
@@ -50,24 +44,14 @@ def _static_path_segments(s: BackendSlice) -> List[str]:
 
 
 def _common_prefix_len(a: List[str], b: List[str]) -> int:
-    n = 0
-    for sa, sb in zip(a, b):
-        if sa != sb:
-            break
-        n += 1
-    return n
+    return next((i for i, (sa, sb) in enumerate(zip(a, b)) if sa != sb), min(len(a), len(b)))
 
 
 def _pack_atomic_groups(groups: List[List[str]], max_per_unit: int) -> Tuple[List[str], List[str]]:
     ordered = sorted(groups, key=len, reverse=True)
     left, right = list(ordered[0]), []
     for grp in ordered[1:]:
-        if not right:
-            right.extend(grp)
-        elif len(left) <= len(right) and len(left) + len(grp) <= max_per_unit:
-            left.extend(grp)
-        else:
-            right.extend(grp)
+        (left if (right and len(left) <= len(right) and len(left) + len(grp) <= max_per_unit) else right).extend(grp)
     return left, right
 
 
@@ -113,24 +97,18 @@ class ExecutionPlanner:
         )
         action_index = dict(facts.action_index) if facts.action_index else build_action_index(facts.ui_rules.actions)
         u1 = BehaviorUnitPlan(
-            unit_id="U1",
-            unit_name=facts.entry.entry_title or "主流程",
-            route_ids=list(route_index.keys()),
-            route_paths=[_format_display_route(s) for s in route_index.values()],
+            unit_id="U1", unit_name=facts.entry.entry_title or "主流程",
+            route_ids=list(route_index.keys()), route_paths=[_format_display_route(s) for s in route_index.values()],
             frontend_files=[facts.entry.component_path] if facts.entry.component_path else [],
-            action_ids=[aid for aid, act in action_index.items() if _is_mandatory_action(act)],
+            action_ids=[aid for aid, act in action_index.items() if is_mandatory_action(act)],
         )
         return ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1], fact_index_markdown=fact_index_markdown)
 
     @staticmethod
     def reconcile_plan(
-        plan: PageBehaviorPlan,
-        facts: PageFacts,
-        *,
-        route_index: Optional[Dict[str, BackendSlice]] = None,
-        action_index: Optional[Dict[str, UIActionSpec]] = None,
-        policy: Optional[ProgressivePolicy] = None,
-        normalizer: Optional[PathNormalizer] = None,
+        plan: PageBehaviorPlan, facts: PageFacts, *,
+        route_index: Optional[Dict[str, BackendSlice]] = None, action_index: Optional[Dict[str, UIActionSpec]] = None,
+        policy: Optional[ProgressivePolicy] = None, normalizer: Optional[PathNormalizer] = None,
     ) -> Optional[PageBehaviorPlan]:
         """Deterministically enforce 100% mutually exclusive R+A coverage with zero Chinese tokenization/2-gram scoring."""
         route_norm = normalizer or facts.route_normalizer or _ROUTE_NORMALIZER
@@ -139,7 +117,7 @@ class ExecutionPlanner:
         if not eff_routes:
             return None
 
-        mandatory_aids: Set[str] = {aid for aid, a in eff_actions.items() if _is_mandatory_action(a)}
+        mandatory_aids: Set[str] = {aid for aid, a in eff_actions.items() if is_mandatory_action(a)}
         ctrl_by_id = {rid: (s.controller_file or "").strip().lower() for rid, s in eff_routes.items()}
         segs_by_id = {rid: _path_segments(s) for rid, s in eff_routes.items()}
         default_fe = [facts.entry.component_path] if facts.entry.component_path else []
@@ -159,12 +137,9 @@ class ExecutionPlanner:
                     assigned_a.add(naid)
                     kept_a.append(naid)
             clean_units.append(BehaviorUnitPlan(
-                unit_id=f"U{len(clean_units) + 1}",
-                unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
-                route_ids=kept_r,
-                frontend_files=[f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe),
-                frontend_focus=(u.frontend_focus or "").strip(),
-                action_ids=kept_a,
+                unit_id=f"U{len(clean_units) + 1}", unit_name=(u.unit_name or f"动作单元{len(clean_units) + 1}").strip(),
+                route_ids=kept_r, frontend_files=[f.strip() for f in (u.frontend_files or []) if f and f.strip()] or list(default_fe),
+                frontend_focus=(u.frontend_focus or "").strip(), action_ids=kept_a,
             ))
         if len(clean_units) < 2:
             return None

@@ -223,7 +223,7 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：把新的四层正交红线固化成自动化测试守卫，同步架构文档，防止历史债务回流。
 
-- [ ] **6.1 升级 `case_builder/tests/test_architecture_guards.py`**
+- [x] **6.1 升级 `case_builder/tests/test_architecture_guards.py`**
   - 更新 `test_core_orchestration_module_size_caps`：
     - `agent/runner.py`: `700` → **`220`**
     - `agent/planner.py`: `650` → **`320`**
@@ -237,11 +237,11 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
     - 禁止 `context/*.py` 导入 `FeatureAsset`、`subprocess` 或拼装 `USER_PROMPT_TEMPLATE`。
     - 禁止 `workspace/graph_store.py` 出现 Java/MyBatis 专属正则（`@TableName`、`BaseMapper`、`JpaRepository`、`resultMap`）。
     - 禁止 L2 6 阶段模块之间互相跨阶段调用（`stage1.py` 不导入 `stage2.py`/`merger.py`/`planner.py`，`merger.py` 不导入 `stage1.py`/`stage2.py` 等）。
-- [ ] **6.2 同步文档**
+- [x] **6.2 同步文档**
   - 更新 [01-architecture.md](./01-architecture.md)（更新 4 层 × 6 阶段架构图、双向 SPI 说明、`PageFacts`/`UnitScope` 模型）。
   - 更新 [02-agent-and-gates.md](./02-agent-and-gates.md)（更新 `FeatureRunner`、`VerificationGate`、`stage1`/`stage2`、S1 强绑定 `action_ids` 与移除 S4 自愈）。
   - 更新 [05-granularity-limits-and-evolution.md](./05-granularity-limits-and-evolution.md)（记录本次重构已关闭的演进项）。
-- [ ] **6.3 最终全量验证**
+- [x] **6.3 最终全量验证**
   - `pytest -q` 全量绿灯。
   - `python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 6/6 全 `PASS`。
 
@@ -265,4 +265,5 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | 2026-12-25 | M2 | `3dbd5ae` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M3 | `c39fcdf` | 抽离严格只读实证裁判 `VerificationGate`（`agent/gate.py`），取代 `runner.py` 局部 `gate` 闭包并补齐独立单测（`135 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M4 | `f737534` | 重构 `ExecutionPlanner`（100% 互斥 `R+A` 强绑定，删除中文拆句与 2-gram 打分）、抽离 `SrsSynthesizer`（`stage1.py`）与 `ExecutionPlan`/`UnitSrsResult`（`agent/models.py`）、瘦身 `AssetMerger.merge_and_hydrate`（删除 S4 自愈旁路）（`135 passed`, 6/6 golden PASS） |
-| 2026-12-25 | M5 | `pending-hash` | 新建后置弹性 `TestCaseSynthesizer`（`stage2.py`），重写平铺 L1 `FeatureRunner`（`runner.py <= 200L`，彻底删除 `FeatureInvestigator`、递归标志与失败回退单轨），接线 `pipeline.py`（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M5 | `a689fb6` | 新建后置弹性 `TestCaseSynthesizer`（`stage2.py`），重写平铺 L1 `FeatureRunner`（`runner.py` 184L，彻底删除 `FeatureInvestigator`、递归标志与失败回退单轨），接线 `pipeline.py`（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M6 | `— (本提交)` | 收紧全量模块行数上限并精简 `progressive.py`/`builder.py`/`planner.py`/`merger.py`，固化 Step 2 四层正交与零跨阶段导入机械守卫，同步 `docs/01`、`02`、`05`、`06` 架构文档（`136 passed`, 6/6 golden PASS） |

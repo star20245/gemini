@@ -1,6 +1,6 @@
 # `v3-clean` 架构深度分析报告：粒度、限额墙与演进路线
 
-> **范围与基准**：基于 `v3-clean@2e1f5d2` 源码、`EntKnowledgeBase` 62 页全量跑批基线（`ekb_full62_v3_2e1_out`），以及本次在隔离工作树完成的 3 组对照实验复盘。
+> **范围与基准**：本文档记录 `v3-clean@2e1f5d2` 时期的 62 页全量跑批基线、3 组对照实验复盘及原始演进路线；**文末第六节已更新 Step 2 重构（M1–M6）对各项演进目标的闭环状态**。
 
 ---
 
@@ -132,3 +132,16 @@ flowchart LR
   - 拆分依据必须是**确定性的后端 Controller / 路由前缀 + 独立子组件目录**（例如 `cCatalogTree`、`expire/*`、`libFile/*`），绝不写脆弱的前端按钮正则；
   - 每个簇必须**完整携带对应前端片段与独立 18k 后端切片**（杜绝实验 C 那种丢源码盲猜）；
   - 90%+ 常规页面完全绕过 Map-Reduce，保证全局端到端净收益为正。
+
+---
+
+## 六、Step 2 重构演进闭环状态（`v3.1`，2026-12-25）
+
+通过 [06-step2-architecture-refactor-plan.md](./06-step2-architecture-refactor-plan.md) 的 M1–M6 里程碑落地，上述演进路线与关联架构债务已全部闭环并由 `case_builder/tests/test_architecture_guards.py` 机械守护：
+
+| 原演进项 / 瓶颈 | 闭环状态 | 当前实现位置与核心机制 |
+| :--- | :---: | :--- |
+| **P0：修复 `>140k` 丢按钮 + 废除 Stage 2 `6~10` 硬上限** | **已闭环** | `agent/prompts.py::serialize_srs_for_stage2` 完整保留 `buttons` / `form_fields` / `api_contracts`；`agent/stage2.py::compute_case_budget` 按子用例、按钮、规则与写接口动态计算弹性配额；`TestCaseSynthesizer` 后置到全页 SRS 通过 Reduce 后执行，80% 常规页（`U=1 <= 140k`）完整保留 KV-Cache 前缀复用。 |
+| **P1：切片信噪比与可执行方法优先** | **已闭环** | `context/formatter.py::SliceFormatter` 执行写接口优先、共享片段抽离（4.9 节）与三轮 Round-Robin（可执行方法优先于 DTO/XML）；`context/progressive.py::UnitProjector.select_representative_leaf` 在 S0 索引中直接暴露代表性深层执行方法。 |
+| **P2：巨页自适应 Map-Reduce 分治** | **已闭环** | `agent/planner.py::ExecutionPlanner` 统一承载 `U=1`（0 LLM 快路径）与 `U=K`（S1 拆解 + 100% 互斥 `R+A` 强 ID 校准）；`agent/stage1.py::SrsSynthesizer` 携带隔离前端切片与动态估算的单元后端预算并发合成，并在单元门禁内直接闭环必覆按钮；`agent/merger.py::AssetMerger.merge_and_hydrate` 执行 0-LLM 全局 `BR_xxx` 重排、静态表锚定去重、附录水合与 O(1) 按钮守恒断言。 |
+| **架构正交化与历史债务清零** | **已闭环** | 抽离后端 `ISchemaExtractor` SPI（`workspace/schema_extractor.py`，净化 `GraphStore`）；清除 `EntryContext` 与 `FeatureInvestigator` 递归巨石，落地纯 `PageFacts`/`UnitScope`、只读 `VerificationGate`（`agent/gate.py`）与平铺 `FeatureRunner`（`agent/runner.py <= 220L`）；废除 S4 按钮自愈旁路与单元失败整页回退单轨。 |

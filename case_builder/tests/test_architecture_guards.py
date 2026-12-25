@@ -68,20 +68,24 @@ def test_core_orchestration_module_size_caps():
     """Prevent core orchestration and progressive-disclosure modules from regrowing into monoliths."""
     line_caps = {
         ROOT / "entities.py": 400,
-        ROOT / "context" / "builder.py": 700,
+        ROOT / "context" / "builder.py": 450,
         ROOT / "agent" / "loop.py": 450,
-        ROOT / "agent" / "runner.py": 700,
+        ROOT / "agent" / "runner.py": 220,
+        ROOT / "agent" / "gate.py": 220,
+        ROOT / "agent" / "stage1.py": 260,
+        ROOT / "agent" / "stage2.py": 260,
         ROOT / "context" / "models.py": 200,
         ROOT / "context" / "formatter.py": 650,
-        ROOT / "context" / "progressive.py": 650,
+        ROOT / "context" / "progressive.py": 420,
         ROOT / "agent" / "prompts.py": 300,
-        ROOT / "agent" / "planner.py": 650,
-        ROOT / "agent" / "merger.py": 650,
+        ROOT / "agent" / "planner.py": 320,
+        ROOT / "agent" / "merger.py": 480,
         ROOT / "frontend" / "manifest.py": 450,
         ROOT / "frontend" / "ui_markup.py": 400,
         ROOT / "frontend" / "js_ast.py": 780,
         ROOT / "frontend" / "vue.py": 980,
-        ROOT / "workspace" / "graph_store.py": 950,
+        ROOT / "workspace" / "graph_store.py": 760,
+        ROOT / "workspace" / "schema_extractor.py": 260,
     }
     for fp, max_lines in line_caps.items():
         assert fp.is_file(), f"Expected refactored module missing: {fp}"
@@ -376,3 +380,72 @@ def test_no_private_customization_or_duplicate_shared_constants_in_production():
         assert not ('"确定"' in text and '"确认"' in text and '"取消"' in text), (
             f"Duplicate implicit dialog button literal set found in {py}; import IMPLICIT_DIALOG_BUTTONS from context.models"
         )
+
+
+def test_step2_orthogonal_layer_and_stage_isolation_guards():
+    """Enforce Step 2 architectural invariants: zero deleted legacy symbols, pure context/, agnostic graph_store, and zero cross-stage imports."""
+    deleted_symbols = (
+        "EntryContext",
+        "FeatureInvestigator",
+        "_heal_s4_missing_ui_buttons",
+        "map_missing_actions_to_units",
+        "merge_healed_sub_use_case_buttons",
+        "_split_focus_for_routes",
+        "enrich_deterministic_appendix",
+    )
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        for sym in deleted_symbols:
+            assert sym not in text, f"Deleted legacy symbol {sym!r} regressed into {py}"
+
+    # Pure L2-1 context/ boundary: no FeatureAsset, no subprocess, no USER_PROMPT_TEMPLATE
+    for py in sorted((ROOT / "context").glob("*.py")):
+        if not py.is_file():
+            continue
+        text = py.read_text(encoding="utf-8")
+        assert "USER_PROMPT_TEMPLATE" not in text, f"Prompt template leaked into pure context module {py}"
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "subprocess", f"Forbidden subprocess import in {py}:{node.lineno}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "subprocess", f"Forbidden subprocess import in {py}:{node.lineno}"
+                imported = {a.name for a in node.names}
+                assert "FeatureAsset" not in imported, f"Forbidden FeatureAsset import in {py}:{node.lineno}"
+
+    # Framework-agnostic workspace/graph_store.py: Java/MyBatis ORM tokens belong strictly to schema_extractor.py SPI
+    gs_text = (ROOT / "workspace" / "graph_store.py").read_text(encoding="utf-8")
+    for orm_tok in ("@TableName", "BaseMapper", "JpaRepository", "resultMap"):
+        assert orm_tok not in gs_text, f"ORM-specific token {orm_tok!r} leaked back into workspace/graph_store.py"
+
+    # Strict L2 cross-stage isolation: planner / stage1 / merger / stage2 must never import each other (handoff via agent/models.py only)
+    stage_modules = {"planner", "stage1", "merger", "stage2"}
+    for stage_name in sorted(stage_modules):
+        py = ROOT / "agent" / f"{stage_name}.py"
+        assert py.is_file(), f"Expected L2 stage module missing: {py}"
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        forbidden_peers = stage_modules - {stage_name}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if node.level == 1:
+                    peer = mod.split(".")[0] if mod else ""
+                    if peer in forbidden_peers:
+                        raise AssertionError(f"Cross-stage import violation: agent/{stage_name}.py:{node.lineno} imports .{mod}")
+                    if not mod:
+                        for alias in node.names:
+                            if alias.name in forbidden_peers:
+                                raise AssertionError(f"Cross-stage import violation: agent/{stage_name}.py:{node.lineno} imports {alias.name}")
+                elif mod.startswith("case_builder.agent."):
+                    parts = mod.split(".")
+                    if len(parts) >= 3 and parts[2] in forbidden_peers:
+                        raise AssertionError(f"Cross-stage import violation: agent/{stage_name}.py:{node.lineno} imports {mod}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if len(parts) >= 3 and parts[0] == "case_builder" and parts[1] == "agent" and parts[2] in forbidden_peers:
+                        raise AssertionError(f"Cross-stage import violation: agent/{stage_name}.py:{node.lineno} imports {alias.name}")
