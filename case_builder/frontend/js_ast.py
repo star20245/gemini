@@ -443,7 +443,11 @@ def extract_dict_and_perm_ast(
                 a0 = _unwrap_ts_expr(args.named_children[0])
                 if a0 is not None and a0.type == "string" and _unquote(a0).strip():
                     perms.append(_unquote(a0).strip())
-            elif short_callee in dict_fns or full_callee == "$enum.load" or full_callee.endswith(".$enum.load"):
+            elif (
+                short_callee in dict_fns
+                or full_callee in dict_fns
+                or any(full_callee.endswith("." + df) for df in dict_fns if "." in df)
+            ):
                 for arg in args.named_children:
                     u = _unwrap_ts_expr(arg)
                     if u is None:
@@ -469,10 +473,6 @@ def extract_dict_and_perm_ast(
                     val = _eval_string_expr(el, const_map, allow_dynamic=False)
                     if val:
                         _add_dict(val)
-        elif node.type == "member_expression":
-            txt = _node_text(node).strip()
-            if txt.startswith("dict.type.") and len(txt) > 10:
-                _add_dict(txt[10:].split(".", 1)[0])
     return dict_codes, perms
 
 
@@ -525,7 +525,7 @@ def extract_value_exports_ast(js_code: str) -> Set[str]:
 
 
 _SFC_SCRIPT_EXTS = (".vue", ".svelte", ".astro")
-_HTTP_CLIENT_HINT_RE = re.compile(r"(?:\$http|\b(?:request|axios|http|fetch|defHttp|service)\b)", re.I)
+_HTTP_CLIENT_HINT_RE = re.compile(r"(?:\$http|\b(?:request|axios|http|fetch|service)\b)", re.I)
 
 
 def extract_sfc_script_text(content: str, file_path: str = "") -> str:

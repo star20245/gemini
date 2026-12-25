@@ -5,7 +5,12 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
-from ..context.models import EntryContext
+from ..context.models import (
+    IMPLICIT_DIALOG_BUTTONS,
+    MAX_ACTIVE_UI_BUTTONS,
+    WRITE_ENDPOINT_STEMS,
+    EntryContext,
+)
 from ..context.progressive import action_identity_key
 from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from ..languages import BACKEND_LINE_REF_PATTERN
@@ -18,7 +23,6 @@ PSEUDO_INPUT_RE = re.compile(
 )
 HALLUCINATED_ENUM_RE = re.compile(r"(?:如|例如|包括|可选值|枚举值|选项)\s*[：:]\s*[^，。；\n]{2,}")
 GENERIC_ACTOR_HINTS = ("已登录用户", "登录用户", "匿名", "免登录", "访客", "所有用户", "普通用户", "权限管理动态配置", "访问权限", "系统", "定时任务", "后台任务", "调用方", "外部应用", "第三方")
-CRITICAL_ENDPOINT_STEMS = frozenset({"save", "delete", "update", "login", "add", "create", "remove", "submit", "publish", "approve", "reject", "export", "import", "upload", "edit"})
 
 _GLOBAL_QUANT_RE = re.compile(r"(所有|全部|任何|统一)")
 _GLOBAL_DOMAIN_RE = re.compile(r"(接口|API|请求|页面|模块|操作|用户|角色)", re.I)
@@ -115,10 +119,8 @@ def run_rule_lint(asset: FeatureAsset, ledger: SourceLedger) -> Tuple[List[Criti
     return findings, {"total_warnings": len(findings), "by_code": {k: {"count": len(v), "rule_ids": v} for k, v in by_code.items()}}
 
 
-_IMPLICIT_DIALOG_BTNS = frozenset({"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"})
 _PAREN_SUFFIX_RE = re.compile(r"[（(][^（）()]*[）)]$")
 _ROUTE_NORMALIZER = PathNormalizer()
-_MAX_REQUIRED_UI_BUTTONS = 60
 
 
 def _norm_btn(txt: str) -> str:
@@ -161,11 +163,11 @@ def find_missing_ui_actions(
         if "{{" in a.name or "}}" in a.name or a.trigger_condition:
             continue
         rn = _norm_btn(a.name)
-        if not rn or rn in _IMPLICIT_DIALOG_BTNS or rn in seen_req:
+        if not rn or rn in IMPLICIT_DIALOG_BUTTONS or rn in seen_req:
             continue
         seen_req.add(rn)
         required_btns.append(a)
-    if not (0 < len(required_btns) <= _MAX_REQUIRED_UI_BUTTONS):
+    if not (0 < len(required_btns) <= MAX_ACTIVE_UI_BUTTONS):
         return []
     output_norms = [
         _norm_btn(b.name)
@@ -375,7 +377,7 @@ def verify_asset(
         covered_eps = {" ".join(c.endpoint.split()).lower() for c in asset.api_contracts}
         for nc in ctx.network_calls:
             stem = (nc.path or "").strip("/").split("/")[-1].split(".")[0].lower()
-            if stem in CRITICAL_ENDPOINT_STEMS and not any(nc.path.lower() in ep for ep in covered_eps):
+            if stem in WRITE_ENDPOINT_STEMS and not any(nc.path.lower() in ep for ep in covered_eps):
                 findings.append(CriticFinding(code="MISSING_WRITE_ENDPOINT", severity="WARNING", message=f"关键写操作接口 `{nc.method} {nc.path}` 未出现在 api_contracts 中。"))
 
     # 7b. Deterministic UI button grounding (cross-stack, strictly consumes structured UIRules.actions)
@@ -445,7 +447,7 @@ def verify_asset(
         if active_actions and not ctx.ui_rules.unresolved_shells and output_btn_names:
             unverified_btns: List[str] = []
             for raw, rn in zip(output_btn_names, output_norms):
-                if rn in _IMPLICIT_DIALOG_BTNS:
+                if rn in IMPLICIT_DIALOG_BUTTONS:
                     continue
                 if not any(_btn_matches(a.name, [rn]) for a in active_actions):
                     if raw not in unverified_btns:

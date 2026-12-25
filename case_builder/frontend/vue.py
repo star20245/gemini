@@ -8,6 +8,7 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..languages import fence_language_for_path
 from ..workspace.repo_index import RepoIndex
 from ..utils import allocate_fair_budget, render_numbered_lines
 from . import js_ast, ui_markup
@@ -18,7 +19,8 @@ logger = logging.getLogger(__name__)
 _BASE_DICT_FNS = {"loadDict", "queryDictByCode", "queryDict", "getDict", "getDicts", "fetchDict"}
 _BASE_DICT_KEYS = {"dicCode", "dictCode", "dictType", "dictName", "dict_code", "dict_type", "dict_name"}
 _BASE_LIST_KEYS = {"codeList", "dictCodes", "dictCodeList", "dicCodes", "dicts"}
-_UI_LIB_PREFIXES = ("x-", "el-", "a-", "n-", "t-", "van-", "vxe-", "router-", "keep-alive", "transition")
+_UI_LIB_PREFIXES = ("el-", "a-", "n-", "t-", "van-", "vxe-", "router-", "keep-alive", "transition")
+_DEFAULT_INLINE_CONFIG_FILES = ("custom.js", "custom.ts")
 
 
 class VueAdapter(IClientAdapter):
@@ -290,8 +292,9 @@ class VueAdapter(IClientAdapter):
                 txt = self._read_text(full)
                 if "<component" in txt and "is=" in txt and len(txt) < 1200:
                     continue
-                rk = 1 if ("views/business" in rel.lower() or "views/pages" in rel.lower()) else (
-                    2 if ("/views/" in rel.lower() or rel.lower().startswith("src/views/")) else 3
+                rel_low = rel.lower()
+                rk = 1 if ("views/pages" in rel_low) else (
+                    2 if ("/views/" in rel_low or rel_low.startswith("src/views/")) else 3
                 )
                 scr = self._extract_script_block(txt)
                 nm = re.search(r"\bname\s*:\s*['\"`]([A-Za-z0-9_-]+)['\"`]", scr)
@@ -389,7 +392,8 @@ class VueAdapter(IClientAdapter):
             raw_candidates: List[str] = []
             for alias, spec in ast_imp["default_or_ns"]:
                 s = (spec or "").strip()
-                if not s.startswith((".", "@/")) or "components/layouts" in s or "/mixins/" in s or s.startswith("@/mixins/"):
+                s_low = f"/{s.lower()}/"
+                if not s.startswith((".", "@/")) or "/layouts/" in s_low or "/layout/" in s_low or "/mixins/" in s_low:
                     continue
                 resolved = self._resolve_vue_module_path(client_root, cur_dir, s)
                 if resolved:
@@ -398,7 +402,8 @@ class VueAdapter(IClientAdapter):
                     raw_candidates.append(os.path.relpath(resolved, client_root).replace("\\", "/"))
             for spec in [m for m, _ in ast_imp["named"]] + ast_imp["dynamic"]:
                 s = (spec or "").strip()
-                if not s.startswith((".", "@/")) or "components/layouts" in s or "/mixins/" in s or s.startswith("@/mixins/"):
+                s_low = f"/{s.lower()}/"
+                if not s.startswith((".", "@/")) or "/layouts/" in s_low or "/layout/" in s_low or "/mixins/" in s_low:
                     continue
                 resolved = self._resolve_vue_module_path(client_root, cur_dir, s)
                 if resolved:
@@ -516,7 +521,8 @@ class VueAdapter(IClientAdapter):
 
                     children = node["children"]
                     if raw_path is not None and comp_rel:
-                        is_layout = ("components/layouts" in comp_rel or "/layout/" in comp_rel.lower()) and bool(children)
+                        comp_low = f"/{comp_rel.lower()}/"
+                        is_layout = ("/layouts/" in comp_low or "/layout/" in comp_low) and bool(children)
                         if not is_layout:
                             if not comp_rel.endswith((".vue", ".js")):
                                 if os.path.exists(os.path.join(client_root, comp_rel + ".vue")):
@@ -637,7 +643,9 @@ class VueAdapter(IClientAdapter):
                 rules.unresolved_shells.append(component_path.replace("\\", "/"))
         promoted = set(child_rels[:2]) if (len(entry_raw) < 1200 and child_rels) else set()
         seen: Set[str] = set()
-        extra_cfgs = list(dict.fromkeys(["custom.js", "custom.ts", "config.js", "rules.js", *(getattr(ui_d, "field_config_files", None) or [])]))
+        configured_cfgs = [f.strip() for f in (getattr(ui_d, "field_config_files", None) or []) if f and f.strip()]
+        inline_cfgs = list(dict.fromkeys([*_DEFAULT_INLINE_CONFIG_FILES, *configured_cfgs]))
+        extra_cfgs = list(dict.fromkeys([*inline_cfgs, "config.js", "rules.js"]))
 
         # Pre-collect valid components and allocate template budgets fairly (no single file starves siblings)
         comp_items: List[Tuple[str, str, str, List[Tuple[int, List[str]]]]] = []
@@ -742,7 +750,7 @@ class VueAdapter(IClientAdapter):
                     if scr_specs:
                         scr_specs[0].rendered_snippet = scr_snippet
 
-            for ename in ("custom.js", "custom.ts"):
+            for ename in inline_cfgs:
                 ep = os.path.join(vdir, ename)
                 if os.path.isfile(ep):
                     erel = os.path.relpath(ep, client_root).replace("\\", "/")
@@ -757,14 +765,15 @@ class VueAdapter(IClientAdapter):
                     while clines and not clines[-1].strip():
                         clines.pop()
                     if clines:
+                        cfg_lang = fence_language_for_path(ename) or "javascript"
                         cex, cend, ctrunc = render_numbered_lines(
                             clines, start_line=1, display_start_line=c_start, char_budget=5000,
-                            truncation_hint="// ... (custom.js 已截断)",
+                            truncation_hint=f"// ... ({ename} 已截断)",
                         )
-                        cfg_snippet = f"{tag}\n```javascript\n{cex}\n```"
+                        cfg_snippet = f"{tag}\n```{cfg_lang}\n{cex}\n```"
                         rules.raw_snippets.append(cfg_snippet)
                         rules.source_blocks.append(SourceBlockSpec(
-                            rel_path=erel, title="配置文件", lang="javascript",
+                            rel_path=erel, title="配置文件", lang=cfg_lang,
                             start_line=c_start, end_line=cend, truncated=ctrunc,
                             rendered_snippet=cfg_snippet,
                         ))
@@ -805,7 +814,7 @@ class VueAdapter(IClientAdapter):
                         if orig and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(local or orig)}(?![A-Za-z0-9_$])", usage_corpus)
                     ]
                     base_mod = os.path.basename(ml).split(".")[0]
-                    is_shared_helper_mod = base_mod in ("common", "workflow", "base")
+                    is_shared_helper_mod = base_mod in ("common", "base", "shared")
                     if used_fns:
                         fns = used_fns
                     elif has_real_body and is_shared_helper_mod:

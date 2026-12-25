@@ -58,17 +58,17 @@ routing:
     - "/common/workflow/"
 
 ui_extraction:
-  field_config_files: ["custom.js"] # 同级界面配置伴随文件（Vue 存量项目）
-  dict_call_functions: ["loadDict"] # 前端字典加载函数名
+  field_config_files: ["custom.js", "columns.ts"] # 同级界面配置伴随文件（Vue 存量项目，支持内联源码与字典扫描）
+  dict_call_functions: ["loadDict", "$enum.load"] # 前端字典加载函数名（支持带点号成员调用）
   dict_code_arg_keys: ["dicCode"]   # 字典编码参数键名
   shell_component_tags: ["x-page"]  # 动态薄壳容器标签
-  permission_directives: ["v-acl"]  # 可选：追加自定义模板权限指令（内置已支持 v-permission/v-hasPermi/v-has-permi/v-auth/v-perm）
+  permission_directives: ["v-hasPermi", "v-acl"]  # 可选：追加自定义模板权限指令（内置已支持 v-permission/v-auth/v-perm）
   component_barrel_globs:           # 全局组件注册桶文件通配符
     - "src/components/*/index.js"
 
 backend_slicing:
-  xml_vendor_suffixes: ["_dm"]      # 非常规数据库方言 Mapper XML 后缀
-  noise_methods: ["buildResp"]      # 调用树过滤的通用包装方法名
+  xml_vendor_suffixes: ["_dm", "_kingbase"] # 非常规数据库方言 Mapper XML 后缀
+  noise_methods: ["buildResp", "getSqlMapClientTemplate"] # 调用树过滤的通用包装/旧框架方法名
   max_slice_nodes: 40               # 单路由最大调用树节点数
   max_prompt_slice_chars: 18000     # 单页后端切片基础字符预算（渐进单元按行区间动态扩至 32,000）
   max_single_snippet_chars: 4000    # 单文件代码片段字符上限

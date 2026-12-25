@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from ..config import ProjectConfig
 from ..entities import TableSchemaEntity
 from ..languages import language_family
-from ..utils import norm_rel_path
+from ..utils import DEFAULT_IGNORE_DIRS, norm_rel_path
 from .repo_index import RepoIndex
 
 logger = logging.getLogger(__name__)
@@ -52,23 +52,12 @@ class BackendSlice(BaseModel):
 class GraphStore:
     """Queries `.codegraph/codegraph.db` for routes, call trees, cross-tier edges, FTS5 search, and enclosing symbols."""
 
-    BACKEND_LANG_GROUPS: Dict[str, Tuple[str, ...]] = {
-        "java": ("java", "kotlin"), "kotlin": ("java", "kotlin"), "go": ("go",), "python": ("python",),
-        "csharp": ("csharp",), "rust": ("rust",), "php": ("php",), "ruby": ("ruby",),
-        "swift": ("swift",), "dart": ("dart",), "scala": ("scala",), "c": ("c", "cpp"), "cpp": ("c", "cpp"),
-        "typescript": ("typescript", "javascript"), "javascript": ("javascript", "typescript"),
-    }
-    EXPLORE_LANG_GROUPS: Dict[str, Tuple[str, ...]] = {
-        **{k: v for k, v in BACKEND_LANG_GROUPS.items() if k not in ("typescript", "javascript")},
-        **{k: ("javascript", "typescript", "tsx", "jsx", "vue") for k in ("typescript", "javascript", "tsx", "jsx", "vue")},
-    }
-    DEFAULT_IGNORE_SEGMENTS = frozenset({"node_modules", ".git", ".codegraph", "dist", "target", "__pycache__", ".venv", "venv"})
     CTE_NOISE_METHODS = ("success", "fail", "ok", "error", "toString", "equals", "hashCode", "getId", "setId", "builder", "build")
     MAX_SLICE_NODES = 40
     CROSS_TIER_CLIENT_TO_SERVER = "client→server"
     FRONTEND_TRAVERSAL_LANGS = ("typescript", "javascript", "tsx", "jsx", "vue", "svelte", "astro")
     _TEST_FILE_RE = re.compile(r"(?:^|/)(?:__tests__|tests|test)/|\.(?:test|spec)\.[^/]+$|_tests?\.[a-z0-9]+$", re.I)
-    _DB_VENDOR_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.I)
+    _DB_VENDOR_RE = re.compile(r"(?:_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|mapper|dao)$", re.I)
 
     def __init__(
         self,
@@ -96,7 +85,7 @@ class GraphStore:
             for s in (s.strip().lower() for s in self.project_config.backend_slicing.xml_vendor_suffixes if s and s.strip())
         ]
         self._vendor_suffix_re = (
-            re.compile(rf"(?:{'|'.join(re.escape(v) for v in extra_v)}|_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|_dm|_kingbase|mapper|dao)$", re.I)
+            re.compile(rf"(?:{'|'.join(re.escape(v) for v in extra_v)}|_mysql|_oracle|_pg|_postgres|_postgresql|_sqlserver|mapper|dao)$", re.I)
             if extra_v else self._DB_VENDOR_RE
         )
 
@@ -391,7 +380,9 @@ class GraphStore:
         lang = (language or "").strip().lower()
         if not lang:
             return None
-        return (cls.EXPLORE_LANG_GROUPS if for_explore else cls.BACKEND_LANG_GROUPS).get(lang) or language_family(lang)
+        if not for_explore and lang in ("typescript", "javascript"):
+            return ("typescript", "javascript")
+        return language_family(lang)
 
     @classmethod
     def matches_ignore_patterns(cls, file_path: str, patterns: Tuple[str, ...] = ()) -> bool:
@@ -401,7 +392,7 @@ class GraphStore:
         if not norm:
             return False
         parts = [p for p in norm.split("/") if p]
-        if any(seg in cls.DEFAULT_IGNORE_SEGMENTS for seg in parts):
+        if any(seg in DEFAULT_IGNORE_DIRS for seg in parts):
             return True
         base = parts[-1] if parts else norm
         for raw_pat in patterns:
@@ -596,7 +587,7 @@ class GraphStore:
         if not fp:
             return False
         padded = "/" + fp.lstrip("/")
-        return "/src/test/" in padded or "/__tests__/" in padded or bool(re.search(r"(?:probe|mock|stub|test)controller\.(?:java|kt|ts|js|py|go|cs)$", fp))
+        return "/src/test/" in padded or "/__tests__/" in padded or bool(re.search(r"(?:mock|stub|test)controller\.(?:java|kt|ts|js|py|go|cs)$", fp))
 
     def get_all_routes(self) -> List[Dict[str, Any]]:
         if self._routes_cache is not None:
@@ -693,7 +684,7 @@ class GraphStore:
                 break
             pl = key.lower()
             ns_stem = self._normalize_mapper_stem(pl)
-            cands = [*by_name.get(f"{pl}.xml", []), *by_name.get(f"{pl}mapper.xml", []), *by_name.get(f"{pl}dao.xml", []), *by_name.get(f"{pl}_mysql.xml", []), *by_ns.get(pl, [])]
+            cands = [*by_name.get(f"{pl}.xml", []), *by_name.get(f"{pl}mapper.xml", []), *by_name.get(f"{pl}dao.xml", []), *by_ns.get(pl, [])]
             if ns_stem and len(ns_stem) >= 4:
                 cands.extend(by_stem.get(ns_stem, []))
             for full in dict.fromkeys(cands):
@@ -771,7 +762,7 @@ class GraphStore:
         bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]
 
     def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int) -> BackendSlice:
-        allowed_langs = self.BACKEND_LANG_GROUPS.get(lang) or language_family(lang)
+        allowed_langs = self.get_allowed_languages(lang, for_explore=False)
         lc, lp, nc, np = self._sql_clauses(allowed_langs, "n")
         node_filter = self._build_node_filter_sql("n")
         query = f"""

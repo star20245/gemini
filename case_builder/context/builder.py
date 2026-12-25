@@ -113,7 +113,7 @@ def detect_anomalies(
 class ContextBuilder:
     """Zero-LLM static analysis engine: discovers entries, slices backend via dual channels, and assembles prompts."""
 
-    NOISE_BACKEND_SYMBOLS = frozenset({"success", "fail", "getNamespace", "getSqlMapClientTemplate"})
+    NOISE_BACKEND_SYMBOLS = frozenset({"success", "fail"})
     DEFAULT_MAX_BACKEND_SLICE_CHARS = 18000
     DEFAULT_MAX_SINGLE_SNIPPET_CHARS = 4000
 

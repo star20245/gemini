@@ -2,12 +2,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from pydantic import BaseModel
 
 from ..frontend import ClientEntry, NetworkCall, UIActionSpec, UIRules
 from ..workspace import BackendSlice, PathNormalizer
+
+IMPLICIT_DIALOG_BUTTONS: FrozenSet[str] = frozenset({
+    "确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm",
+})
+MAX_ACTIVE_UI_BUTTONS: int = 60
+WRITE_ENDPOINT_STEMS: FrozenSet[str] = frozenset({
+    "save", "create", "add", "update", "edit", "delete", "remove", "submit",
+    "publish", "approve", "reject", "export", "import", "upload", "login",
+})
 
 USER_PROMPT_TEMPLATE = """请对以下业务功能进行端到端分析，输出标准功能需求规格说明书（SRS）与技术溯源资产：
 
@@ -60,3 +69,6 @@ class EntryContext:
     assigned_action_names: List[str] = field(default_factory=list)
     assigned_action_specs: List[UIActionSpec] = field(default_factory=list)
     route_normalizer: Optional[PathNormalizer] = None
+    _fact_clusters_cache: Optional[Tuple[Any, Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]]] = field(
+        default=None, repr=False, compare=False
+    )

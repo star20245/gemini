@@ -60,6 +60,7 @@ def _build_stage2_prompt(min_cases: int, max_cases: int, unit_scope: str = "") -
 
 
 STAGE2_FOLLOWUP_PROMPT = _build_stage2_prompt(6, 12)
+SRS_TRUNCATION_RETRY_PROMPT = "上轮输出被截断，请大幅精简各字段描述（保留 6~15 条核心原子规则），重新输出以 `{` 开头的完整合法 JSON。"
 
 _S1_PLAN_TPL = render_pydantic_prompt_template(
     PageBehaviorPlan,

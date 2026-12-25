@@ -23,7 +23,7 @@ from .llm import (
     telemetry_entry_scope,
 )
 from .store import AssetRepository, DeliveryRejected
-from .utils import atomic_write_json
+from .utils import atomic_write_json, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +95,10 @@ class PipelineOrchestrator:
                 s1_lines.append(f"- `{u.unit_id}` **{u.unit_name}** ({len(u.route_paths)} 路由): {', '.join(u.route_paths)}")
                 if u.frontend_focus:
                     s1_lines.append(f"  - 前端聚焦: {u.frontend_focus}")
-            with open(os.path.join(dbg_dir, f"{safe_name}.md"), "w", encoding="utf-8") as df:
-                df.write(fact_index.rstrip() + "\n" + "\n".join(s1_lines) + "\n")
+            atomic_write_text(
+                os.path.join(dbg_dir, f"{safe_name}.md"),
+                fact_index.rstrip() + "\n" + "\n".join(s1_lines) + "\n",
+            )
         except OSError:
             pass
 

@@ -29,6 +29,7 @@ from .merger import AssetMerger
 from .planner import ProgressivePlanner
 from .prompts import (
     SRS_SYSTEM_PROMPT,
+    SRS_TRUNCATION_RETRY_PROMPT,
     STAGE2_FOLLOWUP_PROMPT,
     _build_stage2_prompt,
     serialize_srs_for_stage2,
@@ -640,6 +641,7 @@ class FeatureInvestigator:
             patch_merger=patch_merger,
             can_use_patch=lambda out: bool(state["asset"] and state["asset"].business_rules),
             is_empty_output=lambda out: not getattr(out, "sub_use_cases", None) and not getattr(out, "business_rules", None),
+            truncation_retry_prompt=SRS_TRUNCATION_RETRY_PROMPT,
         )
         loop_res = loop.run(SRS_SYSTEM_PROMPT, init_prompt, disable_initial_reasoning=_retry_direct)
         asset: FeatureAsset = state["asset"] or loop_res.output.to_feature_asset()  # type: ignore[union-attr]

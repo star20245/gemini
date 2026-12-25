@@ -44,6 +44,8 @@ class LoopResult:
 class AgentLoop:
     """Clean, single-track ReAct loop: EXPLORE (tools) -> DRAFT/PATCH (json_schema) -> GATE -> FIX."""
 
+    DEFAULT_TRUNCATION_RETRY_PROMPT = "上轮输出因 max_tokens 被截断，请大幅精简各字段描述，重新输出以 `{` 开头的完整合法 JSON。"
+
     def __init__(
         self,
         provider: IModelProvider,
@@ -62,6 +64,7 @@ class AgentLoop:
         patch_merger: Optional[Callable[[Any, Any], Any]] = None,
         can_use_patch: Optional[Callable[[Any], bool]] = None,
         is_empty_output: Optional[Callable[[Any], bool]] = None,
+        truncation_retry_prompt: Optional[str] = None,
     ) -> None:
         self.provider = provider
         self.tools = tools
@@ -78,6 +81,7 @@ class AgentLoop:
         self.patch_merger = patch_merger
         self.can_use_patch = can_use_patch
         self.is_empty_output = is_empty_output
+        self.truncation_retry_prompt = truncation_retry_prompt or self.DEFAULT_TRUNCATION_RETRY_PROMPT
 
     @staticmethod
     def _compact_assistant_msg(content: str, limit: int = 2400) -> Dict[str, Any]:
@@ -275,22 +279,13 @@ class AgentLoop:
 
             if turn.truncated:
                 format_retries += 1
-                messages.append({
-                    "role": "assistant",
-                    "content": "[上轮输出因 max_tokens 被截断，已丢弃]",
-                })
+                messages.append({"role": "assistant", "content": "[上轮输出因 max_tokens 被截断，已丢弃]"})
                 if format_retries > 1 or turn_no >= max_total_turns:
                     if use_patch and result.output is not None:
                         return result
                     result.error_message = "输出因 max_tokens 截断"
                     raise ValueError(result.error_message)
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "上轮输出被截断，请大幅精简各字段描述（保留 6~15 条核心原子规则），"
-                        "重新输出以 `{` 开头的完整合法 JSON。"
-                    ),
-                })
+                messages.append({"role": "user", "content": self.truncation_retry_prompt})
                 disable_reasoning_next = True
                 phase = "DRAFT"
                 continue

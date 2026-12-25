@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import ProgressivePolicy
-from ..context.models import EntryContext
+from ..context.models import IMPLICIT_DIALOG_BUTTONS, EntryContext
 from ..context.progressive import build_action_index
 from ..entities import BehaviorUnitPlan, PageBehaviorPlan
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
@@ -387,7 +387,6 @@ class ProgressivePlanner:
 
         # Deterministically assign all unconditional business UI buttons by strong S0 action_id ('A01'..'Ann')
         if effective_action_index:
-            generic_dlg = {"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"}
             all_focus_norm = "".join(
                 re.sub(r"\s+", "", f"{u.unit_name} {u.frontend_focus}").lower()
                 for u in clean_units
@@ -397,7 +396,7 @@ class ProgressivePlanner:
                 raw_name = a.name.strip()
                 norm_name = re.sub(r"\s+", "", raw_name).lower()
                 api_ref = (a.api_ref or "").strip()
-                if not norm_name or norm_name in generic_dlg or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
+                if not norm_name or norm_name in IMPLICIT_DIALOG_BUTTONS or "{{" in raw_name or "}}" in raw_name or a.trigger_condition:
                     continue
                 c_full = re.sub(r"^插槽:", "", (a.container or "")).strip()
                 c_clean = c_full.split(">")[0].strip()

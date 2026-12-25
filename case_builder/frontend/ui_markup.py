@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from .models import UIActionSpec
 
 DEFAULT_PERMISSION_DIRECTIVES: Tuple[str, ...] = (
-    "v-permission", "v-hasPermi", "v-has-permi", "v-auth", "v-perm",
+    "v-permission", "v-auth", "v-perm",
 )
 _HTML_COMMENT_RE = re.compile(r"<!--([\s\S]*?)-->")
 _TAG_TOKEN_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9_.:-]*)((?:[^<>\"']|\"[^\"]*\"|'[^']*')*?)(/?)>")

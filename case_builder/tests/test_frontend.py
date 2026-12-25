@@ -738,6 +738,42 @@ def test_vue_adapter_custom_js_preserves_leading_blank_line_numbers(tmp_path: Pa
     assert "4: export const fields" in cfg_blocks[0].rendered_snippet
 
 
+def test_vue_adapter_inlines_configured_field_config_files_and_dotted_dict_calls(tmp_path: Path):
+    """ui_extraction.field_config_files must be inlined as source blocks, and dotted dict_call_functions must work generically."""
+    from case_builder.config import ProjectConfig
+    from case_builder.frontend import VueAdapter
+
+    view_dir = tmp_path / "src" / "views" / "orders"
+    view_dir.mkdir(parents=True)
+    (view_dir / "index.vue").write_text(
+        "<template><button v-custom-perm=\"'order:edit'\">编辑</button></template>\n"
+        "<script>\n"
+        "export default { created() { this.$enum.load('ORDER_STATE'); } }\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    (view_dir / "columns.ts").write_text(
+        "export const columns = [{ prop: 'status', dictCode: 'ORDER_KIND' }];\n",
+        encoding="utf-8",
+    )
+
+    cfg = ProjectConfig.model_validate({
+        "ui_extraction": {
+            "field_config_files": ["columns.ts"],
+            "dict_call_functions": ["$enum.load"],
+            "permission_directives": ["v-custom-perm"],
+        }
+    })
+    rules = VueAdapter(dialect_profile=cfg).extract_ui_rules(str(tmp_path), "src/views/orders/index.vue")
+    col_blocks = [sb for sb in rules.source_blocks if sb.rel_path.endswith("columns.ts")]
+    assert len(col_blocks) == 1
+    assert col_blocks[0].lang == "typescript"
+    assert "ORDER_KIND" in col_blocks[0].rendered_snippet
+    assert "ORDER_STATE" in rules.referenced_dict_codes
+    assert "ORDER_KIND" in rules.referenced_dict_codes
+    assert "order:edit" in rules.permissions
+
+
 
 
 

@@ -36,7 +36,7 @@ class TableSchemaEntity(LLMBaseModel):
 
 
 class ApiContractEntity(LLMBaseModel):
-    endpoint: str = Field(description="HTTP 方法与路径 (如 POST /sys/dept/save.do)")
+    endpoint: str = Field(description="HTTP 方法与路径 (如 POST /api/orders/save)")
     purpose: str = Field(default="", description="接口用途说明")
     request_params: str = Field(default="", description="关键请求参数 (Query/Body)")
     response_schema: str = Field(default="", description="响应结构说明")

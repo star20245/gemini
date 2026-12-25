@@ -326,3 +326,45 @@ def test_all_exports_are_bound_in_production_modules():
         exports = getattr(mod, "__all__", ())
         missing = [name for name in exports if not hasattr(mod, name)]
         assert not missing, f"{mod_name}.__all__ contains unbound symbol(s): {missing}"
+
+
+def test_no_private_customization_or_duplicate_shared_constants_in_production():
+    """Enforce zero private/legacy project hardcodes, generic AgentLoop, and SSOT for shared UI constants."""
+    forbidden_tokens = (
+        "Qoder-",
+        "getSqlMapClientTemplate",
+        "getNamespace",
+        "_kingbase",
+        "_dm|",
+        '"x-"',
+        '"workflow"',
+        "defHttp",
+        "$enum.load",
+        "dict.type.",
+        "v-hasPermi",
+        "v-has-permi",
+        "tablelist",
+        "/prod-api",
+        "/dev-api",
+        '"/facade"',
+        "views/business",
+        "probecontroller",
+    )
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts:
+            continue
+        text = py.read_text(encoding="utf-8")
+        for tok in forbidden_tokens:
+            assert tok not in text, f"Forbidden private/legacy customization token {tok!r} found in {py}"
+
+    loop_text = (ROOT / "agent" / "loop.py").read_text(encoding="utf-8")
+    assert "核心原子规则" not in loop_text, "agent/loop.py must stay domain-agnostic (parameterize truncation_retry_prompt)"
+
+    models_py = ROOT / "context" / "models.py"
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts or py == models_py:
+            continue
+        text = py.read_text(encoding="utf-8")
+        assert not ('"确定"' in text and '"确认"' in text and '"取消"' in text), (
+            f"Duplicate implicit dialog button literal set found in {py}; import IMPLICIT_DIALOG_BUTTONS from context.models"
+        )

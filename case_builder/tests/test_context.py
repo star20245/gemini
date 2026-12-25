@@ -925,6 +925,46 @@ def test_backend_slice_numbered_lines_and_honest_truncation_range(tmp_path: Path
     assert full_ranges["OrderService.java"] == [(10, 49)]
 
 
+def test_compute_fact_clusters_caches_per_context_and_invalidates_on_mutation(tmp_path: Path, monkeypatch):
+    """ProgressiveProjector.compute_fact_clusters avoids redundant callsite scans and refreshes when slices change."""
+    from case_builder.context.models import EntryContext
+    from case_builder.frontend.models import ClientEntry, NetworkCall, UIRules
+
+    builder = ContextBuilder(PipelineConfig(project_root=str(tmp_path), auto_index=False))
+    call_count = 0
+    orig_find = builder.formatter.find_frontend_callsites
+
+    def _counting_find(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_find(*args, **kwargs)
+
+    monkeypatch.setattr(builder.formatter, "find_frontend_callsites", _counting_find)
+    s1 = _make_slice("r1", "POST", "/order/save", "OrderController.java", 10, [])
+    ctx = EntryContext(
+        entry=ClientEntry(entry_id="e1", entry_title="订单", route_path="/order", component_path="src/views/order.vue"),
+        ui_rules=UIRules(),
+        network_calls=[NetworkCall(method="POST", path="/order/save")],
+        backend_slices=[s1],
+        anomalies=[],
+        unresolved_api_imports={},
+        user_prompt="",
+        source_corpus="",
+    )
+
+    c1 = builder.progressive.compute_fact_clusters(ctx)
+    c2 = builder.progressive.compute_fact_clusters(ctx)
+    assert c1 == c2
+    assert call_count == 1
+
+    # Mutating ctx.backend_slices invalidates cache cleanly
+    s2 = _make_slice("r2", "GET", "/order/list", "OrderController.java", 20, [])
+    ctx.backend_slices.append(s2)
+    c3 = builder.progressive.compute_fact_clusters(ctx)
+    assert sum(len(v) for v in c3.values()) == 2
+    assert call_count == 3
+
+
 
 
 

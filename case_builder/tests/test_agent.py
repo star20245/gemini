@@ -1992,6 +1992,35 @@ def test_source_ledger_leading_doc_comment_and_annotation_bridge(tmp_path: Path)
     assert ledger.is_range_observed(matched, 11, 17)[0] is False
 
 
+def test_agent_loop_uses_generic_default_and_custom_truncation_retry_prompt():
+    """AgentLoop defaults to a domain-agnostic truncation prompt and honors caller-provided overrides."""
+    from case_builder.agent.loop import AgentLoop, GateResult
+    from case_builder.agent.tools import ToolRegistry
+    from case_builder.entities import SrsDraftOutput
+
+    class _TruncOnceProvider(IModelProvider):
+        def __init__(self):
+            self.seen_prompts: list[str] = []
+
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            self.seen_prompts.append(messages[-1]["content"])
+            if len(self.seen_prompts) == 1:
+                return TurnResponse(content='{"feature_name": "cut', truncated=True)
+            return TurnResponse(content='{"feature_name": "ok"}', parsed_dict={"feature_name": "ok"})
+
+    p1 = _TruncOnceProvider()
+    AgentLoop(p1, ToolRegistry([]), SrsDraftOutput, lambda d, t: GateResult(passed=True), max_tool_turns=0).run("sys", "usr")
+    assert "核心原子规则" not in p1.seen_prompts[1]
+    assert "max_tokens" in p1.seen_prompts[1]
+
+    p2 = _TruncOnceProvider()
+    AgentLoop(
+        p2, ToolRegistry([]), SrsDraftOutput, lambda d, t: GateResult(passed=True),
+        max_tool_turns=0, truncation_retry_prompt="CUSTOM_TRUNC_HINT",
+    ).run("sys", "usr")
+    assert p2.seen_prompts[1] == "CUSTOM_TRUNC_HINT"
+
+
 
 
 

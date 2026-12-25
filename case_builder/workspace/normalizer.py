@@ -20,7 +20,7 @@ FRONTEND_PROXY_CONFIG_FILES = (
 
 
 class PathNormalizer:
-    GENERIC_TAIL_SEGMENTS = frozenset({"api", "v1", "v2", "common", "tablelist", "form", "list", "detail", "index", "public"})
+    GENERIC_TAIL_SEGMENTS = frozenset({"api", "v1", "v2", "common", "form", "list", "detail", "index", "public"})
     ROUTE_SPEC_RE = re.compile(
         r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|IPC|RPC|EVENT|WS|GRPC|ALL|ANY)\s+(.+)$",
         re.IGNORECASE,
@@ -33,8 +33,8 @@ class PathNormalizer:
         context_paths: Optional[List[str]] = None,
         strip_suffixes: Optional[List[str]] = None,
     ):
-        self.prefixes = list(global_prefixes) if global_prefixes is not None else ["/api/v1", "/api/v2", "/api", "/prod-api", "/dev-api", "/gateway", "/service"]
-        self.context_paths = list(context_paths) if context_paths is not None else ["/facade", "/backend"]
+        self.prefixes = list(global_prefixes) if global_prefixes is not None else ["/api/v1", "/api/v2", "/api", "/gateway", "/service"]
+        self.context_paths = list(context_paths) if context_paths is not None else ["/backend"]
         self.strip_suffixes = list(strip_suffixes) if strip_suffixes is not None else [".do", ".action"]
 
     @classmethod

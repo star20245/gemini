@@ -11,7 +11,7 @@ from ..frontend import NetworkCall, UIActionSpec
 from ..utils import norm_rel_path
 from ..workspace import BackendSlice
 from .formatter import is_executable_kind, is_write_slice, is_xml_snippet
-from .models import EntryContext, USER_PROMPT_TEMPLATE
+from .models import IMPLICIT_DIALOG_BUTTONS, MAX_ACTIVE_UI_BUTTONS, EntryContext, USER_PROMPT_TEMPLATE
 
 if TYPE_CHECKING:
     from .builder import ContextBuilder
@@ -19,8 +19,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _ROUTE_ID_RE = re.compile(r"^R(\d+)$", re.IGNORECASE)
 _ACTION_ID_RE = re.compile(r"^A(\d+)$", re.IGNORECASE)
-_IMPLICIT_DIALOG_BTNS = frozenset({"确定", "确认", "取消", "关闭", "ok", "cancel", "close", "confirm"})
-_S0_MAX_ACTIVE_BUTTONS = 60
 
 
 def action_identity_key(act: Any) -> Tuple[str, str, str, str, str, int]:
@@ -45,7 +43,7 @@ def build_action_index(actions: Sequence[UIActionSpec]) -> Dict[str, UIActionSpe
         return {}
     ordered = sorted(
         active_btns,
-        key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in _IMPLICIT_DIALOG_BTNS else 0,
+        key=lambda a: 1 if re.sub(r"\s+", "", a.name.strip()).lower() in IMPLICIT_DIALOG_BUTTONS else 0,
     )
     index: Dict[str, UIActionSpec] = {}
     seen: Set[Tuple[str, str, str, str, str, int]] = set()
@@ -144,11 +142,31 @@ class ProgressiveProjector:
 
         return max(exec_items, key=_score)
 
+    @staticmethod
+    def _fact_clusters_signature(ctx: EntryContext) -> Tuple[Any, ...]:
+        return (
+            (ctx.entry.component_path or "").replace("\\", "/").strip().lower(),
+            tuple(
+                (s.route_id, s.route_path, s.route_name, s.route_method, s.controller_file, s.matched)
+                for s in (ctx.backend_slices or ())
+            ),
+            tuple(
+                (nc.method, nc.path, nc.callee_name, nc.api_file, nc.source_line)
+                for nc in (ctx.network_calls or ())
+            ),
+            tuple(ctx.ui_rules.aggregated_components or ()),
+        )
+
     def compute_fact_clusters(
         self,
         ctx: EntryContext,
     ) -> Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]]:
-        """Deterministically group backend slices by (frontend_callsite_file, backend_module_path)."""
+        """Deterministically group backend slices by (frontend_callsite_file, backend_module_path), cached per EntryContext."""
+        sig = self._fact_clusters_signature(ctx)
+        cached = ctx._fact_clusters_cache
+        if cached is not None and cached[0] == sig:
+            return {k: list(v) for k, v in cached[1].items()}
+
         formatter = self._builder.formatter
         entry_fe_norm = (ctx.entry.component_path or "").replace("\\", "/").strip().lower()
         route_rows: List[Tuple[str, str, str, str, BackendSlice, List[str]]] = []
@@ -174,6 +192,7 @@ class ProgressiveProjector:
         clusters: Dict[Tuple[str, str], List[Tuple[BackendSlice, List[str]]]] = {}
         for fe_f, ctrl_p, _, _, s, cs in route_rows:
             clusters.setdefault((fe_f, ctrl_p), []).append((s, cs))
+        ctx._fact_clusters_cache = (sig, {k: list(v) for k, v in clusters.items()})
         return clusters
 
     def build_route_index(self, ctx: EntryContext) -> Dict[str, BackendSlice]:
@@ -240,8 +259,8 @@ class ProgressiveProjector:
                 seen_b.add(bk)
                 ctx_tag = a.container or (f"<{a.widget_tag}>" if a.widget_tag else "")
                 btn_items.append(f"{aid}:「{a.name.strip()}」" + (f"({ctx_tag})" if ctx_tag else ""))
-            overflow_b = max(0, len(btn_items) - _S0_MAX_ACTIVE_BUTTONS)
-            shown_btns = btn_items[:_S0_MAX_ACTIVE_BUTTONS]
+            overflow_b = max(0, len(btn_items) - MAX_ACTIVE_UI_BUTTONS)
+            shown_btns = btn_items[:MAX_ACTIVE_UI_BUTTONS]
             suffix_b = f"（另有 {overflow_b} 个未展开）" if overflow_b else ""
             lines.append(f"\n### 前端活跃交互入口清单 (纯跳转与弹窗入口按钮也须归属到对应动作单元)\n- {', '.join(shown_btns)}{suffix_b}")
         if ctx.referenced_dict_codes:

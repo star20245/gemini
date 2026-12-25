@@ -18,7 +18,7 @@ DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
 def _default_llm_config():
     return (
         os.environ.get("CODEGRAPH_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1"),
-        os.environ.get("CODEGRAPH_LLM_MODEL") or os.environ.get("OPENAI_MODEL", "Qoder-dsf4.1"),
+        os.environ.get("CODEGRAPH_LLM_MODEL") or os.environ.get("OPENAI_MODEL", ""),
         os.environ.get("CODEGRAPH_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
     )
 
