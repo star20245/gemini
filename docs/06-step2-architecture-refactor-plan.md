@@ -58,8 +58,8 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | **M1** | Layer 0 契约收敛 + 后端 `ISchemaExtractor` SPI 抽离 | `[x]` | `ce691b1` | `GraphStore` 零 Java/MyBatis 正则；`BehaviorUnitPlan` 统一 `action_ids`；133+ 测 + 6 基准 PASS |
 | **M2** | `context/` 纯化（`PageFacts` + `UnitScope`）& Prompt 收口 `prompts.py` | `[x]` | `3dbd5ae` | 删净 `EntryContext`（0 别名）；`context/` 零 Prompt / 零 Git / 零 `FeatureAsset` |
 | **M3** | 独立实证门禁 `agent/gate.py` 抽离 | `[x]` | `c39fcdf` | 取代 `runner.py:536-625` 90 行闭包；`VerificationGate` 严格只读并有独立单测 |
-| **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[x]` | `M4` | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
-| **M5** | ⑤ `stage2.py` 后置弹性用例 + L1 `FeatureRunner` + `pipeline.py` 接线 | `[ ]` | — | 删净 `FeatureInvestigator` 与递归标志；`runner.py <= 200L`；`pipeline.py` 吸收 Git 过滤 |
+| **M4** | ② `planner.py` 强绑定 `R+A` + ③ `stage1.py` + ④ `merger.py` 归约水合 | `[x]` | `f737534` | 删净 S4 按钮自愈、中文拆句与 2-gram 打分；`merger.py` 吸收附录水合 |
+| **M5** | ⑤ `stage2.py` 后置弹性用例 + L1 `FeatureRunner` + `pipeline.py` 接线 | `[x]` | `M5` | 删净 `FeatureInvestigator` 与递归标志；`runner.py <= 200L`；`pipeline.py` 吸收 Git 过滤 |
 | **M6** | 机械守卫收紧 + `docs/` 同步 + 全量验收 | `[ ]` | — | 新增防回流守卫全绿；`docs/01,02,05` 同步；全量 `pytest` + 6 黄金基准 PASS |
 
 ---
@@ -194,13 +194,13 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 
 **目标**：将 Stage 2 后置到全页 SRS PASS 之后，彻底删除 698 行递归 `FeatureInvestigator`，替换为 ~130 行平铺 `FeatureRunner`。
 
-- [ ] **5.1 新建 `case_builder/agent/stage2.py`（`TestCaseSynthesizer`）**
+- [x] **5.1 新建 `case_builder/agent/stage2.py`（`TestCaseSynthesizer`）**
   - 统一弹性用例配额算法 `compute_case_budget(asset: FeatureAsset, scope_actions: int, write_endpoints: int) -> Tuple[int, int]`，废除硬编码 `6~12` 限额。
   - 提供统一入口 `TestCaseSynthesizer.run(srs_asset: FeatureAsset, facts: PageFacts, plan: ExecutionPlan, unit_results: Sequence[UnitSrsResult], gate: VerificationGate, *, shared_messages: Optional[List[Dict[str, Any]]] = None) -> None`：
     - `U=1` 且 `shared_messages` 总字符 `<= 140,000`：直接续接 `shared_messages` 生成用例，完整保留 KV-Cache 收益。
     - `U=1` 且超 `140,000`：走 `serialize_srs_for_stage2` 独立上下文。
     - `U>1`：基于已过全页门禁的 `srs_asset`，按单元并行生成用例并全局重排 `TC_001..TC_nnn`，全部通过 `gate.evaluate_cases` 核验。
-- [ ] **5.2 重写 `case_builder/agent/runner.py` 为薄编排 `FeatureRunner`（<= 200 行）**
+- [x] **5.2 重写 `case_builder/agent/runner.py` 为薄编排 `FeatureRunner`（<= 200 行）**
   - 彻底删除 `FeatureInvestigator`、自我递归、4 个 `_xxx` 开关、`_heal_s4_missing_ui_buttons`（L222-315）与单元失败回退单轨逻辑（L209）。
   - 实现平铺 `FeatureRunner.run(entry, context_builder, *, mode="full", on_progressive_plan=None) -> Tuple[FeatureAsset, CriticReport]`：
     1. `facts = context_builder.extract_page_facts(entry)`
@@ -209,10 +209,10 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
     4. `asset, critic, shared_msgs = AssetMerger.merge_and_hydrate(facts, plan, unit_results, context_builder.formatter)`
     5. `if mode == "full" and critic.passed: self.stage2.run(asset, facts, plan, unit_results, gate, shared_messages=shared_msgs)`
   - 同步更新 `case_builder/agent/__init__.py` 导出清单（移除 `FeatureInvestigator`，导出 `FeatureRunner`, `ExecutionPlanner`, `ExecutionPlan`, `SrsSynthesizer`, `TestCaseSynthesizer`, `VerificationGate`）。
-- [ ] **5.3 更新 `case_builder/pipeline.py`**
+- [x] **5.3 更新 `case_builder/pipeline.py`**
   - 承接原 `builder.py:276-339` 的 `--changed-since` Git 变更过滤逻辑。
   - 将 `self.investigator = FeatureInvestigator(...)` 替换为 `self.runner = FeatureRunner(...)`；删除 `build_feature` 中对 `self.context.enrich_deterministic_appendix` 的重复调用（已归位 ④ `Reduce`）。
-- [ ] **5.4 M5 测试与验收**
+- [x] **5.4 M5 测试与验收**
   - 确认全仓 `git grep FeatureInvestigator` 为 0 命中。
   - 更新 `test_agent.py`、`test_pipeline_and_cli.py`、所有引用旧门面的测试。
   - 运行 `pytest -q` 与 6 套黄金基准全绿。
@@ -264,4 +264,5 @@ L4 · 双向可插拔采集底座 & Layer 0 公共契约
 | 2026-12-25 | M1 | `ce691b1` | 收敛 `BehaviorUnitPlan.action_ids`，移除 `apply_feature_patch` S4 特判，抽离 `ISchemaExtractor` / `JavaOrmSchemaExtractor` SPI（`134 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M2 | `3dbd5ae` | 删除 `EntryContext` 与 `USER_PROMPT_TEMPLATE`，落地纯 `PageFacts`/`UnitScope` 与 `UnitProjector`，收口 `PromptRenderer`，迁移 Git 过滤至 `pipeline.py` 与附录水合至 `merger.py`（`134 passed`, 6/6 golden PASS） |
 | 2026-12-25 | M3 | `c39fcdf` | 抽离严格只读实证裁判 `VerificationGate`（`agent/gate.py`），取代 `runner.py` 局部 `gate` 闭包并补齐独立单测（`135 passed`, 6/6 golden PASS） |
-| 2026-12-25 | M4 | `pending-hash` | 重构 `ExecutionPlanner`（100% 互斥 `R+A` 强绑定，删除中文拆句与 2-gram 打分）、抽离 `SrsSynthesizer`（`stage1.py`）与 `ExecutionPlan`/`UnitSrsResult`（`agent/models.py`）、瘦身 `AssetMerger.merge_and_hydrate`（删除 S4 自愈旁路）（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M4 | `f737534` | 重构 `ExecutionPlanner`（100% 互斥 `R+A` 强绑定，删除中文拆句与 2-gram 打分）、抽离 `SrsSynthesizer`（`stage1.py`）与 `ExecutionPlan`/`UnitSrsResult`（`agent/models.py`）、瘦身 `AssetMerger.merge_and_hydrate`（删除 S4 自愈旁路）（`135 passed`, 6/6 golden PASS） |
+| 2026-12-25 | M5 | `pending-hash` | 新建后置弹性 `TestCaseSynthesizer`（`stage2.py`），重写平铺 L1 `FeatureRunner`（`runner.py <= 200L`，彻底删除 `FeatureInvestigator`、递归标志与失败回退单轨），接线 `pipeline.py`（`135 passed`, 6/6 golden PASS） |

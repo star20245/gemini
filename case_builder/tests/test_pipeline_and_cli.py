@@ -271,8 +271,8 @@ def test_v3_10_quiet_mode_run_log_and_enriched_run_summary(tmp_path: Path):
     assert summary["top_slow_entries"][0]["entry"] == "Orders"
 
 
-def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Path, monkeypatch):
-    """CLI progressive flags parse, clamp lower bounds, and propagate through PipelineConfig to FeatureInvestigator."""
+def test_cli_progressive_args_propagate_to_config_and_runner(tmp_path: Path, monkeypatch):
+    """CLI progressive flags parse, clamp lower bounds, and propagate through PipelineConfig to FeatureRunner."""
     from case_builder import cli
 
     captured: List[PipelineOrchestrator] = []
@@ -292,7 +292,7 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
 
     monkeypatch.setattr(cli, "PipelineOrchestrator", CapturingOrch)
 
-    # 1. Explicit valid progressive args propagate to PipelineConfig.progressive & FeatureInvestigator
+    # 1. Explicit valid progressive args propagate to PipelineConfig.progressive & FeatureRunner
     cli.main([
         "build",
         "--project", str(tmp_path),
@@ -305,9 +305,9 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
     orch = captured[-1]
     assert orch.config.progressive.max_unit_workers == 2
     assert orch.config.progressive.max_units == 6
-    assert orch.investigator is not None
-    assert orch.investigator.progressive_policy.max_unit_workers == 2
-    assert orch.investigator.progressive_policy.max_units == 6
+    assert orch.runner is not None
+    assert orch.runner.progressive_policy.max_unit_workers == 2
+    assert orch.runner.progressive_policy.max_units == 6
 
     # 1b. ProgressivePolicy loads from .casebuilder.yml and CLI flags selectively override it
     (tmp_path / ".casebuilder.yml").write_text(
@@ -322,12 +322,12 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
         "--max-units", "7",
     ])
     orch_yml = captured[-1]
-    assert orch_yml.investigator is not None
-    assert orch_yml.investigator.progressive_policy.enabled is False
-    assert orch_yml.investigator.progressive_policy.max_units == 7
-    assert orch_yml.investigator.progressive_policy.max_routes_per_unit == 4
-    assert orch_yml.investigator.progressive_policy.max_unit_workers == 3
-    assert orch_yml.investigator.progressive_policy.unit_backend_budget_ceiling == 20000
+    assert orch_yml.runner is not None
+    assert orch_yml.runner.progressive_policy.enabled is False
+    assert orch_yml.runner.progressive_policy.max_units == 7
+    assert orch_yml.runner.progressive_policy.max_routes_per_unit == 4
+    assert orch_yml.runner.progressive_policy.max_unit_workers == 3
+    assert orch_yml.runner.progressive_policy.unit_backend_budget_ceiling == 20000
     (tmp_path / ".casebuilder.yml").unlink()
 
     # 2. Out-of-range low values clamp to lower bounds (max_unit_workers >= 1, max_units >= 2)
@@ -341,9 +341,9 @@ def test_cli_progressive_args_propagate_to_config_and_investigator(tmp_path: Pat
     orch_clamped = captured[-1]
     assert orch_clamped.config.progressive.max_unit_workers == 1
     assert orch_clamped.config.progressive.max_units == 2
-    assert orch_clamped.investigator is not None
-    assert orch_clamped.investigator.progressive_policy.max_unit_workers == 1
-    assert orch_clamped.investigator.progressive_policy.max_units == 2
+    assert orch_clamped.runner is not None
+    assert orch_clamped.runner.progressive_policy.max_unit_workers == 1
+    assert orch_clamped.runner.progressive_policy.max_units == 2
 
     # 3. scan / export subcommands do not fail when build-only progressive flags are absent
     cli.main(["scan", "--project", str(tmp_path)])

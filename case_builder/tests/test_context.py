@@ -449,7 +449,7 @@ def test_s0_fact_index_filters_helpers_scans_full_callsites_and_splits_heavy_uni
 
 def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_path: Path):
     """RESTful prefix paths never bleed across units, same-path different-method routes never collide, and 1-cluster<=6 stays single-pass."""
-    from case_builder.agent.runner import FeatureInvestigator
+    from case_builder.agent.planner import ExecutionPlanner
     from case_builder.context.models import PageFacts
     from case_builder.frontend import ClientEntry, NetworkCall, UIRules
     from case_builder.frontend.models import SourceBlockSpec
@@ -528,12 +528,12 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
     assert u2_endpoints == {("GET", "/kbHealth/plans/list"), ("POST", "/kbHealth/plans/{id}/delete")}, u2_endpoints
 
     # 4. S0 structural cluster gate: 6 routes in 1 single controller does NOT decompose; 6 routes across 2 controllers DOES
-    inv = FeatureInvestigator(None, max_steps=3, semantic_critic="off")
+    planner = ExecutionPlanner(None)
     facts_single_6 = PageFacts(
         entry=facts.entry, ui_rules=ui, network_calls=[],
         backend_slices=[_make_slice(f"s{i}", "POST", f"/single/op{i}", "SingleCtrl.java", i + 1, []) for i in range(6)],
     )
-    assert not inv._should_decompose(facts_single_6, builder)
+    assert not planner.should_decompose(facts_single_6, builder.projector, max_steps=3)
 
     facts_dual_6 = PageFacts(
         entry=facts.entry, ui_rules=ui, network_calls=[],
@@ -542,7 +542,7 @@ def test_progressive_restful_isolation_method_preservation_and_cluster_gate(tmp_
             for i in range(6)
         ],
     )
-    assert inv._should_decompose(facts_dual_6, builder)
+    assert planner.should_decompose(facts_dual_6, builder.projector, max_steps=3)
 
     # 5. Range-based dynamic backend budget scales smoothly with executable snippet volume and respects floor/ceiling
     small_budget = builder.projector.estimate_dynamic_backend_budget([s_create], ceiling=32_000)

@@ -1,4 +1,4 @@
-"""Tests for Agent kernel: SourceLedger, Toolkit, Critic, SemanticVerifier, and FeatureInvestigator."""
+"""Tests for Agent kernel: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, Stages, and FeatureRunner."""
 from __future__ import annotations
 
 import json
@@ -8,10 +8,15 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 
 from case_builder.agent import (
-    FeatureInvestigator,
+    CriticReport,
+    FeatureRunner,
     LocalCodeGraphToolkit,
     SemanticEvidenceVerifier,
     SourceLedger,
+    SrsSynthesizer,
+    TestCaseSynthesizer,
+    VerificationGate,
+    compute_case_budget,
     verify_asset,
 )
 from case_builder.config import PipelineConfig, ProgressivePolicy
@@ -192,8 +197,8 @@ def test_investigator_tool_explore_and_stage2_fallback(tmp_path: Path):
         TurnResponse(parsed_dict=sem_dict),
         TurnResponse(parsed_dict=s2_dict),
     ])
-    inv = FeatureInvestigator(provider, max_steps=3, max_critic_retries=1, semantic_critic="strict")
-    asset, report = inv.investigate(ctx, toolkit, mode="full")
+    runner = FeatureRunner(provider, max_steps=3, max_critic_retries=1, semantic_critic="strict")
+    asset, report = runner.run(entry, builder, mode="full")
     assert report.passed
     assert len(asset.business_rules) == 1
     assert asset.business_rules[0].verification_tier == "SEMANTIC"
@@ -225,8 +230,8 @@ def test_stage2_prompt_has_schema_and_blocks_empty_cases(tmp_path: Path):
         TurnResponse(parsed_dict={"test_cases": [{"wrong_field": 1}]}),
         TurnResponse(parsed_dict={"test_cases": [{"wrong_field": 2}]}),
     ])
-    inv = FeatureInvestigator(provider, max_steps=2, max_critic_retries=1, semantic_critic="off")
-    _, report = inv.investigate(ctx, toolkit, mode="full")
+    runner = FeatureRunner(provider, max_steps=2, max_critic_retries=1, semantic_critic="off")
+    _, report = runner.run(entry, builder, mode="full")
     assert not report.passed
     assert any(f.code == "STAGE2_EMPTY_CASES" for f in report.findings)
 
@@ -255,8 +260,8 @@ def test_draft_schema_excludes_internal_fields_and_hydrates_defaults(tmp_path: P
         "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "用户名不超过200字符"}],
     }
     provider = FakeProvider([TurnResponse(parsed_dict=minimal_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(minimal_draft)})])
-    inv = FeatureInvestigator(provider, max_steps=2, max_critic_retries=1, semantic_critic="off")
-    asset, report = inv.investigate(ctx, toolkit, mode="srs")
+    runner = FeatureRunner(provider, max_steps=2, max_critic_retries=1, semantic_critic="off")
+    asset, report = runner.run(entry, builder, mode="srs")
     assert report.passed
     assert asset.feature_name
     assert asset.menu_path
@@ -372,8 +377,8 @@ def test_v3_01_full_draft_after_failed_patch_replaces_stale_asset(tmp_path: Path
         TurnResponse(parsed_dict=clean_full_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(clean_full_draft)}),
         TurnResponse(parsed_dict=sem_ok),
     ])
-    inv = FeatureInvestigator(provider, max_steps=4, max_critic_retries=1, semantic_critic="strict")
-    asset, report = inv.investigate(ctx, toolkit, mode="srs")
+    runner = FeatureRunner(provider, max_steps=4, max_critic_retries=1, semantic_critic="strict")
+    asset, report = runner.run(entry, builder, mode="srs")
     assert report.passed
     assert asset.feature_name == "用户页-新版"
     assert asset.business_rules[0].description == "上限200"
@@ -690,21 +695,22 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
     assert roles_at_retry[-2:] == ["assistant", "user"]
     assert "已折叠" in seen_msgs[3][-2]["content"]
 
-    # Stage 2 compact fallback (>140k prefix) + truncation -> reasoning_effort="none" retry
+    # Stage 2 compact fallback (>140k prefix) + truncation -> reasoning_effort="none" retry + elastic budget
+    from case_builder.agent import ExecutionPlan, UnitSrsResult
+    from case_builder.entities import BehaviorUnitPlan
+
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
     entry = builder.scan_entries()[0]
-    ctx = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
-    ctx.client_snippets_text = "P" * 145_000  # exceed 140k prefix threshold
-    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
-    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
-    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+    facts = builder.extract_page_facts(entry)
+    scope = builder.project_unit(facts, is_unit_scoped=False)
+    ledger = SourceLedger.from_unit_scope(scope, project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
 
-    draft_ok = {
+    draft_asset = FeatureAsset.model_validate({
         "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无", "summary": "校验",
         "sub_use_cases": [{"use_case_name": "保存", "scene_type": "FORM"}],
         "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
-    }
+    })
     s2_ok = {
         "test_cases": [{"case_id": "TC_001", "type": "POSITIVE", "title": "正常", "pre_condition": "已登录", "input_and_steps": "提交", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001"]}]
     }
@@ -716,18 +722,27 @@ def test_v3_09_agent_loop_and_stage2_runtime_guards(tmp_path: Path):
 
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             self.i += 1
-            if self.i == 1:
-                return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok)})
             s2_calls.append((len(messages), sum(len(str(m.get("content") or "")) for m in messages), reasoning_effort))
-            if self.i == 2:
+            if self.i == 1:
                 return TurnResponse(content="{", truncated=True)
             return TurnResponse(parsed_dict=s2_ok)
 
-    inv = FeatureInvestigator(S2GuardProvider(), max_steps=1, max_critic_retries=0, semantic_critic="off")
-    asset, report = inv.investigate(ctx, toolkit, mode="full")
-    assert report.passed and len(asset.test_cases) == 1
+    u1 = BehaviorUnitPlan(unit_id="U1", unit_name="用户页")
+    plan = ExecutionPlan(is_progressive=False, page_summary="", shared_context="", units=[u1])
+    gate = VerificationGate(None, semantic_critic="off")
+    s2_synth = TestCaseSynthesizer(S2GuardProvider())
+    s2_rep = s2_synth.run(
+        draft_asset, facts, plan, [UnitSrsResult(u1, draft_asset, CriticReport(passed=True), scope=scope, ledger=ledger)],
+        gate, shared_messages=[{"role": "user", "content": "P" * 145_000}],
+    )
+    assert s2_rep.passed and len(draft_asset.test_cases) == 1
     assert s2_calls[0][1] < 20_000  # compact standalone session, NOT 145k prefix
     assert s2_calls[0][2] is None and s2_calls[1][2] == "none"
+
+    # Elastic compute_case_budget scales smoothly beyond legacy 6~12 hard limit
+    lo_small, hi_small = compute_case_budget(draft_asset, scope_actions=1, write_endpoints=0)
+    lo_big, hi_big = compute_case_budget(draft_asset, scope_actions=20, write_endpoints=6)
+    assert lo_small >= 3 and hi_small < hi_big and hi_big > 12
 
 
 def test_v3_10_search_code_per_file_cap(tmp_path: Path):
@@ -853,8 +868,8 @@ def test_consecutive_patches_accumulate_changed_rules_and_body_changed(tmp_path:
                 for r in payload.get("rules", [])
             ]})
 
-    inv = FeatureInvestigator(TrackingProvider(), max_steps=5, max_critic_retries=2, semantic_critic="strict")
-    asset, report = inv.investigate(ctx, toolkit, mode="srs")
+    runner = FeatureRunner(TrackingProvider(), max_steps=5, max_critic_retries=2, semantic_critic="strict")
+    asset, report = runner.run(entry, builder, mode="srs")
     assert report.passed
     assert len(sem_payloads) == 2
     rechecked_ids = {r["rule_id"] for r in sem_payloads[1].get("rules", [])}
@@ -874,9 +889,9 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
     ctx = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
 
     # 1. Small page must NOT trigger S1 decomposition
-    inv_small = FeatureInvestigator(FakeProvider([]), max_steps=3, semantic_critic="off")
+    runner_small = FeatureRunner(FakeProvider([]), max_steps=3, semantic_critic="off")
     facts = builder.extract_page_facts(entry)
-    assert not inv_small._should_decompose(facts, builder)
+    assert not runner_small.planner.should_decompose(facts, builder.projector, max_steps=3)
 
     # 2. Heavy page with 10 matched slices triggers S1 decomposition
     facts.backend_slices = [
@@ -892,11 +907,7 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
         for i in range(10)
     ]
     facts.network_calls = [NetworkCall(method="POST", path=s.route_path, callee_name=f"op{i}") for i, s in enumerate(facts.backend_slices)]
-    ctx = builder.project_unit(facts, is_unit_scoped=False)
-
-    ledger = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
-    ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
-    toolkit = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+    facts.route_index = builder.projector.build_route_index(facts)
 
     class ProgressiveProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
@@ -953,13 +964,15 @@ def test_progressive_disclosure_units_reconcile_and_collision_free_merge(tmp_pat
                     return TurnResponse(parsed_dict={"test_cases": [
                         {"case_id": "TC_001", "type": "POSITIVE", "title": "U1用例", "pre_condition": "已登录", "input_and_steps": "提交", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001"]},
                     ]})
+                # Post-Reduce Stage 2 receives globally renumbered BR_002 & BR_003 for U2
+                assert "BR_002" in full_txt and "BR_003" in full_txt
                 return TurnResponse(parsed_dict={"test_cases": [
-                    {"case_id": "TC_001", "type": "POSITIVE", "title": "U2用例", "pre_condition": "已登录", "input_and_steps": "保存", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_001", "BR_002"]},
+                    {"case_id": "TC_001", "type": "POSITIVE", "title": "U2用例", "pre_condition": "已登录", "input_and_steps": "保存", "expected_ui": "成功", "expected_db": "落库", "related_rules": ["BR_002", "BR_003"]},
                 ]})
             raise AssertionError(f"Unexpected schema: {response_schema}")
 
-    inv = FeatureInvestigator(ProgressiveProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
-    asset, report = inv.investigate(ctx, toolkit, mode="full", context_builder=builder)
+    runner = FeatureRunner(ProgressiveProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    asset, report = runner.run(entry, builder, mode="full", facts=facts)
     assert report.passed
     assert asset.agent_metadata["stage1_mode"] == "progressive_units"
     assert asset.agent_metadata["behavior_units"] == 2
@@ -1016,20 +1029,22 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
                 return TurnResponse(tool_calls=[ToolCall(id=f"c{self.n}", name="read_code_lines", arguments={"file_path": "src/pages/UserPage.tsx", "start_line": self.n, "end_line": self.n})])
             return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok, ensure_ascii=False)})
 
+    from case_builder.entities import BehaviorUnitPlan
+
     # Case 1: max_steps=2 (raw_explore=1) with unread_index_count=12 -> hard_cap=1 dominates floor=2
     ctx1 = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
     ctx1.unread_index_count = 12
     ledger1 = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
     ledger1.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
     tk1 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger1)
-    inv1 = FeatureInvestigator(
+    runner1 = FeatureRunner(
         GreedyToolProvider(), max_steps=2, max_critic_retries=0, semantic_critic="off",
         progressive_policy=ProgressivePolicy(max_unit_workers=2),
     )
-    assert inv1.progressive_policy.max_unit_workers == 2 and inv1.progressive_policy.max_units == 8
-    asset1, rep1 = inv1.investigate(ctx1, tk1, mode="srs")
-    assert rep1.passed
-    assert asset1.agent_metadata["explore_steps"] == 1
+    assert runner1.progressive_policy.max_unit_workers == 2 and runner1.progressive_policy.max_units == 8
+    res1 = runner1.stage1.synthesize_unit(ctx1, BehaviorUnitPlan(unit_id="U1", unit_name="用户页"), tk1, VerificationGate(None, semantic_critic="off"), mode="srs")
+    assert res1.critic.passed
+    assert res1.asset.agent_metadata["explore_steps"] == 1
 
     # Case 2: max_steps=10 (raw_explore=9) with unread_index_count=20 -> policy_cap=4 caps explore_steps at 4
     ctx2 = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
@@ -1037,10 +1052,10 @@ def test_explore_budget_hard_cap_and_structured_gap_invariant(tmp_path: Path):
     ledger2 = SourceLedger(str(repo), str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
     ledger2.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
     tk2 = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger2)
-    inv2 = FeatureInvestigator(GreedyToolProvider(), max_steps=10, max_critic_retries=0, semantic_critic="off")
-    asset2, rep2 = inv2.investigate(ctx2, tk2, mode="srs")
-    assert rep2.passed
-    assert asset2.agent_metadata["explore_steps"] == 4
+    s1_2 = SrsSynthesizer(GreedyToolProvider(), max_steps=10, max_critic_retries=0)
+    res2 = s1_2.synthesize_unit(ctx2, BehaviorUnitPlan(unit_id="U1", unit_name="用户页"), tk2, VerificationGate(None, semantic_critic="off"), mode="srs")
+    assert res2.critic.passed
+    assert res2.asset.agent_metadata["explore_steps"] == 4
 
 
 def test_table_dedup_prevents_order_item_false_merge_and_is_commutative():
@@ -1437,34 +1452,38 @@ def test_merge_unit_assets_aggregates_critic_history_and_rule_lint_symmetrically
     assert merged_rep.rule_lint_summary == meta["rule_lint"]
 
 
-def test_progressive_unit_value_error_falls_back_safely_to_single_track(tmp_path: Path, caplog):
-    """When one parallel behavior unit raises ValueError, _investigate_progressive logs a warning and falls back to single-track."""
+def test_progressive_unit_failure_isolates_without_single_track_fallback(tmp_path: Path, caplog):
+    """When one parallel unit still fails after isolated retry, FeatureRunner keeps K-1 healthy units, marks FAIL for drafts/, and NEVER falls back to single-track."""
     import logging
-    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
+    from case_builder.entities import PageBehaviorPlan, SrsDraftOutput, Stage2TestCasesOutput
     from case_builder.workspace import BackendSlice
 
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
     entry = builder.scan_entries()[0]
-    ctx = builder.project_unit(builder.extract_page_facts(entry), is_unit_scoped=False)
-    ctx.backend_slices = [
+    facts = builder.extract_page_facts(entry)
+    facts.backend_slices = [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/file/op{i}", route_name=f"POST /api/file/op{i}", matched=True, controller_file="FileCtrl.java", controller_line=i + 1)
         for i in range(5)
     ] + [
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
-    ledger = SourceLedger.from_unit_scope(ctx, project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store)
-    tk = LocalCodeGraphToolkit(project_root=str(repo), client_root=str(repo), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+    facts.route_index = builder.projector.build_route_index(facts)
 
-    fallback_draft = {
-        "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "POST /api/file/op0", "summary": "单轨兜底成功",
-        "sub_use_cases": [{"use_case_name": "兜底子用例", "scene_type": "FORM"}],
+    u1_draft = {
+        "feature_name": "正常单元", "menu_path": "/UserPage", "api_endpoint": "POST /api/file/op0", "summary": "U1健康产出",
+        "sub_use_cases": [{"use_case_name": "U1子用例", "scene_type": "FORM"}],
         "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "上限200"}],
     }
+    stage2_called = False
 
     class FailingUnitProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            nonlocal stage2_called
+            if response_schema is Stage2TestCasesOutput:
+                stage2_called = True
+                return TurnResponse(parsed_dict={"test_cases": []})
             if response_schema is PageBehaviorPlan:
                 return TurnResponse(parsed_dict={
                     "page_summary": "页面",
@@ -1477,20 +1496,24 @@ def test_progressive_unit_value_error_falls_back_safely_to_single_track(tmp_path
             if response_schema is SrsDraftOutput:
                 if any("业务动作单元 U2" in str(m.get("content") or "") for m in messages):
                     raise ValueError("simulated unit schema exhaustion")
-                return TurnResponse(parsed_dict=fallback_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(fallback_draft, ensure_ascii=False)})
+                return TurnResponse(parsed_dict=u1_draft, raw_assistant_msg={"role": "assistant", "content": json.dumps(u1_draft, ensure_ascii=False)})
             return TurnResponse(parsed_dict={})
 
-    inv = FeatureInvestigator(FailingUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    runner = FeatureRunner(FailingUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
     with caplog.at_level(logging.WARNING, logger="case_builder.agent"):
-        asset, rep = inv.investigate(ctx, tk, mode="srs", context_builder=builder)
-    assert rep.passed
-    assert asset.agent_metadata["stage1_mode"] == "single"
-    assert asset.summary == "单轨兜底成功"
-    assert any("安全回退单轨模式" in rec.message for rec in caplog.records)
+        asset, rep = runner.run(entry, builder, mode="full", facts=facts)
+    assert rep.passed is False
+    assert asset.agent_metadata["stage1_mode"] == "progressive_units"
+    assert stage2_called is False  # Stage 2 never wasted when Stage 1/Reduce failed
+    assert any(f.code == "UNIT_EXECUTION_FAILED" and "U2" in f.message for f in rep.findings)
+    assert [u.use_case_name for u in asset.sub_use_cases] == ["U1子用例"]  # healthy unit preserved for drafts/
+    assert any("标记失败直落 drafts/" in rec.message for rec in caplog.records)
 
 
 def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_comments(tmp_path: Path):
     """When unread_index_count=0 and truncated_snippet_count=0, Chinese truncation tokens in source_corpus must NOT trigger tool exploration."""
+    from case_builder.entities import BehaviorUnitPlan
+
     repo = _make_sample_repo(tmp_path)
     builder = ContextBuilder(PipelineConfig(project_root=str(repo), auto_index=False))
     entry = builder.scan_entries()[0]
@@ -1526,11 +1549,11 @@ def test_investigate_uses_structured_gap_counters_exclusively_ignoring_source_co
             return TurnResponse(parsed_dict=draft_ok, raw_assistant_msg={"role": "assistant", "content": json.dumps(draft_ok, ensure_ascii=False)})
 
     prov = ToolSpyProvider()
-    inv = FeatureInvestigator(prov, max_steps=5, max_critic_retries=0, semantic_critic="off")
-    asset, rep = inv.investigate(ctx, tk, mode="srs")
-    assert rep.passed
+    synth = SrsSynthesizer(prov, max_steps=5, max_critic_retries=0)
+    res = synth.synthesize_unit(ctx, BehaviorUnitPlan(unit_id="U1", unit_name="用户页"), tk, VerificationGate(None, semantic_critic="off"), mode="srs")
+    assert res.critic.passed
     assert not prov.saw_tools
-    assert asset.agent_metadata["explore_steps"] == 0
+    assert res.asset.agent_metadata["explore_steps"] == 0
 
 
 def test_planner_reconcile_filters_unmapped_routes_and_empty_units():

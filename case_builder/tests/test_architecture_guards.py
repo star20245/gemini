@@ -252,13 +252,13 @@ def test_no_compat_reexports_or_builder_facades():
                         elt.value for elt in node.value.elts
                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                     }
-        elif isinstance(node, ast.ClassDef) and node.name == "FeatureInvestigator":
+        elif isinstance(node, ast.ClassDef) and node.name == "FeatureRunner":
             methods = {m.name for m in node.body if isinstance(m, ast.FunctionDef)}
             assert "_decompose_behavior_units" not in methods, "Dead _decompose_behavior_units regressed into runner.py"
             init_fn = next(m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__init__")
             init_args = {a.arg for a in (*init_fn.args.args, *init_fn.args.kwonlyargs)}
-            assert "max_unit_workers" not in init_args, "Redundant max_unit_workers param regressed into FeatureInvestigator.__init__"
-    assert runner_exports == {"FeatureInvestigator", "ProgressivePlanCallback"}, (
+            assert "max_unit_workers" not in init_args, "Redundant max_unit_workers param regressed into FeatureRunner.__init__"
+    assert runner_exports == {"FeatureRunner", "ProgressivePlanCallback"}, (
         f"agent/runner.py __all__ must stay minimal, got {sorted(runner_exports)}"
     )
 

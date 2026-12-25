@@ -890,8 +890,8 @@ def test_overloaded_unit_smart_split_by_container_and_path_prefix():
 
 
 def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallback(tmp_path: Path):
-    """When one parallel unit fails transiently, _run_unit retries it once in-place (direct+none reasoning) without re-running healthy units."""
-    from case_builder.agent import FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+    """When one parallel unit fails transiently, FeatureRunner retries it once in-place (direct_only=True) without re-running healthy units."""
+    from case_builder.agent import FeatureRunner
     from case_builder.entities import PageBehaviorPlan, SrsDraftOutput
     from case_builder.llm import IModelProvider, TurnResponse
 
@@ -910,9 +910,7 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
         BackendSlice(route_id=f"r{i}", route_method="POST", route_path=f"/api/tree/op{i}", route_name=f"POST /api/tree/op{i}", matched=True, controller_file="TreeCtrl.java", controller_line=i + 1)
         for i in range(5, 10)
     ]
-    scope = builder.project_unit(facts, is_unit_scoped=False)
-    ledger = SourceLedger.from_unit_scope(scope, project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store)
-    tk = LocalCodeGraphToolkit(project_root=str(tmp_path), client_root=str(tmp_path), repo_index=builder.repo_index, graph_store=builder.graph_store, ledger=ledger)
+    facts.route_index = builder.projector.build_route_index(facts)
 
     counts = {"u1": 0, "u2": 0}
     u2_retry_meta: list = []
@@ -951,8 +949,8 @@ def test_progressive_isolated_unit_retry_recovers_flaky_unit_without_full_fallba
                 return TurnResponse(parsed_dict=d, raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
             return TurnResponse(parsed_dict={})
 
-    inv = FeatureInvestigator(FlakyUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
-    asset, rep = inv.investigate(scope, tk, mode="srs", context_builder=builder, facts=facts)
+    runner = FeatureRunner(FlakyUnitProvider(), max_steps=3, max_critic_retries=0, semantic_critic="off")
+    asset, rep = runner.run(entry, builder, mode="srs", facts=facts)
     assert rep.passed is True
     assert asset.agent_metadata["stage1_mode"] == "progressive_units"
     assert asset.agent_metadata.get("unit_isolated_retries") == 1

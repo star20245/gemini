@@ -11,9 +11,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Set, Tuple
 
-from .agent import AssetMerger, ExecutionPlan, FeatureInvestigator, LocalCodeGraphToolkit, SourceLedger
+from .agent import ExecutionPlan, FeatureRunner
 from .config import PipelineConfig
-from .context import ContextBuilder, UnitScope
+from .context import ContextBuilder
 from .entities import CRITIC_GATE_VERSION, FeatureAsset
 from .frontend import ClientEntry
 from .llm import (
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 class PipelineOrchestrator:
-    """Thin, single-track orchestrator wiring ContextBuilder, FeatureInvestigator, and AssetRepository."""
+    """Thin, single-track orchestrator wiring ContextBuilder, FeatureRunner, and AssetRepository."""
 
     def __init__(
         self,
@@ -45,8 +45,8 @@ class PipelineOrchestrator:
         self.output_dir = os.path.abspath(config.output_dir or os.path.join(self.context.project_root, "output_cases"))
         self.mode = config.mode if config.mode in ("full", "srs") else "full"
         self.changed_since = (config.changed_since or "").strip() or None
-        self.investigator = (
-            FeatureInvestigator(
+        self.runner = (
+            FeatureRunner(
                 model_provider,
                 max_steps=config.max_steps,
                 max_critic_retries=config.max_critic_retries,
@@ -145,15 +145,6 @@ class PipelineOrchestrator:
     def reexport_assets(self) -> List[FeatureAsset]:
         return self.repository.reexport_all()
 
-    def _build_ledger(self, scope: UnitScope) -> SourceLedger:
-        return SourceLedger.from_unit_scope(
-            scope,
-            project_root=self.project_root,
-            client_root=self.client_root,
-            repo_index=self.context.repo_index,
-            graph_store=self.context.graph_store,
-        )
-
     def _write_progressive_index(self, entry: ClientEntry, fact_index: str, plan: ExecutionPlan) -> None:
         if not fact_index:
             return
@@ -176,32 +167,18 @@ class PipelineOrchestrator:
             pass
 
     def build_feature(self, entry: ClientEntry) -> FeatureAsset:
-        if self.investigator is None:
+        if self.runner is None:
             raise ValueError("构建需求规格与测试用例需要配置模型提供者")
         with telemetry_entry_scope(entry.entry_id):
             facts = self.context.extract_page_facts(entry)
-            scope = self.context.project_unit(facts, is_unit_scoped=False)
-            ledger = self._build_ledger(scope)
-            toolkit = LocalCodeGraphToolkit(
-                project_root=self.project_root,
-                client_root=self.client_root,
-                repo_index=self.context.repo_index,
-                client_index=self.context.client_index,
-                graph_store=self.context.graph_store,
-                ledger=ledger,
-                focus_dir=os.path.dirname(entry.component_path or ""),
-            )
-            asset, critic = self.investigator.investigate(
-                scope,
-                toolkit,
+            asset, critic = self.runner.run(
+                entry,
+                self.context,
                 mode=self.mode,
-                context_builder=self.context,
                 facts=facts,
                 on_progressive_plan=lambda fact_index, plan: self._write_progressive_index(entry, fact_index, plan),
             )
 
-        if critic.passed:
-            AssetMerger.hydrate_appendix(asset, facts, self.context.formatter)
         if not asset.feature_name or asset.feature_name == "功能名称":
             asset.feature_name = entry.entry_title
         asset.menu_path = entry.route_path or asset.menu_path
@@ -213,8 +190,7 @@ class PipelineOrchestrator:
             asset.api_endpoint = facts.net_summary
 
         hash_files = (
-            set(ledger.get_observed_files())
-            | set(asset.agent_metadata.get("observed_files") or [])
+            set(asset.agent_metadata.get("observed_files") or [])
             | set(facts.ui_rules.aggregated_components)
             | {nc.api_file for nc in facts.network_calls if nc.api_file}
         )
