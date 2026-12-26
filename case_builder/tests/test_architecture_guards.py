@@ -109,10 +109,12 @@ def test_no_cross_layer_private_calls_or_text_gap_fallback():
 def test_strict_five_layer_import_dag():
     """Enforce strict bottom-up 5-layer dependency DAG across all production modules via AST."""
     layer_map = {
+        "budget": 0,
         "config": 0,
         "entities": 0,
         "languages": 0,
         "utils": 0,
+        "manifest": 1,
         "workspace": 1,
         "frontend": 2,
         "context": 3,
@@ -257,7 +259,7 @@ def test_no_compat_reexports_or_builder_facades():
     for dead_tok in ("RuntimeConfigSpec", "runtime_configs", "unresolved_codes", "def merge_from"):
         assert dead_tok not in catalog_text, f"Deleted catalog symbol {dead_tok!r} regressed into catalog.py"
     fe_init_text = (ROOT / "frontend" / "__init__.py").read_text(encoding="utf-8")
-    for dead_tok in ('"vue2"', '"vue3"', "list_supported", "FieldSpec", "resolve_manifest_path\""):
+    for dead_tok in ('"vue2"', '"vue3"', "list_supported", "FieldSpec", 'resolve_manifest_path"'):
         assert dead_tok not in fe_init_text, f"Deleted frontend compat symbol {dead_tok!r} regressed into frontend/__init__.py"
     manifest_text = (ROOT / "frontend" / "manifest.py").read_text(encoding="utf-8")
     assert "def resolve_manifest_path(" not in manifest_text, "Dead resolve_manifest_path compat wrapper regressed into manifest.py"
