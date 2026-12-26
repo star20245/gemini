@@ -338,7 +338,7 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 | 里程碑 | 核心交付范围 | 状态 | Commit | 必须通过的硬门禁 |
 | :---: | :--- | :---: | :---: | :--- |
 | **M0** | `v5.0` Task-First 架构设计 SSOT 定稿 + 双驱动 Skill 同步至 Manifest v3 | `[x]` | `57504b6` / `dde7d20` / `9716113` | 文档与 `skills/code2req-compiler`、`skills/code2req` 全部对齐至 v5 Task-First + Manifest v3，已提交至 `refactor/v5-task-first` |
-| **M1** | 协议、预算与 0 读盘图谱底座：`budget.py`、`ModelBudgetProfile`、`manifest.py`（`v3` + 5 条校验）、`workspace/models.py`、`graph_store.py`（符号/行区间级跨层 CTE + 0 读盘 `query_call_tree_meta`）、清理 `tree-sitter*` | `[~]` | `793d7eb` / `c989164` / `d5b2c85` / `993d4f6`（进行中） | 单测覆盖 `v3` 全部 5 条门禁、符号级单文件多区块隔离、0 读盘行数估算精度；`pytest -q` 全绿（剩余本地项见下方清单） |
+| **M1** | 协议、预算与 0 读盘图谱底座：`budget.py`、`ModelBudgetProfile`、`manifest.py`（`v3` + 5 条校验）、`workspace/models.py`、`graph_store.py`（符号/行区间级跨层 CTE + 0 读盘 `query_call_tree_meta`）、清理 `tree-sitter*` | `[~]` | `793d7eb` / `c989164` / `d5b2c85` / `993d4f6` / `bca0920`（进行中） | 单测覆盖 `v3` 全部 5 条门禁、符号级单文件多区块隔离、0 读盘行数估算精度；`pytest -q` 全绿（剩余本地项见下方清单） |
 | **M2** | 0-LLM Task Planner 与单层 `TaskScheduler`：`TaskSpec`/`TaskResult`、`planner.py`（三维拆合 + 最轻子桶主任务）、`context_loader.py`（懒加载，严禁内联 `widget_refs`）、`scheduler.py`（单层线程池 + `.cache/tasks/` 原子续跑 + `warm_messages`） | `[ ]` | — | 单测验证：10 个 Task 中第 10 个失败后重跑，前 9 个 0-Token 跳过；`K=1` 保留 `warm_messages`；`widget` 按钮不内联源码 |
 | **M3** | 执行内核收口、旧代码清零与 `audit` 升级：合并 `agent/executors.py`；升级 `loop.py`（4 项正交轮数 + 无进展早停 + 80K Token 熔断）；删除 `pipeline.py`/`runner.py`/`formatter.py`/`progressive.py`；`audit.py` 输出跑前 Token 预估；6 套黄金基准迁 `v3` + 新增 v5 机械守卫 | `[ ]` | — | 生产总 LOC `<= 7,500`；`test_architecture_guards.py` 锁死零 `is_progressive` / 零双层线程池 / 零 Plan 期读盘；6/6 黄金基准 PASS |
 | **M4** | 三仓实证回归（对标 `v4.0` M5 基线）：`qh-wz-yjbid`（7 页）、`WaLiAPI`（`ChannelsPage`）、`ruoyi`（6 页）全量复跑并入仓归档 `run_summary.json` | `[ ]` | — | 14/14 一次全 PASS（`drafts = 0`、`truncations = 0`）；全仓总 Token 较 `v4.0` 下降 `>= 30%`；`K=1` 轻页 KV-Cache `>= 95%`；人工注入 1 个 Task 失败后 `--resume` 仅重跑该 1 个 Task |
@@ -352,6 +352,7 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 * [x] **`c989164`**：新增 L1 `case_builder/manifest.py`（严格 `version = 3` `Feature → Scope` Schema、`extra="forbid"`、单文件与分片 `ManifestLoader`、5 条 0-Token / 0 全文渲染 `ManifestValidator` 与按需 `±3` 行窗口抽检），新增独立单测 `case_builder/tests/test_manifest_v3.py`。
 * [x] **`d5b2c85`**：清理 `requirements.txt` 与 `pyproject.toml` 中已废弃的 `tree-sitter>=0.23.0` 与 `tree-sitter-typescript>=0.23.0` 依赖。
 * [x] **`993d4f6`**：更新 `case_builder/tests/test_architecture_guards.py` 中 `test_strict_five_layer_import_dag` 的 `layer_map`，补登记 `"budget": 0` 与 `"manifest": 1`。
+* [x] **`bca0920`**：在 `case_builder/config.py` 的 `ProjectConfig` 中挂载 `budget: ModelBudgetProfile` 配置段（支持 `.casebuilder.yml` 字符串档位简写、`{preset, ...}` 局部覆写、预设 `profile_name` 展开与非法档位校验），并补充单测至 `case_builder/tests/test_budget_and_workspace_models.py`。
 
 **M1 剩余待本地合入与验收项（`[ ]`）**：
 * [ ] **1. 升级 `case_builder/workspace/graph_store.py` 并补齐单测**：
@@ -360,9 +361,9 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
   * 在 `case_builder/tests/test_workspace.py` 追加单文件多 Scope 符号/行区间隔离与 `query_call_tree_meta` 严禁磁盘读盘单测。
 * [x] **2. 更新架构守卫 `layer_map`（`case_builder/tests/test_architecture_guards.py`）**（`993d4f6`）：
   * 已在 `test_strict_five_layer_import_dag` 的 `layer_map` 中补登记 `"budget": 0` 与 `"manifest": 1`。
-* [ ] **3. 挂载预算配置（`tree-sitter*` 依赖清理已完成）**：
+* [x] **3. 挂载预算配置与清理废弃依赖**（`d5b2c85` / `bca0920`）：
   * [x] 从 `requirements.txt` 与 `pyproject.toml` 删除已无消费者的 `tree-sitter>=0.23.0` 与 `tree-sitter-typescript>=0.23.0`（`d5b2c85`）；
-  * [ ] 按需在 `case_builder/config.py` 的 `ProjectConfig` 中挂载可选 `budget: ModelBudgetProfile` 配置段。
+  * [x] 在 `case_builder/config.py` 的 `ProjectConfig` 中挂载可选 `budget: ModelBudgetProfile` 配置段（支持预设字符串与 `{preset, ...}` 覆写）并补齐单测（`bca0920`）。
 * [ ] **4. M1 全量验收收口**：
   * 本地运行 `pytest -q` 与 `python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fail-on-regression` 全绿后，将进度表中 M1 状态更新为 `[x]` 并进入 M2。
 
@@ -370,4 +371,4 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 
 ## 八、新会话一键接续开场提示词
 
-> 请先阅读根目录 `GEMINI.md` 与 `docs/09-v5-task-first-architecture-plan.md`，确认当前处于 `refactor/v5-task-first` 分支且 `refactor/v4-compile-first`（`2970292`）未受影响。当前 M0（`57504b6` / `dde7d20` / `9716113`）已完成，M1 已提交 `budget.py` + `workspace/models.py`（`793d7eb`）、纯 v3 `manifest.py`（`c989164`）、废弃 `tree-sitter*` 依赖清理（`d5b2c85`）以及架构守卫 `layer_map` 登记（`993d4f6`）。请先按本文档第七节「M1 剩余待本地合入与验收项」完成 `graph_store.py` 升级与可选 `config.py` 预算挂载并跑通 `pytest -q` 收口 M1，再按序推进 **M2 → M4**，每里程碑同步更新进度表与 Commit SHA，严禁保留 `is_progressive` 双轨或旧版提前读盘兼容垫片。
+> 请先阅读根目录 `GEMINI.md` 与 `docs/09-v5-task-first-architecture-plan.md`，确认当前处于 `refactor/v5-task-first` 分支且 `refactor/v4-compile-first`（`2970292`）未受影响。当前 M0（`57504b6` / `dde7d20` / `9716113`）已完成，M1 已提交 `budget.py` + `workspace/models.py`（`793d7eb`）、纯 v3 `manifest.py`（`c989164`）、废弃 `tree-sitter*` 依赖清理（`d5b2c85`）、架构守卫 `layer_map` 登记（`993d4f6`）以及 `ProjectConfig.budget` 挂载（`bca0920`）。请先按本文档第七节「M1 剩余待本地合入与验收项」完成 `graph_store.py` 升级与单测，并跑通 `pytest -q` 收口 M1，再按序推进 **M2 → M4**，每里程碑同步更新进度表与 Commit SHA，严禁保留 `is_progressive` 双轨或旧版提前读盘兼容垫片。
