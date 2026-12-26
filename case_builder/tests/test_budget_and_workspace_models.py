@@ -17,6 +17,7 @@ from case_builder.budget import (
     est_tokens,
     truncate_to_token_budget,
 )
+from case_builder.config import ProjectConfig, load_project_config
 from case_builder.workspace import (
     CallTreeMeta,
     FileSpanSpec,
@@ -121,3 +122,55 @@ def test_workspace_span_normalization_and_merged_backend_budget():
     merged_lines, merged_tokens = estimate_merged_backend_budget([meta1, meta2])
     assert merged_lines == 14 + 40 + 100 + 25
     assert merged_tokens == 179 * 12
+
+
+def test_project_config_mounts_model_budget_profile_presets_and_yaml(tmp_path: Path):
+    # 1. Default ProjectConfig stays empty with standard-32k budget
+    default_cfg = ProjectConfig()
+    assert default_cfg.budget == ModelBudgetProfile()
+    assert default_cfg.is_empty() is True
+    assert default_cfg.fingerprint() == ""
+
+    # 2. String preset shorthand in `.casebuilder.yml`
+    yml = tmp_path / ".casebuilder.yml"
+    yml.write_text("version: 1\nbudget: compact-16k\n", encoding="utf-8")
+    cfg_short, path_short = load_project_config(str(tmp_path))
+    assert path_short is not None
+    assert cfg_short.budget.profile_name == "compact-16k"
+    assert cfg_short.budget.max_routes_per_task == 4
+    assert cfg_short.budget.max_frontend_tokens == 4_000
+    assert cfg_short.is_empty() is False
+    assert cfg_short.fingerprint() != ""
+    assert ProjectConfig.model_validate(cfg_short.model_dump()) == cfg_short
+
+    # 3. Mapping with `preset` + field overrides
+    yml.write_text(
+        "version: 1\nbudget:\n  preset: extended-64k\n  repair_turns: 2\n  max_frontend_tokens: 12000\n",
+        encoding="utf-8",
+    )
+    cfg_preset, _ = load_project_config(str(tmp_path))
+    assert cfg_preset.budget.profile_name == "extended-64k"
+    assert cfg_preset.budget.max_routes_per_task == 10
+    assert cfg_preset.budget.repair_turns == 2
+    assert cfg_preset.budget.max_frontend_tokens == 12_000
+    assert cfg_preset.fingerprint() != cfg_short.fingerprint()
+
+    # 4. Mapping with `profile_name` matching a preset + override, and direct override without preset
+    cfg_named = ProjectConfig.model_validate({"budget": {"profile_name": "compact-16k", "max_routes_per_task": 5}})
+    assert cfg_named.budget.max_frontend_tokens == 4_000
+    assert cfg_named.budget.max_routes_per_task == 5
+
+    cfg_override = ProjectConfig.model_validate({"budget": {"max_frontend_tokens": 6_000}})
+    assert cfg_override.budget.profile_name == "standard-32k"
+    assert cfg_override.budget.max_frontend_tokens == 6_000
+
+    # 5. Invalid preset raises on model_validate and falls back cleanly in load_project_config
+    with pytest.raises(ValueError, match="不支持的预算档位"):
+        ProjectConfig.model_validate({"budget": "nonexistent-preset"})
+    with pytest.raises(ValueError, match="不支持的预算档位"):
+        ProjectConfig.model_validate({"budget": {"preset": "nonexistent-preset"}})
+
+    yml.write_text("version: 1\nbudget: nonexistent-preset\n", encoding="utf-8")
+    cfg_fallback, path_fallback = load_project_config(str(tmp_path))
+    assert path_fallback is None
+    assert cfg_fallback.is_empty() is True

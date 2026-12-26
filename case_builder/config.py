@@ -1,14 +1,15 @@
-"""Unified configuration models: PipelineConfig & ProjectConfig (.casebuilder.yml)."""
+"""Unified configuration models: PipelineConfig, ProjectConfig (.casebuilder.yml), and ModelBudgetProfile."""
 from __future__ import annotations
 
 import hashlib
 import logging
 import os
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .budget import BUDGET_PRESETS, ModelBudgetProfile
 from .utils import LLMBaseModel
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,31 @@ class ProgressivePolicy(LLMBaseModel):
     unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
 
 
+def _coerce_budget_profile(value: Any) -> Any:
+    """Coerce `.casebuilder.yml` `budget` values (preset name, `{preset: ..., ...}`, or mapping) into ModelBudgetProfile."""
+    if value is None:
+        return ModelBudgetProfile()
+    if isinstance(value, ModelBudgetProfile):
+        return value
+    if isinstance(value, str):
+        preset = value.strip()
+        return ModelBudgetProfile.from_preset(preset) if preset else ModelBudgetProfile()
+    if isinstance(value, dict):
+        data = dict(value)
+        raw_preset = data.pop("preset", None)
+        if raw_preset is not None:
+            preset_str = str(raw_preset).strip()
+            if preset_str:
+                return ModelBudgetProfile.from_preset(preset_str, **data)
+        raw_name = data.get("profile_name")
+        if isinstance(raw_name, str) and raw_name.strip().lower() in BUDGET_PRESETS:
+            preset_key = raw_name.strip().lower()
+            overrides = {k: v for k, v in data.items() if k != "profile_name"}
+            return ModelBudgetProfile.from_preset(preset_key, **overrides)
+        return data
+    return value
+
+
 class ProjectConfig(LLMBaseModel):
     """Declarative project dialect configuration loaded from `.casebuilder.yml`."""
 
@@ -56,6 +82,12 @@ class ProjectConfig(LLMBaseModel):
     routing: RoutingSection = Field(default_factory=RoutingSection)
     backend_slicing: BackendSlicingSection = Field(default_factory=BackendSlicingSection)
     progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)
+    budget: ModelBudgetProfile = Field(default_factory=ModelBudgetProfile)
+
+    @field_validator("budget", mode="before")
+    @classmethod
+    def _validate_budget(cls, value: Any) -> Any:
+        return _coerce_budget_profile(value)
 
     def is_empty(self) -> bool:
         return self.model_dump(exclude={"version"}) == type(self)().model_dump(exclude={"version"})
