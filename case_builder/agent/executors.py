@@ -398,7 +398,7 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
             if runtime.dict_catalog is None or not (runtime.dict_catalog.get(dc) and runtime.dict_catalog.get(dc).items)
         ]
         known_roles = (
-            runtime.dict_catalog.resolve_roles_for_entry(payload.entry_ref, entry_title=payload.feature_title)
+            runtime.dict_catalog.resolve_roles_for_entry(payload.entry_ref, menu_name=payload.feature_title)
             if (runtime.dict_catalog is not None and hasattr(runtime.dict_catalog, "resolve_roles_for_entry"))
             else []
         )

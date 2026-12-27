@@ -245,7 +245,7 @@ class ModelBudgetProfile(LLMBaseModel):
     max_routes_per_task: int = Field(default=6, ge=1)
     max_task_llm_calls: int = Field(default=5, ge=1)
 
-    # Four orthogonal turn controls replacing legacy monolithic `max_steps`
+    # Four orthogonal turn controls for exploration, repair, formatting, and testcase retry
     explore_turns: int = Field(default=2, ge=0)
     repair_turns: int = Field(default=1, ge=0)
     format_retries: int = Field(default=1, ge=0)
