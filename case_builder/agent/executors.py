@@ -36,7 +36,7 @@ from ..llm.provider import (
 from ..llm.schema import format_validation_error
 from ..tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, TaskAction, TaskResult, TaskSpec
 from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
-from .critic import CriticFinding, CriticReport, check_missing_ui_buttons, run_rule_lint
+from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
 from .gate import VerificationGate, apply_verification_tiers
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult, extract_turn_tokens
@@ -474,7 +474,7 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
             graph_store=runtime.graph_store, ledger=ledger, focus_dir=os.path.dirname(focus_file),
         )
 
-        loaded_rules = load_rules(runtime.project_root, include_user=runtime.include_user_rules)
+        loaded_rules = load_rules(runtime.project_root, include_user_rules=runtime.include_user_rules)
         writer_rules = match_rules(
             loaded_rules, role="writer", files=list(ledger.get_observed_files()),
             source_corpus=corpus, route_path=payload.entry_ref, component_path=focus_file,
@@ -569,8 +569,7 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
             critic.merge([CriticFinding(code=loop_res.aborted_reason, message=loop_res.error_message or loop_res.aborted_reason)])
 
         apply_verification_tiers(asset, state["sem"])
-        lint_summary = run_rule_lint(asset, ledger)
-        critic.rule_lint_summary = lint_summary
+        lint_summary = dict(critic.rule_lint_summary)
         sem = state["sem"]
         observed_files = sorted(ledger.get_observed_files())
 

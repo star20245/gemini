@@ -14,7 +14,7 @@ from case_builder.agent.executors import (
     build_task_executor,
 )
 from case_builder.agent.loop import AgentLoop, GateResult
-from case_builder.agent.tools import ToolRegistry, ToolResult
+from case_builder.agent.tools import ToolRegistry, ToolSpec
 from case_builder.budget import ModelBudgetProfile
 from case_builder.context_loader import TaskContextLoader
 from case_builder.entities import SrsDraftOutput, Stage2TestCasesOutput, TableSchemaEntity
@@ -27,6 +27,10 @@ from case_builder.workspace import BackendSlice, GraphStore, ISchemaExtractor, R
 
 class _TinyDraft(BaseModel):
     title: str
+
+
+class _ReadArgs(BaseModel):
+    p: int = 1
 
 
 class _SeqProvider(IModelProvider):
@@ -51,14 +55,14 @@ class _SeqProvider(IModelProvider):
 
 
 def _make_dummy_registry(output_text: str) -> ToolRegistry:
-    reg = ToolRegistry()
-    reg.register(
-        name="read_code_lines",
-        description="read lines",
-        parameters={"type": "object", "properties": {"p": {"type": "integer"}}},
-        handler=lambda **_kw: ToolResult(output=output_text),
-    )
-    return reg
+    return ToolRegistry([
+        ToolSpec(
+            name="read_code_lines",
+            description="read lines",
+            args_model=_ReadArgs,
+            handler=lambda _args: output_text,
+        )
+    ])
 
 
 def test_agent_loop_v5_tool_pool_no_progress_stop_and_dual_circuit_breakers():
