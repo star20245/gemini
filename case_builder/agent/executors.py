@@ -639,21 +639,10 @@ def _hydrate_reduce_appendix(asset: FeatureAsset, payload: ReducePayload, static
                 by_ep[ek] = ac
                 asset.api_contracts.append(ac)
     if static_tables:
-        by_tbl = {_table_stem_info(t)[0]: t for t in asset.table_schemas if _table_stem_info(t)[0]}
-        for st in static_tables:
-            tk = _table_stem_info(st)[0]
-            if not tk:
-                continue
-            if tk in by_tbl:
-                cur = by_tbl[tk]
-                cur.entity_name = cur.entity_name or st.entity_name
-                cur.primary_key = cur.primary_key or st.primary_key
-                cur.key_columns = cur.key_columns or list(st.key_columns)
-                cur.source_anchor = cur.source_anchor or st.source_anchor
-            else:
-                copy_st = st.model_copy(deep=True)
-                by_tbl[tk] = copy_st
-                asset.table_schemas.append(copy_st)
+        asset.table_schemas = deduplicate_tables(
+            [*asset.table_schemas, *static_tables],
+            static_tables=static_tables,
+        )
 
 
 def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult:
