@@ -327,7 +327,7 @@ class TaskEngine:
         self.repair_turns = repair_turns
         self.format_retries = format_retries
 
-        self.repo_index = RepoIndex(self.project_root, extra_ignore_patterns=self.project_config.project.ignore_path_patterns)
+        self.repo_index = RepoIndex(self.project_root)
         self.client_index = (
             self.repo_index if os.path.abspath(self.client_root) == os.path.abspath(self.project_root)
             else RepoIndex(self.client_root)

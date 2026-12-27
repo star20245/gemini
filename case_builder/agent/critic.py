@@ -5,17 +5,11 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, Field
 
+from ..context.models import IMPLICIT_DIALOG_BUTTONS, MAX_ACTIVE_UI_BUTTONS, WRITE_ENDPOINT_STEMS
 from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
 from ..languages import BACKEND_LINE_REF_PATTERN
 from ..workspace import PathNormalizer
 from .ledger import SourceLedger
-
-IMPLICIT_DIALOG_BUTTONS: frozenset[str] = frozenset({"取消", "关闭", "确定", "确认", "返回", "知道了", "我知道了"})
-MAX_ACTIVE_UI_BUTTONS: int = 80
-WRITE_ENDPOINT_STEMS: frozenset[str] = frozenset({
-    "save", "create", "add", "update", "edit", "delete", "remove", "submit",
-    "publish", "approve", "reject", "export", "import", "upload", "login",
-})
 
 PSEUDO_INPUT_RE = re.compile(
     r"(?:将|把|设置|输入)\s*(?:变量|字段|属性)?\s*(?:width|height|show|loading|isLoading|spinning|visible|dialogVisible|modalVisible|drawerVisible|collapsed|activeTab|isEdit)\s*(?:设置为|设为|改为|=|为)\s*(?:\d+|true|false|null|空)",

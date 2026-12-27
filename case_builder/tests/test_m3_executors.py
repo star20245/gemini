@@ -138,7 +138,7 @@ def test_agent_loop_v5_tool_pool_no_progress_stop_and_dual_circuit_breakers():
     assert res_calls.aborted_reason == "CIRCUIT_BREAKER_LLM_CALLS"
     assert res_calls.llm_calls == 3
 
-    # 5. Circuit Breaker #2: max_task_total_tokens hard cap (via external tracker callback including verifier tokens)
+    # 5. Circuit Breaker #2: max_task_total_tokens hard cap (via external tracker callback growing after call #1)
     p_tok = _SeqProvider([
         TurnResponse(parsed_dict={"title": "v1"}, content='{"title": "v1"}'),
         TurnResponse(parsed_dict={"title": "v2"}, content='{"title": "v2"}'),
@@ -151,7 +151,7 @@ def test_agent_loop_v5_tool_pool_no_progress_stop_and_dual_circuit_breakers():
         explore_turns=0,
         repair_turns=2,
         max_task_total_tokens=2_000,
-        token_usage_fn=lambda: 2_500,
+        token_usage_fn=lambda: len(p_tok.calls) * 2_500,
     ).run("SYS", "USR")
     assert res_tok.aborted_reason == "CIRCUIT_BREAKER_TOKENS"
     assert res_tok.llm_calls == 1
@@ -289,7 +289,7 @@ def test_v5_end_to_end_planner_scheduler_executors_k1_warm_and_k2_reduce(tmp_pat
             joined = "\n".join(str(m.get("content") or "") for m in messages)
             if response_schema is SrsDraftOutput:
                 assert not tools  # Complete context -> explore_turns=0 -> 0 tool overhead!
-                if "light_page" in joined:
+                if "`light_page`" in joined:
                     d = {
                         "feature_name": "轻量列表页", "menu_path": "/light", "api_endpoint": "GET /light/list", "summary": "轻量查询",
                         "sub_use_cases": [{
@@ -301,7 +301,7 @@ def test_v5_end_to_end_planner_scheduler_executors_k1_warm_and_k2_reduce(tmp_pat
                         "api_contracts": [{"endpoint": "GET /light/list", "purpose": "查询列表"}],
                         "business_rules": [{"rule_id": "BR_001", "rule_type": "WORKFLOW", "tier": "CLIENT_UI", "code_anchor": "src/pages/LightPage.tsx:2-3", "description": "点击查询调用 /light/list"}],
                     }
-                elif "POST /heavy/save" in joined:
+                elif "* `POST /heavy/save`" in joined:
                     d = {
                         "feature_name": "重载双任务页", "menu_path": "/heavy", "api_endpoint": "POST /heavy/save", "summary": "保存数据",
                         "sub_use_cases": [{

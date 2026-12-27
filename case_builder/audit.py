@@ -250,7 +250,7 @@ class AuditRunner:
         cli_root = resolve_v3_client_root(proj_root, eff_client_dir, manifest_path=proj_cfg.project.manifest_path)
         profile = budget_profile or proj_cfg.budget
 
-        repo_index = RepoIndex(proj_root, extra_ignore_patterns=proj_cfg.project.ignore_path_patterns)
+        repo_index = RepoIndex(proj_root)
         client_index = repo_index if os.path.abspath(cli_root) == os.path.abspath(proj_root) else RepoIndex(cli_root)
         normalizer = PathNormalizer(
             global_prefixes=proj_cfg.routing.gateway_prefixes,
