@@ -323,9 +323,9 @@ class TaskEngine:
         self.mode = config.mode if config.mode in ("full", "srs") else "full"
         self.include_flowchart = bool(config.include_flowchart or self.project_config.project.include_flowchart)
         self.budget_profile = budget_profile or self.project_config.budget
-        self.explore_turns = explore_turns
-        self.repair_turns = repair_turns
-        self.format_retries = format_retries
+        self.explore_turns = config.explore_turns if explore_turns is None else explore_turns
+        self.repair_turns = config.repair_turns if repair_turns is None else repair_turns
+        self.format_retries = config.format_retries if format_retries is None else format_retries
 
         self.repo_index = RepoIndex(self.project_root)
         self.client_index = (
@@ -476,79 +476,106 @@ class TaskEngine:
             first_fid, first_errs = next(iter(drift_map.items()))
             raise ValueError(f"Manifest v3 存在漂移错误 ({len(drift_map)} 个功能)，例如 `{first_fid}`: {first_errs[0]}")
 
-        include_tc = self.mode == "full"
-        plans = [self.planner.plan_feature(f, include_testcases=include_tc, hash_mode="content") for f in features]
-        runtime = TaskExecutionRuntime(
-            project_root=self.project_root,
-            client_root=self.client_root,
-            provider=self.provider,
-            verifier_provider=self.verifier_provider,
-            graph_store=self.graph_store,
-            context_loader=self.context_loader,
-            repo_index=self.repo_index,
-            client_index=self.client_index,
-            normalizer=self.normalizer,
-            budget_profile=self.budget_profile,
-            semantic_critic=self.config.semantic_critic,
-            include_flowchart=self.include_flowchart,
-            include_user_rules=self.config.include_user_rules,
-            explore_turns=self.explore_turns,
-            repair_turns=self.repair_turns,
-            format_retries=self.format_retries,
-            dict_catalog=self.catalog,
-        )
+        os.makedirs(self.output_dir, exist_ok=True)
+        pkg_logger = logging.getLogger("case_builder")
+        prev_level = pkg_logger.level
+        file_handler = logging.FileHandler(os.path.join(self.output_dir, "run.log"), mode="w", encoding="utf-8")
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s", "%H:%M:%S"))
+        pkg_logger.addHandler(file_handler)
+        if pkg_logger.level > logging.INFO:
+            pkg_logger.setLevel(logging.INFO)
 
-        telemetry = RunTelemetry()
-        scheduler = TaskScheduler(
-            output_dir=self.output_dir,
-            max_workers=max(1, int(workers or 1)),
-            resume=bool(resume),
-            budget_profile=self.budget_profile,
-        )
-        with bind_run_telemetry(telemetry):
-            run_report = scheduler.run(plans, build_task_executor(runtime))
+        try:
+            include_tc = self.mode == "full"
+            plans = [self.planner.plan_feature(f, include_testcases=include_tc, hash_mode="content") for f in features]
+            logger.info("[TaskEngine] 分析中: 共 %d 个功能, %d 个规划任务 (budget=%s, workers=%d)", len(plans), sum(len(p.all_tasks()) for p in plans), self.budget_profile.profile_name, max(1, int(workers or 1)))
+            runtime = TaskExecutionRuntime(
+                project_root=self.project_root,
+                client_root=self.client_root,
+                provider=self.provider,
+                verifier_provider=self.verifier_provider,
+                graph_store=self.graph_store,
+                context_loader=self.context_loader,
+                repo_index=self.repo_index,
+                client_index=self.client_index,
+                normalizer=self.normalizer,
+                budget_profile=self.budget_profile,
+                semantic_critic=self.config.semantic_critic,
+                include_flowchart=self.include_flowchart,
+                include_user_rules=self.config.include_user_rules,
+                explore_turns=self.explore_turns,
+                repair_turns=self.repair_turns,
+                format_retries=self.format_retries,
+                dict_catalog=self.catalog,
+            )
 
-        cumulative = self.repository.load_cumulative_assets()
-        delivered: List[FeatureAsset] = []
-        failed: List[str] = []
-        feat_by_id = {f.feature_id: f for f in features}
+            telemetry = RunTelemetry()
+            scheduler = TaskScheduler(
+                output_dir=self.output_dir,
+                max_workers=max(1, int(workers or 1)),
+                resume=bool(resume),
+                budget_profile=self.budget_profile,
+            )
+            with bind_run_telemetry(telemetry):
+                run_report = scheduler.run(plans, build_task_executor(runtime))
 
-        for plan in plans:
-            feat = feat_by_id[plan.feature_id]
-            asset, critic = assemble_final_feature_asset(plan, run_report.results)
-            if not asset.feature_name or asset.feature_name == "功能名称":
-                asset.feature_name = feat.title
-            asset.menu_path = feat.entry_ref or asset.menu_path or feat.feature_id
-            if bc := self.catalog.resolve_menu_breadcrumb(feat.entry_ref, menu_code=str((feat.meta or {}).get("menu_code", "")), entry_title=feat.title):
-                asset.menu_breadcrumb = bc
-            try:
-                self.repository.persist_incremental(asset, cumulative)
-                delivered.append(asset)
-                logger.info("✓ [%s] 交付完成: %d 规则, %d 用例", feat.title, len(asset.business_rules), len(asset.test_cases))
-            except DeliveryRejected as exc:
-                failed.append(feat.feature_id)
-                logger.warning("✗ [%s] 未通过门禁，已隔离至 %s: %s", feat.title, exc.draft_file, exc)
+            cumulative = self.repository.load_cumulative_assets()
+            delivered: List[FeatureAsset] = []
+            failed: List[str] = []
+            feat_by_id = {f.feature_id: f for f in features}
+            sem_checked = sem_supported = 0
 
-        self.repository.export_summary_bundle(cumulative)
-        self.last_failed_entries = failed
+            for plan in plans:
+                feat = feat_by_id[plan.feature_id]
+                asset, _critic = assemble_final_feature_asset(plan, run_report.results)
+                if not asset.feature_name or asset.feature_name == "功能名称":
+                    asset.feature_name = feat.title
+                asset.menu_path = feat.entry_ref or asset.menu_path or feat.feature_id
+                if bc := self.catalog.resolve_menu_breadcrumb(feat.entry_ref, menu_code=str((feat.meta or {}).get("menu_code", "")), entry_title=feat.title):
+                    asset.menu_breadcrumb = bc
+                for v in (asset.agent_metadata or {}).get("semantic_verdicts") or ():
+                    if isinstance(v, dict) and str(v.get("rule_id") or "").strip().upper() != "SRS_BODY":
+                        sem_checked += 1
+                        if v.get("verdict") == "SUPPORTED":
+                            sem_supported += 1
+                try:
+                    self.repository.persist_incremental(asset, cumulative)
+                    delivered.append(asset)
+                    logger.info("✓ 完成: [%s] 交付完成: %d 规则, %d 用例", feat.title, len(asset.business_rules), len(asset.test_cases))
+                except DeliveryRejected as exc:
+                    failed.append(feat.feature_id)
+                    logger.warning("✗ [%s] 未通过门禁，已隔离至 %s: %s", feat.title, exc.draft_file, exc)
 
-        summary_payload = {
-            "engine": "v5-task-first",
-            "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "project_root": self.project_root,
-            "client_root": self.client_root,
-            "budget_profile": self.budget_profile.profile_name,
-            "mode": self.mode,
-            "features_total": len(plans),
-            "features_passed": len(delivered),
-            "features_failed": len(failed),
-            "failed_features": failed,
-            "task_counts": run_report.counts,
-            "elapsed_seconds": run_report.elapsed_seconds,
-            "telemetry": telemetry.summary() if hasattr(telemetry, "summary") else {},
-        }
-        atomic_write_json(os.path.join(self.output_dir, "run_summary.json"), summary_payload)
-        return delivered
+            self.repository.export_summary_bundle(cumulative)
+            self.last_failed_entries = failed
+
+            summary_payload = {
+                "engine": "v5-task-first",
+                "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "project_root": self.project_root,
+                "client_root": self.client_root,
+                "budget_profile": self.budget_profile.profile_name,
+                "mode": self.mode,
+                "features_total": len(plans),
+                "features_passed": len(delivered),
+                "features_failed": len(failed),
+                "failed_features": failed,
+                "task_counts": run_report.counts,
+                "elapsed_seconds": run_report.elapsed_seconds,
+                "quality": {
+                    "semantic_checked_rules": sem_checked,
+                    "semantic_supported_rules": sem_supported,
+                    "semantic_verified_ratio": round(sem_supported / sem_checked, 4) if sem_checked else None,
+                },
+                "telemetry": telemetry.summary() if hasattr(telemetry, "summary") else {},
+            }
+            atomic_write_json(os.path.join(self.output_dir, "run_summary.json"), summary_payload)
+            return delivered
+        finally:
+            pkg_logger.removeHandler(file_handler)
+            file_handler.close()
+            pkg_logger.setLevel(prev_level)
 
 
 __all__ = [

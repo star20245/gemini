@@ -1,4 +1,4 @@
-"""Unified configuration models: PipelineConfig, ProjectConfig (.casebuilder.yml), and ModelBudgetProfile."""
+"""Unified v5 configuration models: PipelineConfig, ProjectConfig (.casebuilder.yml), and ModelBudgetProfile."""
 from __future__ import annotations
 
 import hashlib
@@ -35,18 +35,6 @@ class BackendSlicingSection(LLMBaseModel):
     xml_vendor_suffixes: List[str] = Field(default_factory=list)
     noise_methods: List[str] = Field(default_factory=list)
     max_slice_nodes: Optional[int] = None
-    max_prompt_slice_chars: Optional[int] = None
-    max_single_snippet_chars: Optional[int] = None
-
-
-class ProgressivePolicy(LLMBaseModel):
-    """Single source of truth for 0-LLM physical task planning limits and unit concurrency."""
-
-    enabled: bool = True
-    max_routes_per_unit: int = Field(default=6, ge=1)
-    max_unit_exec_chars: int = Field(default=22_000, ge=4_000)
-    max_unit_workers: int = Field(default=4, ge=1)
-    unit_backend_budget_ceiling: int = Field(default=32_000, ge=4_000)
 
 
 def _coerce_budget_profile(value: Any) -> Any:
@@ -81,7 +69,6 @@ class ProjectConfig(LLMBaseModel):
     project: ProjectSection = Field(default_factory=ProjectSection)
     routing: RoutingSection = Field(default_factory=RoutingSection)
     backend_slicing: BackendSlicingSection = Field(default_factory=BackendSlicingSection)
-    progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)
     budget: ModelBudgetProfile = Field(default_factory=ModelBudgetProfile)
 
     @field_validator("budget", mode="before")
@@ -141,7 +128,7 @@ def load_project_config(
 
 
 class PipelineConfig(BaseModel):
-    """Typed runtime configuration shared across ContextBuilder, Pipeline, and CLI."""
+    """Typed runtime configuration shared across TaskEngine, AuditRunner, and CLI."""
 
     project_root: str = "."
     client_dir: Optional[str] = None
@@ -149,9 +136,10 @@ class PipelineConfig(BaseModel):
     profile_path: Optional[str] = None
     auto_index: bool = True
     mode: str = "full"  # full | srs
-    max_steps: int = 5
-    max_critic_retries: int = 1
     semantic_critic: str = "strict"  # strict | warn | off
+    explore_turns: Optional[int] = None
+    repair_turns: Optional[int] = None
+    format_retries: Optional[int] = None
     include_patterns: Optional[List[str]] = None
     exclude_patterns: Optional[List[str]] = None
     only_menu: bool = False
@@ -160,4 +148,3 @@ class PipelineConfig(BaseModel):
     context_file: Optional[str] = None
     include_user_rules: Optional[bool] = None
     include_flowchart: bool = False
-    progressive: ProgressivePolicy = Field(default_factory=ProgressivePolicy)

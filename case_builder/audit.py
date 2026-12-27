@@ -1,4 +1,4 @@
-"""Zero-LLM offline repository health audit, v5 0-read Token cost pre-estimation, baseline diff, and golden suite."""
+"""Zero-LLM, zero-source-render v5 offline repository health audit, pre-run Token estimator, baseline diff, and golden suite."""
 from __future__ import annotations
 
 import collections
@@ -14,22 +14,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
-from .agent.planner import ExecutionPlanner
 from .budget import ModelBudgetProfile
-from .config import PipelineConfig, load_project_config
-from .context.builder import ContextBuilder
+from .config import load_project_config
 from .context.catalog import load_catalog
-from .context.progressive import dedup_exec_chars
 from .manifest import (
     ManifestLoader,
     ManifestValidator,
-    has_manifest_v3,
     resolve_v3_client_root,
     resolve_v3_project_root,
 )
 from .planner import TaskPlanner
 from .utils import atomic_write_json
-from .workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
+from .workspace import GraphStore, PathNormalizer, RepoIndex
 
 _CTRL_RE = re.compile(r"controller\.(?:java|kt|cs|py|go|ts|js)$", re.I)
 _WEIGHT = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
@@ -43,23 +39,17 @@ class AuditMetrics(BaseModel):
     zero_call_entries: int = 0
     matched_be_entries: int = 0
     matched_unique_routes: int = 0
-    entries_with_tables: int = 0
-    total_unique_tables: int = 0
     unique_dict_codes: int = 0
     active_ui_actions: int = 0
     commented_ui_actions: int = 0
     unique_permissions: int = 0
     max_call_tree_nodes: int = 0
-    max_prompt_slice_chars: int = 0
     total_planned_tasks: int = 0
     max_task_routes: int = 0
-    max_task_exec_chars: int = 0
-    controller_survival_rate: float = 1.0
     unmatched_calls_total: int = 0
     param_prefix_unmatched_calls: int = 0
     unmatched_prefix_counts: Dict[str, int] = Field(default_factory=dict)
     anomaly_counts: Dict[str, int] = Field(default_factory=dict)
-    # v5 Task-First 0-read DAG topology & pre-run Token cost estimates
     light_page_features: int = 0
     light_page_ratio: float = 0.0
     max_task_frontend_tokens: int = 0
@@ -124,16 +114,6 @@ def _matches_ignored_prefix(path: str, prefixes: List[str]) -> bool:
     return False
 
 
-def _evaluate_controller_survival(slices: List[BackendSlice], formatted: str) -> Tuple[bool, bool]:
-    headers = [
-        f"#### `{it.name}` ({it.file_path}:{it.start_line}-{it.end_line})"
-        for s in slices if s.matched
-        for it in s.call_tree
-        if it.code_snippet and not (it.file_path.endswith(".xml") or it.kind in ("xml_mapper", "sql_mapper")) and it.depth <= 1
-    ]
-    return (False, True) if not headers else (True, any(h in formatted for h in headers))
-
-
 def _build_clusters(metrics: AuditMetrics, records: List[Dict[str, Any]]) -> List[RootCauseCluster]:
     clusters: List[RootCauseCluster] = []
 
@@ -143,36 +123,26 @@ def _build_clusters(metrics: AuditMetrics, records: List[Dict[str, Any]]) -> Lis
             impact_score=max(1, aff) * _WEIGHT.get(sev, 1), affected_entries=aff, summary=summary, samples=samples[:3],
         ))
 
-    stale_index = metrics.backend_controller_files >= 5 and metrics.registered_routes <= 2
-    if stale_index:
+    if metrics.backend_controller_files >= 5 and metrics.registered_routes <= 2:
         _add("INV02_STALE_OR_MISSING_INDEX", "INV-02", "HIGH", max(1, metrics.total_entries),
              f"后端存在 {metrics.backend_controller_files} 个 Controller，但仅索引 {metrics.registered_routes} 条路由。", [])
     if metrics.total_entries == 0 and metrics.registered_routes >= 3:
         _add("INV00_ZERO_CLIENT_ENTRIES", "INV-00", "HIGH", metrics.registered_routes,
-             f"后端已索引 {metrics.registered_routes} 条路由，但前端入口为 0。", [])
+             f"后端已索引 {metrics.registered_routes} 条路由，但前端功能数为 0。", [])
     if metrics.param_prefix_unmatched_calls >= 2:
         _add("INV01_PARAM_PREFIX_URL", "INV-01", "HIGH", metrics.param_prefix_unmatched_calls,
              f"检测到 {metrics.param_prefix_unmatched_calls} 次未匹配接口以 `{{param}}` 开头。", [])
-    if metrics.max_call_tree_nodes > 60 or metrics.max_prompt_slice_chars > 36000:
+    if metrics.max_call_tree_nodes > 60:
         _add("INV04_FANOUT_OVERFLOW", "INV-04", "MEDIUM", 1,
-             f"后端切片超过预算警戒线：最大调用树 {metrics.max_call_tree_nodes} 节点，最大切片 {metrics.max_prompt_slice_chars} 字符。", [])
-    if metrics.controller_survival_rate < 0.90:
-        _add("INV04_CONTROLLER_STARVATION", "INV-04", "HIGH", 1,
-             f"核心 Controller/Service 留存率仅 {metrics.controller_survival_rate:.0%}。", [])
+             f"后端调用树超过扇出警戒线：最大调用树 {metrics.max_call_tree_nodes} 节点。", [])
 
-    for code, sev in (
-        ("ANOMALY_MANIFEST_DRIFT", "HIGH"),
-        ("ANOMALY_ZERO_API", "HIGH"),
-        ("ANOMALY_PARTIAL_API_LOSS", "HIGH"),
-    ):
-        cnt = metrics.anomaly_counts.get(code, 0)
-        if cnt > 0:
-            samps = [
-                SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=r["anomaly_messages"].get(code, code))
-                for r in records if code in r.get("anomaly_codes", ())
-            ]
-            eff_sev = sev if (code == "ANOMALY_MANIFEST_DRIFT" or cnt >= 2) else "MEDIUM"
-            _add(f"INV05_{code}", "INV-05", eff_sev, cnt, f"全仓共 {cnt} 个入口触发 `{code}`。", samps)
+    cnt = metrics.anomaly_counts.get("ANOMALY_MANIFEST_DRIFT", 0)
+    if cnt > 0:
+        samps = [
+            SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=r["anomaly_messages"].get("ANOMALY_MANIFEST_DRIFT", "ANOMALY_MANIFEST_DRIFT"))
+            for r in records if "ANOMALY_MANIFEST_DRIFT" in r.get("anomaly_codes", ())
+        ]
+        _add("INV05_ANOMALY_MANIFEST_DRIFT", "INV-05", "HIGH", cnt, f"全仓共 {cnt} 个功能触发 `ANOMALY_MANIFEST_DRIFT`。", samps)
 
     clusters.sort(key=lambda c: (-c.impact_score, c.cluster_id))
     return clusters
@@ -183,8 +153,6 @@ def compare_audit_reports(
     current: AuditReport,
     *,
     max_call_tree_nodes: int = 60,
-    max_prompt_slice_chars: int = 36000,
-    min_controller_survival: float = 0.90,
     max_metrics: Optional[Dict[str, int]] = None,
 ) -> AuditDiffReport:
     b, c = baseline.metrics, current.metrics
@@ -192,14 +160,13 @@ def compare_audit_reports(
     improvements: List[str] = []
 
     for fname, lbl in [
-        ("matched_be_entries", "命中后端路由入口数"),
+        ("matched_be_entries", "命中后端路由功能数"),
         ("matched_unique_routes", "命中去重后端路由数"),
-        ("entries_with_tables", "成功抽表入口数"),
-        ("total_unique_tables", "抽取去重数据表总数"),
         ("unique_dict_codes", "提取去重字典编码数"),
         ("active_ui_actions", "活跃 UI 按钮数"),
         ("commented_ui_actions", "已注释 UI 按钮数"),
         ("unique_permissions", "提取去重权限标识数"),
+        ("total_planned_tasks", "规划任务数"),
     ]:
         bv, cv = getattr(b, fname), getattr(c, fname)
         if cv < bv:
@@ -209,15 +176,10 @@ def compare_audit_reports(
 
     if c.max_call_tree_nodes > max(b.max_call_tree_nodes, max_call_tree_nodes):
         regressions.append(MetricRegression(metric="max_call_tree_nodes", before=b.max_call_tree_nodes, after=c.max_call_tree_nodes, reason=f"最大调用树节点超限: {c.max_call_tree_nodes}"))
-    if c.max_prompt_slice_chars > max(b.max_prompt_slice_chars, max_prompt_slice_chars):
-        regressions.append(MetricRegression(metric="max_prompt_slice_chars", before=b.max_prompt_slice_chars, after=c.max_prompt_slice_chars, reason=f"最大 Prompt 切片超限: {c.max_prompt_slice_chars}"))
-    if c.controller_survival_rate < min(b.controller_survival_rate, min_controller_survival):
-        regressions.append(MetricRegression(metric="controller_survival_rate", before=b.controller_survival_rate, after=c.controller_survival_rate, reason=f"核心代码留存率下降: {c.controller_survival_rate:.0%}"))
 
-    for code in ("ANOMALY_MANIFEST_DRIFT", "ANOMALY_ZERO_API", "ANOMALY_PARTIAL_API_LOSS"):
-        bv, cv = b.anomaly_counts.get(code, 0), c.anomaly_counts.get(code, 0)
-        if cv > bv:
-            regressions.append(MetricRegression(metric=f"anomaly:{code}", before=bv, after=cv, reason=f"高危异常 `{code}` 增加: {bv} -> {cv}"))
+    bv_d, cv_d = b.anomaly_counts.get("ANOMALY_MANIFEST_DRIFT", 0), c.anomaly_counts.get("ANOMALY_MANIFEST_DRIFT", 0)
+    if cv_d > bv_d:
+        regressions.append(MetricRegression(metric="anomaly:ANOMALY_MANIFEST_DRIFT", before=bv_d, after=cv_d, reason=f"高危异常 `ANOMALY_MANIFEST_DRIFT` 增加: {bv_d} -> {cv_d}"))
 
     for mk, ub in (max_metrics or {}).items():
         if ub is not None and hasattr(c, mk) and isinstance(cv := getattr(c, mk), (int, float)) and cv > int(ub):
@@ -230,7 +192,7 @@ def compare_audit_reports(
 
 class AuditRunner:
     @staticmethod
-    def run_v3(
+    def run(
         project_root: str,
         *,
         client_dir: Optional[str] = None,
@@ -411,147 +373,6 @@ class AuditRunner:
         )
 
     @staticmethod
-    def run(
-        project_root: str,
-        *,
-        client_dir: Optional[str] = None,
-        include_patterns: Optional[List[str]] = None,
-        exclude_patterns: Optional[List[str]] = None,
-        only_menu: bool = False,
-        dict_file: Optional[str] = None,
-        context_file: Optional[str] = None,
-        profile_path: Optional[str] = None,
-        budget_profile: Optional[ModelBudgetProfile] = None,
-    ) -> AuditReport:
-        proj_root_v3 = resolve_v3_project_root(project_root)
-        proj_cfg_v3, _ = load_project_config(proj_root_v3, explicit_path=profile_path)
-        cli_root_v3 = resolve_v3_client_root(
-            proj_root_v3,
-            client_dir or proj_cfg_v3.project.client_dir,
-            manifest_path=proj_cfg_v3.project.manifest_path,
-        )
-        if has_manifest_v3(cli_root_v3, manifest_path=proj_cfg_v3.project.manifest_path):
-            return AuditRunner.run_v3(
-                project_root,
-                client_dir=client_dir,
-                include_patterns=include_patterns,
-                exclude_patterns=exclude_patterns,
-                only_menu=only_menu,
-                dict_file=dict_file,
-                context_file=context_file,
-                profile_path=profile_path,
-                budget_profile=budget_profile,
-            )
-
-        cfg = PipelineConfig(
-            project_root=project_root, client_dir=client_dir, auto_index=False,
-            include_patterns=include_patterns, exclude_patterns=exclude_patterns,
-            only_menu=only_menu, dict_file=dict_file, context_file=context_file, profile_path=profile_path,
-        )
-        builder = ContextBuilder(cfg)
-        planner = ExecutionPlanner(builder.progressive_policy)
-        entries, routes = builder.scan_entries(), builder.registered_routes
-        ignored_pfxs = list(builder.project_config.routing.ignore_unmatched_prefixes)
-
-        anomalies = collections.Counter()
-        matched_routes, all_tables, all_dicts, all_perms = set(), set(), set(), set()
-        active_actions_seen, commented_actions_seen = set(), set()
-        zero_calls = matched_be = with_tables = max_nodes = max_chars = core_tot = core_surv = unmatched_tot = param_unmatched = 0
-        total_planned_tasks = max_task_routes = max_task_exec_chars = 0
-        unmatched_seg1: Dict[str, set] = collections.defaultdict(set)
-        records: List[Dict[str, Any]] = []
-        max_single = builder.formatter.max_single_snippet_chars
-
-        with builder.graph_store.db_session():
-            for e in entries:
-                facts = builder.extract_page_facts(e)
-                ui, calls, slices, sigs = facts.ui_rules, facts.network_calls, facts.backend_slices, facts.anomalies
-                acodes, amsgs = set(), {}
-                for s in sigs:
-                    anomalies[s.code] += 1
-                    acodes.add(s.code)
-                    amsgs[s.code] = s.message
-                if not calls:
-                    zero_calls += 1
-                all_dicts.update(ContextBuilder.collect_dict_codes(ui))
-                all_perms.update(p.strip() for p in (ui.permissions or []) if p and p.strip())
-                for act in (ui.actions or []):
-                    aname = (act.name or "").strip()
-                    if not aname:
-                        continue
-                    if act.status == "commented":
-                        commented_actions_seen.add((e.entry_id, aname, act.source_file, act.source_line))
-                    elif act.status == "active":
-                        active_actions_seen.add((e.entry_id, aname, act.container.strip(), act.widget_tag.strip()))
-
-                mslices = [s for s in slices if s.matched]
-                if mslices:
-                    matched_be += 1
-                etables = set()
-                for s in mslices:
-                    matched_routes.add(s.route_id or s.route_name)
-                    for t in s.table_schemas:
-                        if t.table_name:
-                            etables.add(t.table_name.lower())
-                            all_tables.add(t.table_name.lower())
-                if etables:
-                    with_tables += 1
-
-                plan = planner.plan(facts, builder.projector)
-                total_planned_tasks += len(plan.units)
-                for unit in plan.units:
-                    u_slices = [facts.route_index[rid] for rid in unit.route_ids if rid in facts.route_index]
-                    u_matched = [s for s in u_slices if s.matched]
-                    max_task_routes = max(max_task_routes, len(u_slices))
-                    max_task_exec_chars = max(max_task_exec_chars, dedup_exec_chars(u_slices, max_single=max_single))
-                    for s in u_matched:
-                        max_nodes = max(max_nodes, len(s.call_tree))
-                    u_budget = builder.projector.estimate_dynamic_backend_budget(u_slices)
-                    fmt, _, _, _ = builder.formatter.format_backend_slices_detailed(u_slices, max_slice_chars=u_budget)
-                    max_chars = max(max_chars, len(fmt))
-                    has_cb, surv_cb = _evaluate_controller_survival(u_matched, fmt)
-                    if has_cb:
-                        core_tot += 1
-                        core_surv += int(surv_cb)
-
-                for s in slices:
-                    if not s.matched:
-                        up = s.route_path or ""
-                        if _matches_ignored_prefix(up, ignored_pfxs):
-                            continue
-                        unmatched_tot += 1
-                        if up.lstrip("/").startswith("{param}"):
-                            param_unmatched += 1
-                        elif (segs := [seg for seg in up.strip().split("/") if seg]) and segs[0] != "{param}":
-                            unmatched_seg1[f"/{segs[0]}/*"].add(e.component_path or e.route_path or e.entry_title)
-
-                records.append({
-                    "entry_title": e.entry_title, "route_path": e.route_path, "component_path": e.component_path,
-                    "anomaly_codes": acodes, "anomaly_messages": amsgs,
-                })
-
-        ctrl_cnt = sum(1 for f in builder.repo_index.all_files() if _CTRL_RE.search(f.name_lower))
-        metrics = AuditMetrics(
-            total_entries=len(entries), registered_routes=len(routes), backend_controller_files=ctrl_cnt,
-            zero_call_entries=zero_calls, matched_be_entries=matched_be, matched_unique_routes=len(matched_routes),
-            entries_with_tables=with_tables, total_unique_tables=len(all_tables), unique_dict_codes=len(all_dicts),
-            active_ui_actions=len(active_actions_seen), commented_ui_actions=len(commented_actions_seen),
-            unique_permissions=len(all_perms),
-            max_call_tree_nodes=max_nodes, max_prompt_slice_chars=max_chars,
-            total_planned_tasks=total_planned_tasks, max_task_routes=max_task_routes, max_task_exec_chars=max_task_exec_chars,
-            controller_survival_rate=round(core_surv / core_tot, 4) if core_tot > 0 else 1.0,
-            unmatched_calls_total=unmatched_tot, param_prefix_unmatched_calls=param_unmatched,
-            unmatched_prefix_counts=dict(sorted(((k, len(v)) for k, v in unmatched_seg1.items()), key=lambda kv: (-kv[1], kv[0]))[:20]),
-            anomaly_counts=dict(anomalies),
-        )
-        return AuditReport(
-            project_root=builder.project_root, client_root=builder.client_root,
-            generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
-            dialect_profile_used=builder.profile_source_path, metrics=metrics,
-            clusters=_build_clusters(metrics, records),
-        )
-
-    @staticmethod
     def save_report(report: AuditReport, output_path: str) -> str:
         return atomic_write_json(output_path, report.model_dump())
 
@@ -564,10 +385,10 @@ class AuditRunner:
     def format_console_summary(report: AuditReport, diff: Optional[AuditDiffReport] = None) -> str:
         m = report.metrics
         lines = [
-            "\n==================== Code2Req 全仓离线体检报告 ====================",
+            "\n==================== Code2Req v5 全仓离线体检报告 ====================",
             f"工程目录: {report.project_root} | 前端: {report.client_root} | 配置: {report.dialect_profile_used or '(默认)'} | 预算档位: {report.budget_profile_name}",
             f"功能数: {m.total_entries} | 注册路由: {m.registered_routes} | 字典: {m.unique_dict_codes} | 零接口: {m.zero_call_entries}",
-            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 规划任务: {m.total_planned_tasks} (单任务<= {m.max_task_routes} 路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
+            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 规划任务: {m.total_planned_tasks} (单任务<= {m.max_task_routes} 路由)",
         ]
         if m.est_total_tokens_baseline > 0:
             lines.append(
@@ -586,7 +407,7 @@ class AuditRunner:
             lines.append(f"基线对比: {diff.summary}")
             lines.extend(f"  + {imp}" for imp in diff.improvements)
             lines.extend(f"  - [REGRESSION] {reg.reason}" for reg in diff.regressions)
-        lines.append("===================================================================\n")
+        lines.append("======================================================================\n")
         return "\n".join(lines)
 
 
@@ -633,8 +454,6 @@ def run_golden_suite(golden_root: str) -> Tuple[bool, Dict[str, Dict[str, Any]]]
             AuditReport(project_root=name, client_root=name, generated_at="expected", metrics=AuditMetrics(**exp.get("min_metrics", {}))),
             report,
             max_call_tree_nodes=int(exp.get("max_call_tree_nodes", 60)),
-            max_prompt_slice_chars=int(exp.get("max_prompt_slice_chars", 36000)),
-            min_controller_survival=float(exp.get("min_controller_survival", 0.90)),
             max_metrics=exp.get("max_metrics"),
         )
         all_passed = all_passed and diff.passed

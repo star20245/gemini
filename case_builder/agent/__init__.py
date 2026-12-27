@@ -1,44 +1,53 @@
-"""Clean Agent runtime: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, L2 Stages, and L1 FeatureRunner."""
+"""v5 Task-First Agent runtime: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, AgentLoop, and stateless Task executors."""
 from .critic import CriticFinding, CriticReport, run_rule_lint, verify_asset
-from .gate import VerificationGate, apply_verification_tiers, compute_verification_tiers
+from .executors import (
+    TaskExecutionRuntime,
+    assemble_final_feature_asset,
+    build_task_executor,
+    compute_case_budget,
+    deduplicate_tables,
+    rewrite_br_refs,
+    rewrite_br_refs_recursive,
+    run_analyze,
+    run_reduce,
+    run_testcase,
+)
+from .gate import VerificationGate, apply_verification_tiers, compute_verification_tiers, extract_issue_signatures
 from .ledger import SourceLedger
-from .loop import AgentLoop, GateResult, LoopResult
-from .merger import AssetMerger
-from .models import ExecutionPlan, UnitSrsResult
-from .planner import ExecutionPlanner
-from .runner import FeatureRunner, ProgressivePlanCallback
-from .stage1 import SrsSynthesizer
-from .stage2 import TestCaseSynthesizer, compute_case_budget
+from .loop import AgentLoop, GateResult, LoopResult, extract_turn_tokens
 from .tools import LocalCodeGraphToolkit, ToolRegistry, ToolResult, ToolSpec
 from .verifier import RuleEvidenceItem, RuleSemanticVerdict, SemanticEvidenceVerifier, SemanticVerificationResult
 
 __all__ = [
     "AgentLoop",
-    "AssetMerger",
     "CriticFinding",
     "CriticReport",
-    "ExecutionPlan",
-    "ExecutionPlanner",
-    "FeatureRunner",
     "GateResult",
     "LocalCodeGraphToolkit",
     "LoopResult",
-    "ProgressivePlanCallback",
     "RuleEvidenceItem",
     "RuleSemanticVerdict",
     "SemanticEvidenceVerifier",
     "SemanticVerificationResult",
     "SourceLedger",
-    "SrsSynthesizer",
-    "TestCaseSynthesizer",
+    "TaskExecutionRuntime",
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",
-    "UnitSrsResult",
     "VerificationGate",
     "apply_verification_tiers",
+    "assemble_final_feature_asset",
+    "build_task_executor",
     "compute_case_budget",
     "compute_verification_tiers",
+    "deduplicate_tables",
+    "extract_issue_signatures",
+    "extract_turn_tokens",
+    "rewrite_br_refs",
+    "rewrite_br_refs_recursive",
+    "run_analyze",
+    "run_reduce",
     "run_rule_lint",
+    "run_testcase",
     "verify_asset",
 ]

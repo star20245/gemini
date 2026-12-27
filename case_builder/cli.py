@@ -1,4 +1,4 @@
-"""Minimal 5-command CLI: scan | build | all | export | audit."""
+"""Minimal 5-command v5 CLI: scan | build | all | export | audit."""
 from __future__ import annotations
 
 import argparse
@@ -9,10 +9,8 @@ from typing import Optional, Sequence
 
 from .audit import AuditRunner, compare_audit_reports, run_golden_suite
 from .budget import BUDGET_PRESETS, ModelBudgetProfile
-from .config import PipelineConfig, ProgressivePolicy, load_project_config
+from .config import PipelineConfig
 from .llm import UniversalOpenAICompatibleProvider
-from .manifest import has_manifest_v3, resolve_v3_client_root, resolve_v3_project_root
-from .pipeline import PipelineOrchestrator
 from .scheduler import TaskEngine
 
 DEFAULT_PROJECT = os.environ.get("CODEGRAPH_PROJECT", ".")
@@ -62,11 +60,11 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
 
 def _make_filter_parser(include_changed_since: bool = True) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--include", default=None, help="仅保留路径或标题命中关键字的入口 (逗号分隔)")
-    p.add_argument("--exclude", default=None, help="排除命中关键字的入口 (逗号分隔)")
-    p.add_argument("--only-menu", action="store_true", default=False, help="仅保留命中已加载菜单树的入口")
+    p.add_argument("--include", default=None, help="仅保留路径、标题或 feature_id 命中关键字的功能 (逗号分隔)")
+    p.add_argument("--exclude", default=None, help="排除命中关键字的功能 (逗号分隔)")
+    p.add_argument("--only-menu", action="store_true", default=False, help="仅保留命中已加载菜单树的功能")
     if include_changed_since:
-        p.add_argument("--changed-since", default=None, help="仅处理相对指定 Git ref 有变更影响的入口")
+        p.add_argument("--changed-since", default=None, help="仅处理相对指定 Git ref 有变更影响的功能")
     return p
 
 
@@ -78,15 +76,12 @@ def _make_build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key", default=d_key, help="大模型 API Key")
     p.add_argument("--mode", choices=["full", "srs"], default="full", help="full (SRS+用例) | srs (仅需求规格)")
     p.add_argument("--no-auto-index", action="store_true", default=False, help="禁用自动 codegraph init")
-    p.add_argument("--explore-turns", type=int, default=None, help="v5 有缺口 Task 最大只读探索轮数 (默认按预算档位 2)")
-    p.add_argument("--repair-turns", type=int, default=None, help="v5 门禁驳回最大自愈轮数 (默认按预算档位 1)")
-    p.add_argument("--format-retries", type=int, default=None, help="v5 JSON/Schema 格式容错重试次数 (默认 1)")
-    p.add_argument("--max-steps", type=int, default=5, help="兼容旧版参数 (v5 请改用 --explore-turns/--repair-turns)")
-    p.add_argument("--max-critic-retries", type=int, default=1, help="兼容旧版参数 (v5 请改用 --repair-turns)")
+    p.add_argument("--explore-turns", type=int, default=None, help="有缺口 Task 最大只读探索轮数 (默认按预算档位 2)")
+    p.add_argument("--repair-turns", type=int, default=None, help="门禁驳回最大自愈轮数 (默认按预算档位 1)")
+    p.add_argument("--format-retries", type=int, default=None, help="JSON/Schema 格式容错重试次数 (默认 1)")
     p.add_argument("--semantic-critic", choices=["strict", "warn", "off"], default="strict", help="Tier-2 语义盲审模式")
-    p.add_argument("--resume", action="store_true", default=False, help="断点续跑")
+    p.add_argument("--resume", action="store_true", default=False, help="Task 级内容寻址断点续跑")
     p.add_argument("--workers", type=int, default=3, help="全局单层调度并发线程数")
-    p.add_argument("--max-unit-workers", type=int, default=None, help="兼容旧版参数")
     p.add_argument("--no-user-rules", action="store_true", default=False, help="隔离 ~/.casebuilder/rules/*.yml")
     p.add_argument("--include-flowchart", action="store_true", default=False, help="在 SRS 子用例中生成 Mermaid 流程图 (默认关闭)")
     return p
@@ -99,20 +94,20 @@ def build_parser() -> argparse.ArgumentParser:
     flt_audit = _make_filter_parser(include_changed_since=False)
     bld_opts = _make_build_parser()
 
-    parser = argparse.ArgumentParser(description="Code2Req: CodeGraph 驱动的需求规格与测试用例构建系统", parents=[root_common])
+    parser = argparse.ArgumentParser(description="Code2Req v5: Task-First 需求规格与测试用例构建系统", parents=[root_common])
     sub = parser.add_subparsers(dest="command", help="子命令: scan | build | all | export | audit")
 
-    sub.add_parser("scan", parents=[sub_common, flt_full], help="纯本地扫描前端业务入口")
+    sub.add_parser("scan", parents=[sub_common, flt_full], help="纯本地扫描 Manifest v3 业务功能")
 
-    p_build = sub.add_parser("build", parents=[sub_common, flt_full, bld_opts], help="构建单个业务入口")
-    p_build.add_argument("--entry", required=True, help="入口标题、feature_id 或路由关键字")
+    p_build = sub.add_parser("build", parents=[sub_common, flt_full, bld_opts], help="构建单个业务功能")
+    p_build.add_argument("--entry", required=True, help="功能标题、feature_id 或入口关键字")
 
-    p_all = sub.add_parser("all", parents=[sub_common, flt_full, bld_opts], help="批量构建全部或前 N 个入口")
-    p_all.add_argument("--limit", type=int, default=None, help="限制最大处理入口数")
+    p_all = sub.add_parser("all", parents=[sub_common, flt_full, bld_opts], help="批量构建全部或前 N 个功能")
+    p_all.add_argument("--limit", type=int, default=None, help="限制最大处理功能数")
 
     sub.add_parser("export", parents=[sub_common], help="纯离线重新导出 Markdown/JSON/CSV 交付包")
 
-    p_audit = sub.add_parser("audit", parents=[sub_common, flt_audit], help="离线全仓体检、Token 预估与黄金基准门禁")
+    p_audit = sub.add_parser("audit", parents=[sub_common, flt_audit], help="离线全仓体检、跑前 Token 预估与黄金基准门禁")
     p_audit.add_argument("--baseline", default=None, help="历史基线 audit_report.json")
     p_audit.add_argument("--golden-dir", default=None, help="脱敏黄金基准目录")
     p_audit.add_argument("--fail-on-regression", action="store_true", default=False, help="发生退化或 HIGH 告警时以退出码 1 失败")
@@ -172,19 +167,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         UniversalOpenAICompatibleProvider(base_url=args.base_url, api_key=args.api_key, model_name=args.model)
         if is_build else None
     )
-    prog_kwargs = {}
-    raw_unit_workers = getattr(args, "max_unit_workers", None)
-    if raw_unit_workers is not None:
-        prog_kwargs["max_unit_workers"] = max(1, int(raw_unit_workers))
-    progressive = ProgressivePolicy(**prog_kwargs)
     cfg = PipelineConfig(
         project_root=args.project, client_dir=args.client_dir,
         output_dir=args.output, profile_path=args.profile,
         auto_index=(is_build and not getattr(args, "no_auto_index", False)),
         mode=getattr(args, "mode", "full"),
-        max_steps=getattr(args, "max_steps", 5),
-        max_critic_retries=getattr(args, "max_critic_retries", 1),
         semantic_critic=getattr(args, "semantic_critic", "strict"),
+        explore_turns=getattr(args, "explore_turns", None),
+        repair_turns=getattr(args, "repair_turns", None),
+        format_retries=getattr(args, "format_retries", None),
         include_patterns=_split_csv(getattr(args, "include", None)),
         exclude_patterns=_split_csv(getattr(args, "exclude", None)),
         only_menu=getattr(args, "only_menu", False),
@@ -192,55 +183,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         dict_file=args.dict_file, context_file=args.context_file,
         include_user_rules=False if getattr(args, "no_user_rules", False) else None,
         include_flowchart=bool(getattr(args, "include_flowchart", False)),
-        progressive=progressive,
     )
-
-    proj_v3 = resolve_v3_project_root(args.project)
-    proj_cfg_v3, _ = load_project_config(proj_v3, explicit_path=args.profile)
-    cli_v3 = resolve_v3_client_root(proj_v3, args.client_dir or proj_cfg_v3.project.client_dir, manifest_path=proj_cfg_v3.project.manifest_path)
-
-    if has_manifest_v3(cli_v3, manifest_path=proj_cfg_v3.project.manifest_path):
-        engine = TaskEngine(
-            cfg,
-            model_provider=provider,
-            budget_profile=budget_override,
-            explore_turns=getattr(args, "explore_turns", None),
-            repair_turns=getattr(args, "repair_turns", None),
-            format_retries=getattr(args, "format_retries", None),
-        )
-        if args.command == "scan":
-            features = engine.scan_features()
-            print(f"\n[Scan v5] {engine.project_root} (前端: {engine.client_root}) 共发现 {len(features)} 个功能:")
-            print("-" * 100)
-            for i, f in enumerate(features, 1):
-                print(f"{i:<4} | {f.feature_id:<24} | {f.title:<24} | scopes={len(f.scopes):<3} | {f.entry_ref}")
-            print("-" * 100)
-        elif args.command == "build":
-            engine.run_pipeline(target_entry_id=args.entry, resume=args.resume, workers=args.workers)
-        elif args.command == "all":
-            engine.run_pipeline(max_entries=args.limit, resume=args.resume, workers=args.workers)
-        elif args.command == "export":
-            engine.reexport_assets()
-        if is_build and engine.last_failed_entries:
-            sys.exit(1)
-        return
-
-    orch = PipelineOrchestrator(cfg, model_provider=provider)
+    engine = TaskEngine(cfg, model_provider=provider, budget_profile=budget_override)
     if args.command == "scan":
-        entries = orch.scan_entries()
-        print(f"\n[Scan] {orch.project_root} (前端: {orch.client_root}) 共发现 {len(entries)} 个入口:")
+        features = engine.scan_features()
+        print(f"\n[Scan v5] {engine.project_root} (前端: {engine.client_root}) 共发现 {len(features)} 个功能:")
         print("-" * 100)
-        for i, e in enumerate(entries, 1):
-            print(f"{i:<4} | {e.entry_title:<28} | {e.route_path:<30} | {e.component_path}")
+        for i, f in enumerate(features, 1):
+            print(f"{i:<4} | {f.feature_id:<24} | {f.title:<24} | scopes={len(f.scopes):<3} | {f.entry_ref}")
         print("-" * 100)
     elif args.command == "build":
-        orch.run_pipeline(target_entry_id=args.entry, resume=args.resume, workers=args.workers)
+        engine.run_pipeline(target_entry_id=args.entry, resume=args.resume, workers=args.workers)
     elif args.command == "all":
-        orch.run_pipeline(max_entries=args.limit, resume=args.resume, workers=args.workers)
+        engine.run_pipeline(max_entries=args.limit, resume=args.resume, workers=args.workers)
     elif args.command == "export":
-        orch.reexport_assets()
+        engine.reexport_assets()
 
-    if is_build and orch.last_failed_entries:
+    if is_build and engine.last_failed_entries:
         sys.exit(1)
 
 
