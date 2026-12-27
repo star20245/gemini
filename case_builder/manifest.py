@@ -66,6 +66,58 @@ def has_manifest_v3(client_root: str, manifest_path: Optional[str] = None) -> bo
     return bool(resolve_manifest_v3_paths(client_root, manifest_path=manifest_path))
 
 
+def resolve_v3_project_root(raw_root: str) -> str:
+    """Resolve project root, descending one level if `raw_root` is a thin workspace wrapper."""
+    raw_abs = os.path.abspath(raw_root or ".")
+    markers = (".codegraph/codegraph.db", ".casebuilder.yml", "pom.xml", "build.gradle", "pyproject.toml", "package.json")
+    if any(os.path.isfile(os.path.join(raw_abs, m)) for m in markers) or has_manifest_v3(raw_abs):
+        return raw_abs
+    if os.path.isdir(raw_abs):
+        cands: List[Tuple[int, str, str]] = []
+        for item in sorted(os.listdir(raw_abs)):
+            sub = os.path.join(raw_abs, item)
+            if not os.path.isdir(sub) or item.startswith("."):
+                continue
+            if has_manifest_v3(sub) or os.path.isfile(os.path.join(sub, ".codegraph", "codegraph.db")):
+                cands.append((0, item, sub))
+            elif any(os.path.isfile(os.path.join(sub, m)) for m in markers[1:]):
+                cands.append((1, item, sub))
+        if len(cands) == 1:
+            return cands[0][2]
+        if cands and sum(1 for c in cands if c[0] == 0) == 1:
+            return next(c[2] for c in cands if c[0] == 0)
+    return raw_abs
+
+
+def resolve_v3_client_root(
+    project_root: str,
+    client_dir: Optional[str] = None,
+    *,
+    manifest_path: Optional[str] = None,
+) -> str:
+    """Resolve client root prioritizing explicit `client_dir` and `.casebuilder/manifest[.json]` location."""
+    proj_abs = os.path.abspath(project_root)
+    if client_dir:
+        cand = client_dir if os.path.isabs(client_dir) else os.path.join(proj_abs, client_dir)
+        if os.path.isdir(cand):
+            if not has_manifest_v3(cand, manifest_path=manifest_path) and has_manifest_v3(proj_abs, manifest_path=manifest_path):
+                return proj_abs
+            return os.path.abspath(cand)
+    if has_manifest_v3(proj_abs, manifest_path=manifest_path):
+        return proj_abs
+    if os.path.isdir(proj_abs):
+        for item in sorted(os.listdir(proj_abs)):
+            sub = os.path.join(proj_abs, item)
+            if os.path.isdir(sub) and item.endswith(("-vue", "-web", "-frontend", "-ui", "-client")):
+                if has_manifest_v3(sub, manifest_path=manifest_path):
+                    return sub
+        for cand_name in ("vue", "frontend", "client", "web", "ui", "src/client"):
+            sub = os.path.join(proj_abs, cand_name)
+            if os.path.isdir(sub) and has_manifest_v3(sub, manifest_path=manifest_path):
+                return sub
+    return proj_abs
+
+
 def extract_handler_symbol(handler: str) -> str:
     """Extract base identifier from a handler expression (e.g. `this.handleSave(row)` -> `handleSave`)."""
     raw = (handler or "").strip()
@@ -656,4 +708,6 @@ __all__ = [
     "extract_handler_symbol",
     "has_manifest_v3",
     "resolve_manifest_v3_paths",
+    "resolve_v3_client_root",
+    "resolve_v3_project_root",
 ]

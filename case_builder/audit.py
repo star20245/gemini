@@ -1,9 +1,10 @@
-"""Zero-LLM offline repository health audit, baseline regression diff, and golden fixture suite."""
+"""Zero-LLM offline repository health audit, v5 0-read Token cost pre-estimation, baseline diff, and golden suite."""
 from __future__ import annotations
 
 import collections
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -14,14 +15,25 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from .agent.planner import ExecutionPlanner
-from .config import PipelineConfig
+from .budget import ModelBudgetProfile
+from .config import PipelineConfig, load_project_config
 from .context.builder import ContextBuilder
+from .context.catalog import load_catalog
 from .context.progressive import dedup_exec_chars
+from .manifest import (
+    ManifestLoader,
+    ManifestValidator,
+    has_manifest_v3,
+    resolve_v3_client_root,
+    resolve_v3_project_root,
+)
+from .planner import TaskPlanner
 from .utils import atomic_write_json
-from .workspace import BackendSlice
+from .workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
 
 _CTRL_RE = re.compile(r"controller\.(?:java|kt|cs|py|go|ts|js)$", re.I)
 _WEIGHT = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
+_RETRY_OVERHEAD_RATIO = 0.15
 
 
 class AuditMetrics(BaseModel):
@@ -47,6 +59,16 @@ class AuditMetrics(BaseModel):
     param_prefix_unmatched_calls: int = 0
     unmatched_prefix_counts: Dict[str, int] = Field(default_factory=dict)
     anomaly_counts: Dict[str, int] = Field(default_factory=dict)
+    # v5 Task-First 0-read DAG topology & pre-run Token cost estimates
+    light_page_features: int = 0
+    light_page_ratio: float = 0.0
+    max_task_frontend_tokens: int = 0
+    max_task_backend_tokens: int = 0
+    max_task_output_tokens: int = 0
+    est_input_tokens_baseline: int = 0
+    est_output_tokens_baseline: int = 0
+    est_total_tokens_baseline: int = 0
+    est_total_tokens_with_retry: int = 0
 
 
 class SampleEvidence(BaseModel):
@@ -67,11 +89,12 @@ class RootCauseCluster(BaseModel):
 
 
 class AuditReport(BaseModel):
-    schema_version: str = "2.0"
+    schema_version: str = "3.0"
     project_root: str
     client_root: str
     generated_at: str
     dialect_profile_used: Optional[str] = None
+    budget_profile_name: str = "standard-32k"
     metrics: AuditMetrics
     clusters: List[RootCauseCluster] = Field(default_factory=list)
 
@@ -207,6 +230,187 @@ def compare_audit_reports(
 
 class AuditRunner:
     @staticmethod
+    def run_v3(
+        project_root: str,
+        *,
+        client_dir: Optional[str] = None,
+        include_patterns: Optional[List[str]] = None,
+        exclude_patterns: Optional[List[str]] = None,
+        only_menu: bool = False,
+        dict_file: Optional[str] = None,
+        context_file: Optional[str] = None,
+        profile_path: Optional[str] = None,
+        budget_profile: Optional[ModelBudgetProfile] = None,
+        include_testcases: bool = True,
+    ) -> AuditReport:
+        """Zero-source-render v5 Manifest v3 offline health audit + DAG topology + pre-run Token cost estimator."""
+        proj_root = resolve_v3_project_root(project_root)
+        proj_cfg, cfg_src = load_project_config(proj_root, explicit_path=profile_path)
+        eff_client_dir = client_dir or proj_cfg.project.client_dir
+        cli_root = resolve_v3_client_root(proj_root, eff_client_dir, manifest_path=proj_cfg.project.manifest_path)
+        profile = budget_profile or proj_cfg.budget
+
+        repo_index = RepoIndex(proj_root, extra_ignore_patterns=proj_cfg.project.ignore_path_patterns)
+        client_index = repo_index if os.path.abspath(cli_root) == os.path.abspath(proj_root) else RepoIndex(cli_root)
+        normalizer = PathNormalizer(
+            global_prefixes=proj_cfg.routing.gateway_prefixes,
+            context_paths=proj_cfg.routing.context_paths,
+            strip_suffixes=proj_cfg.routing.strip_suffixes,
+        )
+        graph_store = GraphStore(proj_root, auto_index=False, repo_index=repo_index, project_config=proj_cfg)
+        catalog = load_catalog(proj_root, dict_file=dict_file, context_file=context_file, repo_index=repo_index)
+        loader = ManifestLoader(manifest_path=proj_cfg.project.manifest_path)
+        manifest, _ = loader.load(cli_root)
+        features = list(manifest.features) if manifest is not None else []
+
+        inc = include_patterns if include_patterns is not None else proj_cfg.project.include_patterns
+        exc = exclude_patterns if exclude_patterns is not None else proj_cfg.project.exclude_patterns
+        if inc:
+            features = [f for f in features if any(p in f.entry_ref or p in f.title or p in f.feature_id for p in inc)]
+        if exc:
+            features = [f for f in features if not any(p in f.entry_ref or p in f.title or p in f.feature_id for p in exc)]
+        if only_menu and catalog.menus:
+            features = [
+                f for f in features
+                if catalog.match_menu_node(f.entry_ref, menu_code=str((f.meta or {}).get("menu_code", "")), entry_title=f.title) is not None
+            ]
+
+        validator = ManifestValidator(normalizer=normalizer)
+        planner = TaskPlanner(
+            project_root=proj_root,
+            client_root=cli_root,
+            graph_store=graph_store,
+            normalizer=normalizer,
+            budget_profile=profile,
+            repo_index=repo_index,
+            client_index=client_index,
+        )
+        routes = graph_store.get_all_routes()
+        ignored_pfxs = list(proj_cfg.routing.ignore_unmatched_prefixes)
+
+        anomalies: collections.Counter[str] = collections.Counter()
+        matched_routes, all_dicts, all_perms = set(), set(), set()
+        active_actions_seen, commented_actions_seen = set(), set()
+        zero_calls = matched_be = max_nodes = total_planned_tasks = max_task_routes = 0
+        light_features = max_fe_tok = max_be_tok = max_out_tok = 0
+        unmatched_tot = param_unmatched = 0
+        est_in_base = est_out_base = 0
+        unmatched_seg1: Dict[str, set] = collections.defaultdict(set)
+        records: List[Dict[str, Any]] = []
+
+        with graph_store.db_session():
+            for feat in features:
+                acodes: set[str] = set()
+                amsgs: Dict[str, str] = {}
+                drift_issues = validator.validate_feature(cli_root, feat)
+                if drift_issues:
+                    anomalies["ANOMALY_MANIFEST_DRIFT"] += 1
+                    acodes.add("ANOMALY_MANIFEST_DRIFT")
+                    amsgs["ANOMALY_MANIFEST_DRIFT"] = "; ".join(drift_issues[:3])
+
+                all_dicts.update(d for d in feat.dict_codes if d)
+                all_perms.update(p for p in feat.effective_permissions() if p)
+                for sc in feat.scopes:
+                    for act in sc.actions:
+                        if act.status == "commented":
+                            commented_actions_seen.add((feat.feature_id, act.name, act.file, act.line))
+                        elif act.status == "active":
+                            active_actions_seen.add((feat.feature_id, act.name, act.position, act.widget_tag))
+
+                plan = planner.plan_feature(feat, include_testcases=include_testcases, hash_mode="stat")
+                total_planned_tasks += len(plan.analyze_tasks)
+                if plan.is_light_page:
+                    light_features += 1
+
+                all_targets = plan.reduce_task.reduce.all_targets if plan.reduce_task.reduce else []
+                if not all_targets:
+                    zero_calls += 1
+                matched_targets = [t for t in all_targets if t.matched]
+                if matched_targets:
+                    matched_be += 1
+                for t in matched_targets:
+                    matched_routes.add(t.target_id or t.display_endpoint)
+                    meta = graph_store.query_call_tree_meta(t.target_id, target_kind=t.target_kind, lang=t.language)
+                    max_nodes = max(max_nodes, len(meta.nodes))
+                for t in all_targets:
+                    if not t.matched:
+                        up = t.path or ""
+                        if _matches_ignored_prefix(up, ignored_pfxs):
+                            continue
+                        unmatched_tot += 1
+                        if up.lstrip("/").startswith("{param}"):
+                            param_unmatched += 1
+                        elif (segs := [seg for seg in up.strip().split("/") if seg]) and segs[0] != "{param}":
+                            unmatched_seg1[f"/{segs[0]}/*"].add(feat.primary_file or feat.entry_ref or feat.title)
+
+                for at in plan.analyze_tasks:
+                    ap = at.analyze
+                    if ap is None:
+                        continue
+                    max_task_routes = max(max_task_routes, len(ap.targets))
+                    max_fe_tok = max(max_fe_tok, ap.est_frontend_tokens)
+                    max_be_tok = max(max_be_tok, ap.est_backend_tokens)
+                    max_out_tok = max(max_out_tok, ap.est_output_tokens)
+                    t_in = profile.fixed_scaffold_tokens + min(ap.est_frontend_tokens, profile.max_frontend_tokens) + min(ap.est_backend_tokens, profile.max_backend_tokens)
+                    est_in_base += t_in
+                    est_out_base += ap.est_output_tokens
+                    est_in_base += min(profile.verifier_batch_tokens, max(800, ap.est_backend_tokens // 3 + 600))
+                    est_out_base += 400
+
+                for tct in plan.testcase_tasks:
+                    est_in_base += 1_000 if plan.is_light_page else 2_200
+                    est_out_base += max(800, min(3_000, tct.est_tokens // 2))
+
+                records.append({
+                    "entry_title": feat.title,
+                    "route_path": feat.entry_ref,
+                    "component_path": feat.primary_file,
+                    "anomaly_codes": acodes,
+                    "anomaly_messages": amsgs,
+                })
+
+        total_base = est_in_base + est_out_base
+        total_retry = math.ceil(total_base * (1.0 + _RETRY_OVERHEAD_RATIO))
+        ctrl_cnt = sum(1 for f in repo_index.all_files() if _CTRL_RE.search(f.name_lower))
+        metrics = AuditMetrics(
+            total_entries=len(features),
+            registered_routes=len(routes),
+            backend_controller_files=ctrl_cnt,
+            zero_call_entries=zero_calls,
+            matched_be_entries=matched_be,
+            matched_unique_routes=len(matched_routes),
+            unique_dict_codes=len(all_dicts),
+            active_ui_actions=len(active_actions_seen),
+            commented_ui_actions=len(commented_actions_seen),
+            unique_permissions=len(all_perms),
+            max_call_tree_nodes=max_nodes,
+            total_planned_tasks=total_planned_tasks,
+            max_task_routes=max_task_routes,
+            unmatched_calls_total=unmatched_tot,
+            param_prefix_unmatched_calls=param_unmatched,
+            unmatched_prefix_counts=dict(sorted(((k, len(v)) for k, v in unmatched_seg1.items()), key=lambda kv: (-kv[1], kv[0]))[:20]),
+            anomaly_counts=dict(anomalies),
+            light_page_features=light_features,
+            light_page_ratio=round(light_features / len(features), 4) if features else 0.0,
+            max_task_frontend_tokens=max_fe_tok,
+            max_task_backend_tokens=max_be_tok,
+            max_task_output_tokens=max_out_tok,
+            est_input_tokens_baseline=est_in_base,
+            est_output_tokens_baseline=est_out_base,
+            est_total_tokens_baseline=total_base,
+            est_total_tokens_with_retry=total_retry,
+        )
+        return AuditReport(
+            project_root=proj_root,
+            client_root=cli_root,
+            generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
+            dialect_profile_used=cfg_src,
+            budget_profile_name=profile.profile_name,
+            metrics=metrics,
+            clusters=_build_clusters(metrics, records),
+        )
+
+    @staticmethod
     def run(
         project_root: str,
         *,
@@ -217,7 +421,28 @@ class AuditRunner:
         dict_file: Optional[str] = None,
         context_file: Optional[str] = None,
         profile_path: Optional[str] = None,
+        budget_profile: Optional[ModelBudgetProfile] = None,
     ) -> AuditReport:
+        proj_root_v3 = resolve_v3_project_root(project_root)
+        proj_cfg_v3, _ = load_project_config(proj_root_v3, explicit_path=profile_path)
+        cli_root_v3 = resolve_v3_client_root(
+            proj_root_v3,
+            client_dir or proj_cfg_v3.project.client_dir,
+            manifest_path=proj_cfg_v3.project.manifest_path,
+        )
+        if has_manifest_v3(cli_root_v3, manifest_path=proj_cfg_v3.project.manifest_path):
+            return AuditRunner.run_v3(
+                project_root,
+                client_dir=client_dir,
+                include_patterns=include_patterns,
+                exclude_patterns=exclude_patterns,
+                only_menu=only_menu,
+                dict_file=dict_file,
+                context_file=context_file,
+                profile_path=profile_path,
+                budget_profile=budget_profile,
+            )
+
         cfg = PipelineConfig(
             project_root=project_root, client_dir=client_dir, auto_index=False,
             include_patterns=include_patterns, exclude_patterns=exclude_patterns,
@@ -272,7 +497,6 @@ class AuditRunner:
                 if etables:
                     with_tables += 1
 
-                # Same-ruler offline evaluation using 0-LLM ExecutionPlanner tasks
                 plan = planner.plan(facts, builder.projector)
                 total_planned_tasks += len(plan.units)
                 for unit in plan.units:
@@ -341,10 +565,19 @@ class AuditRunner:
         m = report.metrics
         lines = [
             "\n==================== Code2Req 全仓离线体检报告 ====================",
-            f"工程目录: {report.project_root} | 前端: {report.client_root} | 配置: {report.dialect_profile_used or '(默认)'}",
-            f"入口: {m.total_entries} | 注册路由: {m.registered_routes} | 字典: {m.unique_dict_codes} | 零接口: {m.zero_call_entries}",
-            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 规划任务: {m.total_planned_tasks} (单任务<= {m.max_task_routes} 路由 / {m.max_task_exec_chars}c) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
+            f"工程目录: {report.project_root} | 前端: {report.client_root} | 配置: {report.dialect_profile_used or '(默认)'} | 预算档位: {report.budget_profile_name}",
+            f"功能数: {m.total_entries} | 注册路由: {m.registered_routes} | 字典: {m.unique_dict_codes} | 零接口: {m.zero_call_entries}",
+            f"后端命中: {m.matched_be_entries}/{m.total_entries} ({m.matched_unique_routes} 路由) | 规划任务: {m.total_planned_tasks} (单任务<= {m.max_task_routes} 路由) | 抽表: {m.entries_with_tables} 页 ({m.total_unique_tables} 表) | 留存率: {m.controller_survival_rate:.0%}",
         ]
+        if m.est_total_tokens_baseline > 0:
+            lines.append(
+                f"规划拓扑: 轻页 K=1 占比 {m.light_page_features}/{m.total_entries} ({m.light_page_ratio:.0%}) | "
+                f"单任务峰值 T_fe={m.max_task_frontend_tokens:,} / T_be={m.max_task_backend_tokens:,} / T_out={m.max_task_output_tokens:,}"
+            )
+            lines.append(
+                f"预计 Token 消耗: 基线 {m.est_total_tokens_baseline:,} (Input {m.est_input_tokens_baseline:,} + Output {m.est_output_tokens_baseline:,}) "
+                f"~ 含 15% 重试上限 {m.est_total_tokens_with_retry:,}"
+            )
         if report.clusters:
             lines.append(f"根因聚类 Top-{min(5, len(report.clusters))}:")
             for idx, cl in enumerate(report.clusters[:5], 1):
@@ -367,12 +600,15 @@ def _materialize_fixture_db(fixture_dir: str) -> None:
     os.makedirs(cg_dir, exist_ok=True)
     conn = sqlite3.connect(os.path.join(cg_dir, "codegraph.db"))
     conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
-    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
     conn.executemany(
         "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [(n["id"], n["kind"], n["name"], n.get("qualified_name", n["name"]), n["file_path"], n.get("language", "java"), n.get("start_line", 1), n.get("end_line", 20)) for n in spec.get("nodes", [])],
     )
-    conn.executemany("INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)", [(e["source"], e["target"], e["kind"]) for e in spec.get("edges", [])])
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [(e["source"], e["target"], e["kind"], json.dumps(e["metadata"]) if isinstance(e.get("metadata"), dict) else e.get("metadata")) for e in spec.get("edges", [])],
+    )
     conn.commit()
     conn.close()
 

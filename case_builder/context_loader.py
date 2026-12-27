@@ -463,7 +463,7 @@ class TaskContextLoader:
         if payload.permissions:
             lines.append("- **权限标识**: " + ", ".join(f"`{p}`" for p in payload.permissions))
         if payload.dict_codes:
-            hint = self.dict_catalog.format_prompt_hints(payload.dict_codes) if (self.dict_catalog is not None and hasattr(self.dict_catalog, "format_prompt_hints")) else ""
+            hint = self.dict_catalog.format_for_prompt(payload.dict_codes) if (self.dict_catalog is not None and hasattr(self.dict_catalog, "format_for_prompt")) else ""
             lines.append(hint if hint else ("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes)))
         return "\n".join(lines) if lines else "- 无锁定接口骨架"
 

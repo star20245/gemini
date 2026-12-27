@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from ..budget import ModelBudgetProfile, truncate_to_token_budget
-from ..context.models import PageFacts, UnitScope
 from ..context.rules import ProjectRule
 from ..entities import FeatureAsset
 from ..llm.provider import IModelProvider
@@ -147,6 +146,7 @@ class VerificationGate:
                 previous_result=previous_sem,
                 changed_rule_ids=changed_rule_ids,
                 recheck_body=recheck_body,
+                budget_profile=self.budget_profile,
             )
             rep.merge(sem.findings)
 
@@ -220,7 +220,7 @@ class VerificationGate:
     @staticmethod
     def evaluate_cases(
         asset: FeatureAsset,
-        scope: Union[UnitScope, PageFacts, Any],
+        scope: Any,
         ledger: SourceLedger,
     ) -> List[CriticFinding]:
         """Strictly read-only Stage-2 test case gate returning only STAGE2_CASES ISSUE findings."""

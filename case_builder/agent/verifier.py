@@ -1,4 +1,4 @@
-"""Tier-2 zero-history semantic blind-review verifier with budget-driven batching and span honesty."""
+"""Tier-2 zero-history semantic blind-review verifier with token-budget batching and span honesty."""
 from __future__ import annotations
 
 import contextvars
@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, Field
 
+from ..budget import ModelBudgetProfile, est_tokens, truncate_to_token_budget
 from ..context.rules import ProjectRule, format_rules_prompt, load_rules, match_rules
 from ..entities import CodeAnchor, FeatureAsset
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
@@ -85,28 +86,20 @@ SEMANTIC_VERIFIER_SYSTEM_PROMPT = """你是一个独立、冷酷的代码实证�
 
 
 class SemanticEvidenceVerifier:
-    """Zero-history, budget-batched semantic evidence verifier."""
+    """Zero-history, token-budget-batched semantic evidence verifier."""
 
     MAX_BATCH_RULES = 10
-    MAX_BATCH_CHARS = 18000
+    MAX_BATCH_TOKENS = 4_500
     MAX_ANCHORS_PER_RULE = 6
     MAX_LINES_PER_RULE = 96
-    BODY_REF_EXCERPT_CHARS = 1200
-
-    @staticmethod
-    def _trim_excerpt_by_lines(text: str, limit: int) -> str:
-        if not text or len(text) <= limit:
-            return text
-        cut = text[:limit]
-        nl = cut.rfind("\n")
-        return cut[:nl] if nl > 0 else cut
+    BODY_REF_EXCERPT_TOKENS = 450
 
     @classmethod
     def _select_body_reference_items(
         cls,
         items: Sequence[RuleEvidenceItem],
         *,
-        max_chars: int = MAX_BATCH_CHARS,
+        max_tokens: int = MAX_BATCH_TOKENS,
     ) -> List[RuleEvidenceItem]:
         """Select bounded cross-file reference excerpts round-robin by anchor file so SRS_BODY sees every file."""
         buckets: Dict[str, List[RuleEvidenceItem]] = {}
@@ -116,23 +109,23 @@ class SemanticEvidenceVerifier:
             buckets.setdefault(fkey, []).append(it)
 
         selected: List[RuleEvidenceItem] = []
-        used_chars = 0
+        used_tokens = 0
         queues = list(buckets.values())
         depth = 0
+        cap = max(600, int(max_tokens))
         while queues:
             next_queues: List[List[RuleEvidenceItem]] = []
             for q in queues:
                 if depth >= len(q):
                     continue
                 it = q[depth]
-                bounded = it.model_copy(
-                    update={"code_excerpt": cls._trim_excerpt_by_lines(it.code_excerpt, cls.BODY_REF_EXCERPT_CHARS)}
-                )
-                cost = len(bounded.anchor_str) + len(bounded.code_excerpt) + 120
-                if selected and used_chars + cost > max_chars:
+                trimmed, _ = truncate_to_token_budget(it.code_excerpt, cls.BODY_REF_EXCERPT_TOKENS)
+                bounded = it.model_copy(update={"code_excerpt": trimmed})
+                cost = est_tokens(bounded.anchor_str) + est_tokens(bounded.code_excerpt) + 40
+                if selected and used_tokens + cost > cap:
                     continue
                 selected.append(bounded)
-                used_chars += cost
+                used_tokens += cost
                 if depth + 1 < len(q):
                     next_queues.append(q)
             queues = next_queues
@@ -187,7 +180,7 @@ class SemanticEvidenceVerifier:
         return items
 
     @staticmethod
-    def _extract_srs_claims(asset: FeatureAsset, max_chars: int = 2500) -> List[Dict[str, Any]]:
+    def _extract_srs_claims(asset: FeatureAsset, max_tokens: int = 900) -> List[Dict[str, Any]]:
         claims: List[Dict[str, Any]] = []
         used = 0
         for uc in asset.sub_use_cases[:6]:
@@ -196,25 +189,33 @@ class SemanticEvidenceVerifier:
                 item["form_fields"] = [f"{f.label}: {f.business_rule}" for f in uc.form_fields[:8] if f.business_rule]
             if uc.buttons:
                 item["buttons"] = [f"{b.name}: {b.logic}" for b in uc.buttons[:6] if b.logic]
-            blen = len(json.dumps(item, ensure_ascii=False))
-            if used + blen > max_chars and claims:
+            btok = est_tokens(json.dumps(item, ensure_ascii=False))
+            if used + btok > max_tokens and claims:
                 break
             claims.append(item)
-            used += blen
+            used += btok
         return claims
 
     @classmethod
-    def _pack_batches(cls, items: List[RuleEvidenceItem]) -> List[List[RuleEvidenceItem]]:
+    def _pack_batches(
+        cls,
+        items: List[RuleEvidenceItem],
+        *,
+        max_rules: Optional[int] = None,
+        max_tokens: Optional[int] = None,
+    ) -> List[List[RuleEvidenceItem]]:
+        rule_cap = max(1, int(cls.MAX_BATCH_RULES if max_rules is None else max_rules))
+        tok_cap = max(400, int(cls.MAX_BATCH_TOKENS if max_tokens is None else max_tokens))
         batches: List[List[RuleEvidenceItem]] = []
         cur: List[RuleEvidenceItem] = []
-        cur_chars = 0
+        cur_tokens = 0
         for it in items:
-            cost = len(it.description) + len(it.code_excerpt) + 160
-            if cur and (len(cur) >= cls.MAX_BATCH_RULES or cur_chars + cost > cls.MAX_BATCH_CHARS):
+            cost = est_tokens(it.description) + est_tokens(it.code_excerpt) + 60
+            if cur and (len(cur) >= rule_cap or cur_tokens + cost > tok_cap):
                 batches.append(cur)
-                cur, cur_chars = [], 0
+                cur, cur_tokens = [], 0
             cur.append(it)
-            cur_chars += cost
+            cur_tokens += cost
         if cur:
             batches.append(cur)
         return batches
@@ -260,6 +261,7 @@ class SemanticEvidenceVerifier:
         previous_result: Optional[SemanticVerificationResult] = None,
         changed_rule_ids: Optional[Set[str]] = None,
         recheck_body: bool = True,
+        budget_profile: Optional[ModelBudgetProfile] = None,
     ) -> SemanticVerificationResult:
         res = SemanticVerificationResult()
         eff_mode = (mode or "strict").strip().lower()
@@ -270,7 +272,9 @@ class SemanticEvidenceVerifier:
         if not items:
             return res
 
-        # Incremental reuse: keep already-SUPPORTED verdicts for unchanged rules
+        batch_max_rules = budget_profile.verifier_batch_max_rules if budget_profile is not None else cls.MAX_BATCH_RULES
+        batch_max_tokens = budget_profile.verifier_batch_tokens if budget_profile is not None else cls.MAX_BATCH_TOKENS
+
         reused_verdicts: Dict[str, RuleSemanticVerdict] = {}
         if previous_result is not None and changed_rule_ids is not None:
             changed_u = {r.strip().upper() for r in changed_rule_ids if r and r.strip()}
@@ -294,7 +298,10 @@ class SemanticEvidenceVerifier:
         judge_rules_block = format_rules_prompt(judge_rules, role="judge")
         res.applied_judge_rules = [r.id for r in judge_rules]
         srs_claims = cls._extract_srs_claims(asset) if need_body_check else []
-        rule_batches = cls._pack_batches(items_to_check) if items_to_check else []
+        rule_batches = (
+            cls._pack_batches(items_to_check, max_rules=batch_max_rules, max_tokens=batch_max_tokens)
+            if items_to_check else []
+        )
         batch0_covers_all = bool(rule_batches and len(rule_batches) == 1 and len(rule_batches[0]) == len(items))
         tasks: List[Tuple[str, List[RuleEvidenceItem], bool, bool]] = []
         if srs_claims and batch0_covers_all:
@@ -303,7 +310,7 @@ class SemanticEvidenceVerifier:
             for b_idx, batch in enumerate(rule_batches):
                 tasks.append((f"{b_idx + 1}/{len(rule_batches)}", batch, False, False))
             if srs_claims:
-                body_refs = cls._select_body_reference_items(items)
+                body_refs = cls._select_body_reference_items(items, max_tokens=batch_max_tokens)
                 if body_refs:
                     tasks.append(("body", body_refs, True, True))
         item_by_id = {it.rule_id.upper(): it for it in items}
@@ -330,7 +337,7 @@ class SemanticEvidenceVerifier:
                     {
                         "rule_id": it.rule_id,
                         "code_anchor": it.anchor_str,
-                        "code_excerpt": cls._trim_excerpt_by_lines(it.code_excerpt, cls.BODY_REF_EXCERPT_CHARS),
+                        "code_excerpt": truncate_to_token_budget(it.code_excerpt, cls.BODY_REF_EXCERPT_TOKENS)[0],
                     }
                     for it in batch
                 ]
@@ -339,7 +346,7 @@ class SemanticEvidenceVerifier:
             if include_body and srs_claims:
                 payload["srs_claims"] = srs_claims
                 if supplemental_context:
-                    payload["supplemental_context"] = supplemental_context[:2500]
+                    payload["supplemental_context"] = truncate_to_token_budget(supplemental_context, 900)[0]
             user_prompt = json.dumps(payload, ensure_ascii=False)
             with llm_call_stage("SEMANTIC"):
                 turn = provider.chat_turn(
@@ -375,11 +382,10 @@ class SemanticEvidenceVerifier:
                     if effort is None:
                         logger.warning("[SemanticVerifier] 批次 %s 首轮异常，自动降思考重试: %s", label, exc)
 
-            # Still failed after reasoning_effort="none" retry: split mixed rules+body, then bisect rules
             if include_body and not body_only and srs_claims:
                 rv, rf = _execute_resilient(f"{label}:rules", batch, body_only=False, include_body=False)
                 bv, bf = _execute_resilient(
-                    f"{label}:body", cls._select_body_reference_items(items), body_only=True, include_body=True
+                    f"{label}:body", cls._select_body_reference_items(items, max_tokens=batch_max_tokens), body_only=True, include_body=True
                 )
                 return rv + bv, rf + bf
             if not body_only and len(batch) > 1:
@@ -420,7 +426,6 @@ class SemanticEvidenceVerifier:
                     seen_rule_ids.add(rid_u)
                     all_verdicts.append(v)
 
-        # Backfill any omitted rule_id cleanly
         for it in items:
             if it.rule_id.upper() not in seen_rule_ids:
                 res.omitted_count += 1
@@ -453,7 +458,7 @@ class SemanticEvidenceVerifier:
                     message=f"[规则 {v.rule_id} 语义矛盾] {v.reason}" + (f" (源码: {v.evidence_quote[:160]})" if v.evidence_quote else ""),
                 ))
                 if it := item_by_id.get(rid_u):
-                    res.contradicted_excerpts[v.rule_id] = f"// [{it.rule_id}] {it.anchor_str}\n{it.code_excerpt[:1000]}"
+                    res.contradicted_excerpts[v.rule_id] = f"// [{it.rule_id}] {it.anchor_str}\n{truncate_to_token_budget(it.code_excerpt, 360)[0]}"
             else:
                 res.unverifiable_count += 1
                 if v.unsupported_clauses:
