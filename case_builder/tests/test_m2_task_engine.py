@@ -7,20 +7,24 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from case_builder.budget import ModelBudgetProfile
 from case_builder.context_loader import TaskContextLoader
-from case_builder.manifest import ManifestV3
+from case_builder.entities import TableSchemaEntity
+from case_builder.manifest import FeatureSpec, ManifestV3, ScopeSpec
 from case_builder.planner import TaskPlanner
 from case_builder.scheduler import TaskScheduler
 from case_builder.tasks import (
     AnalyzePayload,
     FeatureDagPlan,
     ReducePayload,
+    ResolvedTarget,
     TaskResult,
     TaskSpec,
     TestCasePayload,
 )
-from case_builder.workspace import GraphStore, RepoIndex
+from case_builder.workspace import BackendSlice, CallTreeNode, GraphStore, ISchemaExtractor, RepoIndex
 
 
 def _build_m2_fixture_repo(tmp_path: Path) -> tuple[Path, ManifestV3, RepoIndex, GraphStore]:
@@ -203,6 +207,27 @@ def test_m2_planner_zero_source_read_light_merge_and_lightest_primary_split(tmp_
     primaries = [t for t in p_heavy_3.analyze_tasks if t.analyze.is_primary_ui]
     assert len(primaries) == 1 and primaries[0].analyze.est_backend_tokens == 120
 
+    # P2-2: Empty-shell feature under tiny output_split_threshold (<500) still yields 1 fallback AnalyzeTask
+    empty_feat = FeatureSpec(feature_id="empty_shell", title="空壳功能", scopes=[ScopeSpec(scope_id="empty_s", title="空区块")])
+    tiny_out_prof = ModelBudgetProfile(max_output_tokens=1_024, output_split_ratio=0.20)
+    empty_plan = TaskPlanner(
+        project_root=str(repo), client_root=str(repo), graph_store=store, budget_profile=tiny_out_prof, repo_index=ridx, client_index=ridx,
+    ).plan_feature(empty_feat, hash_mode="stat")
+    assert len(empty_plan.analyze_tasks) == 1
+    assert empty_plan.reduce_task.deps == [empty_plan.analyze_tasks[0].task_id]
+
+    # FeatureDagPlan validator rejects empty analyze_tasks=[]
+    with pytest.raises(ValueError, match="至少必须包含 1 个 AnalyzeTask"):
+        FeatureDagPlan(
+            feature_id="bad",
+            title="Bad",
+            analyze_tasks=[],
+            reduce_task=TaskSpec(
+                task_id="bad::reduce", feature_id="bad", kind="reduce", input_hash="h",
+                reduce=ReducePayload(feature_id="bad", feature_title="Bad"),
+            ),
+        )
+
     # Content-addressed hash invalidates ONLY the feature whose file changed
     h1_light = planner.plan_feature(manifest.features[0], hash_mode="content").analyze_tasks[0].input_hash
     h1_heavy = planner.plan_feature(manifest.features[1], hash_mode="content").analyze_tasks[0].input_hash
@@ -219,15 +244,39 @@ def test_m2_planner_zero_source_read_light_merge_and_lightest_primary_split(tmp_
 
 def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(tmp_path: Path):
     repo, manifest, ridx, store = _build_m2_fixture_repo(tmp_path)
+
+    # Attach a stub ISchemaExtractor so slices carry static table_schemas (P1-1 regression)
+    class _StaticTableExtractor(ISchemaExtractor):
+        def enrich_slice(self, bslice: BackendSlice, *, project_root, repo_index, project_config, controller_file=""):
+            if bslice.route_id == "r:h1":
+                bslice.table_schemas.append(TableSchemaEntity(
+                    table_name="sys_channel", entity_name="ChannelEntity", primary_key="id",
+                    key_columns=["id", "name"], constraints="name NOT NULL", source_anchor="mapper/ChannelMapper.xml",
+                ))
+            elif bslice.route_id == "r:h2":
+                bslice.table_schemas.extend([
+                    TableSchemaEntity(
+                        table_name="SYS_CHANNEL", key_columns=["status"],
+                        constraints="status IN (0,1)", source_anchor="entity/Channel.java",
+                    ),
+                    TableSchemaEntity(
+                        table_name="sys_channel_log", entity_name="ChannelLog", primary_key="log_id",
+                        key_columns=["log_id", "channel_id"], source_anchor="mapper/LogMapper.xml",
+                    ),
+                ])
+
+    schema_store = GraphStore(
+        str(repo), auto_index=False, repo_index=ridx, schema_extractors=[_StaticTableExtractor()],
+    )
     profile = ModelBudgetProfile(max_routes_per_task=2, split_backend_tokens=1_600, max_backend_tokens=2_500)
     planner = TaskPlanner(
-        project_root=str(repo), client_root=str(repo), graph_store=store, budget_profile=profile, repo_index=ridx, client_index=ridx,
+        project_root=str(repo), client_root=str(repo), graph_store=schema_store, budget_profile=profile, repo_index=ridx, client_index=ridx,
     )
     p_heavy = planner.plan_feature(manifest.features[1])
     heavy_task = next(t for t in p_heavy.analyze_tasks if not t.analyze.is_primary_ui)
 
     loader = TaskContextLoader(
-        project_root=str(repo), client_root=str(repo), graph_store=store, repo_index=ridx, client_index=ridx, budget_profile=profile,
+        project_root=str(repo), client_root=str(repo), graph_store=schema_store, repo_index=ridx, client_index=ridx, budget_profile=profile,
     )
     ctx = loader.load_analyze_context(heavy_task)
 
@@ -246,6 +295,14 @@ def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(t
     assert ctx.user_prompt.count("int s_1 = 1;") == 1
     assert ctx.backend_unread_count == 0
 
+    # P1-1: Static ORM/DDL table_schemas are deduplicated across slices and rendered into backend_text
+    assert "静态物理表结构定义" in ctx.backend_text
+    assert ctx.backend_text.count("`sys_channel`") == 1
+    assert "ChannelEntity" in ctx.backend_text
+    assert "id, name, status" in ctx.backend_text
+    assert "name NOT NULL; status IN (0,1)" in ctx.backend_text
+    assert "`sys_channel_log`" in ctx.backend_text
+
     # When max_backend_tokens is too small to inline sharedCore, chains honestly mark it unread (NOT dangling shared ref)
     (repo / "backend" / "HeavyCtrl.java").write_text(
         "\n".join(f"    String heavy_payload_line_{i} = \"abcdefghijklmnopqrstuvwxyz_0123456789_padding\";" for i in range(1, 61)) + "\n",
@@ -257,7 +314,6 @@ def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(t
         encoding="utf-8",
         newline="\n",
     )
-    # Use a fresh GraphStore so updated snippets are read from disk
     fresh_store = GraphStore(str(repo), auto_index=False, repo_index=RepoIndex(str(repo)), schema_extractors=[])
     tight_be_loader = TaskContextLoader(
         project_root=str(repo),
@@ -300,6 +356,50 @@ def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(t
     s_t, e_t = ctx_trunc.observed_ranges["src/pages/HeavyPage.tsx"][0]
     assert s_t == 1 and 1 <= e_t < 199
     assert f"{e_t + 1}:" not in ctx_trunc.frontend_text
+
+
+def test_m2_context_loader_normalizes_zero_line_nodes_without_false_unread(tmp_path: Path, monkeypatch):
+    """P1-2 regression: CallTreeNode with start_line=0/end_line=0 uses canonical _node_key and never emits duplicate unread markers."""
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+    zero_slice = BackendSlice(
+        matched=True,
+        route_id="r:zero",
+        route_method="POST",
+        route_path="/zero/save",
+        call_tree=[
+            CallTreeNode(
+                node_id="m:zero",
+                kind="method",
+                name="zeroLineHandler",
+                file_path="./backend\\ZeroCtrl.java",
+                start_line=0,
+                end_line=0,
+                depth=0,
+                code_snippet="void zeroLineHandler() { return; }",
+            )
+        ],
+    )
+    monkeypatch.setattr(store, "slice_by_route", lambda *_a, **_kw: zero_slice)
+
+    loader = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx)
+    task = TaskSpec(
+        task_id="z::analyze::01",
+        feature_id="z",
+        kind="analyze",
+        input_hash="hz",
+        analyze=AnalyzePayload(
+            feature_id="z",
+            feature_title="零行号测试",
+            targets=[ResolvedTarget(target_id="r:zero", target_kind="route", method="POST", path="/zero/save", matched=True, is_write=True)],
+        ),
+    )
+    ctx = loader.load_analyze_context(task)
+    assert "void zeroLineHandler()" in ctx.backend_text
+    assert "[仅索引·未内联源码" not in ctx.backend_text
+    assert ctx.backend_unread_count == 0
+    assert ctx.has_gaps is False
+    assert ctx.observed_ranges["backend/ZeroCtrl.java"] == [(1, 1)]
 
 
 def test_m2_scheduler_ten_task_atomic_resume_short_circuit_and_k1_warm_messages(tmp_path: Path):

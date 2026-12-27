@@ -5,11 +5,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .budget import (
-    ModelBudgetProfile,
-    allocate_token_budget,
-    est_tokens,
-)
+from .budget import ModelBudgetProfile, allocate_token_budget, est_tokens
 from .languages import fence_language_for_path
 from .tasks import AnalyzePayload, ResolvedTarget, TaskSpec
 from .utils import is_path_within, norm_rel_path
@@ -115,6 +111,14 @@ class TaskContextLoader:
         cur.append((int(s_ln), int(e_ln)))
         observed[norm] = merge_line_spans(cur)
 
+    @staticmethod
+    def _node_key(nd: CallTreeNode) -> Tuple[str, int, int]:
+        """Canonical normalized `(rel_path, start_line, end_line)` key shared across indexing, inlining, and rendering."""
+        fp = norm_rel_path(nd.file_path)
+        s_ln = max(1, int(nd.start_line or 1))
+        e_ln = max(s_ln, int(nd.end_line or s_ln))
+        return fp, s_ln, e_ln
+
     def _safe_client_abs(self, rel_path: str) -> Optional[str]:
         norm = norm_rel_path(rel_path)
         if not norm:
@@ -156,10 +160,10 @@ class TaskContextLoader:
         if not blocks:
             return "本任务无私有前端源码文件。", 0
 
-        needs: Dict[str, int] = {}
-        for key, _, s_ln, sliced in blocks:
-            needs[key] = max(16, sum(est_tokens(f"{s_ln + i}: {ln}") + 1 for i, ln in enumerate(sliced)))
-
+        needs = {
+            key: max(16, sum(est_tokens(f"{s_ln + i}: {ln}") + 1 for i, ln in enumerate(sliced)))
+            for key, _, s_ln, sliced in blocks
+        }
         alloc = allocate_token_budget(needs, self.budget_profile.max_frontend_tokens)
         parts: List[str] = []
         trunc_cnt = 0
@@ -190,28 +194,18 @@ class TaskContextLoader:
         if tgt.target_kind == "route":
             return self.graph_store.slice_by_route(
                 {
-                    "id": tgt.target_id,
-                    "name": tgt.display_endpoint,
-                    "method": tgt.method,
-                    "path": tgt.path,
-                    "file_path": tgt.controller_file,
-                    "start_line": tgt.controller_line,
+                    "id": tgt.target_id, "name": tgt.display_endpoint, "method": tgt.method,
+                    "path": tgt.path, "file_path": tgt.controller_file, "start_line": tgt.controller_line,
                     "language": tgt.language,
                 },
                 max_depth=6,
             )
         return self.graph_store.slice_by_symbol(
             {
-                "target_id": tgt.target_id,
-                "target_kind": tgt.target_kind,
-                "target_name": tgt.path,
-                "target_file": tgt.controller_file,
-                "target_start_line": tgt.controller_line,
-                "target_language": tgt.language,
-                "method": tgt.method,
-                "path": tgt.path,
-                "synthesized_by": tgt.synthesized_by or "cross-tier",
-                "registered_at": tgt.registered_at,
+                "target_id": tgt.target_id, "target_kind": tgt.target_kind, "target_name": tgt.path,
+                "target_file": tgt.controller_file, "target_start_line": tgt.controller_line,
+                "target_language": tgt.language, "method": tgt.method, "path": tgt.path,
+                "synthesized_by": tgt.synthesized_by or "cross-tier", "registered_at": tgt.registered_at,
             },
             max_depth=4,
         )
@@ -224,12 +218,76 @@ class TaskContextLoader:
     def _is_exec_node(nd: CallTreeNode) -> bool:
         return (nd.kind or "").lower() in EXECUTABLE_NODE_KINDS and not TaskContextLoader._is_xml_node(nd)
 
+    @staticmethod
+    def _format_static_table_schemas(slices: Sequence[BackendSlice], *, token_cap: int) -> str:
+        """Deduplicate and render static ORM/DDL `table_schemas` extracted by `ISchemaExtractor` SPI."""
+        merged: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for bslice in slices:
+            for ts in bslice.table_schemas or ():
+                tname = (getattr(ts, "table_name", "") or "").strip()
+                if not tname:
+                    continue
+                tk = tname.lower()
+                if tk not in merged:
+                    order.append(tk)
+                    merged[tk] = {
+                        "table_name": tname,
+                        "entity_name": (getattr(ts, "entity_name", "") or "").strip(),
+                        "primary_key": (getattr(ts, "primary_key", "") or "").strip(),
+                        "key_columns": list(dict.fromkeys(c.strip() for c in (getattr(ts, "key_columns", None) or ()) if c and c.strip())),
+                        "constraints": (getattr(ts, "constraints", "") or "").strip(),
+                        "source_anchor": norm_rel_path(getattr(ts, "source_anchor", "") or ""),
+                    }
+                else:
+                    rec = merged[tk]
+                    if not rec["entity_name"]:
+                        rec["entity_name"] = (getattr(ts, "entity_name", "") or "").strip()
+                    if not rec["primary_key"]:
+                        rec["primary_key"] = (getattr(ts, "primary_key", "") or "").strip()
+                    for col in getattr(ts, "key_columns", None) or ():
+                        c = (col or "").strip()
+                        if c and c not in rec["key_columns"]:
+                            rec["key_columns"].append(c)
+                    cons = (getattr(ts, "constraints", "") or "").strip()
+                    if cons and cons not in rec["constraints"]:
+                        rec["constraints"] = f"{rec['constraints']}; {cons}".strip("; ")
+                    if not rec["source_anchor"]:
+                        rec["source_anchor"] = norm_rel_path(getattr(ts, "source_anchor", "") or "")
+        if not order:
+            return ""
+
+        cap = max(120, int(token_cap))
+        lines: List[str] = ["#### 静态物理表结构定义（ORM / DDL 实证，`table_schemas` 请原样复用表名与实证列）"]
+        used = est_tokens(lines[0])
+        omitted = 0
+        for tk in order:
+            rec = merged[tk]
+            meta_parts = [
+                f"实体=`{rec['entity_name']}`" if rec["entity_name"] else "",
+                f"主键=`{rec['primary_key']}`" if rec["primary_key"] else "",
+                f"关键列={', '.join(rec['key_columns'][:16])}" if rec["key_columns"] else "",
+                f"约束={rec['constraints']}" if rec["constraints"] else "",
+                f"来源=`{rec['source_anchor']}`" if rec["source_anchor"] else "",
+            ]
+            meta_str = " | ".join(p for p in meta_parts if p)
+            line = f"- `{rec['table_name']}`" + (f" ({meta_str})" if meta_str else "")
+            ltok = est_tokens(line) + 1
+            if len(lines) > 1 and used + ltok > cap:
+                omitted += 1
+                continue
+            lines.append(line)
+            used += ltok
+        if omitted:
+            lines.append(f"- ... (另有 {omitted} 张静态表因预算省略)")
+        return "\n".join(lines)
+
     def _load_backend_section(
         self,
         payload: AnalyzePayload,
         observed: Dict[str, List[Tuple[int, int]]],
     ) -> Tuple[str, List[BackendSlice], int, int, int]:
-        """Lazily slice `payload.targets` and render within `max_backend_tokens` via 3-pass Round-Robin."""
+        """Lazily slice `payload.targets` and render within `max_backend_tokens` via 3-pass Round-Robin + static table schemas."""
         if not payload.targets:
             return "本任务无关联后端接口（纯界面交互任务）。", [], 0, 0, 0
 
@@ -245,8 +303,7 @@ class TaskContextLoader:
             for nd in bslice.call_tree:
                 if not nd.code_snippet or not nd.file_path:
                     continue
-                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
-                node_chain_refs.setdefault(k, set()).add(idx)
+                node_chain_refs.setdefault(self._node_key(nd), set()).add(idx)
 
         shared_keys = {k for k, refs in node_chain_refs.items() if len(refs) >= 2}
         inlined_keys: Set[Tuple[str, int, int]] = set()
@@ -261,10 +318,9 @@ class TaskContextLoader:
 
         def _try_inline(nd: CallTreeNode, dest: List[str]) -> bool:
             nonlocal used_tokens, trunc_cnt
-            fp = norm_rel_path(nd.file_path)
-            s_ln, e_ln = max(1, int(nd.start_line or 1)), max(1, int(nd.end_line or nd.start_line or 1))
+            fp, s_ln, e_ln = self._node_key(nd)
             key = (fp, s_ln, e_ln)
-            if key in inlined_keys or not nd.code_snippet:
+            if not fp or key in inlined_keys or not nd.code_snippet:
                 return False
             lines = nd.code_snippet.splitlines()
             rendered, kept_end, is_trunc = _render_numbered_by_token_budget(
@@ -292,22 +348,20 @@ class TaskContextLoader:
         # Round 1: Entry layer (depth == 0, non-XML, non-shared)
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
-                if nd.depth == 0 and not self._is_xml_node(nd) and k not in shared_keys:
+                if nd.depth == 0 and not self._is_xml_node(nd) and self._node_key(nd) not in shared_keys:
                     _try_inline(nd, chain_blocks[idx])
 
         # Round 2: Core executable methods (depth >= 1, non-XML, non-shared)
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
-                if nd.depth >= 1 and self._is_exec_node(nd) and k not in shared_keys:
+                if nd.depth >= 1 and self._is_exec_node(nd) and self._node_key(nd) not in shared_keys:
                     _try_inline(nd, chain_blocks[idx])
 
         # Round 3: Shared snippets (once) + remaining XML / class schemas
         shared_nodes: Dict[Tuple[str, int, int], CallTreeNode] = {}
         for bslice in slices:
             for nd in bslice.call_tree:
-                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                k = self._node_key(nd)
                 if k in shared_keys and k not in shared_nodes:
                     shared_nodes[k] = nd
         for _, nd in sorted(shared_nodes.items(), key=lambda kv: (0 if self._is_exec_node(kv[1]) else 1, kv[0])):
@@ -315,7 +369,7 @@ class TaskContextLoader:
 
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                k = self._node_key(nd)
                 if k not in shared_keys and k not in inlined_keys:
                     _try_inline(nd, chain_blocks[idx])
 
@@ -330,24 +384,28 @@ class TaskContextLoader:
             body_parts = [hdr, *chain_blocks[idx - 1]]
             seen_chain_refs: Set[Tuple[str, int, int]] = set()
             for nd in bslice.call_tree:
-                fp = norm_rel_path(nd.file_path)
-                k = (fp, int(nd.start_line), int(nd.end_line))
-                if k in seen_chain_refs:
+                k = self._node_key(nd)
+                fp, s_ln, e_ln = k
+                if not fp or k in seen_chain_refs:
                     continue
                 seen_chain_refs.add(k)
                 if k in shared_keys:
                     if k in inlined_keys:
-                        body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`，详见文末共享片段节)")
+                        body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{s_ln}-{e_ln}`，详见文末共享片段节)")
                     elif self._is_exec_node(nd):
                         unread_cnt += 1
-                        body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`)")
+                        body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
                 elif k not in inlined_keys and self._is_exec_node(nd):
                     unread_cnt += 1
-                    body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`)")
+                    body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
             sections.append("\n\n".join(body_parts))
 
         if shared_blocks:
             sections.append("#### 跨链路共享后端片段（仅内联一次）\n\n" + "\n\n".join(shared_blocks))
+
+        schema_cap = min(1_500, max(400, max_be_tok - used_tokens))
+        if schema_block := self._format_static_table_schemas(slices, token_cap=schema_cap):
+            sections.append(schema_block)
 
         return "\n\n".join(sections), slices, trunc_cnt, unread_cnt, unmatched_cnt
 
@@ -384,19 +442,12 @@ class TaskContextLoader:
         if payload.targets:
             lines.append("- **已锁定接口主键 (`api_contracts[].endpoint` 原样复用)**:")
             for t in payload.targets:
-                tag = "源码实证" if t.matched else "契约推演"
-                lines.append(f"  * `{t.display_endpoint}` [{tag}]")
+                lines.append(f"  * `{t.display_endpoint}` [{'源码实证' if t.matched else '契约推演'}]")
         if payload.permissions:
             lines.append("- **权限标识**: " + ", ".join(f"`{p}`" for p in payload.permissions))
         if payload.dict_codes:
-            if self.dict_catalog is not None and hasattr(self.dict_catalog, "format_prompt_hints"):
-                hint = self.dict_catalog.format_prompt_hints(payload.dict_codes)
-                if hint:
-                    lines.append(hint)
-                else:
-                    lines.append("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes))
-            else:
-                lines.append("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes))
+            hint = self.dict_catalog.format_prompt_hints(payload.dict_codes) if (self.dict_catalog is not None and hasattr(self.dict_catalog, "format_prompt_hints")) else ""
+            lines.append(hint if hint else ("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes)))
         return "\n".join(lines) if lines else "- 无锁定接口骨架"
 
     def load_analyze_context(self, task: TaskSpec) -> LoadedTaskContext:
@@ -416,8 +467,7 @@ class TaskContextLoader:
         ]
         if payload.sibling_summaries:
             header_lines.append("- 兄弟任务职责边界（严禁越界编写兄弟任务归属的接口与子用例）:")
-            for sib in payload.sibling_summaries:
-                header_lines.append(f"  * {sib}")
+            header_lines.extend(f"  * {sib}" for sib in payload.sibling_summaries)
 
         prompt_parts = [
             "\n".join(header_lines),

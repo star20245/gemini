@@ -233,6 +233,12 @@ class FeatureDagPlan(LLMBaseModel):
     est_backend_tokens: int = Field(default=0, ge=0)
     est_output_tokens: int = Field(default=0, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_non_empty_analyze_tasks(self) -> "FeatureDagPlan":
+        if not self.analyze_tasks:
+            raise ValueError(f"FeatureDagPlan `{self.feature_id}` 至少必须包含 1 个 AnalyzeTask")
+        return self
+
     def all_tasks(self) -> List[TaskSpec]:
         return [*self.analyze_tasks, self.reduce_task, *self.testcase_tasks]
 
