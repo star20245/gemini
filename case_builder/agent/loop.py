@@ -1,4 +1,4 @@
-"""Generic ReAct state-machine loop (EXPLORE -> DRAFT/PATCH -> GATE -> FIX) with orthogonal turns & circuit breakers."""
+"""Pure v5 ReAct state-machine loop (EXPLORE -> DRAFT/PATCH -> GATE -> FIX) with orthogonal turns & circuit breakers."""
 from __future__ import annotations
 
 import json
@@ -55,14 +55,12 @@ def extract_turn_tokens(turn: Any) -> int:
     usage = getattr(turn, "usage", None)
     if isinstance(usage, dict):
         tot = int(usage.get("total_tokens") or 0)
-        if tot > 0:
-            return tot
-        return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        return tot if tot > 0 else (int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0))
     return 0
 
 
 class AgentLoop:
-    """Single-track ReAct loop with orthogonal turn limits, token tool pool, no-progress early stop, and dual circuit breakers."""
+    """Single-track ReAct loop with orthogonal turn limits, Token tool pool, no-progress early stop, and dual circuit breakers."""
 
     DEFAULT_TRUNCATION_RETRY_PROMPT = "上轮输出因 max_tokens 被截断，请大幅精简各字段描述，重新输出以 `{` 开头的完整合法 JSON。"
 
@@ -73,22 +71,17 @@ class AgentLoop:
         output_schema: Type[BaseModel],
         gate: Callable[[Any, int], GateResult],
         *,
-        explore_turns: Optional[int] = None,
-        repair_turns: Optional[int] = None,
-        format_retries: Optional[int] = None,
+        explore_turns: int = 2,
+        repair_turns: int = 1,
+        format_retries: int = 1,
         budget_profile: Optional[ModelBudgetProfile] = None,
         tool_pool_tokens: Optional[int] = None,
         soft_tool_output_tokens: Optional[int] = None,
         max_llm_calls: Optional[int] = None,
         max_task_total_tokens: Optional[int] = None,
         token_usage_fn: Optional[Callable[[], int]] = None,
-        max_tool_turns: int = 3,
-        max_gate_retries: int = 1,
-        require_initial_tool: bool = False,
         start_with_tools: bool = True,
         max_calls_per_turn: int = 4,
-        max_history_tool_chars: int = 14000,
-        soft_tool_output_chars: int = 1800,
         patch_schema: Optional[Type[BaseModel]] = None,
         patch_merger: Optional[Callable[[Any, Any], Any]] = None,
         can_use_patch: Optional[Callable[[Any], bool]] = None,
@@ -101,17 +94,14 @@ class AgentLoop:
         self.gate = gate
         self.budget_profile = budget_profile
 
-        self.explore_turns = max(0, int(max_tool_turns if explore_turns is None else explore_turns))
-        self.repair_turns = max(0, int(max_gate_retries if repair_turns is None else repair_turns))
-        self._explicit_format_retries = format_retries is not None
-        self.format_retries = max(0, int(1 if format_retries is None else format_retries))
-        self.max_tool_turns = self.explore_turns
-        self.max_gate_retries = self.repair_turns
+        self.explore_turns = max(0, int(explore_turns))
+        self.repair_turns = max(0, int(repair_turns))
+        self.format_retries = max(0, int(format_retries))
 
-        self.tool_pool_tokens: Optional[int] = (
+        self.tool_pool_tokens: int = (
             max(0, int(tool_pool_tokens))
             if tool_pool_tokens is not None
-            else (int(budget_profile.tool_pool_tokens) if budget_profile is not None else None)
+            else (int(budget_profile.tool_pool_tokens) if budget_profile is not None else 6_000)
         )
         self.soft_tool_output_tokens: int = (
             max(100, int(soft_tool_output_tokens))
@@ -130,11 +120,8 @@ class AgentLoop:
         )
         self.token_usage_fn = token_usage_fn
 
-        self.require_initial_tool = require_initial_tool
         self.start_with_tools = start_with_tools
         self.max_calls_per_turn = max_calls_per_turn
-        self.max_history_tool_chars = max(0, int(max_history_tool_chars))
-        self.soft_tool_output_chars = max(200, int(soft_tool_output_chars))
         self.patch_schema = patch_schema
         self.patch_merger = patch_merger
         self.can_use_patch = can_use_patch
@@ -198,16 +185,12 @@ class AgentLoop:
 
         result = LoopResult(messages=messages)
         openai_tools = self.tools.to_openai_tools() if len(self.tools) > 0 else None
-        eff_max_tool_turns = self.explore_turns
+        eff_explore_turns = self.explore_turns
         phase: Literal["EXPLORE", "DRAFT"] = (
-            "EXPLORE"
-            if (openai_tools and eff_max_tool_turns > 0 and self.start_with_tools)
-            else "DRAFT"
+            "EXPLORE" if (openai_tools and eff_explore_turns > 0 and self.start_with_tools) else "DRAFT"
         )
-        max_total_turns = max(3, eff_max_tool_turns + self.repair_turns * 4 + self.format_retries + 3)
-        max_invalid_json_retries = self.format_retries if self._explicit_format_retries else max(2, self.format_retries)
+        max_total_turns = max(3, eff_explore_turns + self.repair_turns * 4 + self.format_retries + 3)
         seen_calls: Set[str] = set()
-        cum_tool_chars = 0
         cum_tool_tokens = 0
         format_retries_used = 0
         patch_active = False
@@ -225,16 +208,11 @@ class AgentLoop:
                 return result
 
             result.steps_taken = turn_no
-            if result.tool_turns >= eff_max_tool_turns:
+            if result.tool_turns >= eff_explore_turns:
                 phase = "DRAFT"
 
             can_tools = phase == "EXPLORE" and openai_tools is not None
-            use_patch = (
-                (not can_tools)
-                and patch_active
-                and self.patch_schema is not None
-                and result.output is not None
-            )
+            use_patch = (not can_tools) and patch_active and self.patch_schema is not None and result.output is not None
             active_schema = self.patch_schema if use_patch else self.output_schema
             stage = "EXPLORE" if can_tools else ("PATCH" if use_patch else "SYNTHESIZE")
             effort_override = "none" if disable_reasoning_next else None
@@ -286,11 +264,7 @@ class AgentLoop:
                             "type": "function",
                             "function": {
                                 "name": c.name,
-                                "arguments": (
-                                    json.dumps(c.arguments, ensure_ascii=False)
-                                    if isinstance(c.arguments, dict)
-                                    else str(c.arguments)
-                                ),
+                                "arguments": json.dumps(c.arguments, ensure_ascii=False) if isinstance(c.arguments, dict) else str(c.arguments),
                             },
                         }
                         for c in turn.tool_calls
@@ -298,12 +272,7 @@ class AgentLoop:
                 })
                 if not can_tools:
                     messages.extend(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "name": tc.name,
-                            "content": "[工具已禁用] 请直接输出以 `{` 开头的合法 JSON。",
-                        }
+                        {"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": "[工具已禁用] 请直接输出以 `{` 开头的合法 JSON。"}
                         for tc in turn.tool_calls
                     )
                     phase = "DRAFT"
@@ -338,7 +307,7 @@ class AgentLoop:
                         result.tool_history.append(f"Step{turn_no}:{tc.name}({tres.normalized_args or tc.arguments})")
                         out = tres.output
 
-                    if self.tool_pool_tokens is not None and self.tool_pool_tokens > 0:
+                    if self.tool_pool_tokens > 0:
                         out_toks = est_tokens(out)
                         if out_toks > self.soft_tool_output_tokens:
                             out, _ = truncate_to_token_budget(
@@ -350,27 +319,12 @@ class AgentLoop:
                         cum_tool_tokens += out_toks
                         if cum_tool_tokens >= self.tool_pool_tokens:
                             pool_exhausted = True
-                    elif (
-                        self.max_history_tool_chars > 0
-                        and cum_tool_chars >= self.max_history_tool_chars
-                        and len(out) > self.soft_tool_output_chars
-                    ):
-                        out = out[: self.soft_tool_output_chars] + "\n... (工具历史已达软预算，本条输出已截断)"
-                    cum_tool_chars += len(out)
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": out,
-                    })
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out})
 
-                if pool_exhausted or result.tool_turns >= eff_max_tool_turns:
+                if pool_exhausted or result.tool_turns >= eff_explore_turns:
                     phase = "DRAFT"
                     reason_txt = "工具探索 Token 池已满" if pool_exhausted else "探索轮次已用尽"
-                    messages.append({
-                        "role": "user",
-                        "content": f"【直接输出模式】{reason_txt}，工具已关闭，请直接输出以 `{{` 开头的完整合法 JSON。",
-                    })
+                    messages.append({"role": "user", "content": f"【直接输出模式】{reason_txt}，工具已关闭，请直接输出以 `{{` 开头的完整合法 JSON。"})
                 continue
 
             if turn.truncated:
@@ -387,12 +341,6 @@ class AgentLoop:
                 continue
 
             if turn.parsed_dict is None:
-                if can_tools and self.require_initial_tool and result.tool_turns == 0 and turn_no < max_total_turns:
-                    messages.extend([
-                        {"role": "assistant", "content": turn.content[:400]},
-                        {"role": "user", "content": "存在高优先级源码盲区，请先调用只读工具核实源码。"},
-                    ])
-                    continue
                 if can_tools:
                     messages.extend([
                         {"role": "assistant", "content": turn.content[:400]},
@@ -402,7 +350,7 @@ class AgentLoop:
                     continue
                 format_retries_used += 1
                 messages.append({"role": "assistant", "content": turn.content[:400]})
-                if format_retries_used > max_invalid_json_retries or turn_no >= max_total_turns:
+                if format_retries_used > self.format_retries or turn_no >= max_total_turns:
                     if use_patch and result.output is not None:
                         return result
                     result.error_message = "响应正文不是合法 JSON 对象"
@@ -490,15 +438,13 @@ class AgentLoop:
                     same_phase = prev_retry_kind == gate_res.retry_kind
                     if cur_sigs == prev_issue_sigs or (same_phase and len(cur_sigs) >= len(prev_issue_sigs)):
                         result.aborted_reason = "NO_PROGRESS_EARLY_STOP"
-                        result.error_message = (
-                            f"门禁修补无进展早停: 错误数未严格减少 ({len(prev_issue_sigs)} -> {len(cur_sigs)})"
-                        )
+                        result.error_message = f"门禁修补无进展早停: 错误数未严格减少 ({len(prev_issue_sigs)} -> {len(cur_sigs)})"
                         logger.warning("[AgentLoop] %s", result.error_message)
                         return result
                 prev_issue_sigs = cur_sigs
                 prev_retry_kind = gate_res.retry_kind
 
-            # Hard rule #2: Dual Circuit Breaker checked before spending another repair turn
+            # Hard rule #2: Dual Circuit Breaker before spending another repair turn
             if cb_reason := self._check_circuit_breaker(result):
                 result.aborted_reason = cb_reason
                 result.error_message = f"触发单 Task 熔断 ({cb_reason}): llm_calls={result.llm_calls}, total_tokens={result.total_tokens}"
@@ -524,8 +470,8 @@ class AgentLoop:
                 and (self.can_use_patch is None or self.can_use_patch(result.output))
             )
             if gate_res.allow_tools and openai_tools is not None:
-                if result.tool_turns >= eff_max_tool_turns:
-                    eff_max_tool_turns += 1
+                if result.tool_turns >= eff_explore_turns:
+                    eff_explore_turns += 1
                 phase = "EXPLORE"
             else:
                 phase = "DRAFT"

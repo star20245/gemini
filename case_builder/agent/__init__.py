@@ -1,5 +1,5 @@
 """v5 Task-First Agent runtime: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, AgentLoop, and stateless Task executors."""
-from .critic import CriticFinding, CriticReport, run_rule_lint, verify_asset
+from .critic import CriticFinding, CriticReport, run_rule_lint, verify_asset, verify_test_cases
 from .executors import (
     TaskExecutionRuntime,
     assemble_final_feature_asset,
@@ -50,4 +50,5 @@ __all__ = [
     "run_rule_lint",
     "run_testcase",
     "verify_asset",
+    "verify_test_cases",
 ]

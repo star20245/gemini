@@ -1,4 +1,4 @@
-"""Mechanical architecture purity guards for v5 Task-First architecture."""
+"""Mechanical architecture purity guards for pure v5 Task-First architecture (zero compat layers)."""
 from __future__ import annotations
 
 import ast
@@ -141,8 +141,8 @@ def test_strict_v5_import_dag():
     assert not violations, "v5 DAG upward import violation(s):\n" + "\n".join(violations)
 
 
-def test_no_obsolete_directories_or_legacy_v4_modules_exist():
-    """All obsolete v2/v3/v4 legacy directories, modules, and symbols must stay permanently deleted."""
+def test_no_obsolete_directories_legacy_modules_or_compat_shims_exist():
+    """All obsolete v2/v3/v4 directories, modules, dual-track flags, and duck-typed compat shims must stay permanently deleted."""
     for obsolete in ("client", "graph", "normalizer", "knowledge", "facts", "rules", "profile", "model", "exporter", "frontend"):
         assert not (ROOT / obsolete).exists(), f"Obsolete directory still exists: {obsolete}"
 
@@ -192,13 +192,44 @@ def test_no_obsolete_directories_or_legacy_v4_modules_exist():
         "build_s1_decompose_prompt",
         "_heal_s4_missing_ui_buttons",
         "enrich_deterministic_appendix",
+        # Zero compat-layer red lines (docs/09 Red Lines #2 & #5)
+        "is_progressive",
+        "is_unit_scoped",
+        "is_unit_scope",
+        "assigned_action_specs",
+        "max_steps",
+        "max_critic_retries",
+        "max_unit_workers",
+        "max_tool_turns",
+        "max_gate_retries",
+        "max_history_tool_chars",
+        "soft_tool_output_chars",
+        "_TaskGateView",
+        "_EntryView",
+        "_ActionView",
+        "_NetworkView",
+        "_UIRulesView",
     )
     for py in sorted(ROOT.rglob("*.py")):
         if "tests" in py.parts or "__pycache__" in py.parts:
             continue
         text = py.read_text(encoding="utf-8")
         for sym in deleted_symbols:
-            assert sym not in text, f"Deleted legacy symbol {sym!r} regressed into {py}"
+            assert sym not in text, f"Deleted legacy/compat symbol {sym!r} regressed into {py}"
+
+    # Single-layer global scheduler guard: only scheduler.py may schedule Tasks with ThreadPoolExecutor;
+    # agent/loop.py (parallel read-only tool calls) and agent/verifier.py (parallel rule micro-batches) are the only local pools.
+    allowed_pool_files = {
+        ROOT / "scheduler.py",
+        ROOT / "agent" / "loop.py",
+        ROOT / "agent" / "verifier.py",
+    }
+    for py in sorted(ROOT.rglob("*.py")):
+        if "tests" in py.parts or "__pycache__" in py.parts or py in allowed_pool_files:
+            continue
+        assert "ThreadPoolExecutor" not in py.read_text(encoding="utf-8"), (
+            f"Forbidden nested ThreadPoolExecutor in {py}; all task scheduling must go through scheduler.py"
+        )
 
 
 def test_manifest_v3_is_strict_and_framework_agnostic():

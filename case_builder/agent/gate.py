@@ -1,14 +1,16 @@
-"""Strictly read-only empirical verification gate combining Tier-1 Critic and Tier-2 SemanticEvidenceVerifier."""
+"""Strictly read-only empirical verification gate combining Tier-1 Critic and Tier-2 SemanticEvidenceVerifier (pure v5)."""
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from ..budget import ModelBudgetProfile, truncate_to_token_budget
 from ..context.rules import ProjectRule
 from ..entities import FeatureAsset
 from ..llm.provider import IModelProvider
-from .critic import CriticFinding, find_missing_ui_actions, verify_asset
+from ..tasks import AnalyzePayload, TaskAction
+from ..workspace import BackendSlice
+from .critic import CriticFinding, find_missing_ui_actions, verify_asset, verify_test_cases
 from .ledger import SourceLedger
 from .loop import GateResult
 from .verifier import SemanticEvidenceVerifier, SemanticVerificationResult
@@ -18,7 +20,6 @@ CODE_DISCOVERY_CODES = frozenset({
     "ANCHOR_LINE_UNOBSERVED",
     "ANCHOR_LINE_OUT_OF_RANGE",
     "MISSING_SOURCE_ANCHOR",
-    "HIGH_ANOMALY_ALL_INFERRED",
     "EMPTY_RULES",
 })
 
@@ -43,10 +44,7 @@ def compute_verification_tiers(
     sem: Optional[SemanticVerificationResult],
 ) -> Dict[str, Literal["ANCHOR", "SEMANTIC", "INFERRED"]]:
     """Purely compute per-rule verification tiers without mutating `asset`."""
-    verdict_map = {
-        (v.rule_id or "").strip().upper(): v.verdict
-        for v in (sem.verdicts if sem else ())
-    }
+    verdict_map = {(v.rule_id or "").strip().upper(): v.verdict for v in (sem.verdicts if sem else ())}
     tiers: Dict[str, Literal["ANCHOR", "SEMANTIC", "INFERRED"]] = {}
     for idx, rule in enumerate(asset.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
@@ -59,10 +57,7 @@ def compute_verification_tiers(
     return tiers
 
 
-def apply_verification_tiers(
-    asset: FeatureAsset,
-    sem: Optional[SemanticVerificationResult],
-) -> None:
+def apply_verification_tiers(asset: FeatureAsset, sem: Optional[SemanticVerificationResult]) -> None:
     """Apply computed verification tiers onto `asset.business_rules` in place."""
     tiers = compute_verification_tiers(asset, sem)
     for idx, rule in enumerate(asset.business_rules, 1):
@@ -72,24 +67,17 @@ def apply_verification_tiers(
 
 def _has_unread_missing_button_source(
     asset: FeatureAsset,
-    scope: Any,
+    actions: Sequence[TaskAction],
     ledger: SourceLedger,
-    eff_unit_scope: bool,
 ) -> bool:
-    """Return True when any missing local UI button points to a (file, line) not yet observed in ledger."""
-    assigned = getattr(scope, "assigned_action_specs", None) or ()
-    actions_to_check = list(assigned) if (eff_unit_scope and assigned) else list(scope.ui_rules.actions)
-    for act in find_missing_ui_actions(asset, scope, actions=actions_to_check):
-        if getattr(act, "origin", "local") != "local":
+    """Return True when any missing local UI button points to a `(file, line)` not yet observed in `ledger`."""
+    for act in find_missing_ui_actions(asset, actions):
+        if act.origin != "local" or not act.file or act.line <= 0:
             continue
-        sf = (getattr(act, "source_file", "") or getattr(act, "file", "") or "").strip()
-        sl = int(getattr(act, "source_line", 0) or getattr(act, "line", 0) or 0)
-        if not sf or sl <= 0:
-            continue
-        matched = ledger.match(sf)
+        matched = ledger.match(act.file)
         if matched is None:
             return True
-        obs_ok, _ = ledger.is_range_observed(matched, sl, sl)
+        obs_ok, _ = ledger.is_range_observed(matched, act.line, act.line)
         if not obs_ok:
             return True
     return False
@@ -117,31 +105,42 @@ class VerificationGate:
     def evaluate_srs(
         self,
         asset: FeatureAsset,
-        scope: Any,
+        payload: AnalyzePayload,
         ledger: SourceLedger,
         *,
         turn_no: int,
+        slices: Sequence[BackendSlice] = (),
+        unresolved_dict_codes: Sequence[str] = (),
+        known_roles: Sequence[str] = (),
+        source_corpus: str = "",
         previous_sem: Optional[SemanticVerificationResult] = None,
         changed_rule_ids: Optional[Set[str]] = None,
         recheck_body: bool = True,
-        is_unit_scope: Optional[bool] = None,
         loaded_rules: Optional[Sequence[ProjectRule]] = None,
     ) -> Tuple[GateResult, Optional[SemanticVerificationResult]]:
         """Evaluate Stage-1 SRS draft against Tier-1 Critic and Tier-2 SemanticVerifier (never mutates `asset`)."""
-        eff_unit_scope = bool(getattr(scope, "is_unit_scoped", False)) if is_unit_scope is None else bool(is_unit_scope)
-        rep = verify_asset(asset, scope, ledger, require_test_cases=False, is_unit_scope=eff_unit_scope)
+        rep = verify_asset(
+            asset,
+            ledger,
+            payload=payload,
+            slices=slices,
+            unresolved_dict_codes=unresolved_dict_codes,
+            known_roles=known_roles,
+            source_corpus=source_corpus,
+            require_test_cases=False,
+        )
         sem: Optional[SemanticVerificationResult] = None
         if rep.passed and self.semantic_critic != "off":
             eff_rules = loaded_rules if loaded_rules is not None else self.loaded_rules
+            comp_path = payload.primary_file or (payload.files[0].path if payload.files else "")
             sem = SemanticEvidenceVerifier.verify(
                 asset,
                 ledger,
                 self.verifier_provider,
                 mode=self.semantic_critic,
-                supplemental_context=getattr(scope, "supplemental_context", ""),
                 rules=eff_rules,
-                route_path=scope.entry.route_path,
-                component_path=scope.entry.component_path,
+                route_path=payload.entry_ref,
+                component_path=comp_path,
                 include_user_rules=self.include_user_rules,
                 previous_result=previous_sem,
                 changed_rule_ids=changed_rule_ids,
@@ -166,7 +165,7 @@ class VerificationGate:
 
         has_code_gap = any(f.severity == "ISSUE" and f.code in CODE_DISCOVERY_CODES for f in rep.findings)
         if not has_code_gap and any(f.severity == "ISSUE" and f.code == "MISSING_UI_BUTTON" for f in rep.findings):
-            has_code_gap = _has_unread_missing_button_source(asset, scope, ledger, eff_unit_scope)
+            has_code_gap = _has_unread_missing_button_source(asset, payload.mandatory_actions, ledger)
         has_sem_issue = any(
             f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION")
             for f in rep.findings
@@ -218,11 +217,6 @@ class VerificationGate:
         )
 
     @staticmethod
-    def evaluate_cases(
-        asset: FeatureAsset,
-        scope: Any,
-        ledger: SourceLedger,
-    ) -> List[CriticFinding]:
+    def evaluate_cases(asset: FeatureAsset) -> List[CriticFinding]:
         """Strictly read-only Stage-2 test case gate returning only STAGE2_CASES ISSUE findings."""
-        rep = verify_asset(asset, scope, ledger, require_test_cases=True)
-        return [f for f in rep.findings if f.stage == "STAGE2_CASES" and f.severity == "ISSUE"]
+        return verify_test_cases(asset)

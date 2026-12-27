@@ -1,11 +1,10 @@
-"""Tests for v5 Agent kernel: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, AgentLoop, and Reducers."""
+"""Tests for pure v5 Agent kernel: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, AgentLoop, and Reducers."""
 from __future__ import annotations
 
 import itertools
 import json
 import sqlite3
 import threading
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,7 +13,6 @@ from pydantic import BaseModel
 from case_builder.agent import (
     AgentLoop,
     CriticFinding,
-    CriticReport,
     GateResult,
     LocalCodeGraphToolkit,
     SemanticEvidenceVerifier,
@@ -51,6 +49,7 @@ from case_builder.entities import (
 from case_builder.llm import IModelProvider, ToolCall, TurnResponse
 from case_builder.scheduler import TaskEngine
 from case_builder.store.exporters import MarkdownExporter
+from case_builder.tasks import AnalyzePayload, TaskAction
 from case_builder.workspace import GraphStore, RepoIndex
 
 
@@ -75,46 +74,6 @@ class FakeProvider(IModelProvider):
         self.calls.append({"messages": list(messages), "tools": tools, "response_schema": response_schema})
         assert self._turns, "FakeProvider ran out of scripted turns"
         return self._turns.pop(0)
-
-
-@dataclass
-class _EntryStub:
-    entry_title: str = "UserPage"
-    route_path: str = "/UserPage"
-    component_path: str = "src/pages/UserPage.tsx"
-
-
-@dataclass
-class _ActionStub:
-    name: str
-    source_file: str = ""
-    source_line: int = 0
-    status: str = "active"
-    origin: str = "local"
-    trigger_condition: str = ""
-    widget_tag: str = ""
-    api_ref: str = ""
-    container: str = ""
-
-
-@dataclass
-class _UIStub:
-    actions: List[_ActionStub] = field(default_factory=list)
-
-
-@dataclass
-class _ScopeStub:
-    entry: _EntryStub = field(default_factory=_EntryStub)
-    ui_rules: _UIStub = field(default_factory=_UIStub)
-    assigned_action_specs: List[_ActionStub] = field(default_factory=list)
-    network_calls: List[Any] = field(default_factory=list)
-    backend_slices: List[Any] = field(default_factory=list)
-    anomalies: List[Any] = field(default_factory=list)
-    unresolved_dict_codes: List[str] = field(default_factory=list)
-    known_roles: List[str] = field(default_factory=list)
-    source_corpus: str = ""
-    supplemental_context: str = ""
-    is_unit_scoped: bool = False
 
 
 def _make_sample_repo(tmp_path: Path) -> Path:
@@ -186,7 +145,7 @@ def test_critic_grounding_and_rule_lint(tmp_path: Path):
             {"case_id": "TC_001", "type": "POSITIVE", "title": "测试", "pre_condition": "已登录", "input_and_steps": "将 loading 设为 true", "expected_ui": "ok", "expected_db": "ok", "related_rules": ["BR_999"]},
         ],
     })
-    rep = verify_asset(bad_asset, _ScopeStub(), ledger, require_test_cases=True)
+    rep = verify_asset(bad_asset, ledger, require_test_cases=True)
     codes = {f.code for f in rep.findings}
     assert not rep.passed
     assert {"UNOBSERVED_ANCHOR", "PSEUDO_UI_INPUT", "INVALID_RULE_REF", "EMPTY_SUB_USE_CASE_FIELD", "INVALID_STEP_RULE_REF", "RULE_LINT_GLOBAL_CLAIM"} <= codes
@@ -252,7 +211,6 @@ def test_task_engine_semantic_tier_stage2_schema_and_empty_case_block(tmp_path: 
     assert delivered[0].business_rules[0].verification_tier == "SEMANTIC"
     assert delivered[0].feature_name and delivered[0].menu_path and delivered[0].api_endpoint
 
-    # Empty/bad Stage-2 cases block delivery cleanly
     eng_bad = TaskEngine(
         PipelineConfig(project_root=str(repo), output_dir=str(tmp_path / "out_bad"), auto_index=False, semantic_critic="off"),
         model_provider=FakeProvider([
@@ -317,7 +275,7 @@ def test_agent_loop_truncation_retry_disables_reasoning():
                 "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}],
             })
 
-    res = AgentLoop(TruncThenOkProvider(), ToolRegistry(), SrsDraftOutput, lambda obj, t: GateResult(passed=True), max_tool_turns=0).run("sys", "usr")
+    res = AgentLoop(TruncThenOkProvider(), ToolRegistry(), SrsDraftOutput, lambda obj, t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
     assert res.output is not None and efforts == [None, "none"]
 
 
@@ -350,7 +308,6 @@ def test_v3_02_body_contradiction_and_incremental_multibatch_verifier(tmp_path: 
     )
     assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in prev_res.findings)
 
-    # Incremental recheck with recheck_body=False still forces body check because previous had body issue, and includes BOTH files
     seen_inc: list[dict] = []
     lock = threading.Lock()
 
@@ -422,10 +379,6 @@ def test_v3_06_critic_five_hardening_guards(tmp_path: Path):
     idx = RepoIndex(str(repo))
     ledger = SourceLedger(str(repo), str(repo), repo_index=idx)
     ledger.register("src/pages/UserPage.tsx", start_line=1, end_line=5, origin="initial")
-    ctx = _ScopeStub(
-        unresolved_dict_codes=["STATUS_DICT", "OTHER_DICT"],
-        source_corpus="function validateName() { /* role: OPS_ADMIN */ }",
-    )
     asset = FeatureAsset.model_validate({
         "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无",
         "sub_use_cases": [
@@ -439,7 +392,11 @@ def test_v3_06_critic_five_hardening_guards(tmp_path: Path):
             {"rule_id": "BR_004", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "例如：普通提示说明"},
         ],
     })
-    rep = verify_asset(asset, ctx, ledger, require_test_cases=False)
+    rep = verify_asset(
+        asset, ledger,
+        unresolved_dict_codes=["STATUS_DICT", "OTHER_DICT"],
+        source_corpus="function validateName() { /* role: OPS_ADMIN */ }",
+    )
     codes = {f.code for f in rep.findings}
     assert {"ANCHOR_LINE_OUT_OF_RANGE", "ANCHOR_SYMBOL_NOT_FOUND"} <= codes
     dict_warns = [f.message for f in rep.findings if f.code == "UNRESOLVED_DICT_ENUM_HINT"]
@@ -522,7 +479,7 @@ def test_v3_08_semantic_verifier_retry_split_bisect_and_judge_rules(tmp_path: Pa
     assert any(eff == "none" for _, _, eff in seen) and any(len(r_ids) == 1 for r_ids, _, _ in seen)
 
 
-def test_v3_09_agent_loop_guards_and_stage2_helpers():
+def test_v5_agent_loop_guards_and_stage2_helpers():
     class DummyArgs(BaseModel):
         k: str = ""
 
@@ -562,12 +519,12 @@ def test_v3_09_agent_loop_guards_and_stage2_helpers():
 
     loop = AgentLoop(
         GuardProvider(), reg, SrsDraftOutput, gate_once_allow_tools,
-        max_tool_turns=2, max_gate_retries=1, max_history_tool_chars=4000, soft_tool_output_chars=500,
+        explore_turns=2, repair_turns=1, tool_pool_tokens=1_000, soft_tool_output_tokens=150,
     )
     res = loop.run("sys", "usr")
-    assert res.output is not None and gate_calls[0] == 2 and res.tool_turns == 3 and loop.max_tool_turns == 2
+    assert res.output is not None and gate_calls[0] == 2 and res.tool_turns == 3 and loop.explore_turns == 2
     assert seen_tools[4] is not None and seen_tools[5] is None
-    assert "软预算" in [m["content"] for m in res.messages if m.get("role") == "tool"][1]
+    assert "Token 软顶" in [m["content"] for m in res.messages if m.get("role") == "tool"][1]
     assert [m["role"] for m in seen_msgs[3]][-2:] == ["assistant", "user"] and "已折叠" in seen_msgs[3][-2]["content"]
 
     asset = FeatureAsset.model_validate({
@@ -645,12 +602,10 @@ def test_deduplicate_tables_commutativity_transitivity_static_anchor_and_br_rewr
     assert rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
     assert rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
 
-    # Non-equivalent distinct tables stay separate
     t_org_member = TableSchemaEntity(table_name="org_member", entity_name="OrgMember", primary_key="id", key_columns=["id", "user_id", "org_id"])
     t_member = TableSchemaEntity(table_name="member", entity_name="Member", primary_key="id", key_columns=["id", "user_id", "level"])
     assert len(deduplicate_tables([t_org_member, t_member])) == 2
 
-    # Transitivity & permutation invariance across all 6 permutations of A ~ B ~ C
     t_a = TableSchemaEntity(table_name="sys_demo_item", entity_name="", primary_key="id", key_columns=["id", "alpha"], source_anchor="migrations/001.sql:10")
     t_b = TableSchemaEntity(table_name="demo_item", entity_name="DemoItem", primary_key="id", key_columns=["id", "meta_key"], source_anchor="models/demo.py:5")
     t_c = TableSchemaEntity(table_name="示例条目表", entity_name="DemoItem", primary_key="id", key_columns=["id", "meta_val"], source_anchor="svc/demo.py:20")
@@ -666,7 +621,6 @@ def test_deduplicate_tables_commutativity_transitivity_static_anchor_and_br_rewr
     assert baseline is not None and baseline["table_name"] == "sys_demo_item"
     assert set(baseline["key_columns"]) == {"id", "alpha", "meta_key", "meta_val"}
 
-    # Static anchor wins for domain-prefixed tables
     static_doc = TableSchemaEntity(table_name="erp_doc", entity_name="ErpDoc", primary_key="id", key_columns=["id", "title"], source_anchor="mapper/ErpDoc.xml:5")
     t_short = TableSchemaEntity(table_name="doc", entity_name="", primary_key="id", key_columns=["id", "author"])
     t_zh = TableSchemaEntity(table_name="文档表", entity_name="ErpDoc", primary_key="id", key_columns=["id", "summary"])
@@ -682,8 +636,8 @@ def test_gate_unlocks_allow_tools_on_unread_missing_button_and_strict_readonly(t
     ledger = SourceLedger(str(tmp_path), str(tmp_path), repo_index=ridx)
     ledger.register("src/ChannelForm.tsx", start_line=1, end_line=40, origin="initial")
 
-    deep_btn = _ActionStub(name="保存渠道", source_file="src/ChannelForm.tsx", source_line=180, origin="local")
-    shallow_btn = _ActionStub(name="重置表单", source_file="src/ChannelForm.tsx", source_line=20, origin="local")
+    deep_btn = TaskAction(name="保存渠道", file="src/ChannelForm.tsx", line=180, origin="local")
+    shallow_btn = TaskAction(name="重置表单", file="src/ChannelForm.tsx", line=20, origin="local")
     base_asset = FeatureAsset(
         feature_name="渠道表单", menu_path="/channels",
         sub_use_cases=[SubUseCaseSpec(use_case_name="表单维护", description="维护渠道", actors="已登录用户", post_condition="完成", buttons=[ButtonLogicSpec(name="刷新", logic="刷新")])],
@@ -692,24 +646,32 @@ def test_gate_unlocks_allow_tools_on_unread_missing_button_and_strict_readonly(t
     gate = VerificationGate(None, semantic_critic="off")
     snap = base_asset.model_dump()
 
-    res_unread, _ = gate.evaluate_srs(base_asset, _ScopeStub(ui_rules=_UIStub([deep_btn]), assigned_action_specs=[deep_btn], is_unit_scoped=True), ledger, turn_no=1)
+    p_unread = AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[deep_btn])
+    res_unread, _ = gate.evaluate_srs(base_asset, p_unread, ledger, turn_no=1)
     assert res_unread.passed is False and res_unread.allow_tools is True
 
-    res_read, _ = gate.evaluate_srs(base_asset, _ScopeStub(ui_rules=_UIStub([shallow_btn]), assigned_action_specs=[shallow_btn], is_unit_scoped=True), ledger, turn_no=1)
+    p_read = AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[shallow_btn])
+    res_read, _ = gate.evaluate_srs(base_asset, p_read, ledger, turn_no=1)
     assert res_read.passed is False and res_read.allow_tools is False
-    assert base_asset.model_dump() == snap  # strictly read-only
+    assert base_asset.model_dump() == snap
     assert compute_verification_tiers(base_asset, None) == {"BR_001": "ANCHOR"}
+
+    tc_asset = base_asset.model_copy(update={"test_cases": [
+        TestCaseEntity(case_id="TC_001", type="NEGATIVE", title="伪造输入", pre_condition="已登录", input_and_steps="将 loading 设为 true", expected_ui="错误", expected_db="无", related_rules=["BR_999"])
+    ]})
+    s2_findings = VerificationGate.evaluate_cases(tc_asset)
+    assert {f.code for f in s2_findings} == {"PSEUDO_UI_INPUT", "INVALID_RULE_REF"}
 
 
 def test_critic_ui_button_grounding_and_actor_tool_read_corpus():
-    ctx = _ScopeStub(
-        ui_rules=_UIStub(actions=[
-            _ActionStub(name="查询", source_file="src/Search.vue", source_line=10, origin="widget", widget_tag="my-search"),
-            _ActionStub(name="重置", source_file="src/Search.vue", source_line=11, origin="widget", widget_tag="my-search"),
-            _ActionStub(name="收起/更多", source_file="src/Search.vue", source_line=12, trigger_condition="arr.length > 3", origin="widget"),
-            _ActionStub(name="批量删除", source_file="src/Item.vue", source_line=30, status="commented"),
-        ]),
-        source_corpus="查询 重置",
+    payload = AnalyzePayload(
+        feature_id="item", feature_title="项目管理", entry_ref="/item",
+        mandatory_actions=[
+            TaskAction(name="查询", file="src/Search.vue", line=10, origin="widget", widget_tag="my-search"),
+            TaskAction(name="重置", file="src/Search.vue", line=11, origin="widget", widget_tag="my-search"),
+            TaskAction(name="收起/更多", file="src/Search.vue", line=12, trigger_condition="arr.length > 3", origin="widget"),
+        ],
+        commented_actions=[TaskAction(name="批量删除", file="src/Item.vue", line=30, status="commented")],
     )
     ledger = SourceLedger()
     ledger.register("src/Search.vue", start_line=1, end_line=20)
@@ -725,10 +687,10 @@ def test_critic_ui_button_grounding_and_actor_tool_read_corpus():
             ],
         )],
     )
-    rep = verify_asset(bad_asset, ctx, ledger, is_unit_scope=False)
+    rep = verify_asset(bad_asset, ledger, payload=payload, source_corpus="查询 重置")
     codes = {f.code for f in rep.findings}
     assert {"COMMENTED_BUTTON_LISTED", "MISSING_UI_BUTTON", "UNVERIFIED_UI_BUTTON"} <= codes
-    assert "UNVERIFIED_ACTOR" not in codes  # verified via tool-read corpus
+    assert "UNVERIFIED_ACTOR" not in codes
 
 
 def test_agent_loop_role_alternation_empty_shell_and_truncation_prompt():
@@ -745,10 +707,9 @@ def test_agent_loop_role_alternation_empty_shell_and_truncation_prompt():
                 raise ValueError("malformed tool args")
             return TurnResponse(content='{"feature_name":"demo","business_rules":[]}', parsed_dict={"feature_name": "demo", "business_rules": []})
 
-    res = AgentLoop(_FlakyProvider(), ToolRegistry([]), SrsDraftOutput, lambda d, t: GateResult(passed=True), max_tool_turns=0).run("sys", "usr")
+    res = AgentLoop(_FlakyProvider(), ToolRegistry([]), SrsDraftOutput, lambda d, t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
     assert res.output is not None and seen_roles[1] == ["system", "user", "assistant", "user"]
 
-    # Empty shell retry with schema=None without burning gate retries
     schemas_seen: list = []
 
     class _EmptyThenOk(IModelProvider):
@@ -760,7 +721,7 @@ def test_agent_loop_role_alternation_empty_shell_and_truncation_prompt():
 
     res_e = AgentLoop(
         _EmptyThenOk(), ToolRegistry([]), SrsDraftOutput, lambda d, t: GateResult(passed=True),
-        max_tool_turns=0, is_empty_output=lambda out: not out.sub_use_cases and not out.business_rules,
+        explore_turns=0, is_empty_output=lambda out: not out.sub_use_cases and not out.business_rules,
     ).run("sys", "usr")
     assert res_e.gate_result is not None and res_e.gate_result.passed is True and schemas_seen == [SrsDraftOutput, None]
 

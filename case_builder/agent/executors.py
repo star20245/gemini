@@ -1,4 +1,4 @@
-"""Unified v5 Task-First execution kernel: stateless `run_analyze`, `run_reduce`, and `run_testcase`."""
+"""Unified v5 Task-First execution kernel: stateless `run_analyze`, `run_reduce`, and `run_testcase` (zero legacy views)."""
 from __future__ import annotations
 
 import logging
@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..budget import ModelBudgetProfile, est_messages_tokens, est_tokens
 from ..context.rules import format_rules_prompt, load_rules, match_rules
-from ..context_loader import LoadedTaskContext, TaskContextLoader
+from ..context_loader import TaskContextLoader
 from ..entities import (
     AccessControlSpec,
     ApiContractEntity,
@@ -34,9 +34,9 @@ from ..llm.provider import (
     telemetry_entry_scope,
 )
 from ..llm.schema import format_validation_error
-from ..tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, TaskAction, TaskResult, TaskSpec
-from ..workspace import BackendSlice, GraphStore, PathNormalizer, RepoIndex
-from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
+from ..tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, TaskResult, TaskSpec
+from ..workspace import GraphStore, PathNormalizer, RepoIndex
+from .critic import CriticFinding, CriticReport, check_missing_ui_buttons, run_rule_lint
 from .gate import VerificationGate, apply_verification_tiers
 from .ledger import SourceLedger
 from .loop import AgentLoop, GateResult, extract_turn_tokens
@@ -54,114 +54,6 @@ logger = logging.getLogger(__name__)
 _BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
 _GENERIC_TABLE_PREFIXES = frozenset({"t", "tb", "tbl", "sys"})
 _STAGE2_SYSTEM_PROMPT = "你是资深 QA 测试架构师，请基于已核实的 SRS 需求规格与业务规则输出结构化测试用例 JSON。"
-
-
-# ---------------------------------------------------------------------------
-# Duck-typed verification views (zero dependency on legacy context/frontend models)
-# ---------------------------------------------------------------------------
-
-@dataclass
-class _EntryView:
-    entry_title: str
-    route_path: str
-    component_path: str
-    meta: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class _ActionView:
-    name: str
-    status: str = "active"
-    origin: str = "local"
-    trigger_condition: str = ""
-    api_ref: str = ""
-    source_file: str = ""
-    source_line: int = 0
-    container: str = ""
-    widget_tag: str = ""
-    permission: str = ""
-    handler: str = ""
-
-
-@dataclass
-class _NetworkView:
-    method: str
-    path: str
-    callee_name: str = ""
-    api_file: str = ""
-    source_line: int = 0
-
-
-@dataclass
-class _UIRulesView:
-    actions: List[_ActionView] = field(default_factory=list)
-    permissions: List[str] = field(default_factory=list)
-
-
-@dataclass
-class _TaskGateView:
-    entry: _EntryView
-    ui_rules: _UIRulesView
-    assigned_action_specs: List[_ActionView] = field(default_factory=list)
-    network_calls: List[_NetworkView] = field(default_factory=list)
-    backend_slices: List[BackendSlice] = field(default_factory=list)
-    anomalies: List[Any] = field(default_factory=list)
-    unresolved_dict_codes: List[str] = field(default_factory=list)
-    known_roles: List[str] = field(default_factory=list)
-    source_corpus: str = ""
-    supplemental_context: str = ""
-    route_normalizer: Optional[PathNormalizer] = None
-
-
-def _to_action_view(act: TaskAction) -> _ActionView:
-    return _ActionView(
-        name=act.name, status=act.status, origin=act.origin, trigger_condition=act.trigger_condition,
-        api_ref=act.api_ref, source_file=act.file, source_line=act.line,
-        container=act.position, widget_tag=act.widget_tag, permission=act.permission, handler=act.handler,
-    )
-
-
-def _build_analyze_gate_view(
-    payload: AnalyzePayload,
-    loaded_ctx: LoadedTaskContext,
-    *,
-    normalizer: PathNormalizer,
-    dict_catalog: Optional[Any] = None,
-) -> _TaskGateView:
-    mandatory_views = [_to_action_view(a) for a in payload.mandatory_actions]
-    commented_views = [_to_action_view(a) for a in payload.commented_actions]
-    unresolved_dicts = [
-        dc for dc in payload.dict_codes
-        if dict_catalog is None or not (dict_catalog.get(dc) and dict_catalog.get(dc).items)
-    ]
-    net_views = [
-        _NetworkView(method=t.method, path=t.path, callee_name=t.source_symbol, api_file=t.source_file, source_line=t.source_line)
-        for t in payload.targets
-    ]
-    return _TaskGateView(
-        entry=_EntryView(
-            entry_title=payload.feature_title,
-            route_path=payload.entry_ref,
-            component_path=payload.primary_file or (payload.files[0].path if payload.files else ""),
-        ),
-        ui_rules=_UIRulesView(actions=[*mandatory_views, *commented_views], permissions=list(payload.permissions)),
-        assigned_action_specs=mandatory_views,
-        network_calls=net_views,
-        backend_slices=list(loaded_ctx.slices),
-        unresolved_dict_codes=unresolved_dicts,
-        source_corpus=f"{loaded_ctx.frontend_text}\n\n{loaded_ctx.backend_text}",
-        route_normalizer=normalizer,
-    )
-
-
-def _build_reduce_gate_view(payload: ReducePayload, *, normalizer: Optional[PathNormalizer] = None) -> _TaskGateView:
-    act_views = [_to_action_view(a) for a in payload.all_mandatory_actions]
-    return _TaskGateView(
-        entry=_EntryView(entry_title=payload.feature_title, route_path=payload.entry_ref, component_path=payload.primary_file),
-        ui_rules=_UIRulesView(actions=act_views, permissions=list(payload.permissions)),
-        assigned_action_specs=act_views,
-        route_normalizer=normalizer or PathNormalizer(),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -445,9 +337,6 @@ class TaskExecutionRuntime:
     def effective_client_index(self) -> RepoIndex:
         return self.client_index or self.context_loader.client_index
 
-    def effective_normalizer(self) -> PathNormalizer:
-        return self.normalizer or PathNormalizer()
-
 
 def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
     """Execute one cache-miss `AnalyzeTask` lazily with orthogonal turns, read-only dual gate, and circuit breakers."""
@@ -504,8 +393,14 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
             include_user_rules=runtime.include_user_rules, loaded_rules=loaded_rules,
             budget_profile=runtime.budget_profile,
         )
-        gate_view = _build_analyze_gate_view(
-            payload, loaded_ctx, normalizer=runtime.effective_normalizer(), dict_catalog=runtime.dict_catalog,
+        unresolved_dicts = [
+            dc for dc in payload.dict_codes
+            if runtime.dict_catalog is None or not (runtime.dict_catalog.get(dc) and runtime.dict_catalog.get(dc).items)
+        ]
+        known_roles = (
+            runtime.dict_catalog.resolve_roles_for_entry(payload.entry_ref, entry_title=payload.feature_title)
+            if (runtime.dict_catalog is not None and hasattr(runtime.dict_catalog, "resolve_roles_for_entry"))
+            else []
         )
         state: Dict[str, Any] = {
             "asset": None, "sem": None, "changed_rules": None, "body_changed": True,
@@ -535,9 +430,11 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
                 state["changed_rules"] = None
                 state["body_changed"] = True
             gate_res, active_sem = gate.evaluate_srs(
-                asset, gate_view, ledger, turn_no=turn_no,
+                asset, payload, ledger, turn_no=turn_no,
+                slices=loaded_ctx.slices, unresolved_dict_codes=unresolved_dicts,
+                known_roles=known_roles, source_corpus=corpus,
                 previous_sem=state["sem"], changed_rule_ids=state["changed_rules"],
-                recheck_body=bool(state["body_changed"]), is_unit_scope=True, loaded_rules=loaded_rules,
+                recheck_body=bool(state["body_changed"]), loaded_rules=loaded_rules,
             )
             state["sem"] = active_sem
             return gate_res
@@ -569,7 +466,8 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
             critic.merge([CriticFinding(code=loop_res.aborted_reason, message=loop_res.error_message or loop_res.aborted_reason)])
 
         apply_verification_tiers(asset, state["sem"])
-        lint_summary = dict(critic.rule_lint_summary)
+        _, lint_summary = run_rule_lint(asset, ledger)
+        critic.rule_lint_summary = lint_summary
         sem = state["sem"]
         observed_files = sorted(ledger.get_observed_files())
 
@@ -639,10 +537,21 @@ def _hydrate_reduce_appendix(asset: FeatureAsset, payload: ReducePayload, static
                 by_ep[ek] = ac
                 asset.api_contracts.append(ac)
     if static_tables:
-        asset.table_schemas = deduplicate_tables(
-            [*asset.table_schemas, *static_tables],
-            static_tables=static_tables,
-        )
+        by_tbl = {_table_stem_info(t)[0]: t for t in asset.table_schemas if _table_stem_info(t)[0]}
+        for st in static_tables:
+            tk = _table_stem_info(st)[0]
+            if not tk:
+                continue
+            if tk in by_tbl:
+                cur = by_tbl[tk]
+                cur.entity_name = cur.entity_name or st.entity_name
+                cur.primary_key = cur.primary_key or st.primary_key
+                cur.key_columns = cur.key_columns or list(st.key_columns)
+                cur.source_anchor = cur.source_anchor or st.source_anchor
+            else:
+                copy_st = st.model_copy(deep=True)
+                by_tbl[tk] = copy_st
+                asset.table_schemas.append(copy_st)
 
 
 def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult:
@@ -803,7 +712,8 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
         for rec in u_meta.get("critic_history") or ():
             if isinstance(rec, dict):
                 critic_history_all.append({**rec, "task_id": dep.task_id})
-        for code, info in ((u_meta.get("rule_lint") or u_rep.rule_lint_summary or {}).get("by_code") or {}).items():
+        raw_lint = u_meta.get("rule_lint") or u_rep.rule_lint_summary or {}
+        for code, info in (raw_lint.get("by_code") or {}).items() if isinstance(raw_lint, dict) else ():
             if isinstance(info, dict):
                 bucket = lint_by_code.setdefault(code, [])
                 for raw_rid in info.get("rule_ids") or ():
@@ -829,9 +739,9 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
     merged_critic.rule_lint_summary = merged_rule_lint
     merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
 
-    # O(1) whole-feature mandatory UI button conservation assertion
+    # O(1) whole-feature mandatory UI button conservation assertion directly over v5 TaskAction[]
     if payload.all_mandatory_actions:
-        merged_critic.merge(check_missing_ui_buttons(merged_asset, _build_reduce_gate_view(payload)))
+        merged_critic.merge(check_missing_ui_buttons(merged_asset, payload.all_mandatory_actions))
 
     if merged_critic.passed:
         _hydrate_reduce_appendix(merged_asset, payload, static_tables)
@@ -889,15 +799,6 @@ def run_testcase(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: Ta
         ]
     )
 
-    ledger = SourceLedger(runtime.project_root, runtime.client_root, repo_index=runtime.effective_repo_index(), graph_store=runtime.graph_store)
-    for obs_f in shard_info.get("observed_files") or (full_srs.agent_metadata or {}).get("observed_files") or ():
-        ledger.register(obs_f, origin="initial")
-    tc_gate_view = _TaskGateView(
-        entry=_EntryView(entry_title=full_srs.feature_name, route_path=full_srs.menu_path, component_path=""),
-        ui_rules=_UIRulesView(),
-        route_normalizer=runtime.effective_normalizer(),
-    )
-
     tracker = _TaskTokenTracker()
     tracked_prov = _TrackedProvider(runtime.provider, tracker)
     cases: List[TestCaseEntity] = []
@@ -918,7 +819,7 @@ def run_testcase(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: Ta
                 if not isinstance(turn.parsed_dict, dict):
                     raise ValueError("Stage2 输出非合法 JSON")
                 parsed_cases = list(Stage2TestCasesOutput.model_validate(turn.parsed_dict).test_cases)
-                s2_issues = VerificationGate.evaluate_cases(full_srs.model_copy(update={"test_cases": parsed_cases}), tc_gate_view, ledger)
+                s2_issues = VerificationGate.evaluate_cases(full_srs.model_copy(update={"test_cases": parsed_cases}))
                 if not s2_issues:
                     cases, final_issues = parsed_cases, []
                     break
