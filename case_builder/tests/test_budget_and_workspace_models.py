@@ -31,7 +31,7 @@ from case_builder.workspace import (
 def test_execute_token_estimator_distinguishes_ascii_and_cjk():
     assert est_tokens("") == 0
     assert est_tokens(None) == 0
-    # Pure ASCII: 100 chars -> ceil(0.28 * 100) = 28
+    # Pure ASCII: 100 chars -> ceil(0.28 * 100) = 28 (exact without IEEE-754 drift)
     assert est_tokens("a" * 100) == 28
     # Pure CJK: 100 chars -> ceil(0.70 * 100) = 70
     assert est_tokens("测" * 100) == 70
@@ -47,13 +47,15 @@ def test_execute_token_estimator_distinguishes_ascii_and_cjk():
 
 def test_plan_zero_read_estimators_and_output_budget(tmp_path: Path):
     f = tmp_path / "Page.tsx"
-    # 1000 ASCII bytes -> ceil(0.30 * 1000) = 300 tokens
-    f.write_text(("x" * 99 + "\n") * 10, encoding="utf-8")
+    # Explicitly write LF so file size is 1000 UTF-8 bytes on both Windows and POSIX -> ceil(0.30 * 1000) = 300 tokens
+    f.write_text(("x" * 99 + "\n") * 10, encoding="utf-8", newline="\n")
+    assert f.stat().st_size == 1000
     assert est_frontend_file_tokens(str(f)) == 300
     # Scaled by half the lines (L1-L5 out of 10 lines) -> 150 tokens
     assert est_frontend_file_tokens(str(f), line_span=(1, 5), total_lines=10) == 150
     assert est_frontend_file_tokens(str(tmp_path / "missing.tsx")) == 0
     assert est_frontend_bytes_tokens(0) == 0
+    assert est_frontend_bytes_tokens(300) == 90
 
     assert est_backend_line_tokens(500) == 6_000
     assert est_output_tokens(active_actions=10, write_targets=2, read_targets=2) == 500 + 700 + 1300 + 700

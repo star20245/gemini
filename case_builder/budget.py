@@ -96,10 +96,10 @@ def est_tokens(text: Optional[str]) -> int:
     if not text:
         return 0
     if text.isascii():
-        return math.ceil(EXEC_ASCII_TOKEN_WEIGHT * len(text))
+        return math.ceil(round(EXEC_ASCII_TOKEN_WEIGHT * len(text), 9))
     ascii_cnt = len(text.encode("ascii", "ignore"))
     non_ascii_cnt = len(text) - ascii_cnt
-    return math.ceil(EXEC_NON_ASCII_TOKEN_WEIGHT * non_ascii_cnt + EXEC_ASCII_TOKEN_WEIGHT * ascii_cnt)
+    return math.ceil(round(EXEC_NON_ASCII_TOKEN_WEIGHT * non_ascii_cnt + EXEC_ASCII_TOKEN_WEIGHT * ascii_cnt, 9))
 
 
 def est_messages_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
@@ -139,7 +139,7 @@ def est_frontend_bytes_tokens(
         if s_ln > 0 and e_ln >= s_ln:
             ratio = min(1.0, (e_ln - s_ln + 1) / float(int(total_lines)))
             eff_bytes = size * ratio
-    return math.ceil(PLAN_FRONTEND_TOKENS_PER_BYTE * eff_bytes)
+    return math.ceil(round(PLAN_FRONTEND_TOKENS_PER_BYTE * eff_bytes, 9))
 
 
 def est_frontend_file_tokens(
@@ -182,7 +182,7 @@ def est_output_tokens(
         + 650 * max(0, int(write_targets or 0))
         + 350 * max(0, int(read_targets or 0))
     )
-    return math.ceil(base * THINKING_OUTPUT_MULTIPLIER) if thinking_mode else base
+    return math.ceil(round(base * THINKING_OUTPUT_MULTIPLIER, 9)) if thinking_mode else base
 
 
 def allocate_token_budget(needs: Dict[str, int], total_token_cap: int) -> Dict[str, int]:
