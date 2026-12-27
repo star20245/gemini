@@ -3,18 +3,10 @@
     "total_entries": 1,
     "matched_be_entries": 1,
     "matched_unique_routes": 2,
-    "entries_with_tables": 1,
-    "total_unique_tables": 1,
     "unique_dict_codes": 0,
     "active_ui_actions": 1,
-    "controller_survival_rate": 1.0,
+    "total_planned_tasks": 1,
     "anomaly_counts": {}
   },
-  "max_metrics": {
-    "total_unique_tables": 3,
-    "unique_dict_codes": 6
-  },
-  "max_call_tree_nodes": 20,
-  "max_prompt_slice_chars": 24000,
-  "min_controller_survival": 1.0
+  "max_call_tree_nodes": 30
 }

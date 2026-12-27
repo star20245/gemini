@@ -1,0 +1,31 @@
+{
+  "version": 3,
+  "features": [
+    {
+      "feature_id": "analytics_dashboard",
+      "title": "数据概览",
+      "module": "dashboard",
+      "entry_ref": "/dashboard",
+      "primary_file": "src/views/dashboard/index.vue",
+      "scopes": [
+        {
+          "scope_id": "main",
+          "title": "数据概览",
+          "files": [
+            { "path": "src/views/dashboard/index.vue" }
+          ],
+          "actions": [],
+          "endpoints": [
+            {
+              "method": "GET",
+              "path": "/api/stats/summary",
+              "callee": "getStatsSummary",
+              "file": "src/views/dashboard/index.vue",
+              "line": 28
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "version": 3,
+  "features": [
+    {
+      "feature_id": "task_list",
+      "title": "传输任务查询",
+      "module": "desktop",
+      "entry_ref": "/tasks/list",
+      "primary_file": "client/views/TaskListView.fxml",
+      "scopes": [
+        {
+          "scope_id": "main",
+          "title": "传输任务查询",
+          "files": [
+            { "path": "client/views/TaskListView.fxml" },
+            { "path": "client/ctrl/TaskListCtrl.java" }
+          ],
+          "actions": [
+            {
+              "name": "查 询",
+              "handler": "#onQuery",
+              "api_ref": "POST /tasks/query",
+              "file": "client/views/TaskListView.fxml",
+              "line": 3,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "重 置",
+              "handler": "#onReset",
+              "file": "client/views/TaskListView.fxml",
+              "line": 4,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "返 回",
+              "handler": "#onBack",
+              "file": "client/views/TaskListView.fxml",
+              "line": 5,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/tasks/query",
+              "file": "client/ctrl/TaskListCtrl.java",
+              "line": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "feature_id": "task_upload",
+      "title": "文件夹上传管理",
+      "module": "desktop",
+      "entry_ref": "/tasks/upload",
+      "primary_file": "client/views/TaskUploadView.fxml",
+      "scopes": [
+        {
+          "scope_id": "main",
+          "title": "文件夹上传管理",
+          "files": [
+            { "path": "client/views/TaskUploadView.fxml" },
+            { "path": "client/ctrl/TaskUploadCtrl.java" }
+          ],
+          "actions": [
+            {
+              "name": "上传文件夹",
+              "handler": "#onUploadDir",
+              "api_ref": "POST /tasks/startTransfer",
+              "file": "client/views/TaskUploadView.fxml",
+              "line": 3,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "取消任务",
+              "handler": "#onCancel",
+              "api_ref": "POST /tasks/cancel",
+              "file": "client/views/TaskUploadView.fxml",
+              "line": 4,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/tasks/startTransfer",
+              "file": "client/ctrl/TaskUploadCtrl.java",
+              "line": 4
+            },
+            {
+              "method": "POST",
+              "path": "/tasks/cancel",
+              "file": "client/ctrl/TaskUploadCtrl.java",
+              "line": 7
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

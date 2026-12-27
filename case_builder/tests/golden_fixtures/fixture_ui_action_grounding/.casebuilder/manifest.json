@@ -1,0 +1,170 @@
+{
+  "version": 3,
+  "features": [
+    {
+      "feature_id": "catalog_list",
+      "title": "资产目录管理",
+      "module": "catalog",
+      "entry_ref": "/catalog/list",
+      "primary_file": "src/views/catalog/index.vue",
+      "widget_refs": [
+        {
+          "tag": "app-search",
+          "file": "src/components/AppSearch.vue",
+          "summary": "通用检索栏组件，提供查询、重置与条件展开/收起按钮"
+        },
+        {
+          "tag": "app-uploader",
+          "file": "src/components/AppUploader.vue",
+          "summary": "通用上传组件，提供上传文件按钮"
+        }
+      ],
+      "scopes": [
+        {
+          "scope_id": "main_list",
+          "title": "主列表",
+          "files": [
+            { "path": "src/views/catalog/index.vue" }
+          ],
+          "actions": [
+            {
+              "name": "查询",
+              "position": "搜索栏",
+              "handler": "onSearch",
+              "api_ref": "POST /catalog/list",
+              "file": "src/components/AppSearch.vue",
+              "line": 3,
+              "status": "active",
+              "origin": "widget",
+              "widget_tag": "app-search"
+            },
+            {
+              "name": "重置",
+              "position": "搜索栏",
+              "handler": "onReset",
+              "file": "src/components/AppSearch.vue",
+              "line": 4,
+              "status": "active",
+              "origin": "widget",
+              "widget_tag": "app-search"
+            },
+            {
+              "name": "收起/更多",
+              "position": "搜索栏",
+              "handler": "toggleExpand",
+              "trigger_condition": "items.length > limit",
+              "file": "src/components/AppSearch.vue",
+              "line": 5,
+              "status": "active",
+              "origin": "widget",
+              "widget_tag": "app-search"
+            },
+            {
+              "name": "新建",
+              "position": "工具栏",
+              "handler": "openCreate",
+              "permission": "catalog_add",
+              "api_ref": "POST /catalog/create",
+              "file": "src/views/catalog/index.vue",
+              "line": 6,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "导入清单",
+              "position": "工具栏",
+              "handler": "importVisible = true",
+              "permission": "catalog_import",
+              "file": "src/views/catalog/index.vue",
+              "line": 7,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "帮助",
+              "position": "工具栏",
+              "handler": "showHelp",
+              "file": "src/views/catalog/index.vue",
+              "line": 8,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "批量删除",
+              "position": "工具栏",
+              "handler": "batchDelete",
+              "permission": "catalog_batch_del",
+              "file": "src/views/catalog/index.vue",
+              "line": 9,
+              "status": "commented",
+              "origin": "local"
+            },
+            {
+              "name": "导出报表",
+              "position": "页脚操作区",
+              "handler": "exportReport",
+              "permission": "catalog_export",
+              "file": "src/views/catalog/index.vue",
+              "line": 55,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/catalog/list",
+              "callee": "fetchCatalogList",
+              "file": "src/views/catalog/index.vue",
+              "line": 78
+            },
+            {
+              "method": "POST",
+              "path": "/catalog/create",
+              "callee": "createCatalogItem",
+              "file": "src/views/catalog/index.vue",
+              "line": 81
+            }
+          ]
+        },
+        {
+          "scope_id": "import_modal",
+          "title": "清单导入弹窗",
+          "files": [
+            { "path": "src/views/catalog/index.vue" }
+          ],
+          "actions": [
+            {
+              "name": "上传文件",
+              "position": "弹窗内容区",
+              "handler": "triggerUpload",
+              "file": "src/components/AppUploader.vue",
+              "line": 4,
+              "status": "active",
+              "origin": "widget",
+              "widget_tag": "app-uploader"
+            },
+            {
+              "name": "确定",
+              "position": "弹窗底部",
+              "handler": "submitImport",
+              "file": "src/views/catalog/index.vue",
+              "line": 60,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "取消",
+              "position": "弹窗底部",
+              "file": "src/views/catalog/index.vue",
+              "line": 61,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": []
+        }
+      ]
+    }
+  ]
+}

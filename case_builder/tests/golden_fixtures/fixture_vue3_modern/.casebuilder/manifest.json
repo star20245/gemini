@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "features": [
+    {
+      "feature_id": "order_editor",
+      "title": "订单编辑",
+      "module": "orders",
+      "entry_ref": "/orders/edit",
+      "primary_file": "src/views/order/editor.vue",
+      "scopes": [
+        {
+          "scope_id": "main",
+          "title": "订单编辑表单",
+          "files": [
+            { "path": "src/views/order/editor.vue" }
+          ],
+          "actions": [
+            {
+              "name": "提交订单",
+              "position": "表单底部",
+              "handler": "onSubmit",
+              "api_ref": "POST /api/orders/submit",
+              "file": "src/views/order/editor.vue",
+              "line": 6,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "POST",
+              "path": "/api/orders/submit",
+              "callee": "submitOrder",
+              "file": "src/views/order/editor.vue",
+              "line": 16
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
