@@ -5,6 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from case_builder.manifest import ManifestV3
 from case_builder.workspace import (
     FileSpanSpec,
     GraphStore,
@@ -64,7 +65,7 @@ def test_discover_cross_tier_targets_scope_seeds_isolate_single_file_sections(tm
 
     store = GraphStore(str(tmp_path), auto_index=False)
     seeds = [
-        # Scope 1: symbol-level seed (priority 0)
+        # Scope 1: explicit symbol-level seed (priority 0)
         ScopeSeedSpec(
             scope_id="main_list",
             files=(FileSpanSpec(path="src/pages/ChannelsPage.tsx"),),
@@ -87,7 +88,7 @@ def test_discover_cross_tier_targets_scope_seeds_isolate_single_file_sections(tm
     assert by_scope["edit_modal"]["seed_priority"] == 1
     assert by_scope["edit_modal"]["origin_file"] == "src/pages/ChannelsPage.tsx"
 
-    # Unmatched symbols[] cleanly falls back to explicit line span (priority 1)
+    # Unmatched explicit symbols[] cleanly falls back to explicit line span (priority 1)
     fallback_targets = store.discover_cross_tier_targets(
         scope_seeds=[
             ScopeSeedSpec(
@@ -109,8 +110,121 @@ def test_discover_cross_tier_targets_scope_seeds_isolate_single_file_sections(tm
     assert all(t["origin_scope_id"] == "" and t["seed_priority"] == 2 for t in legacy)
 
 
+def test_discover_cross_tier_targets_unions_line_spans_and_handler_symbols_and_keeps_multifile_scopes(tmp_path: Path):
+    """P1 regression: derived handler_symbols NEVER suppress mount/query calls inside files[].lines, and multi-file scopes never drop sibling files."""
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, "
+        "file_path TEXT, language TEXT, start_line INT, end_line INT)"
+    )
+    conn.execute(
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("fe:wrap", "component", "ChannelsPage", "ChannelsPage", "src/pages/ChannelsPage.tsx", "tsx", 1, 200),
+            # Mounted query function inside [1, 60] (NOT attached to any button)
+            ("fe:load", "function", "loadChannels", "ChannelsPage.loadChannels", "src/pages/ChannelsPage.tsx", "tsx", 10, 25),
+            # Button handler inside [1, 60]
+            ("fe:del", "function", "handleDelete", "ChannelsPage.handleDelete", "src/pages/ChannelsPage.tsx", "tsx", 30, 50),
+            # Sibling section [101, 200] in the same file
+            ("fe:modal", "function", "openModal", "ChannelsPage.openModal", "src/pages/ChannelsPage.tsx", "tsx", 120, 150),
+            # Separate modal component file
+            ("fe:submit", "function", "handleSubmit", "ChannelForm.handleSubmit", "src/components/ChannelForm.tsx", "tsx", 10, 30),
+            ("fe:api_list", "function", "apiList", "api.apiList", "src/api/channels.ts", "typescript", 1, 5),
+            ("fe:api_del", "function", "apiDel", "api.apiDel", "src/api/channels.ts", "typescript", 6, 10),
+            ("fe:api_modal", "function", "apiModal", "api.apiModal", "src/api/channels.ts", "typescript", 11, 15),
+            ("fe:api_sub", "function", "apiSub", "api.apiSub", "src/api/channels.ts", "typescript", 16, 20),
+            ("be:list", "function", "list_channels", "list_channels", "src-tauri/src/channels.rs", "rust", 1, 20),
+            ("be:del", "function", "delete_channel", "delete_channel", "src-tauri/src/channels.rs", "rust", 21, 40),
+            ("be:modal", "function", "get_presets", "get_presets", "src-tauri/src/channels.rs", "rust", 41, 60),
+            ("be:sub", "function", "save_channel", "save_channel", "src-tauri/src/channels.rs", "rust", 61, 80),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("fe:wrap", "fe:load", "calls", None),
+            ("fe:wrap", "fe:del", "calls", None),
+            ("fe:wrap", "fe:modal", "calls", None),
+            ("fe:load", "fe:api_list", "calls", None),
+            ("fe:del", "fe:api_del", "calls", None),
+            ("fe:modal", "fe:api_modal", "calls", None),
+            ("fe:submit", "fe:api_sub", "calls", None),
+            ("fe:api_list", "be:list", "calls", json.dumps({"tier": GraphStore.CROSS_TIER_CLIENT_TO_SERVER, "channel": "ipc", "command": "list_channels"})),
+            ("fe:api_del", "be:del", "calls", json.dumps({"tier": GraphStore.CROSS_TIER_CLIENT_TO_SERVER, "channel": "ipc", "command": "delete_channel"})),
+            ("fe:api_modal", "be:modal", "calls", json.dumps({"tier": GraphStore.CROSS_TIER_CLIENT_TO_SERVER, "channel": "ipc", "command": "get_presets"})),
+            ("fe:api_sub", "be:sub", "calls", json.dumps({"tier": GraphStore.CROSS_TIER_CLIENT_TO_SERVER, "channel": "ipc", "command": "save_channel"})),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # Build ScopeSeedSpecs via ManifestV3.to_scope_seeds() (the real production pipeline path)
+    manifest = ManifestV3.model_validate({
+        "version": 3,
+        "features": [{
+            "feature_id": "channels_page",
+            "title": "渠道管理",
+            "scopes": [
+                {
+                    "scope_id": "main_list",
+                    "files": [{"path": "src/pages/ChannelsPage.tsx", "lines": [1, 60]}],
+                    # symbols[] intentionally empty: has button handleDelete + mounted loadChannels in [1, 60]
+                    "actions": [{
+                        "name": "删除",
+                        "handler": "handleDelete(row)",
+                        "file": "src/pages/ChannelsPage.tsx",
+                        "line": 40,
+                        "origin": "local",
+                    }],
+                },
+                {
+                    "scope_id": "channel_form",
+                    # Spans 2 files, with explicit symbols[] matching ONLY ChannelForm.tsx -> ChannelsPage.tsx[101,200] MUST NOT be dropped
+                    "files": [
+                        {"path": "src/components/ChannelForm.tsx"},
+                        {"path": "src/pages/ChannelsPage.tsx", "lines": [101, 200]},
+                    ],
+                    "symbols": ["handleSubmit"],
+                },
+            ],
+        }],
+    })
+    seeds = manifest.features[0].to_scope_seeds()
+    assert seeds[0].symbols == () and seeds[0].handler_symbols == ("handleDelete",)
+    assert seeds[1].symbols == ("handleSubmit",)
+
+    store = GraphStore(str(tmp_path), auto_index=False)
+    targets = store.discover_cross_tier_targets(scope_seeds=seeds, max_fe_depth=4)
+    paths_by_scope: dict[str, set[str]] = {}
+    for t in targets:
+        paths_by_scope.setdefault(t["origin_scope_id"], set()).add(t["path"])
+
+    # Both mount-triggered list_channels AND button-triggered delete_channel are discovered (and modal get_presets does NOT leak in)
+    assert paths_by_scope["main_list"] == {"list_channels", "delete_channel"}
+    # Both ChannelForm.tsx (via explicit symbol) AND ChannelsPage.tsx[101, 200] (via line span) are discovered
+    assert paths_by_scope["channel_form"] == {"save_channel", "get_presets"}
+
+    # Shared unspanned file without lines isolates cleanly via distinct handler_symbols
+    shared_targets = store.discover_cross_tier_targets(
+        scope_seeds=[
+            ScopeSeedSpec(scope_id="s_del", files=(FileSpanSpec("src/pages/ChannelsPage.tsx"),), handler_symbols=("handleDelete",)),
+            ScopeSeedSpec(scope_id="s_mod", files=(FileSpanSpec("src/pages/ChannelsPage.tsx"),), handler_symbols=("openModal",)),
+        ],
+        max_fe_depth=4,
+    )
+    shared_by_scope: dict[str, set[str]] = {}
+    for t in shared_targets:
+        shared_by_scope.setdefault(t["origin_scope_id"], set()).add(t["path"])
+    assert shared_by_scope == {"s_del": {"delete_channel"}, "s_mod": {"get_presets"}}
+
+
 def test_query_call_tree_meta_is_zero_disk_io_and_matches_slice_topology(tmp_path: Path, monkeypatch):
-    """query_call_tree_meta reads SQLite only (0 source disk reads) and yields identical topology to slice_by_route."""
+    """query_call_tree_meta reads SQLite only (0 source disk reads), keys cache by normalized eff_lang, and matches slice_by_route."""
     db_dir = tmp_path / ".codegraph"
     db_dir.mkdir()
     src_dir = tmp_path / "backend"
@@ -140,6 +254,7 @@ def test_query_call_tree_meta_is_zero_disk_io_and_matches_slice_topology(tmp_pat
             ("cls:impl", "class", "OrderSvcImpl", "OrderSvcImpl", "backend/OrderSvcImpl.java", "java", 1, 40),
             ("m:impl_save", "method", "saveOrder", "OrderSvcImpl.saveOrder", "backend/OrderSvcImpl.java", "java", 5, 34),
             ("m:dao_insert", "method", "insertOrder", "OrderDao.insertOrder", "backend/OrderDao.java", "java", 1, 15), # 15 lines
+            ("fn:py_hook", "function", "py_hook", "hook.py_hook", "backend/hook.py", "python", 1, 10),
         ],
     )
     conn.executemany(
@@ -149,6 +264,7 @@ def test_query_call_tree_meta_is_zero_disk_io_and_matches_slice_topology(tmp_pat
             ("route:2", "m:ctrl_update", "references", None),
             ("m:ctrl_create", "m:svc_save", "calls", None),
             ("m:ctrl_update", "m:svc_save", "calls", None),
+            ("m:ctrl_create", "fn:py_hook", "calls", None),
             ("cls:impl", "iface:svc", "implements", None),
             ("m:impl_save", "m:dao_insert", "calls", None),
         ],
@@ -171,8 +287,11 @@ def test_query_call_tree_meta_is_zero_disk_io_and_matches_slice_topology(tmp_pat
     # Executable non-XML lines: 14 (ctrl_create) + 40 (svc_save) + 15 (dao_insert) = 69 (cls:impl is class, excluded)
     assert meta1.estimate_backend_lines() == 69
     assert meta1.estimate_backend_tokens() == 69 * 12
-    # Second call hits _meta_cache
-    assert store.query_call_tree_meta("route:1", target_kind="route") is meta1
+    # P2-2: explicit lang="java" matches the normalized cache entry, while lang="python" is isolated in _meta_cache
+    assert store.query_call_tree_meta("route:1", target_kind="route", lang="java") is meta1
+    meta_py = store.query_call_tree_meta("route:1", target_kind="route", lang="python")
+    assert meta_py is not meta1
+    assert "fn:py_hook" in [n.node_id for n in meta_py.nodes]
 
     # Shared svc_save + dao_insert are deduplicated across route:1 and route:2
     meta2 = store.query_call_tree_meta("route:2", target_kind="route")

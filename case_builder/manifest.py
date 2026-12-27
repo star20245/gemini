@@ -222,19 +222,22 @@ class ScopeSpec(LLMBaseModel):
         return list(dict.fromkeys(f.path for f in self.files if f.path))
 
     def to_seed_spec(self, *, include_action_handlers: bool = True) -> ScopeSeedSpec:
-        """Build a `ScopeSeedSpec` for symbol/line-span CodeGraph cross-tier discovery."""
-        syms = list(self.symbols)
-        if not syms and include_action_handlers:
+        """Build a `ScopeSeedSpec` keeping explicit `symbols` distinct from derived `handler_symbols`."""
+        explicit_syms = tuple(self.symbols)
+        explicit_set = set(explicit_syms)
+        handler_syms: List[str] = []
+        if include_action_handlers:
             for act in self.actions:
                 if act.status != "active" or act.origin != "local":
                     continue
                 hsym = extract_handler_symbol(act.handler)
-                if hsym and _IDENT_RE.match(hsym) and hsym not in syms:
-                    syms.append(hsym)
+                if hsym and _IDENT_RE.match(hsym) and hsym not in explicit_set and hsym not in handler_syms:
+                    handler_syms.append(hsym)
         return ScopeSeedSpec(
             scope_id=self.scope_id,
             files=tuple(f.to_file_span() for f in self.files),
-            symbols=tuple(syms),
+            symbols=explicit_syms,
+            handler_symbols=tuple(handler_syms),
         )
 
 
@@ -398,11 +401,9 @@ class ManifestValidator:
         cand = os.path.normpath(os.path.join(client_abs, norm))
         return cand if is_path_within(client_abs, cand) else None
 
-    def _line_count(self, full_path: str) -> Optional[int]:
-        if self.repo_index is not None:
-            lc = self.repo_index.line_count(full_path)
-            if lc is not None:
-                return lc
+    @staticmethod
+    def _line_count(full_path: str) -> Optional[int]:
+        """Streaming line count that never warms full-file caches in `RepoIndex`."""
         try:
             with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                 return sum(1 for _ in f)
@@ -410,16 +411,9 @@ class ManifestValidator:
             return None
 
     def _read_anchor_window(self, full_path: str, line_no: int) -> Tuple[Optional[int], List[str]]:
-        """On-demand window probe returning `(total_lines, lines_within_±window)` without full-file rendering."""
+        """Streaming window probe returning `(total_lines, lines_within_±window)` without caching full files."""
         lo_1 = max(1, line_no - self.anchor_window)
         hi_1 = line_no + self.anchor_window
-        if self.repo_index is not None:
-            cached_lines = self.repo_index.read_lines(full_path)
-            if cached_lines is not None:
-                total = len(cached_lines)
-                if line_no > total:
-                    return total, []
-                return total, cached_lines[lo_1 - 1 : min(total, hi_1)]
         try:
             window: List[str] = []
             total = 0
@@ -506,8 +500,13 @@ class ManifestValidator:
             _check_file(feature.primary_file, f"功能 `{feature.feature_id}` 主视图")
 
         widget_files: Set[str] = set()
+        widget_tags: Set[str] = set()
+        widget_tags_by_file: Dict[str, Set[str]] = {}
         for wr in feature.widget_refs:
             widget_files.add(wr.file)
+            if wr.tag:
+                widget_tags.add(wr.tag)
+                widget_tags_by_file.setdefault(wr.file, set()).add(wr.tag)
             _check_file(wr.file, f"共用组件 `{wr.tag or wr.file}` 的 ")
 
         seen_endpoints: List[Tuple[str, EndpointSpec]] = []
@@ -583,12 +582,30 @@ class ManifestValidator:
                                     f"闭环 `{sc.scope_id}` 本地操作按钮 `{act.name}` 的行号 `{act.file}:{act.line}` "
                                     f"未落入该闭环声明的行区间 ({span_desc})"
                                 )
-                elif act.origin == "widget" and act.file:
-                    if act.file not in widget_files:
+                elif act.origin == "widget":
+                    if not act.file and not act.widget_tag:
                         issues.append(
-                            f"闭环 `{sc.scope_id}` 共用组件按钮 `{act.name}` 的 file=`{act.file}` "
-                            "未声明在 feature.widget_refs[] 中"
+                            f"闭环 `{sc.scope_id}` 共用组件按钮 `{act.name}` 缺少 file 或 widget_tag 归属声明"
+                            "（origin='widget' 必须关联 feature.widget_refs[] 中已登记的 file 或 tag）"
                         )
+                    else:
+                        if act.file and act.file not in widget_files:
+                            issues.append(
+                                f"闭环 `{sc.scope_id}` 共用组件按钮 `{act.name}` 的 file=`{act.file}` "
+                                "未声明在 feature.widget_refs[] 中"
+                            )
+                        if act.widget_tag and act.widget_tag not in widget_tags:
+                            issues.append(
+                                f"闭环 `{sc.scope_id}` 共用组件按钮 `{act.name}` 的 widget_tag=`{act.widget_tag}` "
+                                "未声明在 feature.widget_refs[] 中"
+                            )
+                        elif act.file and act.widget_tag and act.file in widget_files:
+                            reg_tags = widget_tags_by_file.get(act.file, set())
+                            if reg_tags and act.widget_tag not in reg_tags:
+                                issues.append(
+                                    f"闭环 `{sc.scope_id}` 共用组件按钮 `{act.name}` 的 widget_tag=`{act.widget_tag}` "
+                                    f"与 file=`{act.file}` 在 feature.widget_refs[] 中登记的 tag 不一致"
+                                )
 
                 if act.status == "active" and ("{{" in act.name or "}}" in act.name):
                     issues.append(

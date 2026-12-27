@@ -15,7 +15,7 @@ from case_builder.manifest import (
     has_manifest_v3,
     resolve_manifest_v3_paths,
 )
-from case_builder.workspace import FileSpanSpec, PathNormalizer
+from case_builder.workspace import FileSpanSpec, PathNormalizer, RepoIndex
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -181,9 +181,11 @@ def test_manifest_v3_clean_load_helpers_and_sharded_discovery(tmp_path: Path):
     seeds = feat.to_scope_seeds()
     assert seeds[0].scope_id == "main_list"
     assert seeds[0].symbols == ("ChannelsPage", "handleDelete")
+    assert seeds[0].handler_symbols == ()
     assert seeds[0].files == (FileSpanSpec("src/pages/ChannelsPage.tsx", 1, 6),)
-    # Scope 2 had empty symbols[] -> auto-derives active local handler symbol 'handleSubmit'
-    assert seeds[1].symbols == ("handleSubmit",)
+    # Scope 2 had empty symbols[] -> keeps symbols=() and places active local handler in handler_symbols
+    assert seeds[1].symbols == ()
+    assert seeds[1].handler_symbols == ("handleSubmit",)
     assert extract_handler_symbol("#onQuery(row)") == "onQuery"
 
     # Zero-drift clean validation
@@ -267,13 +269,15 @@ def test_manifest_v3_rule1_strict_version_extra_forbid_and_uniqueness(tmp_path: 
         })
 
 
-def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: Path):
+def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: Path, monkeypatch):
     repo, payload = _build_clean_repo(tmp_path)
     (repo / "src" / "pages" / "Other.tsx").write_text("export function Other() { return <button>其他</button>; }\n", encoding="utf-8")
+    (repo / "src" / "components" / "ExtraWidget.tsx").write_text("export function ExtraWidget() { return <button>扩展</button>; }\n", encoding="utf-8")
 
     # Mutate clean manifest to trigger every rule 2-5 violation at once
     bad = json.loads(json.dumps(payload))
     feat = bad["features"][0]
+    feat["widget_refs"].append({"tag": "extra-widget", "file": "src/components/ExtraWidget.tsx"})
     s_main, s_form = feat["scopes"][0], feat["scopes"][1]
 
     # Rule 2: sandbox escape + missing file + widget_ref leaked into scope.files + line span OOB
@@ -283,12 +287,14 @@ def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: 
         {"path": "src/components/ConfirmDialog.tsx"},
         {"path": "src/pages/ChannelsPage.tsx", "lines": [1, 999]},
     ])
-    # Rule 3: local action outside scope.files (no primary_file privilege!), local action outside declared line span,
-    #         widget action not in widget_refs, and active mustache interpolation name
+    # Rule 3: local action outside scope.files, widget action missing both file/tag, unregistered tag, file/tag mismatch, mustache
     s_main["actions"].extend([
         {"name": "跨文件本地按钮", "file": "src/pages/Other.tsx", "line": 1, "origin": "local"},
         {"name": "跨行区间按钮", "handler": "onOpen", "file": "src/pages/ChannelsPage.tsx", "line": 9, "origin": "local"},
         {"name": "未登记组件按钮", "file": "src/pages/Other.tsx", "line": 1, "origin": "widget"},
+        {"name": "裸组件按钮", "origin": "widget"},
+        {"name": "未登记标签组件按钮", "origin": "widget", "widget_tag": "ghost-dialog"},
+        {"name": "错配标签组件按钮", "origin": "widget", "file": "src/components/ConfirmDialog.tsx", "widget_tag": "extra-widget"},
         {"name": "{{ row.label }}", "handler": "handleDelete", "file": "src/pages/ChannelsPage.tsx", "line": 4, "origin": "local"},
     ])
     # Rule 4: cross-scope normalized endpoint collision (/api/v1/items/{id} vs /items/:id/)
@@ -305,7 +311,6 @@ def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: 
     ])
 
     manifest = ManifestV3.model_validate(bad)
-    # Remove the extra [1, 999] span from s_main before checking line-span exclusion separately
     norm = PathNormalizer(global_prefixes=["/api/v1"])
     issues = ManifestValidator(normalizer=norm).validate_feature(str(repo), manifest.features[0])
 
@@ -315,12 +320,22 @@ def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: 
     assert any("超出文件总行数" in m and "999" in m for m in issues)
     assert any("跨文件本地按钮" in m and "无 primary_file 隐式特权" in m for m in issues)
     assert any("未登记组件按钮" in m and "widget_refs" in m for m in issues)
+    assert any("裸组件按钮" in m and "缺少 file 或 widget_tag" in m for m in issues)
+    assert any("未登记标签组件按钮" in m and "widget_tag=`ghost-dialog`" in m for m in issues)
+    assert any("错配标签组件按钮" in m and "不一致" in m for m in issues)
     assert any("模板插值占位符" in m for m in issues)
     assert any("/items/:id/" in m and "归一化冲突" in m for m in issues)
     assert not any("GET /items/:id" in m and "归一化冲突" in m for m in issues)
     assert any("orphan_cmd" in m and "缺少 file" in m for m in issues)
     assert any("oob_cmd" in m and "行号越界" in m for m in issues)
     assert any("hallucinated_cmd" in m and "未匹配到" in m for m in issues)
+
+    # Widget action referencing registered widget_tag with empty file is allowed
+    tag_only = json.loads(json.dumps(payload))
+    tag_only["features"][0]["scopes"][0]["actions"].append(
+        {"name": "仅标签组件按钮", "origin": "widget", "widget_tag": "confirm-dialog"}
+    )
+    assert ManifestValidator().validate_feature(str(repo), ManifestV3.model_validate(tag_only).features[0]) == []
 
     # Specifically verify local action outside explicit line span [1, 6] is caught cleanly
     span_bad = json.loads(json.dumps(payload))
@@ -346,3 +361,15 @@ def test_manifest_v3_rules_2_to_5_mechanical_gates_and_zero_full_read(tmp_path: 
     })
     priv_issues = ManifestValidator().validate_feature(str(repo), ManifestV3.model_validate(no_priv).features[0])
     assert any("主文件按钮" in m and "不在该闭环 files[] 范围内" in m for m in priv_issues)
+
+    # P2-3 guard: ManifestValidator must NEVER warm full-file caches on repo_index during validation
+    ridx = RepoIndex(str(repo))
+
+    def _forbid_full_cache(*_args, **_kwargs):
+        raise AssertionError("ManifestValidator must stream windows/line counts without warming RepoIndex full-file cache")
+
+    monkeypatch.setattr(ridx, "read_lines", _forbid_full_cache)
+    monkeypatch.setattr(ridx, "read_text", _forbid_full_cache)
+    monkeypatch.setattr(ridx, "line_count", _forbid_full_cache)
+    clean_manifest = ManifestV3.model_validate(payload)
+    assert ManifestValidator(repo_index=ridx).validate_manifest(str(repo), clean_manifest) == {}

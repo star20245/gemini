@@ -36,11 +36,12 @@ class FileSpanSpec:
 
 @dataclass(frozen=True)
 class ScopeSeedSpec:
-    """Symbol and line-span seed declaration for one Manifest v3 Scope."""
+    """Explicit symbols, derived action handler symbols, and line-span seeds for one Manifest v3 Scope."""
 
     scope_id: str
     files: Tuple[FileSpanSpec, ...] = ()
     symbols: Tuple[str, ...] = ()
+    handler_symbols: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
