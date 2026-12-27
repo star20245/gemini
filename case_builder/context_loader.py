@@ -1,0 +1,446 @@
+"""On-demand lazy Task context loader (Execute-stage only; never inlines widget_refs)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from .budget import (
+    ModelBudgetProfile,
+    allocate_token_budget,
+    est_tokens,
+)
+from .languages import fence_language_for_path
+from .tasks import AnalyzePayload, ResolvedTarget, TaskSpec
+from .utils import is_path_within, norm_rel_path
+from .workspace.graph_store import GraphStore
+from .workspace.models import BackendSlice, CallTreeNode, EXECUTABLE_NODE_KINDS, merge_line_spans
+from .workspace.repo_index import RepoIndex
+
+
+@dataclass
+class LoadedTaskContext:
+    """Lazy-rendered Execute-stage context for one cache-miss AnalyzeTask."""
+
+    task_id: str
+    feature_id: str
+    user_prompt: str
+    frontend_text: str
+    backend_text: str
+    observed_ranges: Dict[str, List[Tuple[int, int]]] = field(default_factory=dict)
+    slices: List[BackendSlice] = field(default_factory=list)
+    frontend_truncated_count: int = 0
+    backend_truncated_count: int = 0
+    backend_unread_count: int = 0
+    unmatched_target_count: int = 0
+    est_prompt_tokens: int = 0
+
+    @property
+    def has_gaps(self) -> bool:
+        """True when truncated snippets, unread backend nodes, or unmatched targets warrant exploration turns."""
+        return (
+            self.frontend_truncated_count > 0
+            or self.backend_truncated_count > 0
+            or self.backend_unread_count > 0
+            or self.unmatched_target_count > 0
+        )
+
+
+def _render_numbered_by_token_budget(
+    lines: Sequence[str],
+    *,
+    display_start_line: int,
+    token_budget: int,
+    truncation_hint: str,
+) -> Tuple[str, int, bool]:
+    """Render 1-based numbered source lines fitting cleanly inside `token_budget`."""
+    if not lines or token_budget <= 0:
+        return "", display_start_line - 1, bool(lines)
+    cap = max(8, int(token_budget))
+    numbered = [f"{display_start_line + i}: {raw}" for i, raw in enumerate(lines)]
+    line_toks = [est_tokens(s) + 1 for s in numbered]
+    if sum(line_toks) <= cap:
+        return "\n".join(numbered), display_start_line + len(lines) - 1, False
+
+    hint_tok = est_tokens(truncation_hint) + 2 if truncation_hint else 0
+    body_cap = max(8, cap - hint_tok)
+    out: List[str] = []
+    used = 0
+    last_disp = display_start_line - 1
+
+    for offset, (formatted, ln_tok) in enumerate(zip(numbered, line_toks)):
+        if out and used + ln_tok > body_cap:
+            break
+        out.append(formatted)
+        used += ln_tok
+        last_disp = display_start_line + offset
+
+    if truncation_hint:
+        out.append(truncation_hint)
+    return "\n".join(out), last_disp, True
+
+
+class TaskContextLoader:
+    """Loads private frontend snippets and backend call-tree slices lazily for a single cache-miss AnalyzeTask."""
+
+    def __init__(
+        self,
+        *,
+        project_root: str,
+        client_root: str,
+        graph_store: GraphStore,
+        repo_index: Optional[RepoIndex] = None,
+        client_index: Optional[RepoIndex] = None,
+        budget_profile: Optional[ModelBudgetProfile] = None,
+        dict_catalog: Optional[Any] = None,
+        rules_text: str = "",
+    ) -> None:
+        self.project_root = os.path.abspath(project_root)
+        self.client_root = os.path.abspath(client_root)
+        self.graph_store = graph_store
+        self.repo_index = repo_index or graph_store.repo_index
+        self.client_index = client_index or (
+            self.repo_index if self.client_root == self.project_root else RepoIndex(self.client_root)
+        )
+        self.budget_profile = budget_profile or ModelBudgetProfile()
+        self.dict_catalog = dict_catalog
+        self.rules_text = (rules_text or "").strip()
+
+    @staticmethod
+    def _record_range(observed: Dict[str, List[Tuple[int, int]]], rel_path: str, s_ln: int, e_ln: int) -> None:
+        norm = norm_rel_path(rel_path)
+        if not norm or s_ln <= 0 or e_ln < s_ln:
+            return
+        cur = observed.setdefault(norm, [])
+        cur.append((int(s_ln), int(e_ln)))
+        observed[norm] = merge_line_spans(cur)
+
+    def _safe_client_abs(self, rel_path: str) -> Optional[str]:
+        norm = norm_rel_path(rel_path)
+        if not norm:
+            return None
+        cand = os.path.normpath(os.path.join(self.client_root, norm))
+        return cand if is_path_within(self.client_root, cand) and os.path.isfile(cand) else None
+
+    def _load_frontend_section(
+        self,
+        payload: AnalyzePayload,
+        observed: Dict[str, List[Tuple[int, int]]],
+    ) -> Tuple[str, int]:
+        """Lazily read and fairly budget ONLY private `payload.files` (strictly excludes `widget_refs`)."""
+        widget_files = {w.file for w in payload.widget_refs}
+        blocks: List[Tuple[str, str, int, List[str]]] = []
+
+        for fspec in payload.files:
+            if not fspec.path or fspec.path in widget_files:
+                continue
+            abs_p = self._safe_client_abs(fspec.path)
+            if not abs_p:
+                continue
+            all_lines = self.client_index.read_lines(abs_p)
+            if not all_lines:
+                continue
+            if fspec.lines is not None:
+                s_ln = max(1, int(fspec.lines[0]))
+                e_ln = min(len(all_lines), int(fspec.lines[1]))
+                if s_ln > e_ln:
+                    continue
+                sliced = all_lines[s_ln - 1 : e_ln]
+                key = f"{fspec.path}:{s_ln}-{e_ln}"
+            else:
+                s_ln = 1
+                sliced = all_lines
+                key = fspec.path
+            blocks.append((key, fspec.path, s_ln, sliced))
+
+        if not blocks:
+            return "本任务无私有前端源码文件。", 0
+
+        needs: Dict[str, int] = {}
+        for key, _, s_ln, sliced in blocks:
+            needs[key] = max(16, sum(est_tokens(f"{s_ln + i}: {ln}") + 1 for i, ln in enumerate(sliced)))
+
+        alloc = allocate_token_budget(needs, self.budget_profile.max_frontend_tokens)
+        parts: List[str] = []
+        trunc_cnt = 0
+        for key, rel, s_ln, sliced in blocks:
+            tok_cap = alloc.get(key, 0)
+            if tok_cap <= 0:
+                trunc_cnt += 1
+                continue
+            rendered, kept_end, is_trunc = _render_numbered_by_token_budget(
+                sliced,
+                display_start_line=s_ln,
+                token_budget=tok_cap,
+                truncation_hint="// ... (前端私有源码已按预算截断，可按需调用 read_code_lines 补读)",
+            )
+            if rendered:
+                if kept_end >= s_ln:
+                    self._record_range(observed, rel, s_ln, kept_end)
+                lang = fence_language_for_path(rel)
+                e_disp = s_ln + len(sliced) - 1
+                parts.append(f"#### `{rel}` (L{s_ln}-L{e_disp})\n```{lang}\n{rendered}\n```")
+            if is_trunc:
+                trunc_cnt += 1
+        return "\n\n".join(parts) if parts else "本任务无私有前端源码文件。", trunc_cnt
+
+    def _slice_target(self, tgt: ResolvedTarget) -> BackendSlice:
+        if not tgt.matched:
+            return self.graph_store.create_external_slice(tgt.path, tgt.method)
+        if tgt.target_kind == "route":
+            return self.graph_store.slice_by_route(
+                {
+                    "id": tgt.target_id,
+                    "name": tgt.display_endpoint,
+                    "method": tgt.method,
+                    "path": tgt.path,
+                    "file_path": tgt.controller_file,
+                    "start_line": tgt.controller_line,
+                    "language": tgt.language,
+                },
+                max_depth=6,
+            )
+        return self.graph_store.slice_by_symbol(
+            {
+                "target_id": tgt.target_id,
+                "target_kind": tgt.target_kind,
+                "target_name": tgt.path,
+                "target_file": tgt.controller_file,
+                "target_start_line": tgt.controller_line,
+                "target_language": tgt.language,
+                "method": tgt.method,
+                "path": tgt.path,
+                "synthesized_by": tgt.synthesized_by or "cross-tier",
+                "registered_at": tgt.registered_at,
+            },
+            max_depth=4,
+        )
+
+    @staticmethod
+    def _is_xml_node(nd: CallTreeNode) -> bool:
+        return (nd.file_path or "").lower().endswith(".xml") or (nd.kind or "").lower() == "sql_mapper"
+
+    @staticmethod
+    def _is_exec_node(nd: CallTreeNode) -> bool:
+        return (nd.kind or "").lower() in EXECUTABLE_NODE_KINDS and not TaskContextLoader._is_xml_node(nd)
+
+    def _load_backend_section(
+        self,
+        payload: AnalyzePayload,
+        observed: Dict[str, List[Tuple[int, int]]],
+    ) -> Tuple[str, List[BackendSlice], int, int, int]:
+        """Lazily slice `payload.targets` and render within `max_backend_tokens` via 3-pass Round-Robin."""
+        if not payload.targets:
+            return "本任务无关联后端接口（纯界面交互任务）。", [], 0, 0, 0
+
+        ordered_targets = sorted(
+            payload.targets,
+            key=lambda t: (0 if (t.matched and t.is_write) else (1 if t.matched else 2), t.method, t.path),
+        )
+        slices = [self._slice_target(t) for t in ordered_targets]
+        unmatched_cnt = sum(1 for t in ordered_targets if not t.matched)
+
+        node_chain_refs: Dict[Tuple[str, int, int], Set[int]] = {}
+        for idx, bslice in enumerate(slices):
+            for nd in bslice.call_tree:
+                if not nd.code_snippet or not nd.file_path:
+                    continue
+                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                node_chain_refs.setdefault(k, set()).add(idx)
+
+        shared_keys = {k for k, refs in node_chain_refs.items() if len(refs) >= 2}
+        inlined_keys: Set[Tuple[str, int, int]] = set()
+        used_tokens = 0
+        max_be_tok = self.budget_profile.max_backend_tokens
+        max_snip_tok = self.budget_profile.max_single_snippet_tokens
+        trunc_cnt = 0
+        unread_cnt = 0
+
+        chain_blocks: List[List[str]] = [[] for _ in slices]
+        shared_blocks: List[str] = []
+
+        def _try_inline(nd: CallTreeNode, dest: List[str]) -> bool:
+            nonlocal used_tokens, trunc_cnt
+            fp = norm_rel_path(nd.file_path)
+            s_ln, e_ln = max(1, int(nd.start_line or 1)), max(1, int(nd.end_line or nd.start_line or 1))
+            key = (fp, s_ln, e_ln)
+            if key in inlined_keys or not nd.code_snippet:
+                return False
+            lines = nd.code_snippet.splitlines()
+            rendered, kept_end, is_trunc = _render_numbered_by_token_budget(
+                lines,
+                display_start_line=s_ln,
+                token_budget=max_snip_tok,
+                truncation_hint="// ... (单片段已按预算截断，可按需调用 read_code_lines 补读)",
+            )
+            if not rendered:
+                return False
+            lang = fence_language_for_path(fp)
+            block = f"##### `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)\n```{lang}\n{rendered}\n```"
+            btok = est_tokens(block)
+            if used_tokens > 0 and used_tokens + btok > max_be_tok:
+                return False
+            used_tokens += btok
+            inlined_keys.add(key)
+            if kept_end >= s_ln:
+                self._record_range(observed, fp, s_ln, kept_end)
+            if is_trunc:
+                trunc_cnt += 1
+            dest.append(block)
+            return True
+
+        # Round 1: Entry layer (depth == 0, non-XML, non-shared)
+        for idx, bslice in enumerate(slices):
+            for nd in bslice.call_tree:
+                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                if nd.depth == 0 and not self._is_xml_node(nd) and k not in shared_keys:
+                    _try_inline(nd, chain_blocks[idx])
+
+        # Round 2: Core executable methods (depth >= 1, non-XML, non-shared)
+        for idx, bslice in enumerate(slices):
+            for nd in bslice.call_tree:
+                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                if nd.depth >= 1 and self._is_exec_node(nd) and k not in shared_keys:
+                    _try_inline(nd, chain_blocks[idx])
+
+        # Round 3: Shared snippets (once) + remaining XML / class schemas
+        shared_nodes: Dict[Tuple[str, int, int], CallTreeNode] = {}
+        for bslice in slices:
+            for nd in bslice.call_tree:
+                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                if k in shared_keys and k not in shared_nodes:
+                    shared_nodes[k] = nd
+        for _, nd in sorted(shared_nodes.items(), key=lambda kv: (0 if self._is_exec_node(kv[1]) else 1, kv[0])):
+            _try_inline(nd, shared_blocks)
+
+        for idx, bslice in enumerate(slices):
+            for nd in bslice.call_tree:
+                k = (norm_rel_path(nd.file_path), int(nd.start_line), int(nd.end_line))
+                if k not in shared_keys and k not in inlined_keys:
+                    _try_inline(nd, chain_blocks[idx])
+
+        sections: List[str] = []
+        for idx, (tgt, bslice) in enumerate(zip(ordered_targets, slices), 1):
+            rw = "WRITE" if tgt.is_write else "READ"
+            callsite = f" | 前端调用: `{tgt.source_file}:{tgt.source_line}`" if (tgt.source_file and tgt.source_line) else ""
+            if not tgt.matched:
+                sections.append(f"#### 链路 {idx}: `{tgt.display_endpoint}` [{rw} | 契约推演]{callsite}\n- 无本地后端源码切片，请按前端契约推演并标注 `【契约推演】`。")
+                continue
+            hdr = f"#### 链路 {idx}: `{tgt.display_endpoint}` [{rw} | 源码实证]{callsite}"
+            body_parts = [hdr, *chain_blocks[idx - 1]]
+            for nd in bslice.call_tree:
+                fp = norm_rel_path(nd.file_path)
+                k = (fp, int(nd.start_line), int(nd.end_line))
+                if k in inlined_keys:
+                    continue
+                if k in shared_keys:
+                    body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`，详见文末共享片段节)")
+                elif self._is_exec_node(nd):
+                    unread_cnt += 1
+                    body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`)")
+            sections.append("\n\n".join(body_parts))
+
+        if shared_blocks:
+            sections.append("#### 跨链路共享后端片段（仅内联一次）\n\n" + "\n\n".join(shared_blocks))
+
+        return "\n\n".join(sections), slices, trunc_cnt, unread_cnt, unmatched_cnt
+
+    def _format_actions_section(self, payload: AnalyzePayload) -> str:
+        lines: List[str] = []
+        if payload.mandatory_actions:
+            lines.append("- **本任务必须覆盖的活跃操作按钮**（名称严格沿用源码文案）:")
+            for act in payload.mandatory_actions:
+                loc = f"{act.file}:{act.line}" if (act.file and act.line) else act.file
+                meta = [
+                    f"位置={act.position}" if act.position else "",
+                    f"句柄={act.handler}" if act.handler else "",
+                    f"接口={act.api_ref}" if act.api_ref else "",
+                    f"权限={act.permission}" if act.permission else "",
+                    f"来源={act.origin}" if act.origin != "local" else "",
+                    f"组件=<{act.widget_tag}>" if act.widget_tag else "",
+                    loc,
+                ]
+                meta_str = " | ".join(m for m in meta if m)
+                lines.append(f"  * 「{act.name}」" + (f" ({meta_str})" if meta_str else ""))
+        if payload.commented_actions:
+            names = "、".join(f"「{a.name}」" for a in payload.commented_actions[:12])
+            lines.append(f"- **已注释/禁用按钮（严禁写入正式功能按钮表）**: {names}")
+        if payload.widget_refs:
+            lines.append("- **页面共用组件指针（严禁假设未读实现；如需核实细节请用工具按需补读）**:")
+            for wr in payload.widget_refs:
+                tag = f"<{wr.tag}> " if wr.tag else ""
+                summary = f" — {wr.summary}" if wr.summary else ""
+                lines.append(f"  * {tag}`{wr.file}`{summary}")
+        return "\n".join(lines) if lines else "- 无声明式按钮清单"
+
+    def _format_skeleton_section(self, payload: AnalyzePayload) -> str:
+        lines: List[str] = []
+        if payload.targets:
+            lines.append("- **已锁定接口主键 (`api_contracts[].endpoint` 原样复用)**:")
+            for t in payload.targets:
+                tag = "源码实证" if t.matched else "契约推演"
+                lines.append(f"  * `{t.display_endpoint}` [{tag}]")
+        if payload.permissions:
+            lines.append("- **权限标识**: " + ", ".join(f"`{p}`" for p in payload.permissions))
+        if payload.dict_codes:
+            if self.dict_catalog is not None and hasattr(self.dict_catalog, "format_prompt_hints"):
+                hint = self.dict_catalog.format_prompt_hints(payload.dict_codes)
+                if hint:
+                    lines.append(hint)
+                else:
+                    lines.append("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes))
+            else:
+                lines.append("- **引用字典编码**: " + ", ".join(f"`{d}`" for d in payload.dict_codes))
+        return "\n".join(lines) if lines else "- 无锁定接口骨架"
+
+    def load_analyze_context(self, task: TaskSpec) -> LoadedTaskContext:
+        """Lazily load and format prompt context for a single cache-miss `AnalyzeTask`."""
+        if task.kind != "analyze" or task.analyze is None:
+            raise ValueError(f"TaskContextLoader 仅支持 AnalyzeTask，收到 kind={task.kind!r}")
+        payload = task.analyze
+        observed: Dict[str, List[Tuple[int, int]]] = {}
+
+        frontend_text, fe_trunc = self._load_frontend_section(payload, observed)
+        backend_text, slices, be_trunc, be_unread, unmatched_cnt = self._load_backend_section(payload, observed)
+
+        header_lines = [
+            f"## 功能分析任务: {payload.feature_title} (`{payload.feature_id}` | task=`{task.task_id}`)",
+            f"- 所属模块: `{payload.module}` | 入口引用: `{payload.entry_ref or '无'}` | 覆盖闭环: {', '.join(payload.scope_titles or payload.scope_ids)}",
+            f"- 角色定位: {'主 UI + 接口分析任务' if payload.is_primary_ui else '深层接口规则专精任务（共用 UI 按钮由同闭环主任务负责，请勿重复铺陈无关界面按钮）'}",
+        ]
+        if payload.sibling_summaries:
+            header_lines.append("- 兄弟任务职责边界（严禁越界编写兄弟任务归属的接口与子用例）:")
+            for sib in payload.sibling_summaries:
+                header_lines.append(f"  * {sib}")
+
+        prompt_parts = [
+            "\n".join(header_lines),
+            "### 1. 界面操作与共用组件指针\n" + self._format_actions_section(payload),
+            "### 2. 锁定接口骨架与先验字典\n" + self._format_skeleton_section(payload),
+        ]
+        if self.rules_text:
+            prompt_parts.append("### 3. 工程编写规范\n" + self.rules_text)
+        prompt_parts.append("### 4. 前端私有源码切片\n" + frontend_text)
+        prompt_parts.append("### 5. 后端调用链源码切片\n" + backend_text)
+
+        user_prompt = "\n\n".join(prompt_parts)
+        return LoadedTaskContext(
+            task_id=task.task_id,
+            feature_id=task.feature_id,
+            user_prompt=user_prompt,
+            frontend_text=frontend_text,
+            backend_text=backend_text,
+            observed_ranges=observed,
+            slices=slices,
+            frontend_truncated_count=fe_trunc,
+            backend_truncated_count=be_trunc,
+            backend_unread_count=be_unread,
+            unmatched_target_count=unmatched_cnt,
+            est_prompt_tokens=est_tokens(user_prompt),
+        )
+
+
+__all__ = [
+    "LoadedTaskContext",
+    "TaskContextLoader",
+]
