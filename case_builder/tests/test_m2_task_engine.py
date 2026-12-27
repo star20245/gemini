@@ -240,9 +240,38 @@ def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(t
     assert ctx.frontend_truncated_count == 0
     assert ctx.observed_ranges["src/pages/HeavyPage.tsx"] == [(1, 40)]
 
-    # Cross-chain shared backend method (`sharedCore`) is deduplicated and inlined ONCE
+    # Cross-chain shared backend method (`sharedCore`) is deduplicated, inlined ONCE, and referenced in both chains
     assert "跨链路共享后端片段" in ctx.backend_text
+    assert ctx.backend_text.count("共享片段引用: `sharedCore`") == 2
     assert ctx.user_prompt.count("int s_1 = 1;") == 1
+    assert ctx.backend_unread_count == 0
+
+    # When max_backend_tokens is too small to inline sharedCore, chains honestly mark it unread (NOT dangling shared ref)
+    (repo / "backend" / "HeavyCtrl.java").write_text(
+        "\n".join(f"    String heavy_payload_line_{i} = \"abcdefghijklmnopqrstuvwxyz_0123456789_padding\";" for i in range(1, 61)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "backend" / "SharedSvc.java").write_text(
+        "\n".join(f"    String shared_payload_line_{i} = \"abcdefghijklmnopqrstuvwxyz_0123456789_padding\";" for i in range(1, 81)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    # Use a fresh GraphStore so updated snippets are read from disk
+    fresh_store = GraphStore(str(repo), auto_index=False, repo_index=RepoIndex(str(repo)), schema_extractors=[])
+    tight_be_loader = TaskContextLoader(
+        project_root=str(repo),
+        client_root=str(repo),
+        graph_store=fresh_store,
+        repo_index=fresh_store.repo_index,
+        client_index=ridx,
+        budget_profile=ModelBudgetProfile(max_backend_tokens=1_000, split_backend_tokens=1_000, max_single_snippet_tokens=1_000),
+    )
+    ctx_be_tight = tight_be_loader.load_analyze_context(heavy_task)
+    assert "共享片段引用: `sharedCore`" not in ctx_be_tight.backend_text
+    assert "[仅索引·未内联源码·严禁直接引用] `sharedCore`" in ctx_be_tight.backend_text
+    assert ctx_be_tight.backend_unread_count >= 1
+    assert ctx_be_tight.has_gaps is True
 
     # Genuine tight frontend token budget truncates honestly and records exact kept_end
     tight_loader = TaskContextLoader(
@@ -253,7 +282,6 @@ def test_m2_context_loader_lazy_never_inlines_widget_and_dedups_shared_backend(t
         client_index=ridx,
         budget_profile=ModelBudgetProfile(max_frontend_tokens=1_000, max_backend_tokens=2_500),
     )
-    # Create a bigger file exceeding 1,000 tokens
     (repo / "src" / "pages" / "HeavyPage.tsx").write_text(
         "\n".join(f"export const longRuleLine_{i} = 'payload_padding_abcdefghij_1234567890';" for i in range(1, 200)) + "\n",
         encoding="utf-8",

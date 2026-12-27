@@ -328,14 +328,20 @@ class TaskContextLoader:
                 continue
             hdr = f"#### 链路 {idx}: `{tgt.display_endpoint}` [{rw} | 源码实证]{callsite}"
             body_parts = [hdr, *chain_blocks[idx - 1]]
+            seen_chain_refs: Set[Tuple[str, int, int]] = set()
             for nd in bslice.call_tree:
                 fp = norm_rel_path(nd.file_path)
                 k = (fp, int(nd.start_line), int(nd.end_line))
-                if k in inlined_keys:
+                if k in seen_chain_refs:
                     continue
+                seen_chain_refs.add(k)
                 if k in shared_keys:
-                    body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`，详见文末共享片段节)")
-                elif self._is_exec_node(nd):
+                    if k in inlined_keys:
+                        body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`，详见文末共享片段节)")
+                    elif self._is_exec_node(nd):
+                        unread_cnt += 1
+                        body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`)")
+                elif k not in inlined_keys and self._is_exec_node(nd):
                     unread_cnt += 1
                     body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{nd.start_line}-{nd.end_line}`)")
             sections.append("\n\n".join(body_parts))

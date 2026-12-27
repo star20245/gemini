@@ -164,6 +164,7 @@ class ReducePayload(LLMBaseModel):
 class TestCasePayload(LLMBaseModel):
     """Immutable input payload for one post-reduce `TestCaseTask` shard."""
 
+    __test__ = False
     model_config = ConfigDict(extra="forbid")
 
     feature_id: str
