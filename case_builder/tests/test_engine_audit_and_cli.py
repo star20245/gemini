@@ -387,7 +387,7 @@ def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
         _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": '<think>internal</think>{"ok": 1}'}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}}),
         _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"truncated": '}}], "usage": {"prompt_tokens": 50, "completion_tokens": 256}}),
     ]
-    monkeypatch.setattr(prov._session, "post", lambda *a, **kw: queue.pop(0))
+    monkeypatch.setattr(prov._get_session(), "post", lambda *a, **kw: queue.pop(0))
 
     tel = RunTelemetry()
     with bind_run_telemetry(tel):
