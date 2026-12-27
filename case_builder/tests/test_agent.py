@@ -174,7 +174,7 @@ def test_semantic_verifier_token_batching_incremental_body_and_multi_anchor(tmp_
 
     prev = SemanticEvidenceVerifier.verify(
         body_asset, ledger,
-        _SeqProvider([TurnResponse(parsed_dict={"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED"}, {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "正文矛盾"}]})]),
+        _SeqProvider([TurnResponse(parsed_dict={"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok"}, {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "正文矛盾"}]})]),
         mode="strict",
     )
     assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in prev.findings)

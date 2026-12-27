@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from case_builder import cli
 from case_builder.audit import AuditRunner, compare_audit_reports, run_golden_suite
@@ -24,7 +24,8 @@ from case_builder.llm import (
     bind_run_telemetry,
 )
 from case_builder.scheduler import TaskEngine, TaskScheduler
-from case_builder.store import MarkdownExporter, rejection_draft_path
+from case_builder.store import rejection_draft_path
+from case_builder.store.exporters import MarkdownExporter
 from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, TaskResult, TaskSpec, TestCasePayload
 from case_builder.workspace import BackendSlice, GraphStore, ISchemaExtractor
 
