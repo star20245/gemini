@@ -1,0 +1,1292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>v5-task-first 四层正交分层架构图与三轨数据流图</title>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #1e293b;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #1e293b;
+      --chart-2: #0891b2;
+      --chart-4: #7c3aed;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --background: #0b1120;
+        --content: #111827;
+        --card: #162032;
+        --border: #334155;
+        --card-border: #233046;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --code-foreground: #cbd5e1;
+        --primary: #60a5fa;
+        --primary-foreground: #0b1120;
+        --secondary: #1e293b;
+        --secondary-foreground: #e2e8f0;
+        --chart-2: #22d3ee;
+        --chart-4: #a78bfa;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --background: #0b1120;
+      --content: #111827;
+      --card: #162032;
+      --border: #334155;
+      --card-border: #233046;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --code-foreground: #cbd5e1;
+      --primary: #60a5fa;
+      --primary-foreground: #0b1120;
+      --secondary: #1e293b;
+      --secondary-foreground: #e2e8f0;
+      --chart-2: #22d3ee;
+      --chart-4: #a78bfa;
+      --success: #4ade80;
+      --warning: #fbbf24;
+      --error: #f87171;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    button { font-family: inherit; cursor: pointer; background: transparent; color: inherit; }
+    pre, code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+
+    .page-shell {
+      max-width: 1680px;
+      margin: 0 auto;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .header-card { display: flex; flex-direction: column; gap: 12px; }
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title-block { min-width: 0; flex: 1 1 560px; }
+    .title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .title-row h1 { margin: 0; font-size: 17px; font-weight: 600; color: var(--foreground); }
+    .pill-tag {
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 12px;
+      border: 1px solid var(--primary);
+      background: var(--secondary);
+      color: var(--secondary-foreground);
+    }
+    .subtitle-desc { margin: 6px 0 0; font-size: 12px; color: var(--muted-foreground); }
+
+    .kpi-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+    .kpi-box {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--content);
+      white-space: nowrap;
+    }
+    .kpi-box .k-label { color: var(--muted-foreground); }
+    .kpi-box .k-val { margin-left: 6px; font-weight: 600; }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+    }
+    .tablist {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      white-space: nowrap;
+      padding-bottom: 2px;
+    }
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .btn {
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--foreground);
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .btn:hover { background: var(--secondary); }
+    .btn-sm { padding: 4px 8px; border-radius: 6px; }
+    .btn-active {
+      border-color: var(--primary);
+      background: var(--primary);
+      color: var(--primary-foreground);
+    }
+    .btn-active:hover { background: var(--primary); }
+    .btn-ghost {
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--muted-foreground);
+    }
+    .btn-ghost:hover { color: var(--foreground); background: var(--secondary); }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    @media (min-width: 1280px) {
+      .main-grid { grid-template-columns: minmax(0, 8fr) minmax(320px, 4fr); }
+      .detail-sticky { position: sticky; top: 12px; }
+    }
+
+    .diagram-card { padding: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--card-border);
+      font-size: 12px;
+    }
+    .legend-items { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; border: 2px solid; }
+    .swatch-dash { border-style: dashed; }
+
+    .svg-scroll { width: 100%; overflow-x: auto; }
+    .svg-canvas { width: 100%; min-width: 1000px; height: auto; display: block; }
+
+    .svg-node { cursor: pointer; transition: opacity 0.18s ease; }
+    .svg-node:hover rect.node-box { stroke-width: 2.3; }
+    .svg-node.dimmed { opacity: 0.18; }
+    .svg-node.selected rect.node-box { stroke-width: 2.8; }
+    .svg-edge { transition: opacity 0.18s ease, stroke-width 0.18s ease; }
+    .svg-edge.dimmed { opacity: 0.1; }
+    .svg-edge.highlighted { opacity: 1; }
+    .svg-edge-label { transition: opacity 0.18s ease; pointer-events: none; }
+    .svg-edge-label.dimmed { opacity: 0.1; }
+    svg text { user-select: none; }
+
+    /* Detail Panel */
+    .detail-wrap { display: flex; flex-direction: column; gap: 12px; }
+    .detail-head {
+      border-bottom: 1px solid var(--card-border);
+      padding-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .detail-head h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--foreground); }
+    .detail-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 12px;
+      border: 1px solid;
+      white-space: nowrap;
+    }
+    .section-label { font-size: 12px; font-weight: 600; color: var(--muted-foreground); margin-bottom: 4px; }
+    .info-box {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--content);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--foreground);
+      line-height: 1.55;
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .code-box {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--content);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--code-foreground);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .peer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 640px) { .peer-grid { grid-template-columns: 1fr; } }
+    .peer-list { display: flex; flex-direction: column; gap: 4px; }
+    .peer-btn {
+      width: 100%;
+      text-align: left;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--content);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .peer-btn:hover { background: var(--secondary); }
+    .peer-title { font-weight: 500; color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .peer-tag { color: var(--muted-foreground); flex-shrink: 0; }
+
+    /* Matrix Table */
+    .matrix-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .matrix-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .table-scroll { overflow-x: auto; }
+    table.matrix { width: 100%; min-width: 820px; border-collapse: collapse; font-size: 12px; }
+    table.matrix th {
+      text-align: left;
+      padding: 8px 12px 8px 0;
+      font-weight: 600;
+      color: var(--muted-foreground);
+      border-bottom: 1px solid var(--border);
+    }
+    table.matrix td {
+      padding: 10px 12px 10px 0;
+      border-bottom: 1px solid var(--card-border);
+      vertical-align: top;
+    }
+    table.matrix tbody tr { cursor: pointer; }
+    table.matrix tbody tr:hover { background: var(--content); }
+
+    .hidden { display: none !important; }
+    .text-muted { color: var(--muted-foreground); }
+    .text-primary { color: var(--primary); }
+    .text-success { color: var(--success); }
+    .text-warning { color: var(--warning); }
+    .text-code { color: var(--code-foreground); }
+    .pre-line { white-space: pre-line; }
+  </style>
+</head>
+<body>
+  <div class="page-shell">
+
+    <!-- Header -->
+    <header class="card header-card">
+      <div class="header-top">
+        <div class="title-block">
+          <div class="title-row">
+            <h1>v5-task-first 四层正交架构：横轴单向任务流水线 × 纵轴单向向下依赖（0 交叉线）</h1>
+            <span class="pill-tag mono">37 FILES · 11,533 LOC · AST DAG GUARDED</span>
+          </div>
+          <p class="subtitle-desc">
+            <strong>横轴（数据流）</strong>只从左到右：① 0-Read Plan → ② Lazy Load → ③ Analyze → ④ 0-LLM Reduce → ⑤ TestCase → ⑥ Store（6 阶段彼此 0 互调）；<strong>纵轴（依赖方向）</strong>严格单向向下：编排工作流 → 平铺流水线阶段 → 共享运行能力 → Manifest v3 / 双路径图谱底座 + L0 零依赖契约。
+          </p>
+        </div>
+        <div class="kpi-strip">
+          <div class="kpi-box"><span class="k-label">架构结构</span><span class="k-val mono text-primary">4 层 × 6 阶段</span></div>
+          <div class="kpi-box"><span class="k-label">交叉线</span><span class="k-val mono text-success">0 条</span></div>
+          <div class="kpi-box"><span class="k-label">v4 物理删净</span><span class="k-val mono text-success">16 文件 (-5.8kL)</span></div>
+          <div class="kpi-box"><span class="k-label">2-Hop 残留</span><span class="k-val mono text-warning">2 隐性 + 2 死符号</span></div>
+          <button id="theme-toggle" class="btn btn-sm" onclick="toggleTheme()" title="切换浅色/深色主题">切换主题</button>
+        </div>
+      </div>
+
+      <!-- Tabs & Filters -->
+      <div class="toolbar">
+        <div class="tablist" role="tablist">
+          <button id="tab-arch" onclick="switchView('arch')" class="btn btn-active">1. 四层正交分层架构图（0 交叉线）</button>
+          <button id="tab-flow" onclick="switchView('flow')" class="btn">2. 五阶段端到端数据流图（K=1 热缓存 vs K≥2 并发 vs 缓存/隔离）</button>
+          <button id="tab-matrix" onclick="switchView('matrix')" class="btn">3. 模块职责、数据边界与 2-Hop 审计矩阵</button>
+        </div>
+
+        <div id="arch-filters" class="filter-row">
+          <span class="text-muted">层级筛选:</span>
+          <button data-group="all" onclick="setGroupFilter('all')" class="filter-btn btn btn-sm btn-active">全部</button>
+          <button data-group="workflow" onclick="setGroupFilter('workflow')" class="filter-btn btn btn-sm">L1·编排工作流</button>
+          <button data-group="stage" onclick="setGroupFilter('stage')" class="filter-btn btn btn-sm">L2·6阶段流水线</button>
+          <button data-group="runtime" onclick="setGroupFilter('runtime')" class="filter-btn btn btn-sm">L3·共享运行能力</button>
+          <button data-group="adapter" onclick="setGroupFilter('adapter')" class="filter-btn btn btn-sm">L4·协议图谱底座</button>
+          <button data-group="audit_debt" onclick="setGroupFilter('audit_debt')" class="filter-btn btn btn-sm">已删净 &amp; 2-Hop 残留</button>
+        </div>
+
+        <div id="flow-filters" class="filter-row hidden">
+          <span class="text-muted">路径高亮:</span>
+          <button data-path="all" onclick="setPathFilter('all')" class="path-btn btn btn-sm btn-active">全部路径</button>
+          <button data-path="k1" onclick="setPathFilter('k1')" class="path-btn btn btn-sm">K=1 轻页热缓存路径</button>
+          <button data-path="kmulti" onclick="setPathFilter('kmulti')" class="path-btn btn btn-sm">K≥2 重页并发路径</button>
+          <button data-path="fail" onclick="setPathFilter('fail')" class="path-btn btn btn-sm">断点续跑 / 失败隔离</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Layout -->
+    <div id="diagram-layout" class="main-grid">
+      <section class="card diagram-card">
+        <!-- Legend -->
+        <div class="legend-bar">
+          <div class="legend-items">
+            <span class="legend-item"><span class="swatch" style="border-color: var(--primary); background: color-mix(in srgb, var(--primary) 14%, transparent);"></span>L1 编排工作流</span>
+            <span class="legend-item"><span class="swatch" style="border-color: var(--chart-2); background: color-mix(in srgb, var(--chart-2) 14%, transparent);"></span>L2 平铺流水线阶段</span>
+            <span class="legend-item"><span class="swatch" style="border-color: var(--chart-4); background: color-mix(in srgb, var(--chart-4) 14%, transparent);"></span>L3 共享运行时能力</span>
+            <span class="legend-item"><span class="swatch" style="border-color: var(--success); background: color-mix(in srgb, var(--success) 13%, transparent);"></span>L4 协议/图谱/L0 底座</span>
+            <span class="legend-item"><span class="swatch swatch-dash" style="border-color: var(--warning); background: color-mix(in srgb, var(--warning) 13%, transparent);"></span>2-Hop 隐性残留 / 0-Call</span>
+            <span class="legend-item"><span class="swatch swatch-dash" style="border-color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent);"></span>v4 已彻底删净</span>
+          </div>
+          <button onclick="clearSelection()" class="btn-ghost">重置高亮</button>
+        </div>
+
+        <!-- View 1: Planar 0-Crossing 4-Layer Architecture SVG (1280 x 848) -->
+        <div id="view-arch" class="svg-scroll">
+          <svg id="svg-arch" viewBox="0 0 1280 848" class="svg-canvas" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr-primary" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)" />
+              </marker>
+              <marker id="arr-c2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-2)" />
+              </marker>
+              <marker id="arr-c4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-4)" />
+              </marker>
+              <marker id="arr-success" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success)" />
+              </marker>
+              <marker id="arr-warning" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warning)" />
+              </marker>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+              </marker>
+            </defs>
+
+            <!-- Band 1: L1 Workflow Orchestration -->
+            <rect x="16" y="12" width="1248" height="96" rx="10" fill="color-mix(in srgb, var(--primary) 5%, transparent)" stroke="var(--primary)" stroke-opacity="0.4" />
+            <rect x="16" y="12" width="144" height="96" rx="10" fill="color-mix(in srgb, var(--primary) 10%, transparent)" />
+            <text x="28" y="40" font-size="13" font-weight="700" fill="var(--primary)">L1 · 编排工作流</text>
+            <text x="28" y="60" font-size="12" fill="var(--muted-foreground)">AST Layer 7</text>
+            <text x="28" y="78" font-size="12" fill="var(--muted-foreground)">平铺单池 / 缓存</text>
+            <text x="28" y="96" font-size="12" fill="var(--muted-foreground)">零嵌套 · 零 Prompt</text>
+
+            <!-- Band 2: L2 6-Stage Horizontal Pipeline -->
+            <rect x="16" y="162" width="1248" height="114" rx="10" fill="color-mix(in srgb, var(--chart-2) 5%, transparent)" stroke="var(--chart-2)" stroke-opacity="0.45" />
+            <rect x="16" y="162" width="144" height="114" rx="10" fill="color-mix(in srgb, var(--chart-2) 10%, transparent)" />
+            <text x="28" y="194" font-size="13" font-weight="700" fill="var(--chart-2)">L2 · 6阶段流水线</text>
+            <text x="28" y="215" font-size="12" fill="var(--muted-foreground)">AST L3 / L5 / L6</text>
+            <text x="28" y="234" font-size="12" fill="var(--muted-foreground)">从左到右 Task 接力</text>
+            <text x="28" y="253" font-size="12" fill="var(--muted-foreground)">阶段间 0 互调</text>
+
+            <!-- Band 3: L3 Shared Runtime Capabilities -->
+            <rect x="16" y="348" width="1248" height="110" rx="10" fill="color-mix(in srgb, var(--chart-4) 5%, transparent)" stroke="var(--chart-4)" stroke-opacity="0.45" />
+            <rect x="16" y="348" width="144" height="110" rx="10" fill="color-mix(in srgb, var(--chart-4) 10%, transparent)" />
+            <text x="28" y="380" font-size="13" font-weight="700" fill="var(--chart-4)">L3 · 共享运行能力</text>
+            <text x="28" y="401" font-size="12" fill="var(--muted-foreground)">AST L3 / L4 / L5</text>
+            <text x="28" y="420" font-size="12" fill="var(--muted-foreground)">仅被 L2 向下调用</text>
+            <text x="28" y="439" font-size="12" fill="var(--muted-foreground)">先验/LLM/账本/裁判</text>
+
+            <!-- Band 4: L4 Manifest v3 + Dual-Path GraphStore + Layer 0 -->
+            <rect x="16" y="516" width="1248" height="168" rx="10" fill="var(--content)" stroke="var(--border)" />
+            <rect x="16" y="516" width="144" height="168" rx="10" fill="color-mix(in srgb, var(--success) 10%, transparent)" />
+            <text x="28" y="556" font-size="13" font-weight="700" fill="var(--success)">L4 · 协议与底座</text>
+            <text x="28" y="578" font-size="12" fill="var(--muted-foreground)">AST Layer 1 &amp; 0</text>
+            <text x="28" y="597" font-size="12" fill="var(--muted-foreground)">Manifest v3 协议</text>
+            <text x="28" y="616" font-size="12" fill="var(--muted-foreground)">双路径图谱 + SPI</text>
+            <text x="28" y="646" font-size="12" font-weight="600" fill="var(--foreground)">+ Layer 0 零依赖</text>
+
+            <!-- Band 5: Retired v4 Debt & 2-Hop Residuals -->
+            <rect x="16" y="704" width="1248" height="130" rx="10" fill="color-mix(in srgb, var(--warning) 5%, transparent)" stroke="var(--warning)" stroke-opacity="0.55" stroke-dasharray="6 4" />
+            <rect x="16" y="704" width="144" height="130" rx="10" fill="color-mix(in srgb, var(--warning) 11%, transparent)" />
+            <text x="28" y="744" font-size="13" font-weight="700" fill="var(--warning)">删净 &amp; 2-Hop 审计</text>
+            <text x="28" y="766" font-size="12" fill="var(--muted-foreground)">左 3 块: v4 已删净</text>
+            <text x="28" y="785" font-size="12" fill="var(--muted-foreground)">右 3 块: 现存残留</text>
+            <text x="28" y="804" font-size="12" fill="var(--muted-foreground)">与 0-Call 死符号</text>
+
+            <g id="arch-edges"></g>
+            <g id="arch-nodes"></g>
+            <g id="arch-pills"></g>
+          </svg>
+        </div>
+
+        <!-- View 2: 5-Phase 3-Track Dataflow SVG (1280 x 690) -->
+        <div id="view-flow" class="svg-scroll hidden">
+          <svg id="svg-flow" viewBox="0 0 1280 690" class="svg-canvas" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="f-arr-primary" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)" />
+              </marker>
+              <marker id="f-arr-c2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-2)" />
+              </marker>
+              <marker id="f-arr-success" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success)" />
+              </marker>
+              <marker id="f-arr-warning" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warning)" />
+              </marker>
+              <marker id="f-arr-error" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--error)" />
+              </marker>
+            </defs>
+
+            <!-- 5 Columns -->
+            <rect x="14" y="14" width="212" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
+            <text x="26" y="36" font-size="13" font-weight="700" fill="var(--foreground)">① Manifest &amp; Plan</text>
+            <text x="26" y="54" font-size="12" fill="var(--chart-2)">0-Read · 0-LLM 规划</text>
+
+            <rect x="272" y="14" width="212" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
+            <text x="284" y="36" font-size="13" font-weight="700" fill="var(--foreground)">② Scheduler &amp; Cache</text>
+            <text x="284" y="54" font-size="12" fill="var(--chart-2)">单池平铺 · 内容寻址</text>
+
+            <rect x="530" y="14" width="224" height="662" rx="10" fill="color-mix(in srgb, var(--primary) 5%, transparent)" stroke="var(--primary)" stroke-opacity="0.45" />
+            <text x="542" y="36" font-size="13" font-weight="700" fill="var(--primary)">③ Lazy Load &amp; Analyze</text>
+            <text x="542" y="54" font-size="12" fill="var(--muted-foreground)">DROP widget · 双层门禁</text>
+
+            <rect x="800" y="14" width="212" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
+            <text x="812" y="36" font-size="13" font-weight="700" fill="var(--foreground)">④ 0-LLM Reduce</text>
+            <text x="812" y="54" font-size="12" fill="var(--chart-2)">归并 / 表锚定 / 热前缀裁决</text>
+
+            <rect x="1058" y="14" width="208" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
+            <text x="1070" y="36" font-size="13" font-weight="700" fill="var(--foreground)">⑤ TestCase &amp; ⑥ Store</text>
+            <text x="1070" y="54" font-size="12" fill="var(--success)">KV 复用 / 交付防火墙</text>
+
+            <!-- 3 Track Guides -->
+            <rect x="22" y="76" width="1236" height="176" rx="8" fill="color-mix(in srgb, var(--success) 5%, transparent)" stroke="var(--success)" stroke-opacity="0.32" stroke-dasharray="5 4" />
+            <text x="34" y="96" font-size="12" font-weight="600" fill="var(--success)">绿轨 · K=1 轻页热缓存路径（~80% 页面）：缓存未命中且前缀 ≤ stage2_prefix_cache_tokens → 内存直传 warm_messages 命中 KV-Cache (≥95%)</text>
+
+            <rect x="22" y="270" width="1236" height="202" rx="8" fill="color-mix(in srgb, var(--primary) 5%, transparent)" stroke="var(--primary)" stroke-opacity="0.32" stroke-dasharray="5 4" />
+            <text x="34" y="290" font-size="12" font-weight="600" fill="var(--primary)">蓝轨 · K≥2 重页平铺并发路径：按写/读与路由预算拆 K 个 AnalyzeTask → 跨 Feature 全局单池并发 → 0-LLM Reduce（DROP warm）→ 独立 Stage-2</text>
+
+            <rect x="22" y="490" width="1236" height="174" rx="8" fill="color-mix(in srgb, var(--error) 5%, transparent)" stroke="var(--error)" stroke-opacity="0.35" stroke-dasharray="5 4" />
+            <text x="34" y="510" font-size="12" font-weight="600" fill="var(--error)">红/橙轨 · Task 级断点续跑 &amp; 失败短路隔离：--resume 命中缓存 0 Token 跳过（仅重跑失败的 1 个 Task）；上游失败短路下游并隔离至 drafts/</text>
+
+            <g id="flow-edges"></g>
+            <g id="flow-nodes"></g>
+            <g id="flow-pills"></g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- Detail Panel -->
+      <aside id="detail-panel" class="card detail-sticky"></aside>
+    </div>
+
+    <!-- View 3: Matrix -->
+    <section id="view-matrix" class="card hidden">
+      <div class="matrix-head">
+        <h2>v5-task-first 模块职责、数据边界（KEEP / DROP）与 2-Hop 审计矩阵</h2>
+        <span class="text-muted" style="font-size:12px;">点击任意行跳转到对应架构节点</span>
+      </div>
+      <div class="table-scroll">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th>模块 / 审计项</th>
+              <th>所属层级 / 状态</th>
+              <th>源码锚点（含行号）</th>
+              <th>输入 / 输出（KEEP vs DROP）</th>
+              <th>工程判定</th>
+            </tr>
+          </thead>
+          <tbody id="matrix-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const GROUP_STYLE = {
+      workflow:   { badge: 'L1 · 编排工作流',    color: 'var(--primary)', bg: 'color-mix(in srgb, var(--primary) 13%, transparent)', dash: '' },
+      stage:      { badge: 'L2 · 平铺流水线',    color: 'var(--chart-2)', bg: 'color-mix(in srgb, var(--chart-2) 13%, transparent)', dash: '' },
+      runtime:    { badge: 'L3 · 共享运行能力',  color: 'var(--chart-4)', bg: 'color-mix(in srgb, var(--chart-4) 13%, transparent)', dash: '' },
+      adapter:    { badge: 'L4 · 协议图谱底座',  color: 'var(--success)', bg: 'color-mix(in srgb, var(--success) 12%, transparent)', dash: '' },
+      residual:   { badge: '2-Hop 残留 / 0-Call', color: 'var(--warning)', bg: 'color-mix(in srgb, var(--warning) 13%, transparent)', dash: '5 3' },
+      remove:     { badge: 'v4 已物理删净',      color: 'var(--error)',   bg: 'color-mix(in srgb, var(--error) 11%, transparent)',   dash: '5 3' },
+    };
+
+    const ARCH_NODES = [
+      // --- BAND 1: L1 Workflow Orchestration ---
+      {
+        id: 'audit', x: 176, y: 26, w: 156, h: 68, group: 'workflow', layer: 'L1 · 离线侧通道 (AST L7)',
+        title: 'AuditRunner', subtitle: 'audit.py (466L)\n0-Read 体检 & Golden',
+        source: 'case_builder/audit.py:L193-L466',
+        io: 'In: project_root / golden_dir + ManifestV3 + SQLite 元数据\nOut: AuditReport / AuditDiffReport（跑前 Token 预估 + 回归判定）\nkeep: 仅查 query_call_tree_meta() 与 os.stat()\ndrop: 严禁 slice_by_route、严禁 LLM 调用',
+        problem: '[Side-Channel + Implicit Residual] 离线体检主路径干净，但 L223 在 only_menu=False 时仍无条件调用 load_catalog() 触发全仓静态枚举扫描，建议改为按需懒加载。',
+        signature: 'AuditRunner.run(project_root) -> AuditReport\nrun_golden_suite(golden_root) -> (passed, details)'
+      },
+      {
+        id: 'engine', x: 360, y: 26, w: 282, h: 68, group: 'workflow', layer: 'L1 · 仓级工作流引擎 (AST L7)',
+        title: 'CLI + TaskEngine', subtitle: 'cli.py (207L) + scheduler.py:L296\n0-漂移预检 · 装配 · run_summary',
+        source: 'run_builder.py:L1-L4, case_builder/cli.py:L19-L207, case_builder/scheduler.py:L296-L579',
+        io: 'In: CLI 参数 + PipelineConfig + IModelProvider\nOut: delivered FeatureAsset[] + run_summary.json + run.log\nkeep: ManifestValidator 0-漂移门禁、RunTelemetry 绑定、增量落盘\ndrop: 漂移功能直接前置阻断（0 Token 消耗）',
+        problem: '[Active Core · EXTRACT 优化] 顶层装配清晰；但 __init__ L356 调用 load_rules() 仅算指纹，下游 executors/verifier 又各扫盘一次，建议统一预加载注入。',
+        signature: 'engine = TaskEngine(cfg, model_provider=prov)\nassets = engine.run_pipeline(resume=True, workers=3)'
+      },
+      {
+        id: 'scheduler', x: 690, y: 26, w: 562, h: 68, group: 'workflow', layer: 'L1 · 全局单池调度与原子缓存 (AST L7)',
+        title: 'TaskScheduler + TaskCacheStore（单层全局线程池 · 零嵌套）', subtitle: 'scheduler.py:L47-L295 · 跨 Feature 拓扑并发 · 上游失败短路 · 缓存落盘剥离 warm_messages',
+        source: 'case_builder/scheduler.py:L47-L295',
+        io: 'In: plans: Sequence[FeatureDagPlan] + TaskExecutorFn\nOut: ScheduleRunReport + .cache/tasks/{task_id}.{input_hash}.json\nkeep: 通过门禁的 TaskResult JSON；K=1 且未命中缓存时内存透传 warm_messages\ndrop: TaskCacheStore.save() L84 强制 pop("warm_messages") 永不写盘',
+        problem: '[Active Core · KEEP] v5 并发与续跑核心：彻底消灭 v4 双层嵌套线程池，人工注入 1 个 Task 失败后 --resume 精准只重跑该 1 个 Task。',
+        signature: 'TaskScheduler(output_dir, max_workers, resume).run(plans, build_task_executor(runtime))'
+      },
+
+      // --- BAND 2: L2 6-Stage Horizontal Pipeline ---
+      {
+        id: 'st_plan', x: 176, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ① 0-Read 规划 (AST L3)',
+        title: '① Manifest & Plan', subtitle: 'manifest + planner\n→ FeatureDagPlan\n0-LLM · 0 源码读盘',
+        source: 'case_builder/manifest.py:L349-L713, case_builder/planner.py:L69-L615',
+        io: 'In: .casebuilder/manifest.json + GraphStore.query_call_tree_meta()\nOut: FeatureDagPlan(analyze[1..K], reduce, testcase[1..M]) + input_hash\nkeep: os.stat() 字节估算 + SQLite 行跨度估算 + 写/读分片\ndrop: 规划期严禁读取任何前后端源码正文',
+        problem: '[Active Core · KEEP] v5 Task-First 规划枢纽，同时支撑 Build（content hash）与 Audit（stat hash）且 0-Read 不变量由测试机械锁死。',
+        signature: 'plan = planner.plan_feature(feat, include_testcases=True, hash_mode="content")'
+      },
+      {
+        id: 'st_load', x: 360, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ② 懒加载裁剪 (AST L3)',
+        title: '② Lazy Loader', subtitle: 'context_loader.py\n→ LoadedContext\n仅 Cache-Miss 读盘',
+        source: 'case_builder/context_loader.py:L18-L519',
+        io: 'In: AnalyzePayload + GraphStore.slice_by_route() + DictCatalog\nOut: LoadedTaskContext(user_prompt, observed_ranges, backend_slices)\nkeep: 私有 payload.files（公平预算）、跨链路去重共享后端片段、ORM 静态表结构\ndrop: 严格禁止内联 widget_refs 源码正文（只渲染指针，不写入 observed_ranges）',
+        problem: '[Active Core · KEEP] 将读盘延迟至缓存未命中瞬间，并严格守住前后端 Token 预算硬顶与跨链路共享代码去重。',
+        signature: 'ctx = context_loader.load_analyze_context(task_spec)'
+      },
+      {
+        id: 'st_analyze', x: 544, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ③ 需求分析执行 (AST L5)',
+        title: '③ Analyze Task', subtitle: 'run_analyze()\n→ TaskResult (SRS)\n双层门禁 + 补丁',
+        source: 'case_builder/agent/executors.py:L341-L512',
+        io: 'In: TaskSpec(analyze) + LoadedTaskContext + TaskExecutionRuntime\nOut: TaskResult(asset, passed, warm_messages, critic_report)\nkeep: 单分片实证规则、静态表结构与 K=1 对话前缀\ndrop: 越界/未观察行号锚点在门禁 Patch 轮次直接拦回修正',
+        problem: '[Active Core · EXTRACT 优化] 执行主干稳健；L366 每次 run_analyze 会重新调用 load_rules() 扫盘，建议直接读取 TaskEngine 注入的规则列表。',
+        signature: 'res = run_analyze(task, deps, runtime)'
+      },
+      {
+        id: 'st_reduce', x: 728, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ④ 0-LLM 归约 (AST L5)',
+        title: '④ Reduce Task', subtitle: 'run_reduce()\n→ 整页 FeatureAsset\n0-LLM · 静态表锚定',
+        source: 'case_builder/agent/executors.py:L513-L762',
+        io: 'In: K × Analyze TaskResult + ReducePayload\nOut: 合并后整页 TaskResult(asset, passed, K=1 透传 warm_messages)\nkeep: BR_xxx 全局递归重排、deduplicate_tables 静态表优先锚定、确定性附录水合\ndrop: 跨分片重复规则与低置信度 LLM 推测表名；K>=2 丢弃 warm_messages',
+        problem: '[Active Core · KEEP] 100% 确定性 0-LLM 归约，无任何大模型调用成本。',
+        signature: 'res = run_reduce(task, deps, runtime)'
+      },
+      {
+        id: 'st_testcase', x: 912, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ⑤ 用例合成 (AST L5)',
+        title: '⑤ TestCase Task', subtitle: 'run_testcase()\n→ TestCaseEntity[]\nK=1 KV / K≥2 独立',
+        source: 'case_builder/agent/executors.py:L763-L845',
+        io: 'In: verified Reduce TaskResult + TestCasePayload (+ K=1 warm_messages)\nOut: TaskResult(test_cases[]) + verify_test_cases 门禁报告\nkeep: K=1 续接 4-msg 对话前缀命中 KV-Cache；K≥2 按规则分桶并行生成',
+        problem: '[Active Core · KEEP] 仅在整页 SRS 归约通过后执行，且 K=1 自动复用热前缀，直接支撑 M4 KV-Cache 命中率 ≥ 95% 目标。',
+        signature: 'res = run_testcase(task, deps, runtime)\nasset, rep = assemble_final_feature_asset(plan, results)'
+      },
+      {
+        id: 'st_store', x: 1096, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ⑥ 交付防火墙 (AST L6)',
+        title: '⑥ Delivery Store', subtitle: 'repository+exporters\n→ features/drafts\n唯一交付防火墙',
+        source: 'case_builder/store/repository.py:L19-L218, case_builder/store/exporters.py:L17-L190',
+        io: 'In: assembled FeatureAsset + cumulative + DictCatalog\nOut: PASS → features/*.md|json + 总表/CSV；FAIL → drafts/<sha256>.json\nkeep: critic_passed == True 正式交付物并清理旧 draft\ndrop: 失败资产从 cumulative 与 features/ 彻底撤回并抛出 DeliveryRejected',
+        problem: '[Active Core · KEEP] 物理隔离未过门禁的脏产物，杜绝污染 all_features.json 与 test_cases.csv。',
+        signature: 'repository.persist_incremental(asset, cumulative)\nrepository.export_summary_bundle(cumulative)'
+      },
+
+      // --- BAND 3: L3 Shared Runtime Capabilities ---
+      {
+        id: 'cap_priors', x: 220, y: 360, w: 154, h: 86, group: 'residual', layer: 'L3 · 先验元数据 (AST L3 · 含残留)',
+        title: '先验字典 & 规则', subtitle: 'catalog · rules\n枚举 / 菜单 / 角色\n⚠ rules 3x 扫盘',
+        source: 'case_builder/context/catalog.py:L54-L285, case_builder/context/rules.py:L79-L167',
+        io: 'In: project_root + RepoIndex + .casebuilder/rules/*.md\nOut: DictCatalog + matched ProjectRule[] + 提示词段落',
+        problem: '[Implicit Residual · EXTRACT] 2-Hop 审计发现：① load_rules() 在 scheduler:L356、executors:L366、verifier:L293 重复扫盘 3 次；② audit:L223 在 only_menu=False 时无条件调用 load_catalog()。',
+        signature: 'load_catalog(root, ...) | load_rules(root, ...) | match_rules(...)'
+      },
+      {
+        id: 'cap_llm', x: 420, y: 360, w: 312, h: 86, group: 'runtime', layer: 'L3 · LLM 执行内核 (AST L4 + L5)',
+        title: 'LLM 执行内核（Runtime Kernel）', subtitle: 'AgentLoop (EXPLORE→DRAFT→REPAIR) · prompts.py\nUniversalOpenAICompatibleProvider (tools XOR schema)\n双熔断 (LLM 次数 + Token) · 无进展早停 · Telemetry',
+        source: 'case_builder/agent/{loop,prompts}.py, case_builder/llm/{provider,schema}.py',
+        io: 'In: prompts + ToolRegistry + Pydantic Schema + gate_fn\nOut: LoopResult(output, messages, aborted_reason, llm_calls) + RunTelemetry\nkeep: 剥离 <think>、429/5xx 退避、伪 stop 截断检测\ndrop: tools 激活时自动丢弃 response_format；历史超额工具输出压缩',
+        problem: '[Active Core · 含 2 处 0-Call 符号] 主核极稳；顺带检出 prompts.py:L159 PromptRenderer 壳类与 provider.py:L80 summarize_llm_timings 在生产代码 0 调用。',
+        signature: 'AgentLoop(provider, tools, schema, gate, max_llm_calls, max_task_total_tokens).run(...)'
+      },
+      {
+        id: 'cap_ledger', x: 770, y: 360, w: 224, h: 86, group: 'runtime', layer: 'L3 · 运行期证据账本 (AST L5)',
+        title: '运行期证据账本（Evidence）', subtitle: 'SourceLedger + 4 Tools\nexplore/read/search/outline\n行区间真源 · 连接工具与裁判',
+        source: 'case_builder/agent/ledger.py:L1-L334, case_builder/agent/tools.py:L72-L292',
+        io: 'In: 初始 observed_ranges + AgentLoop 工具调用\nOut: 实时更新的 SourceLedger 已读行区间 + 安全截断原文摘录\ndrop: 越界路径与未读 widget 文件严禁入账',
+        problem: '[Active Core · KEEP] 连接探索期动态补读与门禁期独立实证核验的唯一共享真源。',
+        signature: 'SourceLedger(...) | LocalCodeGraphToolkit(project_root, client_root, graph_store, ledger)'
+      },
+      {
+        id: 'cap_verify', x: 1030, y: 360, w: 222, h: 86, group: 'runtime', layer: 'L3 · 独立双层裁判 (AST L5)',
+        title: '独立双层裁判（Gate）', subtitle: 'VerificationGate (222L)\nTier-1 Critic (0-LLM, 407L)\nTier-2 Verifier (LLM, 469L)',
+        source: 'case_builder/agent/{gate,critic,verifier}.py',
+        io: 'In: FeatureAsset + SourceLedger + AnalyzePayload + BackendSlice[]\nOut: GateResult(passed, retry_kind, issue_signatures, feedback)\nkeep: Tier-1 全过才触发 Tier-2，分批按 verifier_batch_tokens 核验',
+        problem: '[Active Core · 注意 L293] Tier-1 锚点/Lint/按钮闭合 + Tier-2 语义核验分层清晰；仅需修复 verifier.py:L293 的 rules=None 兜底重复扫盘。',
+        signature: 'gate.evaluate_srs(...) -> GateResult | verify_test_cases(...)'
+      },
+
+      // --- BAND 4: L4 Manifest v3 + Dual-Path GraphStore + SPI + Layer 0 ---
+      {
+        id: 'manifest_v3', x: 176, y: 528, w: 404, h: 66, group: 'adapter', layer: 'L4 · 前端语义协议 (AST L1)',
+        title: 'Manifest v3 声明式协议 & 5-Rule 0-Render 校验器', subtitle: 'manifest.py (713L) · 彻底取代旧 frontend/ 静态解析 · 0 渲染漂移阻断',
+        source: 'case_builder/manifest.py:L1-L713',
+        io: 'In: .casebuilder/manifest.json (version=3)\nOut: ManifestV3(FeatureSpec[]) + drift_map\nkeep: scopes / files / actions / endpoints / widget_refs\ndrop: 彻底废除 Vue/JS 正则启发式适配器',
+        problem: '[Active Core · KEEP] 100% 框架无关声明式入口，5 条规则在消费任何 LLM Token 前拦截清单漂移。',
+        signature: 'ManifestLoader.load(client_root) | ManifestValidator.validate_manifest(client_root, m)'
+      },
+      {
+        id: 'graph_core', x: 620, y: 528, w: 352, h: 66, group: 'adapter', layer: 'L4 · 双路径图谱底座 (AST L1)',
+        title: 'GraphStore (双路径) · RepoIndex · Normalizer', subtitle: 'workspace/ (1,495L) · 0-Read 元数据路径 vs Lazy 切片路径',
+        source: 'case_builder/workspace/{graph_store,repo_index,normalizer,models}.py',
+        io: 'In: SQLite .codegraph/codegraph.db + 磁盘源码 + RoutingSection\nOut: Fast-Path → CallTreeMeta (0 源码读盘)；Lazy-Path → BackendSlice (含源码 + 表结构)',
+        problem: '[Active Core · KEEP] 双路径隔离是 v5 0-read 规划/体检与懒加载执行不退化的底层基石。',
+        signature: 'query_call_tree_meta(...) [0-Read] | slice_by_route(...) [Lazy]'
+      },
+      {
+        id: 'schema_spi', x: 1030, y: 528, w: 222, h: 66, group: 'adapter', layer: 'L4 · 后端抽表 SPI (AST L1)',
+        title: '后端 SPI · ISchemaExtractor', subtitle: 'schema_extractor.py (243L)\nJavaOrmSchemaExtractor',
+        source: 'case_builder/workspace/schema_extractor.py:L16-L243',
+        io: 'In: BackendSlice + RepoIndex + ProjectConfig\nOut: bslice.table_schemas: List[TableSchemaEntity]',
+        problem: '[Active Core · KEEP] 将 MyBatis/JPA/@TableName 等 ORM 细节严格隔离在 SPI 插件内，保持 GraphStore 语言无关。',
+        signature: 'class ISchemaExtractor(ABC): def enrich_slice(self, bslice, ...)'
+      },
+      {
+        id: 'layer0', x: 176, y: 612, w: 1076, h: 56, group: 'adapter', layer: 'L4 · Layer 0 零依赖基础契约 (AST L0)',
+        title: 'Layer 0 · budget.py (326L) · tasks.py (266L) · entities.py (361L) · config.py (150L) · languages.py (117L) · utils.py (252L)',
+        subtitle: 'ModelBudgetProfile 唯一 Token 标尺 · Task DAG 纯 DTO · FeatureAsset 实体 · 路径沙箱 & 原子写（零向上依赖，AST 机械守卫）',
+        source: 'case_builder/{budget,tasks,entities,config,languages,utils}.py',
+        io: 'Out: 统一 Token 估算/预算、TaskSpec/TaskResult/FeatureDagPlan、领域实体与安全工具函数',
+        problem: '[Active Core · KEEP (SSOT)] 全系统唯一契约地基，彻底统一字符数与 Token 估算标尺。',
+        signature: 'ModelBudgetProfile | TaskSpec | TaskResult | FeatureDagPlan | FeatureAsset'
+      },
+
+      // --- BAND 5: Retired v4 Debt (Left 3) & Current 2-Hop Audit Residuals (Right 3) ---
+      {
+        id: 'del_frontend', x: 176, y: 720, w: 171, h: 98, group: 'remove', layer: 'v4 已物理删净 #1',
+        title: '✓ 已删 frontend/', subtitle: 'manifest / models / __init__\n全目录物理删除\n由 manifest.py 取代',
+        source: '已删除 case_builder/frontend/* (commit 38e07da, dbae07e)',
+        io: 'drop: 旧 v2 ManifestClientAdapter、所有静态前端解析残留',
+        problem: '[DELETED · AST 守卫] test_architecture_guards.py 已永久锁死禁止 frontend/ 目录回归。',
+        signature: 'DELETED — 0 兼容残留'
+      },
+      {
+        id: 'del_context', x: 357, y: 720, w: 171, h: 98, group: 'remove', layer: 'v4 已物理删净 #2',
+        title: '✓ 已删旧 context/', subtitle: 'builder / formatter\nprogressive / models\n由 planner+loader 取代',
+        source: '已删除 case_builder/context/{builder,formatter,progressive,models}.py',
+        io: 'drop: ContextBuilder、SliceFormatter、UnitProjector、PageFacts、UnitScope',
+        problem: '[DELETED · AST 守卫] 旧全量读盘上下文栈已删净，拆分为 0-Read TaskPlanner + Lazy TaskContextLoader。',
+        signature: 'DELETED — 0 兼容残留'
+      },
+      {
+        id: 'del_agent_pipe', x: 538, y: 720, w: 171, h: 98, group: 'remove', layer: 'v4 已物理删净 #3',
+        title: '✓ 已删旧 pipeline/agent', subtitle: 'pipeline.py + runner\nstage1/2 / merger / planner\n(-5,299 LOC)',
+        source: '已删除 pipeline.py, agent/{planner,stage1,stage2,merger,runner,models}.py',
+        io: 'drop: 双层线程池、ProgressivePolicy、is_progressive、旧测试 2 套',
+        problem: '[DELETED · AST 守卫] 单层全局 TaskScheduler + executors.py 全面接管，全量测试 35/35 + 6 套 Golden PASS。',
+        signature: 'DELETED — 0 兼容残留'
+      },
+      {
+        id: 'res_audit_cat', x: 719, y: 720, w: 171, h: 98, group: 'residual', layer: '2-Hop 隐性残留 #1',
+        title: '⚠ audit 隐性扫枚举', subtitle: 'audit.py:L223\nonly_menu=False 时\n仍调用 load_catalog()',
+        source: 'case_builder/audit.py:L223-L238',
+        io: '现状: 无条件执行 _scan_static_repo_dicts() 扫描全仓静态枚举\n建议: 仅当 only_menu=True 时懒加载 DictCatalog',
+        problem: '[Implicit Residual · EXTRACT] 离线体检默认模式下 catalog 加载后 0 消费，属于可一键消除的空转 I/O 开销。',
+        signature: 'if only_menu: catalog = load_catalog(...)'
+      },
+      {
+        id: 'res_rules_3x', x: 900, y: 720, w: 171, h: 98, group: 'residual', layer: '2-Hop 隐性残留 #2',
+        title: '⚠ load_rules 3x 读盘', subtitle: 'scheduler:L356\nexecutors:L366\nverifier:L293 重复扫盘',
+        source: 'scheduler.py:L356, agent/executors.py:L366, agent/verifier.py:L293',
+        io: '现状: TaskEngine 算指纹扫 1 次，每个 Analyze Task 再扫 1 次，Verifier 兜底再扫 1 次\n建议: TaskEngine 一次加载后透传 loaded_rules',
+        problem: '[Implicit Residual · EXTRACT] 并发跑多页时重复读取 .casebuilder/rules/*.md，应改为只读一次透传引用。',
+        signature: 'runtime.project_rules = loaded_rules'
+      },
+      {
+        id: 'res_dead_syms', x: 1081, y: 720, w: 171, h: 98, group: 'residual', layer: '2-Hop 断连符号 #3',
+        title: '⚠ 0-Call 死符号/Barrel', subtitle: 'PromptRenderer (0调用)\nsummarize_llm_timings\n2 个包根 __init__',
+        source: 'agent/prompts.py:L159, llm/provider.py:L80, agent/__init__.py, context/__init__.py',
+        io: '现状: PromptRenderer 壳类与 summarize_llm_timings 生产代码 0 调用；agent/context 包根仅测试/SDK 导出',
+        problem: '[Disconnected · REMOVE/KEEP] 建议删除 PromptRenderer 与 summarize_llm_timings；2 个 __init__.py 零开销保留作包出口。',
+        signature: 'REMOVE: PromptRenderer, summarize_llm_timings'
+      },
+    ];
+
+    const ARCH_EDGES = [
+      { from: 'engine', to: 'scheduler', label: 'plans: DAG[]', style: 'primary', path: 'M 642 60 L 690 60', lx: 666, ly: 43 },
+      { from: 'audit',  to: 'st_plan',   label: '0-Read stat 体检', style: 'muted', dash: '4 3', path: 'M 214 94 L 214 176', lx: 214, ly: 134 },
+
+      { from: 'scheduler', to: 'st_plan',     label: '', style: 'primary', path: 'M 970 94 L 970 134 L 296 134 L 296 176', lx: 0, ly: 0 },
+      { from: 'scheduler', to: 'st_load',     label: '', style: 'primary', path: 'M 970 134 L 438 134 L 438 176', lx: 0, ly: 0 },
+      { from: 'scheduler', to: 'st_analyze',  label: '', style: 'primary', path: 'M 970 134 L 622 134 L 622 176', lx: 0, ly: 0 },
+      { from: 'scheduler', to: 'st_reduce',   label: '', style: 'primary', path: 'M 970 134 L 806 134 L 806 176', lx: 0, ly: 0 },
+      { from: 'scheduler', to: 'st_testcase', label: '单池平铺调度 ①→⑥', style: 'primary', path: 'M 970 134 L 990 134 L 990 176', lx: 970, ly: 114 },
+      { from: 'scheduler', to: 'st_store',    label: '', style: 'primary', path: 'M 970 134 L 1174 134 L 1174 176', lx: 0, ly: 0 },
+
+      { from: 'st_plan',     to: 'st_load',     label: '', style: 'c2', dash: '4 3', path: 'M 332 221 L 360 221', lx: 0, ly: 0 },
+      { from: 'st_load',     to: 'st_analyze',  label: '', style: 'c2', dash: '4 3', path: 'M 516 221 L 544 221', lx: 0, ly: 0 },
+      { from: 'st_analyze',  to: 'st_reduce',   label: '', style: 'c2', dash: '4 3', path: 'M 700 221 L 728 221', lx: 0, ly: 0 },
+      { from: 'st_reduce',   to: 'st_testcase', label: '', style: 'c2', dash: '4 3', path: 'M 884 221 L 912 221', lx: 0, ly: 0 },
+      { from: 'st_testcase', to: 'st_store',    label: '', style: 'c2', dash: '4 3', path: 'M 1068 221 L 1096 221', lx: 0, ly: 0 },
+
+      { from: 'st_load',     to: 'cap_priors', label: 'dicts',       style: 'warning', dash: '4 3', path: 'M 366 266 L 366 360', lx: 344, ly: 314 },
+      { from: 'st_analyze',  to: 'cap_llm',    label: 'AgentLoop',   style: 'c4', path: 'M 610 266 L 610 360', lx: 610, ly: 314 },
+      { from: 'st_testcase', to: 'cap_llm',    label: 'Stage-2 LLM', style: 'c4', path: 'M 966 266 L 966 296 L 682 296 L 682 360', lx: 824, ly: 296 },
+      { from: 'st_testcase', to: 'cap_verify', label: 'TC Critic',   style: 'c4', path: 'M 1052 266 L 1052 360', lx: 1076, ly: 304 },
+      { from: 'cap_llm',     to: 'cap_verify', label: 'gate callback (T1 → T2)', style: 'c4', path: 'M 716 360 L 716 328 L 1036 328 L 1036 360', lx: 876, ly: 328 },
+
+      { from: 'cap_llm',    to: 'cap_ledger', label: 'tools', style: 'c4', path: 'M 732 403 L 770 403', lx: 751, ly: 384 },
+      { from: 'cap_verify', to: 'cap_ledger', label: 'spans', style: 'c4', path: 'M 1030 403 L 994 403', lx: 1012, ly: 384 },
+
+      { from: 'st_plan',    to: 'manifest_v3', label: 'ManifestV3',               style: 'success', path: 'M 196 266 L 196 528', lx: 196, ly: 474 },
+      { from: 'st_plan',    to: 'graph_core',  label: 'query_call_tree_meta (0-Read)', style: 'success', path: 'M 196 500 L 642 500 L 642 528', lx: 468, ly: 500 },
+      { from: 'st_load',    to: 'graph_core',  label: 'slice_by_route (Lazy)',    style: 'success', path: 'M 398 266 L 398 474 L 692 474 L 692 528', lx: 562, ly: 474 },
+      { from: 'cap_ledger', to: 'graph_core',  label: '工具按需补读',              style: 'success', path: 'M 882 446 L 882 528', lx: 882, ly: 486 },
+      { from: 'graph_core', to: 'schema_spi',  label: 'enrich',                   style: 'success', path: 'M 972 561 L 1030 561', lx: 1001, ly: 543 },
+    ];
+
+    const FLOW_NODES = [
+      {
+        id: 'f_manifest', x: 26, y: 120, w: 188, h: 112, group: 'stage', paths: ['k1', 'kmulti', 'fail'],
+        layer: '阶段 ① Manifest & Plan (0-Read)',
+        title: 'ManifestV3 + 0-Read 规划', subtitle: '5-Rule 0-漂移预检\nos.stat() + SQLite 元数据\n输出 FeatureDagPlan',
+        source: 'manifest.py + planner.py::plan_feature()',
+        io: 'keep: FeatureSpec、路由匹配、字节级 Token 估算、content input_hash\ndrop: 0 源码正文读盘、0 LLM 调用',
+        problem: '单页入口同时决定走绿轨（K=1 轻页）或蓝轨（K≥2 重页），并锁定所有 Task 的内容寻址指纹。',
+        signature: 'plan = planner.plan_feature(feat, include_testcases=True, hash_mode="content")'
+      },
+      {
+        id: 'f_k1_sched', x: 284, y: 120, w: 188, h: 112, group: 'adapter', paths: ['k1'],
+        layer: '阶段 ② Scheduler (K=1 轻页)',
+        title: 'K=1 单任务入队', subtitle: 'Cache Miss 放行\n标记 analyze_count == 1\n允许保留内存 warm 前缀',
+        source: 'scheduler.py::TaskScheduler.run()',
+        io: 'In: FeatureDagPlan(K=1)\nOut: 调度 analyze::01 → reduce → testcase::01',
+        problem: 'K=1 轻页只需 1 个 AnalyzeTask，满足 KV-Cache 前缀直传条件。',
+        signature: '_warm_messages_eligible(res, analyze_count=1)'
+      },
+      {
+        id: 'f_k1_analyze', x: 542, y: 120, w: 200, h: 112, group: 'stage', paths: ['k1'],
+        layer: '阶段 ③ Lazy Load & Analyze',
+        title: '懒加载 + Analyze (U1)', subtitle: 'DROP widget 正文\nAgentLoop + T1/T2 门禁\n产出 warm_messages',
+        source: 'context_loader.py + executors.py::run_analyze()',
+        io: 'keep: 私有源码、去重后端切片、ORM 表结构、通过门禁的 4-msg 对话历史\ndrop: widget_refs 正文不入账',
+        problem: '单次分析即覆盖整页，通过门禁后将对话历史保留在内存中供 Stage-2 续接。',
+        signature: 'ctx = loader.load_analyze_context(t)\nres = run_analyze(t, deps, runtime)'
+      },
+      {
+        id: 'f_k1_reduce', x: 812, y: 120, w: 188, h: 112, group: 'adapter', paths: ['k1'],
+        layer: '阶段 ④ 0-LLM Reduce (K=1)',
+        title: '水合 + 透传热前缀', subtitle: '0-LLM 附录水合\n表结构静态锚定\n保留内存 warm_messages',
+        source: 'executors.py::run_reduce() [K=1 fast path]',
+        io: 'keep: 内存 warm_messages (≤ stage2_prefix_cache_tokens)\ndrop: 写入磁盘缓存时剥离 warm_messages',
+        problem: '0ms 完成单分片水合，同时把完整对话前缀接力给 Stage-2。',
+        signature: 'warm_msgs = dep.warm_messages if len(deps)==1 else None'
+      },
+      {
+        id: 'f_k1_store', x: 1070, y: 120, w: 184, h: 112, group: 'adapter', paths: ['k1'],
+        layer: '阶段 ⑤ TestCase → ⑥ Store',
+        title: 'KV 复用用例 → 落盘', subtitle: '续接 4-msg 热前缀\nKV-Cache 命中 ≥95%\nPASS → features/',
+        source: 'executors.py::run_testcase() + store/repository.py',
+        io: 'In: verified Asset + warm_messages\nOut: features/*.md|json + all_features.json + test_cases.csv',
+        problem: 'M4 核心验收指标：K=1 轻页复用系统/上下文前缀，大幅压低 Stage-2 prompt 成本。',
+        signature: 'run_testcase(warm_messages) -> persist_incremental()'
+      },
+      {
+        id: 'f_km_sched', x: 284, y: 318, w: 188, h: 130, group: 'workflow', paths: ['kmulti'],
+        layer: '阶段 ② Scheduler (K≥2 重页)',
+        title: '跨 Feature 平铺调度', subtitle: '按写/读 + 路由预算拆 K 片\n单层全局线程池并发\n消除嵌套池与长尾阻塞',
+        source: 'planner.py + scheduler.py::TaskScheduler',
+        io: 'In: FeatureDagPlan(analyze[1..K], reduce, testcase[1..M])\nOut: 所有 Feature 就绪 Task 共享同一全局队列并发执行',
+        problem: '不再按页串行或嵌套开池，重页 K 个子任务与其他轻页子任务平铺混跑，吞吐最大化。',
+        signature: 'ThreadPoolExecutor(max_workers=workers) [Flat Single Pool]'
+      },
+      {
+        id: 'f_km_analyze', x: 542, y: 318, w: 200, h: 130, group: 'stage', paths: ['kmulti'],
+        layer: '阶段 ③ K 并发 Lazy + Analyze',
+        title: 'K × 懒加载 + Analyze', subtitle: '每 Task 独立预算硬顶\n跨链路共享后端只内联 1 次\n各分片独立过 T1/T2 门禁',
+        source: 'context_loader.py + executors.py::run_analyze()',
+        io: 'keep: 分片私有 files、共享后端去重片段、静态表结构\ndrop: 禁止全量读整页；超额工具探索触发硬熔断',
+        problem: '大页彻底告别上下文溢出与截断（M4 目标 truncations = 0）。',
+        signature: 'for k in 1..K (parallel): load_analyze_context -> run_analyze'
+      },
+      {
+        id: 'f_km_reduce', x: 812, y: 318, w: 188, h: 130, group: 'stage', paths: ['kmulti'],
+        layer: '阶段 ④ 0-LLM Reduce (K≥2)',
+        title: '0-LLM 归并 + 静态锚定', subtitle: 'BR_xxx 递归全局重排\ndeduplicate_tables 锚定\nDROP warm_messages',
+        source: 'executors.py::run_reduce() + deduplicate_tables()',
+        io: 'keep: 归并全部子用例/规则/契约 + 静态 ORM/DDL 表名优先锚定\ndrop: 多分片对话历史无法共享前缀，强制置 warm_messages = None',
+        problem: '纯确定性合并，将 K 个局部草稿收敛为一份完整无冲突的整页 SRS。',
+        signature: 'run_reduce(K deps) -> Merged FeatureAsset (0 LLM)'
+      },
+      {
+        id: 'f_km_store', x: 1070, y: 318, w: 184, h: 130, group: 'stage', paths: ['kmulti'],
+        layer: '阶段 ⑤ TestCase → ⑥ Store',
+        title: 'M 并发用例 → 落盘', subtitle: '独立 Stage-2 (2-msg)\n按规则分桶并发生成\nPASS → features/',
+        source: 'executors.py::run_testcase() + store/repository.py',
+        io: 'In: 整页精简 SRS 序列化摘要\nOut: 合并去重 TC_001..TC_nn → features/ + 总表',
+        problem: '无需携带巨页原始源码历史，用极简结构化 SRS 并发产出全量测试用例。',
+        signature: 'M × run_testcase(standalone) -> assemble -> persist'
+      },
+      {
+        id: 'f_cache_hit', x: 284, y: 530, w: 188, h: 118, group: 'residual', paths: ['fail'],
+        layer: '断点续跑 · TaskCacheStore',
+        title: '--resume 缓存命中', subtitle: '匹配 (task_id, input_hash)\n0 源码读盘 · 0 LLM 跳过\n单 Task 失败仅重跑 1 个',
+        source: 'scheduler.py::TaskCacheStore.load()',
+        io: 'keep: 直接复用 .cache/tasks/{id}.{hash}.json\ndrop: 读出时强制 warm_messages = None',
+        problem: 'M4 验收项 #4：人工注入 1 个 Task 失败后，--resume 命中其余所有缓存，只重跑该 1 个 Task。',
+        signature: 'cached = cache_store.load(task)  # 0 LLM, 0 Source Read'
+      },
+      {
+        id: 'f_fail_stop', x: 542, y: 530, w: 200, h: 118, group: 'remove', paths: ['fail'],
+        layer: '熔断 / 门禁失败止损',
+        title: '早停 / 双熔断 / 失败', subtitle: 'NO_PROGRESS_EARLY_STOP\nLLM_CALLS / TOKENS 熔断\n不写入通过缓存',
+        source: 'agent/loop.py + scheduler.py:L220-L250',
+        io: 'Out: TaskResult(passed=False, error_message)\ndrop: 失败结果绝不写入 TaskCacheStore',
+        problem: '单 Task 异常快速止损，绝不无限重试烧 Token，也不污染兄弟 Feature 执行。',
+        signature: 'aborted_reason in {NO_PROGRESS_EARLY_STOP, CIRCUIT_BREAKER_*}'
+      },
+      {
+        id: 'f_short_circuit', x: 812, y: 530, w: 188, h: 118, group: 'remove', paths: ['fail'],
+        layer: 'DAG 下游短路跳过',
+        title: '上游失败短路下游', subtitle: '依赖未全 PASS 时\n直接跳过 reduce/testcase\n0 额外 Token 浪费',
+        source: 'scheduler.py::TaskScheduler.run() [short-circuit]',
+        io: 'In: 上游失败 TaskResult\nOut: 下游标记 skipped（附带上游错误原因链）',
+        problem: '绝不为已失败的 Analyze Task 盲目跑 Reduce 或 TestCase。',
+        signature: 'if any(not dep.passed): mark downstream skipped'
+      },
+      {
+        id: 'f_drafts', x: 1070, y: 530, w: 184, h: 118, group: 'remove', paths: ['fail'],
+        layer: '阶段 ⑥ 交付防火墙隔离',
+        title: '隔离至 drafts/ 撤回脏档', subtitle: 'critic_passed != True\n写 drafts/<sha256>.json\n撤回历史 features/',
+        source: 'store/repository.py::persist_incremental()',
+        io: 'In: 未过门禁 FeatureAsset\nOut: drafts/<hash>.json + raise DeliveryRejected',
+        problem: '确保 features/ 与 all_features.json 永远只含 100% 通过门禁的可交付需求。',
+        signature: 'raise DeliveryRejected(draft_file="drafts/<hash>.json")'
+      },
+    ];
+
+    const FLOW_EDGES = [
+      { from: 'f_manifest',  to: 'f_k1_sched',   label: 'K=1 轻页',       style: 'success', paths: ['k1'], path: 'M 214 176 L 284 176', lx: 249, ly: 158 },
+      { from: 'f_k1_sched',  to: 'f_k1_analyze', label: 'Cache Miss',     style: 'success', paths: ['k1'], path: 'M 472 176 L 542 176', lx: 507, ly: 158 },
+      { from: 'f_k1_analyze',to: 'f_k1_reduce',  label: 'SRS + warm',     style: 'success', paths: ['k1'], path: 'M 742 176 L 812 176', lx: 777, ly: 158 },
+      { from: 'f_k1_reduce', to: 'f_k1_store',   label: 'KV 热前缀',      style: 'success', paths: ['k1'], path: 'M 1000 176 L 1070 176', lx: 1035, ly: 158 },
+
+      { from: 'f_manifest',  to: 'f_km_sched',   label: 'K≥2 重页',       style: 'primary', paths: ['kmulti'], path: 'M 148 232 L 148 383 L 284 383', lx: 216, ly: 365 },
+      { from: 'f_km_sched',  to: 'f_km_analyze', label: 'K 并发',         style: 'primary', paths: ['kmulti'], path: 'M 472 383 L 542 383', lx: 507, ly: 365 },
+      { from: 'f_km_analyze',to: 'f_km_reduce',  label: 'K × PASS',       style: 'primary', paths: ['kmulti'], path: 'M 742 383 L 812 383', lx: 777, ly: 365 },
+      { from: 'f_km_reduce', to: 'f_km_store',   label: 'DROP warm',      style: 'primary', paths: ['kmulti'], path: 'M 1000 383 L 1070 383', lx: 1035, ly: 365 },
+
+      { from: 'f_manifest',      to: 'f_cache_hit',     label: '--resume',    style: 'warning', dash: '5 3', paths: ['fail'], path: 'M 92 232 L 92 589 L 284 589', lx: 186, ly: 571 },
+      { from: 'f_cache_hit',     to: 'f_fail_stop',     label: '仅重跑失败项', style: 'warning', dash: '5 3', paths: ['fail'], path: 'M 472 589 L 542 589', lx: 507, ly: 571 },
+      { from: 'f_fail_stop',     to: 'f_short_circuit', label: 'FAIL 短路',   style: 'error',   dash: '5 3', paths: ['fail'], path: 'M 742 589 L 812 589', lx: 777, ly: 571 },
+      { from: 'f_short_circuit', to: 'f_drafts',        label: '拒绝交付',     style: 'error',   dash: '5 3', paths: ['fail'], path: 'M 1000 589 L 1070 589', lx: 1035, ly: 571 },
+    ];
+
+    let currentView = 'arch';
+    let selectedId = 'scheduler';
+    let currentGroupFilter = 'all';
+    let currentPathFilter = 'all';
+
+    const ALL_NODE_MAP = new Map([...ARCH_NODES, ...FLOW_NODES].map(n => [n.id, n]));
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const isDark = root.getAttribute('data-theme') === 'dark' ||
+        (!root.getAttribute('data-theme') && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      root.setAttribute('data-theme', isDark ? 'light' : 'dark');
+    }
+
+    function svgEl(tag, attrs = {}, text = '') {
+      const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== null && v !== undefined && v !== '') e.setAttribute(k, String(v));
+      }
+      if (text) e.textContent = text;
+      return e;
+    }
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function estimatePillWidth(txt) {
+      let w = 16;
+      for (const ch of txt) w += /[\u4e00-\u9fff]/.test(ch) ? 12.2 : 6.8;
+      return Math.max(46, Math.round(w));
+    }
+
+    function edgeStrokeColor(style) {
+      return {
+        primary: 'var(--primary)',
+        c2: 'var(--chart-2)',
+        c4: 'var(--chart-4)',
+        success: 'var(--success)',
+        warning: 'var(--warning)',
+        error: 'var(--error)',
+        muted: 'var(--muted-foreground)',
+      }[style] || 'var(--muted-foreground)';
+    }
+
+    function renderDiagram(kind, nodes, edges) {
+      const edgeGroup = document.getElementById(`${kind}-edges`);
+      const nodeGroup = document.getElementById(`${kind}-nodes`);
+      const pillGroup = document.getElementById(`${kind}-pills`);
+      const markerPfx = kind === 'flow' ? 'f-arr-' : 'arr-';
+
+      edgeGroup.innerHTML = '';
+      nodeGroup.innerHTML = '';
+      pillGroup.innerHTML = '';
+
+      edges.forEach((e) => {
+        const col = edgeStrokeColor(e.style);
+        const pAttrs = {
+          class: 'svg-edge',
+          d: e.path,
+          fill: 'none',
+          stroke: col,
+          'stroke-width': e.style === 'muted' ? '1.6' : '1.9',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'marker-end': `url(#${markerPfx}${e.style})`,
+          'data-from': e.from,
+          'data-to': e.to,
+          'data-paths': (e.paths || []).join(','),
+        };
+        if (e.dash) pAttrs['stroke-dasharray'] = e.dash;
+        edgeGroup.appendChild(svgEl('path', pAttrs));
+
+        if (e.label) {
+          const g = svgEl('g', {
+            class: 'svg-edge-label',
+            'data-from': e.from,
+            'data-to': e.to,
+            'data-paths': (e.paths || []).join(','),
+          });
+          const pw = estimatePillWidth(e.label);
+          const ph = 20;
+          g.appendChild(svgEl('rect', {
+            x: e.lx - pw / 2,
+            y: e.ly - ph / 2,
+            width: pw,
+            height: ph,
+            rx: 10,
+            fill: 'var(--card)',
+            stroke: col,
+            'stroke-width': '1.1',
+          }));
+          g.appendChild(svgEl('text', {
+            x: e.lx,
+            y: e.ly + 4,
+            'text-anchor': 'middle',
+            'font-size': '12',
+            'font-weight': '500',
+            fill: 'var(--foreground)',
+          }, e.label));
+          pillGroup.appendChild(g);
+        }
+      });
+
+      nodes.forEach((n) => {
+        const gs = GROUP_STYLE[n.group];
+        const g = svgEl('g', {
+          class: 'svg-node',
+          'data-id': n.id,
+          'data-group': n.group,
+          'data-paths': (n.paths || []).join(','),
+        });
+
+        const boxAttrs = {
+          class: 'node-box',
+          x: n.x,
+          y: n.y,
+          width: n.w,
+          height: n.h,
+          rx: 8,
+          fill: gs.bg,
+          stroke: gs.color,
+          'stroke-width': '1.6',
+        };
+        if (gs.dash) boxAttrs['stroke-dasharray'] = gs.dash;
+        g.appendChild(svgEl('rect', boxAttrs));
+
+        g.appendChild(svgEl('text', {
+          x: n.x + 11,
+          y: n.y + 22,
+          'font-size': '12.5',
+          'font-weight': '700',
+          fill: 'var(--foreground)',
+        }, n.title));
+
+        const subLines = String(n.subtitle || '').split('\n');
+        subLines.forEach((line, idx) => {
+          g.appendChild(svgEl('text', {
+            x: n.x + 11,
+            y: n.y + 40 + idx * 16.5,
+            'font-size': '12',
+            fill: 'var(--muted-foreground)',
+          }, line));
+        });
+
+        g.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          selectNode(n.id);
+        });
+        nodeGroup.appendChild(g);
+      });
+
+      document.getElementById(`svg-${kind}`).addEventListener('click', () => {
+        if (selectedId) {
+          selectedId = null;
+          renderDetail(kind === 'arch' ? 'scheduler' : 'f_k1_reduce');
+          applyHighlights();
+        }
+      });
+    }
+
+    function renderDetail(id) {
+      const panel = document.getElementById('detail-panel');
+      const n = ALL_NODE_MAP.get(id);
+      if (!n) return;
+      const gs = GROUP_STYLE[n.group];
+
+      const edges = currentView === 'arch' ? ARCH_EDGES : FLOW_EDGES;
+      const inbound = edges.filter(e => e.to === n.id);
+      const outbound = edges.filter(e => e.from === n.id);
+
+      const renderPeerList = (list, dir) => {
+        if (!list.length) return `<span class="text-muted" style="font-size:12px;">无直接${dir === 'in' ? '上游' : '下游'}</span>`;
+        const seen = new Set();
+        return list.map(e => {
+          const pid = dir === 'in' ? e.from : e.to;
+          if (seen.has(pid)) return '';
+          seen.add(pid);
+          const peer = ALL_NODE_MAP.get(pid);
+          if (!peer) return '';
+          return `
+            <button onclick="selectNode('${pid}')" class="peer-btn">
+              <span class="peer-title">${dir === 'in' ? '←' : '→'} ${escapeHtml(peer.title)}</span>
+              <span class="peer-tag mono">${escapeHtml(e.label || 'data')}</span>
+            </button>
+          `;
+        }).join('');
+      };
+
+      panel.innerHTML = `
+        <div class="detail-wrap">
+          <div class="detail-head">
+            <div class="detail-badges">
+              <span class="badge mono" style="color:${gs.color}; border-color:${gs.color}; background:${gs.bg};">${gs.badge}</span>
+              <span class="text-muted" style="font-size:12px;">${escapeHtml(n.layer)}</span>
+            </div>
+            <h2>${escapeHtml(n.title)}</h2>
+          </div>
+
+          <div>
+            <div class="section-label">源码锚点</div>
+            <div class="code-box mono">${escapeHtml(n.source)}</div>
+          </div>
+
+          <div>
+            <div class="section-label">数据变换与裁剪边界（KEEP vs DROP）</div>
+            <div class="info-box">${escapeHtml(n.io)}</div>
+          </div>
+
+          <div>
+            <div class="section-label">架构定位与 2-Hop 工程判定</div>
+            <div class="info-box" style="border-color:${gs.color};">${escapeHtml(n.problem)}</div>
+          </div>
+
+          <div>
+            <div class="section-label">核心调用契约</div>
+            <pre class="code-box mono">${escapeHtml(n.signature)}</pre>
+          </div>
+
+          <div class="peer-grid">
+            <div>
+              <div class="section-label">上游调用</div>
+              <div class="peer-list">${renderPeerList(inbound, 'in')}</div>
+            </div>
+            <div>
+              <div class="section-label">下游流向</div>
+              <div class="peer-list">${renderPeerList(outbound, 'out')}</div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function applyHighlights() {
+      const kind = currentView === 'flow' ? 'flow' : 'arch';
+      const svg = document.getElementById(`svg-${kind}`);
+      const nodes = svg.querySelectorAll('.svg-node');
+      const edges = svg.querySelectorAll('.svg-edge');
+      const pills = svg.querySelectorAll('.svg-edge-label');
+      const activeEdges = currentView === 'arch' ? ARCH_EDGES : FLOW_EDGES;
+
+      const connected = new Set();
+      if (selectedId) {
+        connected.add(selectedId);
+        activeEdges.forEach((e) => {
+          if (e.from === selectedId) connected.add(e.to);
+          if (e.to === selectedId) connected.add(e.from);
+        });
+      }
+
+      nodes.forEach((elNode) => {
+        const id = elNode.getAttribute('data-id');
+        const g = elNode.getAttribute('data-group');
+        const ps = (elNode.getAttribute('data-paths') || '').split(',').filter(Boolean);
+        let matchFilter = true;
+        if (currentView === 'arch' && currentGroupFilter !== 'all') {
+          if (currentGroupFilter === 'audit_debt') {
+            matchFilter = (g === 'remove' || g === 'residual');
+          } else {
+            matchFilter = (g === currentGroupFilter);
+          }
+        }
+        if (currentView === 'flow' && currentPathFilter !== 'all') {
+          matchFilter = ps.includes(currentPathFilter);
+        }
+        const matchSel = !selectedId || connected.has(id);
+        elNode.classList.toggle('dimmed', !(matchFilter && matchSel));
+        elNode.classList.toggle('selected', selectedId === id);
+      });
+
+      const applyEdge = (elItem) => {
+        const f = elItem.getAttribute('data-from');
+        const t = elItem.getAttribute('data-to');
+        const ps = (elItem.getAttribute('data-paths') || '').split(',').filter(Boolean);
+        let matchFilter = true;
+        if (currentView === 'flow' && currentPathFilter !== 'all') {
+          matchFilter = ps.includes(currentPathFilter);
+        }
+        if (currentView === 'arch' && currentGroupFilter !== 'all') {
+          const fn = ALL_NODE_MAP.get(f);
+          const tn = ALL_NODE_MAP.get(t);
+          if (currentGroupFilter === 'audit_debt') {
+            matchFilter = (fn && (fn.group === 'residual' || fn.group === 'remove')) || (tn && (tn.group === 'residual' || tn.group === 'remove'));
+          } else {
+            matchFilter = (fn && fn.group === currentGroupFilter) || (tn && tn.group === currentGroupFilter);
+          }
+        }
+        const matchSel = !selectedId || f === selectedId || t === selectedId;
+        elItem.classList.toggle('dimmed', !(matchFilter && matchSel));
+        elItem.classList.toggle('highlighted', Boolean(selectedId && matchSel && matchFilter));
+      };
+      edges.forEach(applyEdge);
+      pills.forEach(applyEdge);
+    }
+
+    function selectNode(id) {
+      selectedId = (selectedId === id) ? null : id;
+      renderDetail(selectedId || (currentView === 'arch' ? 'scheduler' : 'f_k1_reduce'));
+      applyHighlights();
+    }
+
+    function clearSelection() {
+      selectedId = null;
+      currentGroupFilter = 'all';
+      currentPathFilter = 'all';
+      syncFilterButtons();
+      applyHighlights();
+      renderDetail(currentView === 'arch' ? 'scheduler' : 'f_k1_reduce');
+    }
+
+    function syncFilterButtons() {
+      document.querySelectorAll('.filter-btn').forEach((b) => {
+        const active = b.getAttribute('data-group') === currentGroupFilter;
+        b.className = `filter-btn btn btn-sm${active ? ' btn-active' : ''}`;
+      });
+      document.querySelectorAll('.path-btn').forEach((b) => {
+        const active = b.getAttribute('data-path') === currentPathFilter;
+        b.className = `path-btn btn btn-sm${active ? ' btn-active' : ''}`;
+      });
+    }
+
+    function setGroupFilter(g) { currentGroupFilter = g; selectedId = null; syncFilterButtons(); applyHighlights(); }
+    function setPathFilter(p) { currentPathFilter = p; selectedId = null; syncFilterButtons(); applyHighlights(); }
+
+    function switchView(view) {
+      currentView = view;
+      selectedId = view === 'arch' ? 'scheduler' : (view === 'flow' ? 'f_k1_reduce' : null);
+      document.getElementById('diagram-layout').classList.toggle('hidden', view === 'matrix');
+      document.getElementById('view-matrix').classList.toggle('hidden', view !== 'matrix');
+      document.getElementById('view-arch').classList.toggle('hidden', view !== 'arch');
+      document.getElementById('view-flow').classList.toggle('hidden', view !== 'flow');
+      document.getElementById('arch-filters').classList.toggle('hidden', view !== 'arch');
+      document.getElementById('flow-filters').classList.toggle('hidden', view !== 'flow');
+      ['arch', 'flow', 'matrix'].forEach((k) => {
+        const btn = document.getElementById(`tab-${k}`);
+        btn.className = `btn${k === view ? ' btn-active' : ''}`;
+      });
+      if (view !== 'matrix') { renderDetail(selectedId); applyHighlights(); }
+    }
+
+    function renderMatrix() {
+      const tbody = document.getElementById('matrix-body');
+      tbody.innerHTML = ARCH_NODES.map((n) => {
+        const gs = GROUP_STYLE[n.group];
+        return `
+          <tr onclick="jumpToArchNode('${n.id}')">
+            <td style="font-weight:600;">${escapeHtml(n.title)}</td>
+            <td><span class="badge mono" style="color:${gs.color}; border-color:${gs.color}; background:${gs.bg};">${gs.badge}</span></td>
+            <td class="mono text-code">${escapeHtml(n.source)}</td>
+            <td class="text-muted pre-line">${escapeHtml(n.io)}</td>
+            <td>${escapeHtml(n.problem)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function jumpToArchNode(id) {
+      switchView('arch');
+      selectedId = id;
+      renderDetail(id);
+      applyHighlights();
+    }
+
+    renderDiagram('arch', ARCH_NODES, ARCH_EDGES);
+    renderDiagram('flow', FLOW_NODES, FLOW_EDGES);
+    renderMatrix();
+    renderDetail('scheduler');
+    applyHighlights();
+  </script>
+</body>
+</html>
