@@ -287,7 +287,8 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 ├── L0 契约与预算 (无业务依赖)          # ~1,100 LOC
 │   ├── config.py                     #   PipelineConfig + ProjectConfig + ModelBudgetProfile
 │   ├── budget.py                     #   [新增] Plan/Execute 双模式 Token 估算器 + 预算裁剪原语
-│   ├── entities.py                   #   FeatureAsset / TaskSpec / TaskResult / Patch 领域契约
+│   ├── tasks.py                      #   [新增] TaskSpec / TaskResult / ResolvedTarget / FeatureDagPlan
+│   ├── entities.py                   #   FeatureAsset / SubUseCase / BusinessRule / Patch 领域契约
 │   ├── languages.py                  #   多语言扩展名、围栏语言、行锚点正则
 │   └── utils.py                      #   LLMBaseModel、路径沙箱、原子写盘、编号行渲染
 ├── L1 代码图谱与协议 (0 读源码规划底座)  # ~1,750 LOC
@@ -339,25 +340,21 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 | :---: | :--- | :---: | :---: | :--- |
 | **M0** | `v5.0` Task-First 架构设计 SSOT 定稿 + 双驱动 Skill 同步至 Manifest v3 | `[x]` | `57504b6` / `dde7d20` / `9716113` | 文档与 `skills/code2req-compiler`、`skills/code2req` 全部对齐至 v5 Task-First + Manifest v3，已提交至 `refactor/v5-task-first` |
 | **M1** | 协议、预算与 0 读盘图谱底座：`budget.py`、`ModelBudgetProfile`、`manifest.py`（`v3` + 5 条校验）、`workspace/models.py`、`graph_store.py`（符号/行区间级跨层 CTE + 0 读盘 `query_call_tree_meta`）、清理 `tree-sitter*` | `[x]` | `793d7eb` / `c989164` / `d5b2c85` / `993d4f6` / `bca0920` / `63f92a3` / `2fdbc73` / `fd862f5` | 验收通过：`pytest -q` **139 passed**；6/6 黄金基准 `audit` 全 PASS（零退化） |
-| **M2** | 0-LLM Task Planner 与单层 `TaskScheduler`：`TaskSpec`/`TaskResult`、`planner.py`（三维拆合 + 最轻子桶主任务）、`context_loader.py`（懒加载，严禁内联 `widget_refs`）、`scheduler.py`（单层线程池 + `.cache/tasks/` 原子续跑 + `warm_messages`） | `[~]` | —（即将启动） | 单测验证：10 个 Task 中第 10 个失败后重跑，前 9 个 0-Token 跳过；`K=1` 保留 `warm_messages`；`widget` 按钮不内联源码 |
-| **M3** | 执行内核收口、旧代码清零与 `audit` 升级：合并 `agent/executors.py`；升级 `loop.py`（4 项正交轮数 + 无进展早停 + 80K Token 熔断）；删除 `pipeline.py`/`runner.py`/`formatter.py`/`progressive.py`；`audit.py` 输出跑前 Token 预估；6 套黄金基准迁 `v3` + 新增 v5 机械守卫 | `[ ]` | — | 生产总 LOC `<= 7,500`；`test_architecture_guards.py` 锁死零 `is_progressive` / 零双层线程池 / 零 Plan 期读盘；6/6 黄金基准 PASS |
+| **M2** | 0-LLM Task Planner 与单层 `TaskScheduler`：`tasks.py`、`planner.py`（三维拆合 + 最轻子桶主任务）、`context_loader.py`（懒加载，严禁内联 `widget_refs`）、`scheduler.py`（单层线程池 + `.cache/tasks/` 原子续跑 + `warm_messages`） | `[x]` | `4c57514` / `d859c5f` / `d36015f` | 验收通过：`pytest -q` **142 passed**（含 10-Task 续跑、K=1 `warm_messages`、0 读盘 Planner、`widget` 禁内联与共享后端指针/未读精准记账） |
+| **M3** | 执行内核收口、旧代码清零与 `audit` 升级：合并 `agent/executors.py`；升级 `loop.py`（4 项正交轮数 + 无进展早停 + 80K Token 熔断）；删除 `pipeline.py`/`runner.py`/`formatter.py`/`progressive.py`；`audit.py` 输出跑前 Token 预估；6 套黄金基准迁 `v3` + 新增 v5 机械守卫 | `[~]` | —（即将启动） | 生产总 LOC `<= 7,500`；`test_architecture_guards.py` 锁死零 `is_progressive` / 零双层线程池 / 零 Plan 期读盘；6/6 黄金基准 PASS |
 | **M4** | 三仓实证回归（对标 `v4.0` M5 基线）：`qh-wz-yjbid`（7 页）、`WaLiAPI`（`ChannelsPage`）、`ruoyi`（6 页）全量复跑并入仓归档 `run_summary.json` | `[ ]` | — | 14/14 一次全 PASS（`drafts = 0`、`truncations = 0`）；全仓总 Token 较 `v4.0` 下降 `>= 30%`；`K=1` 轻页 KV-Cache `>= 95%`；人工注入 1 个 Task 失败后 `--resume` 仅重跑该 1 个 Task |
 
-### M1 实施明细与验收记录（已收口 `[x]`）
+### M1 & M2 实施明细与验收记录（已收口 `[x]`）
 
-* [x] **`57504b6`**：M0 架构设计 SSOT 定稿（`docs/09-v5-task-first-architecture-plan.md`）。
-* [x] **`dde7d20` / `9716113`**：同步 `skills/code2req-compiler/{SKILL.md,references/manifest-schema.md}` 与 `skills/code2req/SKILL.md` 至 Manifest v3（`Feature → Scope`）与 v5 Task-First 流程。
-* [x] **`793d7eb`**：新增 L0 `case_builder/budget.py`（Plan 0 读源码 / Execute 中英混排双模式 Token 估算器、`ModelBudgetProfile` 三档预设与 4 项正交轮数、`allocate_token_budget`、`truncate_to_token_budget`），扩展 L1 `case_builder/workspace/{models.py,__init__.py}`（`FileSpanSpec`、`ScopeSeedSpec`、`NodeSpanMeta`、`CallTreeMeta`、`merge_line_spans`、`estimate_merged_backend_budget`），新增单测 `case_builder/tests/test_budget_and_workspace_models.py`。
-* [x] **`c989164`**：新增 L1 `case_builder/manifest.py`（严格 `version = 3` `Feature → Scope` Schema、`extra="forbid"`、单文件与分片 `ManifestLoader`、5 条 0-Token / 0 全文渲染 `ManifestValidator` 与按需 `±3` 行窗口抽检），新增独立单测 `case_builder/tests/test_manifest_v3.py`。
-* [x] **`d5b2c85`**：清理 `requirements.txt` 与 `pyproject.toml` 中已废弃的 `tree-sitter>=0.23.0` 与 `tree-sitter-typescript>=0.23.0` 依赖。
-* [x] **`993d4f6`**：更新 `case_builder/tests/test_architecture_guards.py` 中 `test_strict_five_layer_import_dag` 的 `layer_map`，补登记 `"budget": 0` 与 `"manifest": 1`。
-* [x] **`bca0920`**：在 `case_builder/config.py` 的 `ProjectConfig` 中挂载 `budget: ModelBudgetProfile` 配置段（支持 `.casebuilder.yml` 字符串档位简写、`{preset, ...}` 局部覆写、预设 `profile_name` 展开与非法档位校验），并补充单测至 `case_builder/tests/test_budget_and_workspace_models.py`。
-* [x] **`63f92a3`**：升级 `case_builder/workspace/graph_store.py`（`_build_scope_seed_cte` 支持 `ScopeSeedSpec` 按 `symbols[]` → 严格包含行区间 → 整文件三级优先级构造种子并透传 `origin_scope_id` / `origin_file` / `seed_priority`；抽离纯 SQLite `_query_call_tree_rows` 并新增 0 读盘 `query_call_tree_meta` 与 `_meta_cache`；`_populate_slice_from_cte` 复用同一拓扑查询），新增单测 `case_builder/tests/test_graph_store_v5.py`。
-* [x] **`2fdbc73`**：M1 审查加固（P1 + P2-1/2/3 + 行数收口）：`ScopeSeedSpec` 拆分显式 `symbols` 与派生 `handler_symbols`，`_build_scope_seed_cte` 按文件分流并将 `files[].lines` 与 `handler_symbols` 做 `UNION`（修复非按钮挂载接口及多文件 Scope 漏采）；`ManifestValidator` 加固 `origin == "widget"` 缺 `file` 时的 `widget_tag` 闭环校验，并将 `_line_count` / `_read_anchor_window` 统一为纯流式读取严禁预热 `RepoIndex` 全文缓存；`query_call_tree_meta` 按归一化 `(tid, tkind, eff_lang, eff_depth)` 建缓存键；收紧 `graph_store.py` 至 899 行，并补齐回归单测。
-* [x] **`fd862f5`**：消除 `budget.py` 浮点乘法 `math.ceil` 精度漂移（`round(..., 9)`），修复 Windows 下文件字节数单测 LF 换行符一致性；本地验收 `pytest -q` **139 passed**、6/6 黄金基准 `audit` 全 PASS。
+* [x] **M0**（`57504b6` / `dde7d20` / `9716113`）：SSOT 架构方案定稿，同步 `skills/code2req-compiler` 与 `skills/code2req` 至 Manifest v3。
+* [x] **M1**（`793d7eb` / `c989164` / `d5b2c85` / `993d4f6` / `bca0920` / `63f92a3` / `2fdbc73` / `fd862f5`）：落地 L0 `budget.py` + `ProjectConfig.budget` 挂载、L1 纯 v3 `manifest.py` + 5 条 0 全文读盘门禁、L1 `workspace/models.py` & `graph_store.py` 符号/行区间级跨层 CTE（含显式 `symbols` / 派生 `handler_symbols` 分流）与 0 读盘 `query_call_tree_meta`，清理 `tree-sitter*`；验收 **139 passed & 6/6 golden PASS**。
+* [x] **M2**（`4c57514` / `d859c5f` / `d36015f`）：
+  * `4c57514`：新增 `case_builder/tasks.py`（L0 一等公民契约）、`case_builder/planner.py`（0-LLM / 0 读盘三维拆合 + 最轻子桶主任务 + 内容寻址 `input_hash`）、`case_builder/context_loader.py`（懒加载切片 + 严禁内联 `widget_refs`）、`case_builder/scheduler.py`（单层全局线程池 + `.cache/tasks/` 原子续跑 + `K=1` 纯内存 `warm_messages`）及端到端单测 `case_builder/tests/test_m2_task_engine.py`。
+  * `d859c5f`：在 `test_architecture_guards.py` 的 `layer_map` 补登记 `"tasks": 0`、`"context_loader": 3`、`"planner": 3`、`"scheduler": 7`，本地 `pytest -q` **142 passed**。
+  * `d36015f`：`TestCasePayload` 补 `__test__ = False` 消除 `PytestCollectionWarning`；修复 `context_loader.py` 共享后端片段在已内联时补写 `共享片段引用`、超预算未内联时如实标 `[仅索引·未内联源码]` 并累加 `backend_unread_count`，并补齐回归断言。
 
 ---
 
 ## 八、新会话一键接续开场提示词
 
-> 请先阅读根目录 `GEMINI.md` 与 `docs/09-v5-task-first-architecture-plan.md`，确认当前处于 `refactor/v5-task-first` 分支且 `refactor/v4-compile-first`（`2970292`）未受影响。当前 M0（`57504b6` / `dde7d20` / `9716113`）与 M1（`793d7eb`、`c989164`、`d5b2c85`、`993d4f6`、`bca0920`、`63f92a3`、`2fdbc73`、`fd862f5`，本地实测 139 passed & 6/6 golden PASS）均已收口完成。请按本文档按序推进 **M2 → M4**，每里程碑同步更新进度表与 Commit SHA，严禁保留 `is_progressive` 双轨或旧版提前读盘兼容垫片。
+> 请先阅读根目录 `GEMINI.md` 与 `docs/09-v5-task-first-architecture-plan.md`，确认当前处于 `refactor/v5-task-first` 分支且 `refactor/v4-compile-first`（`2970292`）未受影响。当前 M0（`57504b6` / `dde7d20` / `9716113`）、M1（`793d7eb`..`fd862f5`，139 passed & 6/6 golden PASS）与 M2（`4c57514` / `d859c5f` / `d36015f`，142 passed）均已收口完成。请按本文档按序推进 **M3 → M4**，每里程碑同步更新进度表与 Commit SHA，严禁保留 `is_progressive` 双轨或旧版提前读盘兼容垫片。
