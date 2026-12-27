@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+import requests
+
 from case_builder import cli
 from case_builder.audit import AuditRunner, compare_audit_reports, run_golden_suite
 from case_builder.budget import ModelBudgetProfile
@@ -23,6 +25,7 @@ from case_builder.llm import (
     UniversalOpenAICompatibleProvider,
     bind_run_telemetry,
 )
+from case_builder.llm.provider import summarize_llm_timings
 from case_builder.scheduler import TaskEngine, TaskScheduler
 from case_builder.store import rejection_draft_path
 from case_builder.store.exporters import MarkdownExporter
@@ -379,6 +382,10 @@ def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
             self._body = body
             self.text = json.dumps(body)
 
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.exceptions.HTTPError(f"HTTP {self.status_code}", response=self)
+
         def json(self) -> dict:
             return self._body
 
@@ -396,7 +403,10 @@ def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
 
     assert t1.parsed_dict == {"ok": 1} and not t1.truncated
     assert t2.truncated is True and t2.parsed_dict is None
-    assert prov.get_usage_stats()["calls"] == 2 and tel.summary()["total_tokens"] == 426
+    stats = prov.get_usage_stats()
+    assert stats["calls"] == 2 and stats["retries"] == 1 and stats["length_truncations"] == 1 and stats["total_tokens"] == 426
+    stage_sum = summarize_llm_timings(tel.all_timings())["UNSPECIFIED"]
+    assert stage_sum["calls"] == 2 and stage_sum["prompt_tokens"] == 150 and stage_sum["completion_tokens"] == 276
 
 
 def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys):
