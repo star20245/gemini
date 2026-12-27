@@ -173,20 +173,6 @@ class Stage2TestCasesOutput(LLMBaseModel):
     test_cases: List[TestCaseEntity] = Field(default_factory=list, description="按当前范围操作规模精炼覆盖四类维度的端到端测试用例")
 
 
-class BehaviorUnitPlan(LLMBaseModel):
-    """0-LLM physical execution task unit: a cohesive subset of route IDs, UI files, and actions."""
-
-    unit_id: str = Field(default="U1", description="动作单元编号 (如 U1, U2)")
-    unit_name: str = Field(description="高内聚业务动作单元名称")
-    section_id: str = Field(default="", description="归属的客观界面区块标识")
-    is_primary_subtask: bool = Field(default=True, description="是否为该区块主子任务（覆盖区块共用 UI 与无接口按钮）")
-    route_ids: List[str] = Field(default_factory=list, description="归属本单元的路由编号清单 (如 ['R01', 'R02'])")
-    route_paths: List[str] = Field(default_factory=list, description="展示用路由路径清单 (由系统按 route_ids 确定性回填)")
-    frontend_files: List[str] = Field(default_factory=list, description="本单元涉及的前端文件相对路径")
-    frontend_focus: str = Field(default="", description="本单元聚焦的前端区域、弹窗、表单或操作按钮")
-    action_ids: List[str] = Field(default_factory=list, description="归属本单元的按钮编号清单 (如 ['A01', 'A02'])")
-
-
 class UseCaseFlowStep(LLMBaseModel):
     step_no: int = Field(default=1, description="步骤序号")
     actor: str = Field(default="用户", description="参与者")

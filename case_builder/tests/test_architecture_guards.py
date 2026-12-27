@@ -184,6 +184,7 @@ def test_no_obsolete_directories_legacy_modules_or_compat_shims_exist():
         "PipelineOrchestrator",
         "ProgressivePolicy",
         "EntryContext",
+        "BehaviorUnitPlan",
         "PageBehaviorPlan",
         "reconcile_plan",
         "should_decompose",
