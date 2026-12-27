@@ -16,7 +16,14 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from ..config import ProjectConfig
 from ..languages import language_family
 from ..utils import DEFAULT_IGNORE_DIRS, norm_rel_path
-from .models import BackendSlice, CallTreeNode
+from .models import (
+    BackendSlice,
+    CallTreeMeta,
+    CallTreeNode,
+    FileSpanSpec,
+    NodeSpanMeta,
+    ScopeSeedSpec,
+)
 from .repo_index import RepoIndex
 from .schema_extractor import ISchemaExtractor, JavaOrmSchemaExtractor
 
@@ -62,6 +69,7 @@ class GraphStore:
         self._routes_cache: Optional[List[Dict[str, Any]]] = None
         self._route_slice_cache: Dict[Any, BackendSlice] = {}
         self._symbol_slice_cache: Dict[Any, BackendSlice] = {}
+        self._meta_cache: Dict[Tuple[str, str, int], CallTreeMeta] = {}
         self._enclosing_cache: Dict[Tuple[str, int], Optional[Tuple[int, int]]] = {}
         self._edge_metadata_supported: Optional[bool] = None
         self._fts_supported: Optional[bool] = None
@@ -267,43 +275,154 @@ class GraphStore:
             return (channel.upper() or "EVENT"), ev
         return (channel.upper() or "RPC"), target_name
 
-    def discover_cross_tier_targets(self, entry_files: List[str], max_fe_depth: int = 4) -> List[Dict[str, Any]]:
-        norm_files = list(dict.fromkeys(norm_rel_path(f) for f in (entry_files or []) if f and f.strip()))
-        if not norm_files or not self.is_indexed():
+    def _build_scope_seed_cte(
+        self,
+        conn: sqlite3.Connection,
+        scope_seeds: Sequence[ScopeSeedSpec],
+    ) -> Tuple[List[str], List[Any], Set[str]]:
+        """Build compact SQL seed SELECT arms per ScopeSeedSpec: symbols (prio 0) -> line spans (prio 1) -> whole file (prio 2)."""
+        arms: List[str] = []
+        params: List[Any] = []
+        all_files: Set[str] = set()
+
+        for raw_seed in scope_seeds:
+            sid = (raw_seed.scope_id or "").strip()
+            norm_spans = [fs.normalized() for fs in (raw_seed.files or ()) if (fs.path or "").strip()]
+            if not norm_spans:
+                continue
+            file_paths = list(dict.fromkeys(fs.path for fs in norm_spans if fs.path))
+            if not file_paths:
+                continue
+            all_files.update(file_paths)
+            f_ph = ",".join(["?"] * len(file_paths))
+
+            # Priority 0: explicit symbols[] inside this scope's files
+            syms = list(dict.fromkeys(s.strip() for s in (raw_seed.symbols or ()) if s and s.strip()))
+            if syms:
+                s_ph = ",".join(["?"] * len(syms))
+                sym_hit = conn.execute(
+                    f"SELECT 1 FROM nodes WHERE file_path IN ({f_ph}) AND name IN ({s_ph}) LIMIT 1",
+                    (*file_paths, *syms),
+                ).fetchone()
+                if sym_hit is not None:
+                    arms.append(
+                        f"SELECT id, 0, ?, file_path, 0 FROM nodes WHERE file_path IN ({f_ph}) AND name IN ({s_ph})"
+                    )
+                    params.extend((sid, *file_paths, *syms))
+                    continue
+
+            # Priority 1: explicit line spans (prefer strictly contained nodes to isolate outer file wrapper, then start_line, then overlap)
+            whole_files: List[str] = []
+            for fs in norm_spans:
+                if fs.start_line is not None and fs.end_line is not None:
+                    strict_sql = (
+                        "file_path = ? AND kind NOT IN ('file', 'route') "
+                        "AND start_line IS NOT NULL AND end_line IS NOT NULL "
+                        "AND start_line >= ? AND end_line <= ?"
+                    )
+                    start_sql = (
+                        "file_path = ? AND kind NOT IN ('file', 'route') "
+                        "AND start_line IS NOT NULL AND end_line IS NOT NULL "
+                        "AND start_line >= ? AND start_line <= ?"
+                    )
+                    overlap_sql = (
+                        "file_path = ? AND kind NOT IN ('file', 'route') "
+                        "AND start_line IS NOT NULL AND end_line IS NOT NULL "
+                        "AND start_line <= ? AND end_line >= ?"
+                    )
+                    if conn.execute(f"SELECT 1 FROM nodes WHERE {strict_sql} LIMIT 1", (fs.path, fs.start_line, fs.end_line)).fetchone() is not None:
+                        arms.append(f"SELECT id, 0, ?, file_path, 1 FROM nodes WHERE {strict_sql}")
+                        params.extend((sid, fs.path, fs.start_line, fs.end_line))
+                    elif conn.execute(f"SELECT 1 FROM nodes WHERE {start_sql} LIMIT 1", (fs.path, fs.start_line, fs.end_line)).fetchone() is not None:
+                        arms.append(f"SELECT id, 0, ?, file_path, 1 FROM nodes WHERE {start_sql}")
+                        params.extend((sid, fs.path, fs.start_line, fs.end_line))
+                    else:
+                        arms.append(f"SELECT id, 0, ?, file_path, 1 FROM nodes WHERE {overlap_sql}")
+                        params.extend((sid, fs.path, fs.end_line, fs.start_line))
+                else:
+                    whole_files.append(fs.path)
+
+            # Priority 2: unspanned whole files
+            if whole_files:
+                wf = list(dict.fromkeys(whole_files))
+                w_ph = ",".join(["?"] * len(wf))
+                arms.append(f"SELECT id, 0, ?, file_path, 2 FROM nodes WHERE file_path IN ({w_ph})")
+                params.extend((sid, *wf))
+
+        seed_langs: Set[str] = set()
+        if all_files:
+            af_list = sorted(all_files)
+            af_ph = ",".join(["?"] * len(af_list))
+            seed_langs = {
+                str(r[0]).lower()
+                for r in conn.execute(
+                    f"SELECT DISTINCT language FROM nodes WHERE file_path IN ({af_ph}) AND language IS NOT NULL",
+                    tuple(af_list),
+                ).fetchall()
+                if r and r[0]
+            }
+        return arms, params, seed_langs
+
+    def discover_cross_tier_targets(
+        self,
+        entry_files: Optional[Sequence[str]] = None,
+        max_fe_depth: int = 4,
+        *,
+        scope_seeds: Optional[Sequence[ScopeSeedSpec]] = None,
+    ) -> List[Dict[str, Any]]:
+        if not self.is_indexed():
             return []
+
+        eff_seeds: List[ScopeSeedSpec] = []
+        if scope_seeds:
+            eff_seeds = list(scope_seeds)
+        else:
+            norm_files = list(dict.fromkeys(norm_rel_path(f) for f in (entry_files or ()) if f and f.strip()))
+            if norm_files:
+                eff_seeds = [
+                    ScopeSeedSpec(
+                        scope_id="",
+                        files=tuple(FileSpanSpec(path=f) for f in norm_files),
+                    )
+                ]
+        if not eff_seeds:
+            return []
+
         try:
             with self._use_conn() as conn:
                 if conn is None or not self._has_edge_metadata(conn):
                     return []
-                f_ph = ",".join(["?"] * len(norm_files))
-                seed_langs = {
-                    str(r[0]).lower()
-                    for r in conn.execute(f"SELECT DISTINCT language FROM nodes WHERE file_path IN ({f_ph}) AND language IS NOT NULL", tuple(norm_files)).fetchall()
-                    if r and r[0]
-                }
+                seed_arms, seed_params, seed_langs = self._build_scope_seed_cte(conn, eff_seeds)
+                if not seed_arms:
+                    return []
                 fe_langs = tuple(dict.fromkeys((*self.FRONTEND_TRAVERSAL_LANGS, *sorted(seed_langs))))
                 l_ph = ",".join(["?"] * len(fe_langs))
+                seed_sql = "\n                    UNION\n                    ".join(seed_arms)
                 sql = f"""
-                WITH RECURSIVE fe(node_id, depth, origin_file) AS (
-                    SELECT id, 0, file_path FROM nodes WHERE file_path IN ({f_ph})
+                WITH RECURSIVE fe(node_id, depth, origin_scope_id, origin_file, seed_priority) AS (
+                    {seed_sql}
                     UNION
-                    SELECT e.target, fe.depth + 1, fe.origin_file FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
+                    SELECT e.target, fe.depth + 1, fe.origin_scope_id, fe.origin_file, fe.seed_priority
+                    FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
                     WHERE fe.depth < ? AND e.kind IN ('calls', 'references') AND t.kind NOT IN ('file', 'route')
                       AND (e.metadata IS NULL OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
                       AND LOWER(COALESCE(t.language, '')) IN ({l_ph})
                 )
-                SELECT fe.depth, fe.origin_file, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
+                SELECT fe.depth, fe.seed_priority, fe.origin_scope_id, fe.origin_file, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
                 FROM fe JOIN edges e ON e.source = fe.node_id JOIN nodes s ON e.source = s.id JOIN nodes t ON e.target = t.id
-                WHERE json_extract(e.metadata, '$.tier') = ? ORDER BY fe.depth ASC, t.file_path ASC, t.start_line ASC
+                WHERE json_extract(e.metadata, '$.tier') = ?
+                ORDER BY fe.seed_priority ASC, fe.depth ASC, fe.origin_scope_id ASC, t.file_path ASC, t.start_line ASC
                 """
                 rows = conn.execute(
                     sql,
-                    (*norm_files, max(0, int(max_fe_depth)), self.CROSS_TIER_CLIENT_TO_SERVER, *fe_langs, self.CROSS_TIER_CLIENT_TO_SERVER),
+                    (*seed_params, max(0, int(max_fe_depth)), self.CROSS_TIER_CLIENT_TO_SERVER, *fe_langs, self.CROSS_TIER_CLIENT_TO_SERVER),
                 ).fetchall()
 
             results, seen = [], set()
-            for fd, ofile, sf, sn, sl, tid, tk, tn, tf, ts, te, tl, rmeta in rows:
-                if not tid or tid in seen:
+            for fd, sprio, oscope, ofile, sf, sn, sl, tid, tk, tn, tf, ts, te, tl, rmeta in rows:
+                scope_key = str(oscope or "")
+                dedup_key = (scope_key, str(tid or ""))
+                if not tid or dedup_key in seen:
                     continue
                 ntf = (tf or "").replace("\\", "/")
                 if not ntf or self.is_ignored_path(ntf) or self._TEST_FILE_RE.search(ntf):
@@ -315,12 +434,14 @@ class GraphStore:
                 if not isinstance(meta, dict):
                     meta = {}
                 method, path = self._parse_cross_tier_endpoint(str(tk or ""), str(tn or ""), meta)
-                seen.add(tid)
+                seen.add(dedup_key)
                 results.append({
                     "target_id": tid, "target_kind": str(tk or ""), "target_name": str(tn or ""),
                     "target_file": ntf, "target_start_line": int(ts or 1), "target_end_line": int(te or ts or 1),
                     "target_language": str(tl or "").lower(), "source_file": (sf or "").replace("\\", "/"),
                     "origin_file": norm_rel_path(ofile or ""),
+                    "origin_scope_id": scope_key,
+                    "seed_priority": int(sprio or 0),
                     "source_symbol": str(sn or ""), "source_line": int(sl or 0),
                     "channel": str(meta.get("channel") or "rpc").strip().lower(),
                     "synthesized_by": str(meta.get("synthesizedBy") or "cross-tier").strip(),
@@ -582,7 +703,15 @@ class GraphStore:
             logger.warning("[GraphStore] 查询 Route 节点失败: %s", e)
         return list(routes)
 
-    def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int) -> BackendSlice:
+    def _query_call_tree_rows(
+        self,
+        *,
+        seed_sql: str,
+        seed_id: str,
+        lang: str,
+        max_depth: int,
+    ) -> List[NodeSpanMeta]:
+        """Pure SQLite topology query (CTE + implements expansion) with ZERO disk source reads."""
         allowed_langs = self.get_allowed_languages(lang, for_explore=False)
         lc, lp, nc, np = self._sql_clauses(allowed_langs, "n")
         node_filter = self._build_node_filter_sql("n")
@@ -596,67 +725,164 @@ class GraphStore:
         SELECT DISTINCT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, MIN(ct.depth)
         FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.file_path ASC, n.start_line ASC, n.id ASC LIMIT ?;
         """
-        try:
-            with self._use_conn() as conn:
-                if conn is None:
-                    return bslice
-                c = conn.cursor()
-                rows = c.execute(query, (seed_id, max_depth) + lp + np + (self._max_slice_nodes,)).fetchall()
-                seen_ids: Set[str] = set()
-                for nid, kind, name, fpath, sline, eline, depth in rows:
-                    if nid in seen_ids or self.is_ignored_path(fpath) or (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
-                        continue
-                    seen_ids.add(nid)
-                    bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=depth, code_snippet=self._read_source_snippet(fpath, sline, eline)))
+        meta_nodes: List[NodeSpanMeta] = []
+        with self._use_conn() as conn:
+            if conn is None:
+                return meta_nodes
+            c = conn.cursor()
+            rows = c.execute(query, (seed_id, max_depth) + lp + np + (self._max_slice_nodes,)).fetchall()
+            seen_ids: Set[str] = set()
+            for nid, kind, name, fpath, sline, eline, depth in rows:
+                if nid in seen_ids or self.is_ignored_path(fpath) or (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
+                    continue
+                seen_ids.add(nid)
+                meta_nodes.append(NodeSpanMeta(
+                    node_id=str(nid),
+                    kind=str(kind or ""),
+                    name=str(name or ""),
+                    file_path=str(fpath or ""),
+                    start_line=int(sline or 0),
+                    end_line=int(eline or 0),
+                    depth=int(depth or 0),
+                ))
 
-                iface_ids = {item.node_id for item in bslice.call_tree if item.kind == "interface"}
-                mfiles = sorted({item.file_path for item in bslice.call_tree if item.kind == "method" and item.file_path})
-                if mfiles:
-                    iface_ids.update(r[0] for r in c.execute(f"SELECT id FROM nodes WHERE kind = 'interface' AND file_path IN ({','.join(['?'] * len(mfiles))})", tuple(mfiles)).fetchall())
+            iface_ids = {item.node_id for item in meta_nodes if item.kind == "interface"}
+            mfiles = sorted({item.file_path for item in meta_nodes if item.kind == "method" and item.file_path})
+            if mfiles:
+                iface_ids.update(r[0] for r in c.execute(f"SELECT id FROM nodes WHERE kind = 'interface' AND file_path IN ({','.join(['?'] * len(mfiles))})", tuple(mfiles)).fetchall())
 
-                if iface_ids:
-                    iids = sorted(iface_ids)
-                    impl_files = []
+            if iface_ids:
+                iids = sorted(iface_ids)
+                impl_files: List[str] = []
+                for nid, kind, name, fpath, sline, eline in c.execute(
+                    f"SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line "
+                    f"FROM edges e JOIN nodes impl ON e.source = impl.id "
+                    f"WHERE e.target IN ({','.join(['?'] * len(iids))}) AND e.kind = 'implements' "
+                    f"ORDER BY impl.file_path ASC, impl.start_line ASC, impl.id ASC",
+                    tuple(iids),
+                ).fetchall():
+                    if nid not in seen_ids and not self.is_ignored_path(fpath) and not (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
+                        seen_ids.add(nid)
+                        impl_files.append(fpath)
+                        meta_nodes.append(NodeSpanMeta(
+                            node_id=str(nid),
+                            kind=str(kind or ""),
+                            name=str(name or ""),
+                            file_path=str(fpath or ""),
+                            start_line=int(sline or 0),
+                            end_line=int(eline or 0),
+                            depth=2,
+                        ))
+                if impl_files:
+                    called = sorted({it.name for it in meta_nodes if it.kind == "method" and it.name})
+                    if called:
+                        c_ph = ",".join(["?"] * len(called))
+                        src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))}) AND src.name IN ({c_ph})"
+                        src_params = tuple(impl_files) + tuple(called)
+                    else:
+                        src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))})"
+                        src_params = tuple(impl_files)
+                    tgt_filter = self._build_node_filter_sql("tgt")
                     for nid, kind, name, fpath, sline, eline in c.execute(
-                        f"SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line "
-                        f"FROM edges e JOIN nodes impl ON e.source = impl.id "
-                        f"WHERE e.target IN ({','.join(['?'] * len(iids))}) AND e.kind = 'implements' "
-                        f"ORDER BY impl.file_path ASC, impl.start_line ASC, impl.id ASC",
-                        tuple(iids),
+                        f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line "
+                        f"FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
+                        f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} {nc.replace('n.', 'tgt.')} {tgt_filter} "
+                        f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC LIMIT 15",
+                        src_params + lp + np,
                     ).fetchall():
                         if nid not in seen_ids and not self.is_ignored_path(fpath) and not (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
                             seen_ids.add(nid)
-                            impl_files.append(fpath)
-                            bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=2, code_snippet=self._read_source_snippet(fpath, sline, eline)))
-                    if impl_files:
-                        called = sorted({it.name for it in bslice.call_tree if it.kind == "method" and it.name})
-                        if called:
-                            c_ph = ",".join(["?"] * len(called))
-                            src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))}) AND src.name IN ({c_ph})"
-                            src_params = tuple(impl_files) + tuple(called)
-                        else:
-                            src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))})"
-                            src_params = tuple(impl_files)
-                        tgt_filter = self._build_node_filter_sql("tgt")
-                        for nid, kind, name, fpath, sline, eline in c.execute(
-                            f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line "
-                            f"FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
-                            f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} {nc.replace('n.', 'tgt.')} {tgt_filter} "
-                            f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC LIMIT 15",
-                            src_params + lp + np,
-                        ).fetchall():
-                            if nid not in seen_ids and not self.is_ignored_path(fpath) and not (fpath and self._TEST_FILE_RE.search(fpath.replace("\\", "/"))):
-                                seen_ids.add(nid)
-                                bslice.call_tree.append(CallTreeNode(node_id=nid, kind=kind, name=name, file_path=fpath, start_line=sline, end_line=eline, depth=3, code_snippet=self._read_source_snippet(fpath, sline, eline)))
+                            meta_nodes.append(NodeSpanMeta(
+                                node_id=str(nid),
+                                kind=str(kind or ""),
+                                name=str(name or ""),
+                                file_path=str(fpath or ""),
+                                start_line=int(sline or 0),
+                                end_line=int(eline or 0),
+                                depth=3,
+                            ))
+        return meta_nodes
 
-                for extractor in self._schema_extractors:
-                    extractor.enrich_slice(
-                        bslice,
-                        project_root=self.project_root,
-                        repo_index=self.repo_index,
-                        project_config=self.project_config,
-                        controller_file=bslice.controller_file,
-                    )
+    def query_call_tree_meta(
+        self,
+        target_id: str,
+        *,
+        target_kind: str = "route",
+        lang: str = "",
+        max_depth: Optional[int] = None,
+    ) -> CallTreeMeta:
+        """Zero-disk-IO Plan-stage topology query returning deduplicatable `CallTreeMeta`."""
+        tid = (target_id or "").strip()
+        tkind = (target_kind or "route").strip().lower() or "route"
+        eff_depth = int(max_depth) if max_depth is not None else (6 if tkind == "route" else 4)
+        if not tid or not self.is_indexed():
+            return CallTreeMeta(target_id=tid, target_kind=tkind, nodes=())
+
+        cache_key = (tid, tkind, eff_depth)
+        with self._lock:
+            if (cached := self._meta_cache.get(cache_key)) is not None:
+                return cached
+
+        eff_lang = (lang or "").strip().lower()
+        if not eff_lang:
+            try:
+                with self._use_conn() as conn:
+                    if conn is not None:
+                        row = conn.execute("SELECT language FROM nodes WHERE id = ? LIMIT 1", (tid,)).fetchone()
+                        if row and row[0]:
+                            eff_lang = str(row[0]).lower()
+            except Exception:
+                eff_lang = ""
+
+        seed_sql = (
+            "SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'"
+            if tkind == "route"
+            else "SELECT ?, 0"
+        )
+        try:
+            nodes = tuple(
+                self._query_call_tree_rows(
+                    seed_sql=seed_sql,
+                    seed_id=tid,
+                    lang=eff_lang,
+                    max_depth=eff_depth,
+                )
+            )
+            meta = CallTreeMeta(target_id=tid, target_kind=tkind, nodes=nodes)
+            with self._lock:
+                self._meta_cache[cache_key] = meta
+            return meta
+        except Exception as exc:
+            logger.debug("[GraphStore] query_call_tree_meta 失败 (%s): %s", tid, exc)
+            return CallTreeMeta(target_id=tid, target_kind=tkind, nodes=())
+
+    def _populate_slice_from_cte(self, bslice: BackendSlice, *, seed_sql: str, seed_id: str, lang: str, max_depth: int) -> BackendSlice:
+        try:
+            meta_nodes = self._query_call_tree_rows(
+                seed_sql=seed_sql,
+                seed_id=seed_id,
+                lang=lang,
+                max_depth=max_depth,
+            )
+            for nd in meta_nodes:
+                bslice.call_tree.append(CallTreeNode(
+                    node_id=nd.node_id,
+                    kind=nd.kind,
+                    name=nd.name,
+                    file_path=nd.file_path,
+                    start_line=nd.start_line,
+                    end_line=nd.end_line,
+                    depth=nd.depth,
+                    code_snippet=self._read_source_snippet(nd.file_path, nd.start_line, nd.end_line),
+                ))
+            for extractor in self._schema_extractors:
+                extractor.enrich_slice(
+                    bslice,
+                    project_root=self.project_root,
+                    repo_index=self.repo_index,
+                    project_config=self.project_config,
+                    controller_file=bslice.controller_file,
+                )
         except Exception as e:
             bslice.notes = f"切片过程发生异常: {e}"
             logger.warning("[GraphStore] 切片失败: %s", e)
