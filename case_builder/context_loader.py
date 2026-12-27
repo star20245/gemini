@@ -220,42 +220,58 @@ class TaskContextLoader:
 
     @staticmethod
     def _format_static_table_schemas(slices: Sequence[BackendSlice], *, token_cap: int) -> str:
-        """Deduplicate and render static ORM/DDL `table_schemas` extracted by `ISchemaExtractor` SPI."""
-        merged: Dict[str, Dict[str, Any]] = {}
-        order: List[str] = []
+        """Order-independent canonical merge and rendering of static ORM/DDL `table_schemas`."""
+        grouped: Dict[str, List[Any]] = {}
         for bslice in slices:
             for ts in bslice.table_schemas or ():
                 tname = (getattr(ts, "table_name", "") or "").strip()
-                if not tname:
-                    continue
-                tk = tname.lower()
-                if tk not in merged:
-                    order.append(tk)
-                    merged[tk] = {
-                        "table_name": tname,
-                        "entity_name": (getattr(ts, "entity_name", "") or "").strip(),
-                        "primary_key": (getattr(ts, "primary_key", "") or "").strip(),
-                        "key_columns": list(dict.fromkeys(c.strip() for c in (getattr(ts, "key_columns", None) or ()) if c and c.strip())),
-                        "constraints": (getattr(ts, "constraints", "") or "").strip(),
-                        "source_anchor": norm_rel_path(getattr(ts, "source_anchor", "") or ""),
-                    }
-                else:
-                    rec = merged[tk]
-                    if not rec["entity_name"]:
-                        rec["entity_name"] = (getattr(ts, "entity_name", "") or "").strip()
-                    if not rec["primary_key"]:
-                        rec["primary_key"] = (getattr(ts, "primary_key", "") or "").strip()
-                    for col in getattr(ts, "key_columns", None) or ():
-                        c = (col or "").strip()
-                        if c and c not in rec["key_columns"]:
-                            rec["key_columns"].append(c)
-                    cons = (getattr(ts, "constraints", "") or "").strip()
-                    if cons and cons not in rec["constraints"]:
-                        rec["constraints"] = f"{rec['constraints']}; {cons}".strip("; ")
-                    if not rec["source_anchor"]:
-                        rec["source_anchor"] = norm_rel_path(getattr(ts, "source_anchor", "") or "")
-        if not order:
+                if tname:
+                    grouped.setdefault(tname.lower(), []).append(ts)
+        if not grouped:
             return ""
+
+        def _schema_rank(ts: Any) -> Tuple[int, int, int, int, str, str]:
+            tn = (getattr(ts, "table_name", "") or "").strip()
+            cols = [c.strip() for c in (getattr(ts, "key_columns", None) or ()) if c and c.strip()]
+            return (
+                0 if tn.islower() else 1,
+                0 if (getattr(ts, "entity_name", "") or "").strip() else 1,
+                0 if (getattr(ts, "primary_key", "") or "").strip() else 1,
+                -len(cols),
+                tn,
+                norm_rel_path(getattr(ts, "source_anchor", "") or ""),
+            )
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        order = sorted(grouped.keys())
+        for tk in order:
+            items = sorted(grouped[tk], key=_schema_rank)
+            rec: Dict[str, Any] = {
+                "table_name": (getattr(items[0], "table_name", "") or "").strip(),
+                "entity_name": "",
+                "primary_key": "",
+                "key_columns": [],
+                "constraints": [],
+                "source_anchor": "",
+            }
+            for ts in items:
+                ent = (getattr(ts, "entity_name", "") or "").strip()
+                pk = (getattr(ts, "primary_key", "") or "").strip()
+                anc = norm_rel_path(getattr(ts, "source_anchor", "") or "")
+                if not rec["entity_name"] and ent:
+                    rec["entity_name"] = ent
+                if not rec["primary_key"] and pk:
+                    rec["primary_key"] = pk
+                if not rec["source_anchor"] and anc:
+                    rec["source_anchor"] = anc
+                for col in getattr(ts, "key_columns", None) or ():
+                    c = (col or "").strip()
+                    if c and c not in rec["key_columns"]:
+                        rec["key_columns"].append(c)
+                cons = (getattr(ts, "constraints", "") or "").strip()
+                if cons and cons not in rec["constraints"]:
+                    rec["constraints"].append(cons)
+            merged[tk] = rec
 
         cap = max(120, int(token_cap))
         lines: List[str] = ["#### 静态物理表结构定义（ORM / DDL 实证，`table_schemas` 请原样复用表名与实证列）"]
@@ -263,11 +279,12 @@ class TaskContextLoader:
         omitted = 0
         for tk in order:
             rec = merged[tk]
+            cons_str = "; ".join(rec["constraints"])
             meta_parts = [
                 f"实体=`{rec['entity_name']}`" if rec["entity_name"] else "",
                 f"主键=`{rec['primary_key']}`" if rec["primary_key"] else "",
                 f"关键列={', '.join(rec['key_columns'][:16])}" if rec["key_columns"] else "",
-                f"约束={rec['constraints']}" if rec["constraints"] else "",
+                f"约束={cons_str}" if cons_str else "",
                 f"来源=`{rec['source_anchor']}`" if rec["source_anchor"] else "",
             ]
             meta_str = " | ".join(p for p in meta_parts if p)
