@@ -449,6 +449,49 @@ def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
     assert stage_sum["calls"] == 2 and stage_sum["prompt_tokens"] == 150 and stage_sum["completion_tokens"] == 276
 
 
+def test_provider_response_format_session_downgrade_and_env(monkeypatch):
+    # 1. Explicit env modes: json_object (preserves tools when tool_choice="none") and none
+    monkeypatch.setenv("CODEGRAPH_LLM_RESPONSE_FORMAT", "json_object")
+    p_obj = UniversalOpenAICompatibleProvider("http://mock.local/v1", "k", "m")
+    _, pl_obj = p_obj._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "none", 0.2, 512, None, FactDraftOutput)
+    assert pl_obj["response_format"] == {"type": "json_object"}
+    assert "tools" in pl_obj and pl_obj["tool_choice"] == "none"
+
+    monkeypatch.setenv("CODEGRAPH_LLM_RESPONSE_FORMAT", "none")
+    p_none = UniversalOpenAICompatibleProvider("http://mock.local/v1", "k", "m")
+    _, pl_none = p_none._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "none", 0.2, 512, None, FactDraftOutput)
+    assert "response_format" not in pl_none and pl_none["tool_choice"] == "none"
+
+    # 2. Auto mode (default json_schema): strict XOR with tools while json_schema active; downgrades to json_object on truncation
+    monkeypatch.delenv("CODEGRAPH_LLM_RESPONSE_FORMAT", raising=False)
+    prov = UniversalOpenAICompatibleProvider("http://mock.local/v1", "k", "m")
+    _, pl1 = prov._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "none", 0.2, 512, None, FactDraftOutput)
+    assert pl1["response_format"]["type"] == "json_schema" and "tools" not in pl1
+
+    class _TruncResp:
+        status_code = 200
+        text = ""
+        def raise_for_status(self) -> None:
+            pass
+        def json(self) -> dict:
+            return {"choices": [{"finish_reason": "length", "message": {"content": "{}"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 512}}
+
+    monkeypatch.setattr(prov._get_session(), "post", lambda *a, **kw: _TruncResp())
+    turn = prov.chat_turn([{"role": "user", "content": "hi"}], max_tokens=512, response_schema=FactDraftOutput)
+    assert turn.truncated is True
+    _, pl2 = prov._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "none", 0.2, 512, None, FactDraftOutput)
+    assert pl2["response_format"] == {"type": "json_object"} and pl2["tool_choice"] == "none"
+
+    # 3. RunTelemetry.summary() aggregates usage and stage breakdown cleanly
+    tel = RunTelemetry()
+    tel.record({"stage": "EXPLORE", "elapsed_ms": 100, "prompt_tokens": 1000, "cached_tokens": 500, "completion_tokens": 50, "reasoning_tokens": 0})
+    tel.record({"stage": "SYNTHESIZE", "elapsed_ms": 200, "prompt_tokens": 1200, "cached_tokens": 1000, "completion_tokens": 300, "reasoning_tokens": 10})
+    s = tel.summary(provider_usage={"retries": 1, "length_truncations": 0, "json_repairs": 2})
+    assert s["usage"]["calls"] == 2 and s["usage"]["total_tokens"] == 2550 and s["usage"]["cached_tokens"] == 1500
+    assert s["usage"]["retries"] == 1 and s["usage"]["json_repairs"] == 2
+    assert set(s["llm_stage_breakdown"].keys()) == {"EXPLORE", "SYNTHESIZE"}
+
+
 def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys):
     # 1. MarkdownExporter page_elements + DictCatalog inline hints
     catalog = DictCatalog(dictionaries={

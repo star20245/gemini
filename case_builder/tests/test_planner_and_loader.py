@@ -13,7 +13,7 @@ from case_builder.context_loader import TaskContextLoader
 from case_builder.entities import TableSchemaEntity
 from case_builder.manifest import FeatureSpec, ManifestV3, ScopeSpec
 from case_builder.planner import TaskPlanner
-from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, RenderSrsPayload, ResolvedTarget, TaskSpec
+from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, RenderSrsPayload, ResolvedTarget, TaskFileSpec, TaskSpec
 from case_builder.workspace import BackendSlice, CallTreeNode, GraphStore, ISchemaExtractor, RepoIndex
 
 
@@ -192,7 +192,7 @@ def test_context_loader_lazy_no_widget_inline_shared_backend_and_static_tables(t
     assert "SECRET_WIDGET_BODY_MUST_NEVER_BE_INLINED" not in ctx.user_prompt
     assert "ConfirmDialog.tsx" in ctx.user_prompt and "src/components/ConfirmDialog.tsx" not in ctx.observed_ranges
     assert ctx.frontend_truncated_count == 0 and ctx.observed_ranges["src/pages/HeavyPage.tsx"] == [(1, 40)]
-    assert "跨链路共享后端片段" in ctx.backend_text and ctx.backend_text.count("共享片段引用: `sharedCore`") == 2
+    assert "跨链路共享后端片段" in ctx.backend_text and ctx.backend_text.count("共享片段引用（详见文末共享片段节）: `sharedCore`") == 2
     assert ctx.user_prompt.count("int s_1 = 1;") == 1 and ctx.backend_unread_count == 0
     assert "静态物理表结构定义" in ctx.backend_text and ctx.backend_text.count("`sys_channel`") == 1
     assert "id, name, status" in ctx.backend_text and "`sys_channel_log`" in ctx.backend_text
@@ -461,3 +461,67 @@ def test_context_loader_bfs_depth_and_same_depth_shared_priority(tmp_path: Path,
     ).load_analyze_context(task)
     assert "String s1_1 =" in ctx_tight.backend_text
     assert "[仅索引·未内联源码·严禁直接引用] `depth1PrivateSvc`" in ctx_tight.backend_text
+
+
+def test_context_loader_truncation_header_and_non_exec_depth_priority(tmp_path: Path):
+    # 1. Frontend & backend truncated headers MUST match observed_ranges kept_end (never lie with original e_ln)
+    fe_file = tmp_path / "src" / "BigForm.tsx"
+    fe_file.parent.mkdir(parents=True, exist_ok=True)
+    fe_file.write_text("\n".join(f"const field_{i} = 'value_padding_{i}_abcdefghij';" for i in range(1, 220)), encoding="utf-8")
+
+    # 2. Alphabetically earlier depth=3 framework class (a_common/LoginUser.java) MUST NOT starve depth=1 domain class (z_domain/SysPost.java)
+    fw_cls = "\n".join(f"    private String fwField{i} = \"framework_boilerplate_{i}_padding\";" for i in range(1, 85))
+    dom_cls = "\n".join(f"    @NotBlank(message = \"field_{i}_required\") private String postField{i};" for i in range(1, 45))
+    big_fn = "\n".join(f"    int step_{i} = compute({i}, 'long_business_logic_padding');" for i in range(1, 95))
+
+    class _MockStore:
+        def get_all_routes(self):
+            return [
+                {"id": "r:1", "method": "POST", "path": "/post", "file_path": "ctrl.java", "start_line": 1, "language": "java"},
+                {"id": "r:2", "method": "PUT", "path": "/post", "file_path": "ctrl.java", "start_line": 10, "language": "java"},
+            ]
+
+        def slice_by_route(self, route_dict, max_depth=6):
+            return BackendSlice(
+                matched=True,
+                route_id=route_dict["id"],
+                route_method=route_dict["method"],
+                route_path=route_dict["path"],
+                call_tree=[
+                    CallTreeNode(node_id="m1", kind="method", name="planIdentity", file_path="repo.rs", start_line=505, end_line=598, depth=0, code_snippet=big_fn),
+                    CallTreeNode(node_id="c_fw", kind="class", name="LoginUser", file_path="a_common/LoginUser.java", start_line=1, end_line=84, depth=3, code_snippet=fw_cls),
+                    CallTreeNode(node_id="c_dom", kind="class", name="SysPost", file_path="z_domain/SysPost.java", start_line=1, end_line=44, depth=1, code_snippet=dom_cls),
+                ],
+            )
+
+    ridx = RepoIndex(str(tmp_path))
+    task = TaskSpec(
+        task_id="f::analyze::01", feature_id="f", kind="analyze", input_hash="h",
+        analyze=AnalyzePayload(
+            feature_id="f", feature_title="岗位",
+            files=[TaskFileSpec(path="src/BigForm.tsx")],
+            targets=[
+                ResolvedTarget(target_id="r:1", target_kind="route", method="POST", path="/post", matched=True, is_write=True),
+                ResolvedTarget(target_id="r:2", target_kind="route", method="PUT", path="/post", matched=True, is_write=True),
+            ],
+        ),
+    )
+    ctx = TaskContextLoader(
+        project_root=str(tmp_path), client_root=str(tmp_path), graph_store=_MockStore(), repo_index=ridx, client_index=ridx,
+        budget_profile=ModelBudgetProfile(max_frontend_tokens=1_000, max_backend_tokens=2_400, split_backend_tokens=2_400, max_single_snippet_tokens=600),
+    ).load_analyze_context(task)
+
+    # Frontend header end line equals observed kept_end and notes original end line
+    fe_kept_end = ctx.observed_ranges["src/BigForm.tsx"][0][1]
+    assert fe_kept_end < 219
+    assert f"`src/BigForm.tsx` (L1-L{fe_kept_end}（已截断，原止 L219）)" in ctx.frontend_text
+
+    # Backend truncated snippet header end line equals observed kept_end
+    be_kept_end = ctx.observed_ranges["repo.rs"][0][1]
+    assert be_kept_end < 598
+    assert f"`planIdentity` (`repo.rs:505-{be_kept_end}`（已截断，原止 L598）)" in ctx.backend_text
+
+    # Depth=1 z_domain/SysPost beats alphabetically-earlier depth=3 a_common/LoginUser, and shared refs are compact single-line
+    assert "z_domain/SysPost.java" in ctx.observed_ranges
+    assert "a_common/LoginUser.java" not in ctx.observed_ranges
+    assert "- 共享片段引用（详见文末共享片段节）:" in ctx.backend_text

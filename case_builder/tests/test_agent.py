@@ -53,7 +53,7 @@ class _SeqProvider(IModelProvider):
 
     def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None) -> TurnResponse:
         idx = min(len(self.calls), len(self.turns) - 1)
-        self.calls.append({"messages": messages, "tools": bool(tools), "schema": response_schema, "effort": reasoning_effort})
+        self.calls.append({"messages": messages, "tools": bool(tools), "tool_choice": tool_choice, "schema": response_schema, "effort": reasoning_effort})
         return self.turns[idx]
 
 
@@ -333,7 +333,8 @@ def test_agent_loop_orthogonal_turns_tool_pool_early_stop_and_circuit_breakers()
     ])
     res_pool = AgentLoop(p_pool, _reg("x" * 2_000), _TinyDraft, lambda _o, _t: GateResult(passed=True), explore_turns=3, repair_turns=1, tool_pool_tokens=200, soft_tool_output_tokens=120).run("SYS", "USR")
     assert res_pool.gate_result is not None and res_pool.gate_result.passed is True and res_pool.tool_turns == 1
-    assert [c["tools"] for c in p_pool.calls] == [True, False]
+    assert [c["tools"] for c in p_pool.calls] == [True, True]
+    assert [c["tool_choice"] for c in p_pool.calls] == ["auto", "none"]
     assert any("Token 软顶" in str(m.get("content") or "") for m in res_pool.messages if m.get("role") == "tool")
     assert any("工具探索 Token 池已满" in str(m.get("content") or "") for m in res_pool.messages)
 
@@ -357,7 +358,7 @@ def test_agent_loop_orthogonal_turns_tool_pool_early_stop_and_circuit_breakers()
     res_prog = AgentLoop(p_prog, ToolRegistry(), _TinyDraft, _prog_gate, explore_turns=0, repair_turns=2).run("SYS", "USR")
     assert res_prog.gate_result is not None and res_prog.gate_result.passed is True and res_prog.aborted_reason == ""
 
-    # 4. Dual circuit breakers: max_llm_calls & max_task_total_tokens
+    # 4. Safety effective-call circuit breaker (explicit max_llm_calls; format/empty-shell retries do NOT burn effective calls)
     p_calls = _SeqProvider([
         TurnResponse(tool_calls=[ToolCall(id="c1", name="read_code_lines", arguments={"p": 1})]),
         TurnResponse(tool_calls=[ToolCall(id="c2", name="read_code_lines", arguments={"p": 2})]),
@@ -367,9 +368,19 @@ def test_agent_loop_orthogonal_turns_tool_pool_early_stop_and_circuit_breakers()
     res_calls = AgentLoop(p_calls, _reg("ok"), _TinyDraft, lambda _o, t: GateResult(passed=False, retry_kind="evidence", issue_signatures=(f"E:{t}",), feedback="fix"), explore_turns=2, repair_turns=2, max_llm_calls=3).run("SYS", "USR")
     assert res_calls.aborted_reason == "CIRCUIT_BREAKER_LLM_CALLS" and res_calls.llm_calls == 3
 
-    p_tok = _SeqProvider([TurnResponse(parsed_dict={"title": "v1"}, content='{"title": "v1"}'), TurnResponse(parsed_dict={"title": "v2"}, content='{"title": "v2"}')])
-    res_tok = AgentLoop(p_tok, ToolRegistry(), _TinyDraft, lambda _o, t: GateResult(passed=False, retry_kind="evidence", issue_signatures=(f"E:{t}",), feedback="fix"), explore_turns=0, repair_turns=2, max_task_total_tokens=2_000, token_usage_fn=lambda: len(p_tok.calls) * 2_500).run("SYS", "USR")
-    assert res_tok.aborted_reason == "CIRCUIT_BREAKER_TOKENS" and res_tok.llm_calls == 1
+    p_fmt = _SeqProvider([
+        TurnResponse(content='{"bad":', truncated=True),
+        TurnResponse(parsed_dict={"title": "v1"}, content='{"title": "v1"}'),
+        TurnResponse(parsed_dict={"title": "v2"}, content='{"title": "v2"}'),
+    ])
+    g_fmt = [0]
+
+    def _fmt_gate(_o, _t):
+        g_fmt[0] += 1
+        return GateResult(passed=(g_fmt[0] >= 2), retry_kind="evidence", issue_signatures=(f"E:{g_fmt[0]}",), feedback="fix")
+
+    res_fmt = AgentLoop(p_fmt, ToolRegistry(), _TinyDraft, _fmt_gate, explore_turns=0, repair_turns=1, format_retries=1, max_llm_calls=2).run("SYS", "USR")
+    assert res_fmt.gate_result is not None and res_fmt.gate_result.passed is True and res_fmt.llm_calls == 3
 
 
 def test_agent_loop_truncation_retry_role_alternation_and_empty_shell():

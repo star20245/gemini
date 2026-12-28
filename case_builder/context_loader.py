@@ -182,8 +182,10 @@ class TaskContextLoader:
                 if kept_end >= s_ln:
                     self._record_range(observed, rel, s_ln, kept_end)
                 lang = fence_language_for_path(rel)
-                e_disp = s_ln + len(sliced) - 1
-                parts.append(f"#### `{rel}` (L{s_ln}-L{e_disp})\n```{lang}\n{rendered}\n```")
+                orig_end = s_ln + len(sliced) - 1
+                disp_end = kept_end if kept_end >= s_ln else s_ln
+                trunc_note = f"（已截断，原止 L{orig_end}）" if is_trunc else ""
+                parts.append(f"#### `{rel}` (L{s_ln}-L{disp_end}{trunc_note})\n```{lang}\n{rendered}\n```")
             if is_trunc:
                 trunc_cnt += 1
         return "\n\n".join(parts) if parts else "本任务无私有前端源码文件。", trunc_cnt
@@ -324,21 +326,23 @@ class TaskContextLoader:
 
         shared_keys = {k for k, refs in node_chain_refs.items() if len(refs) >= 2}
         inlined_keys: Set[Tuple[str, int, int]] = set()
-        used_tokens = 0
+        inlined_exec_spans: Dict[str, List[Tuple[int, int]]] = {}
         max_be_tok = self.budget_profile.max_backend_tokens
         max_snip_tok = self.budget_profile.max_single_snippet_tokens
+        schema_block = self._format_static_table_schemas(slices, token_cap=min(1_500, max(400, max_be_tok // 5)))
+        used_tokens = est_tokens(schema_block) if schema_block else 0
         trunc_cnt = 0
         unread_cnt = 0
 
         chain_blocks: List[List[str]] = [[] for _ in slices]
         shared_blocks: List[str] = []
 
-        def _try_inline(nd: CallTreeNode, dest: List[str]) -> bool:
+        def _try_inline(nd: CallTreeNode, dest: List[str], *, is_exec: bool = False, extra_budget_left: Optional[int] = None) -> int:
             nonlocal used_tokens, trunc_cnt
             fp, s_ln, e_ln = self._node_key(nd)
             key = (fp, s_ln, e_ln)
             if not fp or key in inlined_keys or not nd.code_snippet:
-                return False
+                return 0
             lines = nd.code_snippet.splitlines()
             rendered, kept_end, is_trunc = _render_numbered_by_token_budget(
                 lines,
@@ -347,22 +351,28 @@ class TaskContextLoader:
                 truncation_hint="// ... (单片段已按预算截断，可按需调用 read_code_lines 补读)",
             )
             if not rendered:
-                return False
+                return 0
             lang = fence_language_for_path(fp)
-            block = f"##### `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)\n```{lang}\n{rendered}\n```"
+            disp_end = kept_end if kept_end >= s_ln else s_ln
+            trunc_note = f"（已截断，原止 L{e_ln}）" if is_trunc else ""
+            block = f"##### `{nd.name}` (`{fp}:{s_ln}-{disp_end}`{trunc_note})\n```{lang}\n{rendered}\n```"
             btok = est_tokens(block)
             if used_tokens > 0 and used_tokens + btok > max_be_tok:
-                return False
+                return 0
+            if extra_budget_left is not None and btok > extra_budget_left:
+                return 0
             used_tokens += btok
             inlined_keys.add(key)
             if kept_end >= s_ln:
                 self._record_range(observed, fp, s_ln, kept_end)
+                if is_exec:
+                    self._record_range(inlined_exec_spans, fp, s_ln, kept_end)
             if is_trunc:
                 trunc_cnt += 1
             dest.append(block)
-            return True
+            return btok
 
-        # Strict BFS by depth across chains; within the same depth, inline shared executable methods before private ones
+        # 1. Strict BFS by depth across chains; within the same depth, inline shared executable methods before private ones
         exec_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
@@ -376,23 +386,58 @@ class TaskContextLoader:
                     exec_candidates[k] = cand
 
         for _, (_, _, idx, nd, is_shared) in sorted(exec_candidates.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2], kv[0])):
-            _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx])
+            _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx], is_exec=True)
 
-        # Remaining non-executable shared nodes + private XML / class schemas
-        shared_rest: Dict[Tuple[str, int, int], CallTreeNode] = {}
-        for bslice in slices:
-            for nd in bslice.call_tree:
-                k = self._node_key(nd)
-                if k in shared_keys and k not in inlined_keys and k not in shared_rest:
-                    shared_rest[k] = nd
-        for _, nd in sorted(shared_rest.items(), key=lambda kv: kv[0]):
-            _try_inline(nd, shared_blocks)
-
+        # 2. Non-executable nodes: XML mappings first, then type/constant nodes sorted by (min_depth, span_lines) under a 25% sub-budget
+        xml_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
+        type_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
-                if k not in shared_keys and k not in inlined_keys:
-                    _try_inline(nd, chain_blocks[idx])
+                if k in inlined_keys or not nd.code_snippet or not nd.file_path:
+                    continue
+                fp, s_ln, e_ln = k
+                is_shared = k in shared_keys
+                if fp.lower().endswith(".xml"):
+                    cand_x = (int(nd.depth), 0 if is_shared else 1, idx, nd, is_shared)
+                    prev_x = xml_candidates.get(k)
+                    if prev_x is None or (cand_x[0], cand_x[1], cand_x[2]) < (prev_x[0], prev_x[1], prev_x[2]):
+                        xml_candidates[k] = cand_x
+                else:
+                    span_lines = max(1, e_ln - s_ln + 1)
+                    cand_t = (int(nd.depth), span_lines, 0 if is_shared else 1, idx, nd, is_shared)
+                    prev_t = type_candidates.get(k)
+                    if prev_t is None or (cand_t[0], cand_t[1], cand_t[2], cand_t[3]) < (prev_t[0], prev_t[1], prev_t[2], prev_t[3]):
+                        type_candidates[k] = cand_t
+
+        for _, (_, _, idx, nd, is_shared) in sorted(xml_candidates.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2], kv[0])):
+            _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx])
+
+        def _exec_coverage_ratio(fp: str, s_ln: int, e_ln: int) -> float:
+            spans = inlined_exec_spans.get(fp)
+            if not spans or e_ln < s_ln:
+                return 0.0
+            covered = 0
+            for rs, re_ln in spans:
+                lo, hi = max(s_ln, rs), min(e_ln, re_ln)
+                if hi >= lo:
+                    covered += hi - lo + 1
+            return covered / float(e_ln - s_ln + 1)
+
+        non_exec_cap = max(800, max_be_tok // 4)
+        non_exec_used = 0
+        for k, (depth_v, span_lines, _, idx, nd, is_shared) in sorted(
+            type_candidates.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2], kv[0])
+        ):
+            fp, s_ln, e_ln = k
+            if span_lines >= 20 and _exec_coverage_ratio(fp, s_ln, e_ln) >= 0.50:
+                continue
+            left = non_exec_cap - non_exec_used
+            if left <= 0:
+                break
+            spent = _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx], extra_budget_left=left)
+            if spent > 0:
+                non_exec_used += spent
 
         sections: List[str] = []
         for idx, (tgt, bslice) in enumerate(zip(ordered_targets, slices), 1):
@@ -404,6 +449,7 @@ class TaskContextLoader:
             hdr = f"#### 链路 {idx}: `{tgt.display_endpoint}` [{rw} | 源码实证]{callsite}"
             body_parts = [hdr, *chain_blocks[idx - 1]]
             seen_chain_refs: Set[Tuple[str, int, int]] = set()
+            shared_ref_names: List[str] = []
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
                 fp, s_ln, e_ln = k
@@ -412,20 +458,23 @@ class TaskContextLoader:
                 seen_chain_refs.add(k)
                 if k in shared_keys:
                     if k in inlined_keys:
-                        body_parts.append(f"- 共享片段引用: `{nd.name}` (`{fp}:{s_ln}-{e_ln}`，详见文末共享片段节)")
+                        label = f"`{nd.name}`" if nd.name else f"`{fp}:{s_ln}`"
+                        if label not in shared_ref_names:
+                            shared_ref_names.append(label)
                     elif self._is_exec_node(nd):
                         unread_cnt += 1
                         body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
                 elif k not in inlined_keys and self._is_exec_node(nd):
                     unread_cnt += 1
                     body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
+            if shared_ref_names:
+                body_parts.append("- 共享片段引用（详见文末共享片段节）: " + ", ".join(shared_ref_names))
             sections.append("\n\n".join(body_parts))
 
         if shared_blocks:
             sections.append("#### 跨链路共享后端片段（仅内联一次）\n\n" + "\n\n".join(shared_blocks))
 
-        schema_cap = min(1_500, max(400, max_be_tok - used_tokens))
-        if schema_block := self._format_static_table_schemas(slices, token_cap=schema_cap):
+        if schema_block:
             sections.append(schema_block)
 
         return "\n\n".join(sections), slices, trunc_cnt, unread_cnt, unmatched_cnt

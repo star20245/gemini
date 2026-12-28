@@ -34,9 +34,7 @@ BUDGET_PRESETS: Dict[str, Dict[str, Any]] = {
         "verifier_batch_tokens": 3_000,
         "verifier_batch_max_rules": 6,
         "stage2_prefix_cache_tokens": 16_000,
-        "max_task_total_tokens": 45_000,
         "max_routes_per_task": 4,
-        "max_task_llm_calls": 5,
         "explore_turns": 2,
         "repair_turns": 1,
         "format_retries": 1,
@@ -57,9 +55,7 @@ BUDGET_PRESETS: Dict[str, Dict[str, Any]] = {
         "verifier_batch_tokens": 4_500,
         "verifier_batch_max_rules": 10,
         "stage2_prefix_cache_tokens": 35_000,
-        "max_task_total_tokens": 80_000,
         "max_routes_per_task": 6,
-        "max_task_llm_calls": 5,
         "explore_turns": 2,
         "repair_turns": 1,
         "format_retries": 1,
@@ -80,9 +76,7 @@ BUDGET_PRESETS: Dict[str, Dict[str, Any]] = {
         "verifier_batch_tokens": 6_000,
         "verifier_batch_max_rules": 12,
         "stage2_prefix_cache_tokens": 60_000,
-        "max_task_total_tokens": 120_000,
         "max_routes_per_task": 10,
-        "max_task_llm_calls": 5,
         "explore_turns": 2,
         "repair_turns": 1,
         "format_retries": 1,
@@ -241,9 +235,7 @@ class ModelBudgetProfile(LLMBaseModel):
     verifier_batch_tokens: int = Field(default=4_500, ge=1_000)
     verifier_batch_max_rules: int = Field(default=10, ge=1)
     stage2_prefix_cache_tokens: int = Field(default=35_000, ge=4_000)
-    max_task_total_tokens: int = Field(default=80_000, ge=8_000)
     max_routes_per_task: int = Field(default=6, ge=1)
-    max_task_llm_calls: int = Field(default=5, ge=1)
 
     # Four orthogonal turn controls for exploration, repair, formatting, and testcase retry
     explore_turns: int = Field(default=2, ge=0)
@@ -261,14 +253,8 @@ class ModelBudgetProfile(LLMBaseModel):
             self.max_backend_tokens = self.split_backend_tokens
         if self.soft_tool_output_tokens > self.tool_pool_tokens:
             self.soft_tool_output_tokens = self.tool_pool_tokens
-        if self.model_output_limit is not None:
-            if self.model_output_limit < self.max_output_tokens:
-                self.max_output_tokens = self.model_output_limit
-            elif self.model_output_limit > self.max_output_tokens:
-                self.max_task_total_tokens = max(
-                    self.max_task_total_tokens,
-                    self.peak_input_tokens + self.api_max_tokens * 2,
-                )
+        if self.model_output_limit is not None and self.model_output_limit < self.max_output_tokens:
+            self.max_output_tokens = self.model_output_limit
         if self.model_context_limit is not None:
             usable_in = max(4_000, self.model_context_limit - self.api_max_tokens)
             self.stage2_prefix_cache_tokens = min(self.stage2_prefix_cache_tokens, usable_in)

@@ -99,6 +99,9 @@ class _TrackedProvider(IModelProvider):
         self._inner = inner
         self._tracker = tracker
 
+    def downgrade_json_schema(self, reason: str = "") -> None:
+        self._inner.downgrade_json_schema(reason)
+
     def chat_turn(
         self,
         messages: List[Dict[str, Any]],
@@ -458,7 +461,7 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
         loop = AgentLoop(
             tracked_main, toolkit.build_registry(), draft_schema, loop_gate,
             explore_turns=eff_explore, repair_turns=eff_repair, format_retries=eff_format,
-            budget_profile=runtime.budget_profile, token_usage_fn=tracker.total_tokens,
+            budget_profile=runtime.budget_profile,
             start_with_tools=start_with_tools, patch_schema=patch_schema, patch_merger=patch_merger,
             can_use_patch=lambda _out: bool(state["fact_ir"] and state["fact_ir"].business_rules),
             is_empty_output=lambda out: not getattr(out, "fact_scopes", None) and not getattr(out, "business_rules", None),

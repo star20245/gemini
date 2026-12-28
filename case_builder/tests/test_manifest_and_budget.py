@@ -248,7 +248,7 @@ def test_model_budget_profile_presets_invariants_and_yaml(tmp_path: Path):
 
     large_think = ModelBudgetProfile.from_preset("standard-32k").with_model_limits(context_limit=1_000_000, output_limit=65_536)
     assert large_think.api_max_tokens == 65_536 and large_think.max_output_tokens == 16_384
-    assert large_think.max_task_total_tokens >= large_think.peak_input_tokens + 65_536 * 2
+    assert "max_task_total_tokens" not in ModelBudgetProfile.model_fields and "max_task_llm_calls" not in ModelBudgetProfile.model_fields
     assert large_think.max_frontend_tokens == 7_500 and large_think.stage2_prefix_cache_tokens == 35_000
 
     yml.write_text("version: 1\nbudget:\n  preset: extended-64k\n  repair_turns: 2\n  model_context_limit: 200000\n  model_output_limit: 32768\n", encoding="utf-8")

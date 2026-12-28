@@ -568,6 +568,7 @@ class TaskEngine:
             self.repository.export_summary_bundle(cumulative)
             self.last_failed_entries = failed
 
+            tel_summary = telemetry.summary(provider_usage=self.provider.get_usage_stats())
             summary_payload = {
                 "engine": "v5-task-first",
                 "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -586,7 +587,8 @@ class TaskEngine:
                     "semantic_supported_rules": sem_supported,
                     "semantic_verified_ratio": round(sem_supported / sem_checked, 4) if sem_checked else None,
                 },
-                "telemetry": telemetry.summary() if hasattr(telemetry, "summary") else {},
+                "usage": tel_summary["usage"],
+                "telemetry": tel_summary,
             }
             atomic_write_json(os.path.join(self.output_dir, "run_summary.json"), summary_payload)
             return delivered

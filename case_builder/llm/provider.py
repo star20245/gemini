@@ -42,6 +42,29 @@ class RunTelemetry:
         with self._lock:
             return [dict(rec) for eid, rec in self._records if eid == entry_id]
 
+    def summary(self, *, provider_usage: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+        timings = self.all_timings()
+        stage_breakdown = summarize_llm_timings(timings)
+        p_in = sum(b["prompt_tokens"] for b in stage_breakdown.values())
+        p_cached = sum(b["cached_tokens"] for b in stage_breakdown.values())
+        c_out = sum(b["completion_tokens"] for b in stage_breakdown.values())
+        c_reason = sum(b["reasoning_tokens"] for b in stage_breakdown.values())
+        calls = sum(b["calls"] for b in stage_breakdown.values())
+        usage: Dict[str, Any] = {
+            "calls": calls,
+            "prompt_tokens": p_in,
+            "cached_tokens": p_cached,
+            "completion_tokens": c_out,
+            "reasoning_tokens": c_reason,
+            "total_tokens": p_in + c_out,
+            "cache_hit_ratio": round(p_cached / p_in, 4) if p_in else 0.0,
+        }
+        if provider_usage:
+            usage["retries"] = int(provider_usage.get("retries") or 0)
+            usage["length_truncations"] = int(provider_usage.get("length_truncations") or 0)
+            usage["json_repairs"] = int(provider_usage.get("json_repairs") or 0)
+        return {"usage": usage, "llm_stage_breakdown": stage_breakdown}
+
 
 _ACTIVE_TELEMETRY: contextvars.ContextVar[Optional[RunTelemetry]] = contextvars.ContextVar("_ACTIVE_TELEMETRY", default=None)
 _ACTIVE_ENTRY_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_ACTIVE_ENTRY_ID", default="__global__")
@@ -158,6 +181,10 @@ class IModelProvider(ABC):
     def _record_retry(self) -> None:
         pass
 
+    def downgrade_json_schema(self, reason: str = "") -> None:
+        """Session-level hook to downgrade response_format from json_schema to json_object."""
+        pass
+
     def get_usage_stats(self) -> Dict[str, int]:
         return {}
 
@@ -184,6 +211,9 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         env_conc = os.environ.get("CODEGRAPH_LLM_MAX_CONCURRENCY", "8")
         self.max_concurrency = max(1, int(max_concurrency if max_concurrency is not None else env_conc))
         self.default_reasoning_effort: Optional[str] = (os.environ.get("CODEGRAPH_LLM_REASONING_EFFORT") or "").strip() or None
+        raw_rf = (os.environ.get("CODEGRAPH_LLM_RESPONSE_FORMAT") or "auto").strip().lower()
+        self.response_format_mode: str = raw_rf if raw_rf in ("auto", "json_schema", "json_object", "none", "off") else "auto"
+        self._json_schema_downgraded: bool = self.response_format_mode == "json_object"
         self._sync_sem = threading.BoundedSemaphore(self.max_concurrency)
         self._local = threading.local()
         self._usage_lock = threading.Lock()
@@ -209,6 +239,17 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
     def _record_retry(self) -> None:
         with self._usage_lock:
             self.total_retries += 1
+
+    def downgrade_json_schema(self, reason: str = "") -> None:
+        with self._usage_lock:
+            if self.response_format_mode in ("none", "off") or self._json_schema_downgraded:
+                return
+            self._json_schema_downgraded = True
+        logger.warning(
+            "[ModelProvider] 会话级降级 response_format: json_schema -> json_object (model=%s, reason=%s)",
+            self.model_name,
+            reason or "unspecified",
+        )
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._local, "session", None)
@@ -238,14 +279,28 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         eff = reasoning_effort if reasoning_effort is not None else self.default_reasoning_effort
         if eff:
             payload["reasoning_effort"] = eff
-        if tools and (tool_choice or "auto") != "none":
+        tc = (tool_choice or "auto").strip().lower()
+        if tools and tc != "none":
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
-        elif response_schema is not None:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": response_schema.__name__, "schema": _cached_json_schema(response_schema), "strict": False},
-            }
+        else:
+            use_json_schema = (
+                response_schema is not None
+                and self.response_format_mode not in ("none", "off")
+                and not self._json_schema_downgraded
+            )
+            # Keep tools + tool_choice="none" when not using strict json_schema to preserve prefix KV-Cache across EXPLORE -> SYNTHESIZE/PATCH
+            if tools and tc == "none" and not use_json_schema:
+                payload["tools"] = tools
+                payload["tool_choice"] = "none"
+            if response_schema is not None and self.response_format_mode not in ("none", "off"):
+                if self._json_schema_downgraded:
+                    payload["response_format"] = {"type": "json_object"}
+                else:
+                    payload["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": response_schema.__name__, "schema": _cached_json_schema(response_schema), "strict": False},
+                    }
         return headers, payload
 
     def _request_with_retries(
@@ -317,12 +372,16 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         msg, truncated, usage = self._request_with_retries(headers, payload)
         c_tok = usage["completion_tokens"]
         turn = self._parse_message(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
+        rf = payload.get("response_format")
+        rf_type = rf.get("type") if isinstance(rf, dict) else False
+        if turn.truncated and rf_type == "json_schema":
+            self.downgrade_json_schema("max_tokens_truncation")
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         stage = _ACTIVE_STAGE.get()
         logger.info(
             "[LLM] stage=%s | %sms | in=%s(cached=%s) out=%s(think=%s) | tools=%s schema=%s",
             stage, elapsed_ms, usage["prompt_tokens"], usage["cached_tokens"], c_tok, usage["reasoning_tokens"],
-            "tools" in payload, "response_format" in payload,
+            "tools" in payload, rf_type,
         )
         if tel := _ACTIVE_TELEMETRY.get():
             tel.record({

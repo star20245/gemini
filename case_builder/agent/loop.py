@@ -78,8 +78,6 @@ class AgentLoop:
         tool_pool_tokens: Optional[int] = None,
         soft_tool_output_tokens: Optional[int] = None,
         max_llm_calls: Optional[int] = None,
-        max_task_total_tokens: Optional[int] = None,
-        token_usage_fn: Optional[Callable[[], int]] = None,
         start_with_tools: bool = True,
         max_calls_per_turn: int = 4,
         patch_schema: Optional[Type[BaseModel]] = None,
@@ -109,17 +107,11 @@ class AgentLoop:
             if soft_tool_output_tokens is not None
             else (int(budget_profile.soft_tool_output_tokens) if budget_profile is not None else 800)
         )
-        self.max_llm_calls: Optional[int] = (
+        self.max_llm_calls: int = (
             max(1, int(max_llm_calls))
             if max_llm_calls is not None
-            else (int(budget_profile.max_task_llm_calls) if budget_profile is not None else None)
+            else max(4, self.explore_turns + 1 + self.repair_turns * 3 + 2)
         )
-        self.max_task_total_tokens: Optional[int] = (
-            max(1_000, int(max_task_total_tokens))
-            if max_task_total_tokens is not None
-            else (int(budget_profile.max_task_total_tokens) if budget_profile is not None else None)
-        )
-        self.token_usage_fn = token_usage_fn
 
         self.start_with_tools = start_with_tools
         self.max_calls_per_turn = max_calls_per_turn
@@ -148,22 +140,9 @@ class AgentLoop:
             return False
         return bool(out_only and any(k in out_only for k in parsed))
 
-    def _sync_tokens(self, result: LoopResult) -> int:
-        if self.token_usage_fn is not None:
-            try:
-                ext = int(self.token_usage_fn() or 0)
-                if ext > result.total_tokens:
-                    result.total_tokens = ext
-            except Exception:
-                pass
-        return result.total_tokens
-
-    def _check_circuit_breaker(self, result: LoopResult) -> Optional[str]:
-        if self.max_llm_calls is not None and result.llm_calls >= self.max_llm_calls:
+    def _check_circuit_breaker(self, effective_llm_calls: int) -> Optional[str]:
+        if effective_llm_calls >= self.max_llm_calls:
             return "CIRCUIT_BREAKER_LLM_CALLS"
-        cur_tok = self._sync_tokens(result)
-        if self.max_task_total_tokens is not None and cur_tok >= self.max_task_total_tokens:
-            return "CIRCUIT_BREAKER_TOKENS"
         return None
 
     def run(
@@ -194,6 +173,8 @@ class AgentLoop:
         seen_calls: Set[str] = set()
         cum_tool_tokens = 0
         format_retries_used = 0
+        effective_llm_calls = 0
+        used_tools_prefix = False
         patch_active = False
         disable_reasoning_next = bool(disable_initial_reasoning)
         skip_schema_next = False
@@ -202,9 +183,9 @@ class AgentLoop:
         prev_retry_kind: Optional[str] = None
 
         for turn_no in range(1, max_total_turns + 1):
-            if cb_reason := self._check_circuit_breaker(result):
+            if cb_reason := self._check_circuit_breaker(effective_llm_calls):
                 result.aborted_reason = cb_reason
-                result.error_message = f"触发单 Task 熔断 ({cb_reason}): llm_calls={result.llm_calls}, total_tokens={result.total_tokens}"
+                result.error_message = f"触发单 Task 熔断 ({cb_reason}): effective_llm_calls={effective_llm_calls}, llm_calls={result.llm_calls}"
                 logger.warning("[AgentLoop] %s", result.error_message)
                 return result
 
@@ -220,14 +201,17 @@ class AgentLoop:
             disable_reasoning_next = False
             use_schema = (not can_tools) and (not skip_schema_next)
             skip_schema_next = False
+            keep_tools_none = (not can_tools) and used_tools_prefix and (openai_tools is not None)
+            if can_tools:
+                used_tools_prefix = True
 
             try:
                 result.llm_calls += 1
                 with llm_call_stage(stage):
                     turn = self.provider.chat_turn(
                         messages=messages,
-                        tools=openai_tools if can_tools else None,
-                        tool_choice="auto" if can_tools else None,
+                        tools=openai_tools if (can_tools or keep_tools_none) else None,
+                        tool_choice="auto" if can_tools else ("none" if keep_tools_none else None),
                         max_tokens=self.api_max_tokens,
                         reasoning_effort=effort_override,
                         response_schema=active_schema if use_schema else None,
@@ -251,12 +235,11 @@ class AgentLoop:
             turn_toks = extract_turn_tokens(turn)
             if turn_toks > 0:
                 result.total_tokens += turn_toks
-            elif self.token_usage_fn is not None:
-                self._sync_tokens(result)
-            elif self.max_task_total_tokens is not None:
+            else:
                 result.total_tokens += est_messages_tokens(messages) + est_tokens(turn.content or "")
 
             if turn.tool_calls:
+                effective_llm_calls += 1
                 messages.append({
                     "role": "assistant",
                     "content": turn.content,
@@ -330,6 +313,8 @@ class AgentLoop:
                 continue
 
             if turn.truncated:
+                if use_schema:
+                    self.provider.downgrade_json_schema("max_tokens_truncation")
                 format_retries_used += 1
                 messages.append({"role": "assistant", "content": "[上轮输出因 max_tokens 被截断，已丢弃]"})
                 if format_retries_used > self.format_retries or turn_no >= max_total_turns:
@@ -339,6 +324,7 @@ class AgentLoop:
                     raise ValueError(result.error_message)
                 messages.append({"role": "user", "content": self.truncation_retry_prompt})
                 disable_reasoning_next = True
+                skip_schema_next = True
                 phase = "DRAFT"
                 continue
 
@@ -407,6 +393,8 @@ class AgentLoop:
                 and turn_no < max_total_turns
             ):
                 empty_output_retried = True
+                if use_schema:
+                    self.provider.downgrade_json_schema("empty_shell_json")
                 logger.warning("[AgentLoop] Step %s %s 产出空壳 JSON，降级关闭 json_schema 重试", turn_no, stage)
                 messages.extend([
                     self._compact_assistant_msg(turn.content),
@@ -422,6 +410,7 @@ class AgentLoop:
                 phase = "DRAFT"
                 continue
 
+            effective_llm_calls += 1
             format_retries_used = 0
             messages.append(turn.raw_assistant_msg or {"role": "assistant", "content": turn.content})
             gate_res = self.gate(draft_obj, turn_no)
@@ -429,7 +418,6 @@ class AgentLoop:
                 result.gate_history.append(gate_res.record)
             result.output = draft_obj
             result.gate_result = gate_res
-            self._sync_tokens(result)
             if gate_res.passed or turn_no >= max_total_turns:
                 return result
 
@@ -446,10 +434,10 @@ class AgentLoop:
                 prev_issue_sigs = cur_sigs
                 prev_retry_kind = gate_res.retry_kind
 
-            # Hard rule #2: Dual Circuit Breaker before spending another repair turn
-            if cb_reason := self._check_circuit_breaker(result):
+            # Hard rule #2: Safety effective-call ceiling before spending another repair turn
+            if cb_reason := self._check_circuit_breaker(effective_llm_calls):
                 result.aborted_reason = cb_reason
-                result.error_message = f"触发单 Task 熔断 ({cb_reason}): llm_calls={result.llm_calls}, total_tokens={result.total_tokens}"
+                result.error_message = f"触发单 Task 熔断 ({cb_reason}): effective_llm_calls={effective_llm_calls}, llm_calls={result.llm_calls}"
                 logger.warning("[AgentLoop] %s", result.error_message)
                 return result
 
