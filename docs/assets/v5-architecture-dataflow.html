@@ -324,7 +324,7 @@
             <span class="pill-tag mono">37 FILES · 12,066 LOC · FACT IR + PARALLEL RENDER</span>
           </div>
           <p class="subtitle-desc">
-            <strong>横轴（数据流）</strong>只从左到右：① 0-Read Plan → ② Lazy Load → ③ Analyze → ④ 0-LLM Reduce → ⑤ TestCase → ⑥ Store（6 阶段彼此 0 互调）；<strong>纵轴（依赖方向）</strong>严格单向向下：编排工作流 → 平铺流水线阶段 → 共享运行能力 → Manifest v3 / 双路径图谱底座 + L0 零依赖契约。
+            <strong>横轴（数据流）</strong>只从左到右：① 0-Read Plan → ② Lazy Load → ③ Analyze (Fact) → ④ 0-LLM Reduce (Fact IR) → ⑤ RenderSRS ∥ TestCase → ⑥ Store（6 阶段彼此 0 互调）；<strong>纵轴（依赖方向）</strong>严格单向向下：编排工作流 → 平铺流水线阶段 → 共享运行能力 → Manifest v3 / 双路径图谱底座 + L0 零依赖契约。
           </p>
         </div>
         <div class="kpi-strip">
@@ -652,28 +652,28 @@
       },
       {
         id: 'cap_verify', x: 1030, y: 360, w: 222, h: 86, group: 'runtime', layer: 'L3 · 独立双层裁判 (AST L5)',
-        title: '独立双层裁判（Gate）', subtitle: 'VerificationGate (222L)\nTier-1 Critic (0-LLM, 407L)\nTier-2 Verifier (LLM, 469L)',
+        title: '独立双层裁判（Gate v6）', subtitle: 'VerificationGate (231L)\nCritic + 5项守恒 (0-LLM, 545L)\nTier-2 Verifier (LLM, 475L)',
         source: 'case_builder/agent/{gate,critic,verifier}.py',
-        io: 'In: FeatureAsset + SourceLedger + AnalyzePayload + BackendSlice[]\nOut: GateResult(passed, retry_kind, issue_signatures, feedback)\nkeep: Tier-1 全过才触发 Tier-2，分批按 verifier_batch_tokens 核验',
-        problem: '[Active Core · 注意 L293] Tier-1 锚点/Lint/按钮闭合 + Tier-2 语义核验分层清晰；仅需修复 verifier.py:L293 的 rules=None 兜底重复扫盘。',
-        signature: 'gate.evaluate_srs(...) -> GateResult | verify_test_cases(...)'
+        io: 'In: FactDraft / FeatureFactIR / SrsRenderOutput + SourceLedger\nOut: GateResult(passed, retry_kind, issue_signatures, feedback)\nkeep: Tier-1 verify_fact_ir + Tier-2 语义盲审 + 5 项 0-LLM verify_rendered_srs 守恒门禁',
+        problem: '[Active Core · KEEP] Fact IR 实证闭环与 SRS 渲染 5 项守恒门禁分层清晰，彻底阻断代码与内部术语泄漏。',
+        signature: 'gate.evaluate_fact_ir(...) | verify_rendered_srs(...) | verify_test_cases(...)'
       },
 
       // --- BAND 4: L4 Manifest v3 + Dual-Path GraphStore + SPI + Layer 0 ---
       {
         id: 'manifest_v3', x: 176, y: 528, w: 404, h: 66, group: 'adapter', layer: 'L4 · 前端语义协议 (AST L1)',
-        title: 'Manifest v3 声明式协议 & 5-Rule 0-Render 校验器', subtitle: 'manifest.py (713L) · 彻底取代旧 frontend/ 静态解析 · 0 渲染漂移阻断',
-        source: 'case_builder/manifest.py:L1-L713',
-        io: 'In: .casebuilder/manifest.json (version=3)\nOut: ManifestV3(FeatureSpec[]) + drift_map\nkeep: scopes / files / actions / endpoints / widget_refs\ndrop: 彻底废除 Vue/JS 正则启发式适配器',
-        problem: '[Active Core · KEEP] 100% 框架无关声明式入口，5 条规则在消费任何 LLM Token 前拦截清单漂移。',
+        title: 'Manifest v3 业务原子协议 & 0-Render 漂移门禁', subtitle: 'manifest.py (701L) · 业务原子 Scope + 允许共享端点 + INV06 超大整文件预警',
+        source: 'case_builder/manifest.py:L1-L701',
+        io: 'In: .casebuilder/manifest.json (version=3, business-atomic scopes)\nOut: ManifestV3(FeatureSpec[]) + drift_map\nkeep: scopes / files / symbols / actions / endpoints / widget_refs\ndrop: 彻底废除 Vue/JS 正则启发式适配器',
+        problem: '[Active Core · KEEP] 100% 框架无关业务原子协议，在消费任何 LLM Token 前拦截清单漂移。',
         signature: 'ManifestLoader.load(client_root) | ManifestValidator.validate_manifest(client_root, m)'
       },
       {
         id: 'graph_core', x: 620, y: 528, w: 352, h: 66, group: 'adapter', layer: 'L4 · 双路径图谱底座 (AST L1)',
-        title: 'GraphStore (双路径) · RepoIndex · Normalizer', subtitle: 'workspace/ (1,495L) · 0-Read 元数据路径 vs Lazy 切片路径',
+        title: 'GraphStore (双路径) · RepoIndex · Normalizer', subtitle: 'workspace/ (1,548L) · 4级种子/兄弟截断 (0-Read) vs Lazy 切片路径',
         source: 'case_builder/workspace/{graph_store,repo_index,normalizer,models}.py',
         io: 'In: SQLite .codegraph/codegraph.db + 磁盘源码 + RoutingSection\nOut: Fast-Path → CallTreeMeta (0 源码读盘)；Lazy-Path → BackendSlice (含源码 + 表结构)',
-        problem: '[Active Core · KEEP] 双路径隔离是 v5 0-read 规划/体检与懒加载执行不退化的底层基石。',
+        problem: '[Active Core · KEEP] 双路径隔离 + 4 级符号种子与兄弟边界截断，是 v5 0-read 规划与防串台切片的底层基石。',
         signature: 'query_call_tree_meta(...) [0-Read] | slice_by_route(...) [Lazy]'
       },
       {
@@ -686,12 +686,12 @@
       },
       {
         id: 'layer0', x: 176, y: 612, w: 1076, h: 56, group: 'adapter', layer: 'L4 · Layer 0 零依赖基础契约 (AST L0)',
-        title: 'Layer 0 · budget.py (326L) · tasks.py (266L) · entities.py (361L) · config.py (150L) · languages.py (117L) · utils.py (252L)',
-        subtitle: 'ModelBudgetProfile 唯一 Token 标尺 · Task DAG 纯 DTO · FeatureAsset 实体 · 路径沙箱 & 原子写（零向上依赖，AST 机械守卫）',
+        title: 'Layer 0 · budget.py (362L) · tasks.py (285L) · entities.py (392L) · config.py (152L) · languages.py (117L) · utils.py (252L)',
+        subtitle: 'ModelBudgetProfile (甜点 + 正交模型上下限) · Task DAG 纯 DTO · FeatureFactIR / FeatureAsset 实体（零向上依赖，AST 机械守卫）',
         source: 'case_builder/{budget,tasks,entities,config,languages,utils}.py',
-        io: 'Out: 统一 Token 估算/预算、TaskSpec/TaskResult/FeatureDagPlan、领域实体与安全工具函数',
-        problem: '[Active Core · KEEP (SSOT)] 全系统唯一契约地基，彻底统一字符数与 Token 估算标尺。',
-        signature: 'ModelBudgetProfile | TaskSpec | TaskResult | FeatureDagPlan | FeatureAsset'
+        io: 'Out: 统一 Token 估算/正交预算、TaskSpec/FeatureDagPlan、FactDraftOutput/FeatureFactIR/SrsRenderOutput 契约',
+        problem: '[Active Core · KEEP (SSOT)] 全系统唯一契约地基，彻底统一 Token 标尺与 Fact IR 中间层契约。',
+        signature: 'ModelBudgetProfile | TaskSpec | FeatureFactIR | SrsRenderOutput | FeatureAsset'
       },
 
       // --- BAND 5: Retired v4 Debt (Left 3) & Current 2-Hop Audit Residuals (Right 3) ---
@@ -782,7 +782,7 @@
       {
         id: 'f_manifest', x: 26, y: 120, w: 188, h: 112, group: 'stage', paths: ['k1', 'kmulti', 'fail'],
         layer: '阶段 ① Manifest & Plan (0-Read)',
-        title: 'ManifestV3 + 0-Read 规划', subtitle: '5-Rule 0-漂移预检\nos.stat() + SQLite 元数据\n输出 FeatureDagPlan',
+        title: 'ManifestV3 + 0-Read 规划', subtitle: '业务原子 0-漂移预检\nFirst-Fit + SQLite 元数据\n输出 FeatureDagPlan',
         source: 'manifest.py + planner.py::plan_feature()',
         io: 'keep: FeatureSpec、路由匹配、字节级 Token 估算、content input_hash\ndrop: 0 源码正文读盘、0 LLM 调用',
         problem: '单页入口同时决定走绿轨（K=1 轻页）或蓝轨（K≥2 重页），并锁定所有 Task 的内容寻址指纹。',
