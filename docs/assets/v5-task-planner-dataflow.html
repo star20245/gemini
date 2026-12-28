@@ -1,0 +1,1447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Code2Req v5 任务计划 (TaskPlanner) 数据流转</title>
+  <style>
+    :root {
+      --bg: #F8FAFC;
+      --surface: #FFFFFF;
+      --border: #E2E8F0;
+      --text: #0F172A;
+      --text-secondary: #475569;
+      --text-muted: #64748B;
+
+      --blue: #2563EB;
+      --blue-bg: #EFF6FF;
+      --blue-bd: #BFDBFE;
+
+      --teal: #0D9488;
+      --teal-bg: #F0FDFA;
+      --teal-bd: #99F6E4;
+
+      --amber: #D97706;
+      --amber-bg: #FFFBEB;
+      --amber-bd: #FDE68A;
+
+      --indigo: #4F46E5;
+      --indigo-bg: #EEF2FF;
+      --indigo-bd: #C7D2FE;
+
+      --emerald: #059669;
+      --emerald-bg: #ECFDF5;
+      --emerald-bd: #A7F3D0;
+
+      --slate: #64748B;
+      --radius: 12px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    code, .mono {
+      font-family: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace;
+    }
+
+    /* Top Header & Controls */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .topbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .title-group h1 {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .branch-pill {
+      font-size: 11px;
+      font-weight: 600;
+      background: #F1F5F9;
+      color: #334155;
+      border: 1px solid #CBD5E1;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .title-group p {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .control-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-right: 2px;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      background: #F1F5F9;
+      padding: 3px;
+      border-radius: 9px;
+      border: 1px solid #E2E8F0;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+      font-family: inherit;
+      white-space: nowrap;
+    }
+
+    .seg-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.7);
+    }
+
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+    }
+
+    .seg-btn[data-path="light"].active { color: var(--emerald); }
+    .seg-btn[data-path="first_fit"].active { color: var(--amber); }
+    .seg-btn[data-path="bisect"].active { color: #DC2626; }
+    .seg-btn[data-hash="content"].active { color: var(--indigo); }
+    .seg-btn[data-hash="stat"].active { color: var(--teal); }
+
+    .util-actions {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      font-family: inherit;
+    }
+
+    .icon-btn:hover {
+      border-color: #CBD5E1;
+      color: var(--text);
+      background: #F8FAFC;
+    }
+
+    .path-banner {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #F1F5F9;
+      color: #334155;
+      border: 1px solid #E2E8F0;
+      transition: all 0.2s ease;
+    }
+
+    .path-banner.mode-light { background: #ECFDF5; border-color: #A7F3D0; color: #065F46; }
+    .path-banner.mode-first_fit { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
+    .path-banner.mode-bisect { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
+
+    /* Main Workspace Layout */
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 368px;
+      gap: 18px;
+      padding: 18px 24px 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 1280px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+      .inspector {
+        position: static !important;
+        max-height: none !important;
+      }
+    }
+
+    /* Diagram Viewport */
+    .canvas-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .canvas-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: #FCFDFE;
+      font-size: 12px;
+      color: var(--text-muted);
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+    }
+
+    .svg-scroll {
+      width: 100%;
+      overflow-x: auto;
+      padding: 14px;
+      background: radial-gradient(circle at 1px 1px, #E2E8F0 1px, transparent 0);
+      background-size: 20px 20px;
+    }
+
+    #flowSvg {
+      display: block;
+      width: 100%;
+      min-width: 1120px;
+      height: auto;
+      user-select: none;
+      transform-origin: top left;
+      transition: width 0.2s ease;
+    }
+
+    /* SVG Interactive Elements */
+    .node-group {
+      cursor: pointer;
+      transition: opacity 0.22s ease;
+    }
+
+    .node-group .node-rect {
+      transition: stroke-width 0.16s ease, filter 0.16s ease, fill 0.16s ease;
+    }
+
+    .node-group:hover .node-rect {
+      filter: drop-shadow(0 6px 12px rgba(15, 23, 42, 0.13));
+    }
+
+    .node-group.selected .node-rect {
+      stroke-width: 2.8px !important;
+      filter: drop-shadow(0 8px 16px rgba(37, 99, 235, 0.22));
+    }
+
+    .node-group.dimmed {
+      opacity: 0.24;
+    }
+
+    .edge-path {
+      fill: none;
+      transition: opacity 0.22s ease, stroke-width 0.2s ease;
+    }
+
+    .edge-path.dimmed {
+      opacity: 0.12;
+    }
+
+    .edge-path.highlighted {
+      stroke-width: 2.6px;
+    }
+
+    .edge-path.animated {
+      stroke-dasharray: 8 5;
+      animation: flowDash 1.1s linear infinite;
+    }
+
+    .edge-label-bg, .edge-label-text {
+      transition: opacity 0.22s ease;
+      pointer-events: none;
+    }
+
+    .edge-label-wrap.dimmed {
+      opacity: 0.14;
+    }
+
+    @keyframes flowDash {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    /* Inspector Panel */
+    .inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      position: sticky;
+      top: 152px;
+      max-height: calc(100vh - 176px);
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .inspector-header {
+      padding: 16px 18px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .inspector-stage {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+    }
+
+    .inspector-header h2 {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.35;
+    }
+
+    .inspector-module {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: #F1F5F9;
+      padding: 4px 8px;
+      border-radius: 6px;
+      display: inline-block;
+      word-break: break-all;
+    }
+
+    .inspector-body {
+      padding: 16px 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .detail-section h3 {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 7px;
+    }
+
+    .detail-desc {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .detail-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .detail-list li {
+      font-size: 12.5px;
+      color: #334155;
+      padding-left: 14px;
+      position: relative;
+    }
+
+    .detail-list li::before {
+      content: '•';
+      position: absolute;
+      left: 2px;
+      color: var(--blue);
+      font-weight: 700;
+    }
+
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip {
+      font-size: 11.5px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      color: #1E293B;
+    }
+
+    .nav-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #1E293B;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      font-family: inherit;
+    }
+
+    .nav-pill:hover {
+      border-color: var(--blue);
+      color: var(--blue);
+      background: var(--blue-bg);
+    }
+
+    .kbd-hint {
+      padding: 10px 18px;
+      border-top: 1px solid var(--border);
+      background: #F8FAFC;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    kbd {
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #334155;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="title-group">
+        <h1>
+          Code2Req v5 任务计划 (TaskPlanner) 数据流转
+          <span class="branch-pill mono">refactor/v5-task-first</span>
+        </h1>
+        <p>0-LLM · 0 源码全文读取 · 确定性编译：静态事实协议 → 双通道目标对齐 → 零读取三维估算 → 三规则自适应划分 → 扁平三层 DAG → 双消费出口</p>
+      </div>
+    </div>
+
+    <div class="controls-bar">
+      <div class="control-group">
+        <span class="control-label">划分路径：</span>
+        <div class="seg-group" id="pathControls">
+          <button class="seg-btn active" data-path="all">全部路径</button>
+          <button class="seg-btn" data-path="light">规则① 轻页合流 (K=1)</button>
+          <button class="seg-btn" data-path="first_fit">规则② 重页 First-Fit</button>
+          <button class="seg-btn" data-path="bisect">规则③ 超载递归二分</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">哈希模式：</span>
+        <div class="seg-group" id="hashControls">
+          <button class="seg-btn active" data-hash="content">content（生产构建 · SHA12）</button>
+          <button class="seg-btn" data-hash="stat">stat（离线审计 · mtime:size）</button>
+        </div>
+      </div>
+
+      <div class="util-actions">
+        <button class="icon-btn" id="btnZoomOut" title="缩小视图">−</button>
+        <button class="icon-btn mono" id="btnZoomReset" title="重置缩放">100%</button>
+        <button class="icon-btn" id="btnZoomIn" title="放大视图">+</button>
+        <button class="icon-btn" id="btnReset">重置筛选</button>
+      </div>
+    </div>
+
+    <div class="path-banner" id="pathBanner">
+      <span id="pathBannerText">当前展示全部数据流路径。点击任意节点查看源码模块、字段契约与不变量；悬停节点高亮直接上下游连线。</span>
+      <span class="mono" id="hashBannerBadge" style="font-weight:700;">hash_mode="content" → TaskScheduler</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="canvas-card">
+      <div class="canvas-toolbar">
+        <div class="legend">
+          <span class="legend-item"><span class="legend-dot" style="background:var(--blue)"></span>1. 静态输入</span>
+          <span class="legend-item"><span class="legend-dot" style="background:var(--teal)"></span>2. 双通道对齐</span>
+          <span class="legend-item"><span class="legend-dot" style="background:var(--amber)"></span>3-4. 估算与三规则划分</span>
+          <span class="legend-item"><span class="legend-dot" style="background:var(--indigo)"></span>5. 三层扁平 DAG</span>
+          <span class="legend-item"><span class="legend-dot" style="background:var(--emerald)"></span>6. 双消费出口</span>
+        </div>
+        <span>提示：点击节点锁定检视 · 悬停联动上下游</span>
+      </div>
+
+      <div class="svg-scroll">
+        <svg id="flowSvg" viewBox="0 0 1620 886" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="TaskPlanner 数据流转交互图"></svg>
+      </div>
+    </section>
+
+    <aside class="inspector" id="inspector">
+      <div class="inspector-header">
+        <span class="inspector-stage" id="insStage">STAGE</span>
+        <h2 id="insTitle">选择一个节点</h2>
+        <div class="inspector-module mono" id="insModule">case_builder/planner.py</div>
+      </div>
+      <div class="inspector-body" id="insBody"></div>
+      <div class="kbd-hint">
+        <span>快捷键：<kbd>1</kbd>-<kbd>4</kbd> 切换路径 · <kbd>Esc</kbd> 取消锁定</span>
+        <span class="mono">Prompt v5.1 · Gate v6</span>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    (function () {
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+
+      const STAGES = [
+        { id: 's1', title: '1. 静态输入', sub: '0-LLM · 0 源码读取', x: 20, w: 236, color: '#2563EB', bg: '#F8FBFF', bd: '#BFDBFE', pillBg: '#DBEAFE', pillFg: '#1D4ED8' },
+        { id: 's2', title: '2. 双通道对齐', sub: '_resolve_feature_targets', x: 290, w: 244, color: '#0D9488', bg: '#F4FDFC', bd: '#99F6E4', pillBg: '#CCFBF1', pillFg: '#0F766E' },
+        { id: 's3', title: '3. 零读取估算', sub: '全页汇聚与三维预算', x: 568, w: 216, color: '#D97706', bg: '#FFFCF5', bd: '#FDE68A', pillBg: '#FEF3C7', pillFg: '#B45309' },
+        { id: 's4', title: '4. 三规则划分', sub: 'plan_feature() 装箱/二分', x: 818, w: 256, color: '#EA580C', bg: '#FFF9F5', bd: '#FED7AA', pillBg: '#FFEDD5', pillFg: '#C2410C' },
+        { id: 's5', title: '5. 三层扁平 DAG', sub: 'FeatureDagPlan & 哈希', x: 1108, w: 248, color: '#4F46E5', bg: '#F8F9FF', bd: '#C7D2FE', pillBg: '#E0E7FF', pillFg: '#3730A3' },
+        { id: 's6', title: '6. 双消费出口', sub: 'Audit / Scheduler', x: 1390, w: 210, color: '#059669', bg: '#F2FDF7', bd: '#A7F3D0', pillBg: '#D1FAE5', pillFg: '#047857' }
+      ];
+
+      const STAGE_MAP = Object.fromEntries(STAGES.map(s => [s.id, s]));
+
+      const NODES = [
+        // Stage 1
+        {
+          id: 'manifest', stage: 's1', x: 32, y: 96, w: 212, h: 196,
+          title: 'ManifestV3 / FeatureSpec',
+          subtitle: '业务原子能力定义',
+          lines: [
+            '• scopes[] 业务原子边界',
+            '• files[] (含可选 lines 区间)',
+            '• symbols[] / actions[]',
+            '• endpoints[] 补漏端点',
+            '• widget_refs[] (不内联源码)'
+          ],
+          badge: 'version = 3 · extra=forbid',
+          module: 'case_builder/manifest.py',
+          fn: 'FeatureSpec.to_scope_seeds()',
+          desc: '以 Feature → Scope 两层客观模型声明代码事实，L2 Scope 按业务原子能力（列表检索、新增/编辑、删除、审批等）组织，不编造运行期任务。',
+          inputs: ['.casebuilder/manifest.json', '.casebuilder/manifest/*.json'],
+          outputs: ['scopes[]', 'files[].lines', 'symbols[]', 'actions[]', 'endpoints[]', 'widget_refs[]', 'permissions[]', 'dict_codes[]'],
+          rules: [
+            '同 Scope 内重复 (method, path) 自动去重；允许不同业务原子合法共享同一后端接口。',
+            'widget_refs[].file 严禁出现在任意 scope.files[] 中，Plan 与执行期均绝不内联其源码。',
+            'primary_file 无隐式文件特权，仅作为展示元数据。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'codegraph', stage: 's1', x: 32, y: 318, w: 212, h: 178,
+          title: 'CodeGraph SQLite',
+          subtitle: '代码图谱元数据',
+          lines: [
+            '• client→server 跨层边',
+            '• 全量注册路由表',
+            '• CallTreeMeta 节点行号',
+            '• 严格零源码正文读取'
+          ],
+          badge: '.codegraph/codegraph.db',
+          module: 'case_builder/workspace/graph_store.py',
+          fn: 'discover_cross_tier_targets / query_call_tree_meta',
+          desc: 'Plan 阶段仅查询 SQLite 节点与边元数据（起止行号、文件路径、跨层通道），严禁触发源码读取或后端切片渲染。',
+          inputs: ['.codegraph/codegraph.db'],
+          outputs: ['cross-tier edges', 'registered routes[]', 'CallTreeMeta(nodes[])'],
+          rules: [
+            '递归 CTE 跨层追踪默认 max_fe_depth=4。',
+            '仅返回节点起止行号与去重文件列表，供零读取 Token 估算与缓存哈希使用。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'budget', stage: 's1', x: 32, y: 522, w: 212, h: 216,
+          title: 'ModelBudgetProfile',
+          subtitle: '预算档位与环境指纹',
+          lines: [
+            '• compact-16k / standard-32k',
+            '  / extended-64k 预算档位',
+            '• max_routes / split_backend',
+            '• 正交 model_context / output',
+            '• _budget_fp · v5.1 · gate v6'
+          ],
+          badge: 'SSOT 预算与指纹',
+          module: 'case_builder/budget.py',
+          fn: 'ModelBudgetProfile.with_model_limits()',
+          desc: '统一承载任务甜点区预算阈值与正交模型物理上限，同时参与任务内容寻址哈希计算，确保配置或 Prompt 变更自动失效缓存。',
+          inputs: ['.casebuilder.yml', 'CLI --budget-preset / --model-*-limit'],
+          outputs: ['fits_single_task()', 'output_split_threshold_tokens', '_budget_fp', 'rules_fp / dict_fp'],
+          rules: [
+            '正交物理上限只钳制小输出或拓宽思考模式熔断线，不覆写任务甜点区配额。',
+            'prompt_version="v5.1" 与 gate_version="6" 参与所有任务节点哈希。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+
+        // Stage 2
+        {
+          id: 'ch1_cte', stage: 's2', x: 302, y: 96, w: 214, h: 196,
+          title: 'Channel 1: 4级种子 CTE',
+          subtitle: 'CodeGraph 跨层追踪 (主通道)',
+          lines: [
+            '• Prio 0: symbols[]',
+            '• Prio 1: actions[].handler',
+            '• Prio 2: files[].lines',
+            '• Prio 3: 整文件兜底',
+            '• 兄弟边界熔断 & 防窃取'
+          ],
+          badge: 'matched=True · codegraph',
+          module: 'case_builder/workspace/graph_store.py',
+          fn: 'GraphStore.discover_cross_tier_targets()',
+          desc: '基于 4 级优先级种子从前端函数沿 calls/references 边追踪至后端路由或符号节点，天然隔离同文件多业务原子。',
+          inputs: ['ScopeSeedSpec[]', 'CodeGraph nodes/edges'],
+          outputs: ['ResolvedTarget(source="codegraph", target_kind="route"|"symbol")'],
+          rules: [
+            '兄弟边界熔断：递归遇到同文件兄弟原子的精确种子 (seed_priority ≤ 1) 立即停止，但不阻断共享 Hook/Helper。',
+            'precise_claimed 保护：Prio 3 整文件兜底不会窃取已被同文件 Prio 0~2 认领的目标。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'ch2_ep', stage: 's2', x: 302, y: 318, w: 214, h: 174,
+          title: 'Channel 2: 端点补漏',
+          subtitle: 'PathNormalizer 路由对齐',
+          lines: [
+            '• 过滤 Ch1 已命中路由',
+            '• 对齐图谱路由表 → route',
+            '• 未命中降级 → external',
+            '  (ext:METHOD:PATH)'
+          ],
+          badge: 'source="manifest"',
+          module: 'case_builder/planner.py',
+          fn: 'PathNormalizer.find_best_route_match()',
+          desc: '针对前后端分仓、桌面端或动态 URL 场景，将声明式 scope.endpoints[] 归一化并与后端注册路由对齐。',
+          inputs: ['scopes[].endpoints[]', 'registered routes[]'],
+          outputs: ['ResolvedTarget(matched=True|False, target_kind="route"|"external")'],
+          rules: [
+            '先通过 routes_match 跳过 Channel 1 已发现的目标，避免重复。',
+            '外部接口或跨服务未命中路由安全降级为 external 节点（执行期标记【契约推演】）。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'attach_meta', stage: 's2', x: 302, y: 536, w: 214, h: 196,
+          title: 'CallTreeMeta 挂载',
+          subtitle: '轻量元数据 & 读写识别',
+          lines: [
+            '• 查询后端调用树节点元数据',
+            '• 回填 est_backend_lines/tok',
+            '• 收集去重 backend_files',
+            '• is_write_target() 读写分类',
+            '• 缓存至 meta_by_target'
+          ],
+          badge: 'targets_by_scope',
+          module: 'case_builder/planner.py',
+          fn: '_attach_meta() / is_write_target()',
+          desc: '为所有 matched=True 目标附加后端调用链规模估算与文件集合，并按 HTTP 写方法或路径尾动词标记写接口。',
+          inputs: ['ResolvedTarget[]', 'GraphStore.query_call_tree_meta()'],
+          outputs: ['targets_by_scope', 'meta_by_target'],
+          rules: [
+            '同一 target_id 的 CallTreeMeta 全局缓存复用，避免重复查库。',
+            'PUT/DELETE/PATCH 或 save/create/update/delete/submit/approve 等尾词均识别为 is_write=True。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+
+        // Stage 3
+        {
+          id: 'aggregate_est', stage: 's3', x: 580, y: 224, w: 192, h: 296,
+          title: '零读取三维估算',
+          subtitle: '全页去重汇聚',
+          lines: [
+            '• 过滤 widget_refs 合并行段',
+            '• 跨原子端点 target_id 去重',
+            '• 前端 feat_fe: os.stat 字节',
+            '• 后端 feat_be: 节点去重行数',
+            '• 输出 feat_out:',
+            '  350+45×act+450×W+250×R',
+            '• 拆分 active / commented 按钮'
+          ],
+          badge: '0-Read Token 预算',
+          module: 'case_builder/planner.py',
+          fn: '_dedup_files / _estimate_*_tokens',
+          desc: '在不读取一行源码正文的前提下，完成全页私有文件去重、跨原子共享目标去重与前端/后端/输出三维 Token 估算。',
+          inputs: ['FeatureSpec files/actions', 'targets_by_scope', 'meta_by_target', 'ModelBudgetProfile'],
+          outputs: ['feat_fe', 'feat_be', 'feat_out', 'all_files', 'all_targets', 'all_active / all_commented'],
+          rules: [
+            '前端有行区间时按合并行数 × 42 字节估算并受文件实际字节数上限约束。',
+            '后端使用 estimate_merged_backend_budget() 按图谱节点去重，多接口共享的 Service 只计一次。',
+            'thinking_mode=True 时输出估算自动乘以思考系数。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+
+        // Stage 4
+        {
+          id: 'rule1_light', stage: 's4', x: 830, y: 96, w: 220, h: 130,
+          title: '规则① 轻页合流 (K=1)',
+          subtitle: 'fits_single_task == True',
+          lines: [
+            '• 合并全部 scopes 为 1 个任务',
+            '• is_primary_ui = True',
+            '• 保留运行期热 KV-Cache 资格'
+          ],
+          badge: 'K = 1 最优路径',
+          module: 'case_builder/planner.py',
+          fn: 'budget_profile.fits_single_task()',
+          desc: '当整页路由数、前端、后端与预期输出四个维度均在单任务甜点区内时，直接合流为单任务，最大化上下文完整性与 KV-Cache 复用率。',
+          inputs: ['all_files', 'all_targets', 'feat_fe / feat_be / feat_out'],
+          outputs: ['AnalyzePayload[1] (is_primary_ui=True)'],
+          rules: [
+            '即使 Manifest 将轻页拆写了多个业务原子 Scope，Planner 也会自动物理合流为 K=1。',
+            'K=1 在执行期满足前缀预算与 BR 编号对齐时可透传内存态 warm_messages。'
+          ],
+          paths: ['all', 'light']
+        },
+        {
+          id: 'rule2_pack', stage: 's4', x: 830, y: 248, w: 220, h: 152,
+          title: '规则② 重页 First-Fit',
+          subtitle: '多业务原子智能合箱',
+          lines: [
+            '• 单原子满足 len≤1 或 _fits_be_out',
+            '• 按 (-shared_t, -shared_f, idx) 择优',
+            '• 超大单文件允许同文件零增长合箱',
+            '• 避免 N 原子爆炸为 N 重复任务'
+          ],
+          badge: '共享接口与同文件聚合',
+          module: 'case_builder/planner.py',
+          fn: 'plan_feature() First-Fit Bin Packing',
+          desc: '整页超限但单个业务原子未超载时，按共享后端目标数与共享前端文件数优先合箱，兼顾任务内聚性与总 Token 成本。',
+          inputs: ['scopes[]', 'targets_by_scope', 'meta_by_target'],
+          outputs: ['packed_bins → AnalyzePayload[]'],
+          rules: [
+            '合箱同时校验后端路由数、去重后端 Token 与预期输出 Token 不超阈值。',
+            '若多个原子共享同一个超大文件（> max_frontend_tokens），只要合箱后前端 Token 零增长即允许合并，防止重复读取该大文件 N 次。'
+          ],
+          paths: ['all', 'first_fit']
+        },
+        {
+          id: 'rule3_bisect', stage: 's4', x: 830, y: 422, w: 220, h: 168,
+          title: '规则③ 超载递归二分',
+          subtitle: '_split_overloaded_targets()',
+          lines: [
+            '• ① controller_file 模块边界',
+            '• ② 静态路由子段前缀边界',
+            '• ③ 图谱去重行数最小增量二分',
+            '• api_ref 按钮随接口路由分配',
+            '• 无绑定/注释按钮归最轻桶'
+          ],
+          badge: '三级确定性切分',
+          module: 'case_builder/planner.py',
+          fn: '_split_overloaded_targets / _bisect_by_min_line_increment',
+          desc: '当单个业务原子自身仍超出路由数、后端或输出预算上限时，按三级确定性边界递归二分直至每个子桶达标。',
+          inputs: ['overloaded sc_targets', 'sc_active / sc_commented', 'meta_by_target'],
+          outputs: ['overloaded_entries → AnalyzePayload[]'],
+          rules: [
+            '三级切分优先级：后端 Controller 文件 → 剥离公共前缀后的静态路由子段 → CodeGraph 合并去重行数最小增量。',
+            '最轻子桶标注 is_primary_ui=True，负责承载无 api_ref 按钮与已注释按钮；其余子桶专注深层接口规则。'
+          ],
+          paths: ['all', 'bisect']
+        },
+        {
+          id: 'sibling_guard', stage: 's4', x: 830, y: 626, w: 220, h: 146,
+          title: '兜底与兄弟边界注入',
+          subtitle: 'sibling_summaries',
+          lines: [
+            '• 保底输出 ≥ 1 个 AnalyzePayload',
+            '• 按原始 Scope 顺序稳定排序',
+            '• K ≥ 2 时互注兄弟职责摘要',
+            '  (Scope标题: 核心端点列表)'
+          ],
+          badge: 'AnalyzePayload[1..K]',
+          module: 'case_builder/planner.py',
+          fn: 'plan_feature() 边界收敛',
+          desc: '确保空壳功能也能生成至少 1 个分析任务，并在多任务切分场景下为各分片互注兄弟任务边界，防止跨任务重复分析。',
+          inputs: ['packed_bins', 'overloaded_entries'],
+          outputs: ['AnalyzePayload[1..K]'],
+          rules: [
+            'K ≥ 2 时每个 AnalyzePayload 携带其余分片的标题（以 " / " 拼接）及前 4 个端点摘要。',
+            'FeatureDagPlan 校验器强制要求 analyze_tasks 非空。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+
+        // Stage 5
+        {
+          id: 'tier1_analyze', stage: 's5', x: 1126, y: 96, w: 218, h: 168,
+          title: 'Tier 1: AnalyzeTask[]',
+          subtitle: '{fid}::analyze::01..K · deps=[]',
+          lines: [
+            '• 封装 AnalyzePayload (并行叶节点)',
+            '• 16 位内容寻址 input_hash',
+            '• 含前后端文件哈希/目标/按钮',
+            '• 含规则/字典/预算/Prompt 指纹'
+          ],
+          badge: '_compute_analyze_hash',
+          module: 'case_builder/planner.py · tasks.py',
+          fn: '_compute_analyze_hash(payload, hash_mode)',
+          desc: 'DAG 第一层可并行执行的源码取证任务节点。任意关联前端文件、后端调用链文件、按钮或配置变更仅使受影响的分片哈希失效。',
+          inputs: ['AnalyzePayload', 'hash_mode ("content"|"stat")', '环境指纹'],
+          outputs: ['TaskSpec(kind="analyze", deps=[], input_hash, est_tokens)'],
+          rules: [
+            'content 模式使用文件 SHA12，stat 模式使用 mtime_ns:size。',
+            'est_tokens = fixed_scaffold + est_fe + est_be + est_out。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'tier2_reduce', stage: 's5', x: 1126, y: 306, w: 218, h: 152,
+          title: 'Tier 2: ReduceTask',
+          subtitle: '{fid}::reduce · deps=[analyze..]',
+          lines: [
+            '• 0-LLM 汇聚节点 (est_tokens=0)',
+            '• 级联绑定全部上游 analyze 哈希',
+            '• 携带权限/字典/全量按钮与目标',
+            '• 执行期固化唯一真源 Fact IR'
+          ],
+          badge: '级联哈希汇聚',
+          module: 'case_builder/planner.py · tasks.py',
+          fn: '_compute_downstream_hash("reduce", ...)',
+          desc: 'DAG 第二层零模型汇聚节点，待全部 AnalyzeTask 通过后执行，负责全局 BR 重编号、物理表静态锚定去重与按钮守恒校验。',
+          inputs: ['analyze_tasks[].(task_id, input_hash)', 'permissions / dict_codes'],
+          outputs: ['TaskSpec(kind="reduce", deps=[analyze::01..K], est_tokens=0)'],
+          rules: [
+            '任意上游 AnalyzeTask 哈希变化自动级联更新 ReduceTask 哈希。',
+            '执行期产出 FeatureFactIR 持久化至 {output_dir}/ir/{feature_id}.fact.json。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'tier3_render', stage: 's5', x: 1126, y: 510, w: 218, h: 126,
+          title: 'Tier 3a: RenderSrsTask',
+          subtitle: '{fid}::render_srs · deps=[reduce]',
+          lines: [
+            '• 绑定 reduce_hash + include_flowchart',
+            '• 开关流程图仅失效本节点',
+            '• 0 源码读，编译产品可读版 SRS'
+          ],
+          badge: '与 TestCase 并行',
+          module: 'case_builder/planner.py · tasks.py',
+          fn: 'RenderSrsPayload',
+          desc: 'DAG 第三层 SRS 正文编译节点，与 TestCaseTask[] 并行执行，消费 ReduceTask 固化的 Fact IR 而不触碰源码。',
+          inputs: ['reduce_hash', 'include_flowchart'],
+          outputs: ['TaskSpec(kind="render_srs", deps=[reduce])'],
+          rules: [
+            '切换 --include-flowchart 仅改变 RenderSrsTask 的 input_hash，上游 Analyze/Reduce 与同级 TestCase 全部缓存复用。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+        {
+          id: 'tier3_tc', stage: 's5', x: 1126, y: 658, w: 218, h: 126,
+          title: 'Tier 3b: TestCaseTask[]',
+          subtitle: '{fid}::testcase::01..K · deps=[reduce]',
+          lines: [
+            '• 与 AnalyzeTask 1:1 分片对应',
+            '• 绑定 reduce_hash + analyze_hash',
+            '• mode="full" 时纳入 DAG'
+          ],
+          badge: '1:1 分片并行',
+          module: 'case_builder/planner.py · tasks.py',
+          fn: 'TestCasePayload',
+          desc: 'DAG 第三层测试用例分片节点，按 AnalyzeTask 数量 1:1 切分以防长输出截断；K=1 轻页支持复用热 KV-Cache 前缀。',
+          inputs: ['reduce_hash', 'analyze_hash', 'shard_index / total_shards'],
+          outputs: ['TaskSpec[](kind="testcase", deps=[reduce])'],
+          rules: [
+            '仅在 include_testcases=True (mode="full") 时规划生成。',
+            '最终由 assemble_final_feature_asset() 0-LLM 组装并全局重编号 TC_001..TC_nnn。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect']
+        },
+
+        // Stage 6
+        {
+          id: 'out_audit', stage: 's6', x: 1402, y: 176, w: 186, h: 230,
+          title: 'AuditRunner 体检',
+          subtitle: '离线审计与跑前预估',
+          lines: [
+            '• hash_mode = "stat"',
+            '• INV-06 超大整文件告警',
+            '• 统计轻页 K=1 占比',
+            '• 预估基准/含重试 Token',
+            '• 黄金基准防退化门禁'
+          ],
+          badge: '0-Token 离线预演',
+          module: 'case_builder/audit.py',
+          fn: 'AuditRunner.run()',
+          desc: '消费 stat 模式生成的 FeatureDagPlan，在零 LLM 消耗下完成 Manifest 漂移校验、超载文件预警与全仓 Token 成本评估。',
+          inputs: ['FeatureDagPlan[] (hash_mode="stat")'],
+          outputs: ['AuditReport', 'audit_report.json', 'INV-01..INV-06 告警簇'],
+          rules: [
+            'INV-06 检查未标注 lines 且估算 Token 超过 max_frontend_tokens 的整文件 Scope。',
+            '支持 --baseline 历史对比与 --fail-on-regression CI 门禁。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect'],
+          hashFocus: 'stat'
+        },
+        {
+          id: 'out_sched', stage: 's6', x: 1402, y: 458, w: 186, h: 274,
+          title: 'TaskScheduler 调度',
+          subtitle: '单层全局并发执行引擎',
+          lines: [
+            '• hash_mode = "content"',
+            '• 单层全局线程池并发',
+            '• 优先级堆调度:',
+            '  (rem, kind_prio, -tok)',
+            '• .cache/tasks 断点续传',
+            '• 未命中懒加载源码'
+          ],
+          badge: 'TaskEngine 生产构建',
+          module: 'case_builder/scheduler.py',
+          fn: 'TaskScheduler.run() / TaskCacheStore',
+          desc: '将所有功能的扁平三层 DAG 投入单层全局线程池，通过内容寻址缓存实现任务级断点续传，仅对 cache-miss 节点触发源码懒加载。',
+          inputs: ['FeatureDagPlan[] (hash_mode="content")', '.cache/tasks/*.json'],
+          outputs: ['ScheduleRunReport', 'TaskResult[task_id]', 'FeatureFactIR & FeatureAsset'],
+          rules: [
+            '调度优先级：reduce(0) > render_srs(1) = testcase(1) > analyze(2)，优先收尾剩余任务少的功能。',
+            '命中 {task_id}.{input_hash}.json 直接 0-Token 跳过；任意节点失败自动短路跳过其下游依赖。'
+          ],
+          paths: ['all', 'light', 'first_fit', 'bisect'],
+          hashFocus: 'content'
+        }
+      ];
+
+      const NODE_MAP = Object.fromEntries(NODES.map(n => [n.id, n]));
+
+      const EDGES = [
+        // Col 1 -> Col 2
+        { id: 'e1', from: 'manifest', to: 'ch1_cte', d: 'M 244 176 L 298 176', color: '#2563EB', label: 'to_scope_seeds', lx: 271, ly: 165, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e2', from: 'manifest', to: 'ch2_ep', d: 'M 244 236 L 266 236 Q 272 236 272 242 L 272 368 Q 272 374 278 374 L 298 374', color: '#2563EB', label: 'endpoints[]', lx: 272, ly: 306, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e3', from: 'codegraph', to: 'ch1_cte', d: 'M 244 366 L 276 366 Q 282 366 282 360 L 282 248 Q 282 242 288 242 L 298 242', color: '#0D9488', label: '', lx: 0, ly: 0, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e4', from: 'codegraph', to: 'ch2_ep', d: 'M 244 416 L 298 416', color: '#0D9488', label: 'routes', lx: 271, ly: 432, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e5', from: 'codegraph', to: 'attach_meta', d: 'M 244 458 L 272 458 Q 278 458 278 464 L 278 626 Q 278 632 284 632 L 298 632', color: '#0D9488', label: 'CallTreeMeta', lx: 274, ly: 560, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Top corridor: manifest -> aggregate_est
+        { id: 'e6', from: 'manifest', to: 'aggregate_est', d: 'M 138 96 L 138 80 Q 138 74 144 74 L 670 74 Q 676 74 676 80 L 676 220', color: '#2563EB', dashed: true, label: 'files / actions (排除 widget_refs)', lx: 416, ly: 66, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Col 2 internal
+        { id: 'e7', from: 'ch1_cte', to: 'attach_meta', d: 'M 516 194 L 522 194 Q 527 194 527 200 L 527 590 Q 527 596 521 596 L 519 596', color: '#0D9488', label: '', lx: 0, ly: 0, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e8', from: 'ch2_ep', to: 'attach_meta', d: 'M 409 492 L 409 532', color: '#0D9488', label: 'ResolvedTarget', lx: 409, ly: 516, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Col 2 -> Col 3
+        { id: 'e9', from: 'attach_meta', to: 'aggregate_est', d: 'M 516 634 L 546 634 Q 552 634 552 628 L 552 378 Q 552 372 558 372 L 576 372', color: '#0D9488', label: 'targets + meta', lx: 552, ly: 506, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Col 3 -> Col 4 (3 rules)
+        { id: 'e10', from: 'aggregate_est', to: 'rule1_light', d: 'M 772 320 L 795 320 Q 801 320 801 314 L 801 167 Q 801 161 807 161 L 826 161', color: '#059669', label: '三维达标', lx: 801, ly: 220, paths: ['all', 'light'] },
+        { id: 'e11', from: 'aggregate_est', to: 'rule2_pack', d: 'M 772 372 L 795 372 Q 801 372 801 366 L 801 330 Q 801 324 807 324 L 826 324', color: '#D97706', label: '单原子未超载', lx: 801, ly: 356, paths: ['all', 'first_fit'] },
+        { id: 'e12', from: 'aggregate_est', to: 'rule3_bisect', d: 'M 772 424 L 795 424 Q 801 424 801 430 L 801 500 Q 801 506 807 506 L 826 506', color: '#DC2626', label: '单原子超载', lx: 801, ly: 472, paths: ['all', 'bisect'] },
+
+        // Col 4 internal: 3 rules -> sibling_guard (right gutter inside Col 4 at x=1063)
+        { id: 'e13', from: 'rule1_light', to: 'sibling_guard', d: 'M 1050 161 L 1058 161 Q 1064 161 1064 167 L 1064 602 Q 1064 608 1058 608 L 946 608 Q 940 608 940 614 L 940 622', color: '#059669', label: '', lx: 0, ly: 0, paths: ['all', 'light'] },
+        { id: 'e14', from: 'rule2_pack', to: 'sibling_guard', d: 'M 1050 324 L 1058 324 Q 1064 324 1064 330 L 1064 602 Q 1064 608 1058 608 L 946 608 Q 940 608 940 614 L 940 622', color: '#D97706', label: '', lx: 0, ly: 0, paths: ['all', 'first_fit'] },
+        { id: 'e15', from: 'rule3_bisect', to: 'sibling_guard', d: 'M 1050 506 L 1058 506 Q 1064 506 1064 512 L 1064 602 Q 1064 608 1058 608 L 946 608 Q 940 608 940 614 L 940 622', color: '#DC2626', label: '', lx: 0, ly: 0, paths: ['all', 'bisect'] },
+
+        // Col 4 -> Col 5
+        { id: 'e16', from: 'sibling_guard', to: 'tier1_analyze', d: 'M 1050 699 L 1082 699 Q 1088 699 1088 693 L 1088 168 Q 1088 162 1094 162 L 1122 162', color: '#EA580C', label: 'Payload[K]', lx: 1088, ly: 432, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Col 5 internal DAG
+        { id: 'e17', from: 'tier1_analyze', to: 'tier2_reduce', d: 'M 1235 264 L 1235 302', color: '#4F46E5', label: 'deps + hashes', lx: 1235, ly: 287, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e18', from: 'tier2_reduce', to: 'tier3_render', d: 'M 1235 458 L 1235 506', color: '#4F46E5', label: '并行下游', lx: 1235, ly: 486, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e19', from: 'tier2_reduce', to: 'tier3_tc', d: 'M 1235 458 L 1235 478 Q 1235 484 1229 484 L 1121 484 Q 1115 484 1115 490 L 1115 715 Q 1115 721 1121 721 L 1122 721', color: '#4F46E5', label: '', lx: 0, ly: 0, paths: ['all', 'light', 'first_fit', 'bisect'] },
+
+        // Col 5 -> Col 6 (Dual consumers)
+        { id: 'e20', from: 'tier3_render', to: 'out_audit', d: 'M 1344 562 L 1367 562 Q 1373 562 1373 556 L 1373 297 Q 1373 291 1379 291 L 1398 291', color: '#0D9488', label: 'DAG [stat]', lx: 1373, ly: 392, paths: ['all', 'light', 'first_fit', 'bisect'], hashMode: 'stat' },
+        { id: 'e21', from: 'tier3_tc', to: 'out_audit', d: 'M 1344 705 L 1367 705 Q 1373 705 1373 699 L 1373 297 Q 1373 291 1379 291 L 1398 291', color: '#0D9488', label: '', lx: 0, ly: 0, paths: ['all', 'light', 'first_fit', 'bisect'], hashMode: 'stat' },
+        { id: 'e22', from: 'tier3_render', to: 'out_sched', d: 'M 1344 588 L 1379 588 Q 1385 588 1385 594 L 1385 594 L 1398 594', color: '#059669', label: 'DAG [content]', lx: 1373, ly: 636, paths: ['all', 'light', 'first_fit', 'bisect'], hashMode: 'content' },
+        { id: 'e23', from: 'tier3_tc', to: 'out_sched', d: 'M 1344 732 L 1379 732 Q 1385 732 1385 726 L 1385 600 Q 1385 594 1391 594 L 1398 594', color: '#059669', label: '', lx: 0, ly: 0, paths: ['all', 'light', 'first_fit', 'bisect'], hashMode: 'content' },
+
+        // Bottom Dashed Bus: Budget -> Aggregate & Tier 1 Hash
+        { id: 'e24', from: 'budget', to: 'aggregate_est', d: 'M 138 738 L 138 846 Q 138 852 144 852 L 670 852 Q 676 852 676 846 L 676 524', color: '#2563EB', dashed: true, label: '预算阈值 & 思考系数', lx: 406, ly: 844, paths: ['all', 'light', 'first_fit', 'bisect'] },
+        { id: 'e25', from: 'budget', to: 'tier1_analyze', d: 'M 138 738 L 138 846 Q 138 852 144 852 L 1091 852 Q 1097 852 1097 846 L 1097 224 Q 1097 218 1103 218 L 1122 218', color: '#2563EB', dashed: true, label: '环境指纹 (_budget_fp · v5.1 · gate v6)', lx: 884, ly: 844, paths: ['all', 'light', 'first_fit', 'bisect'] }
+      ];
+
+      const PATH_DESCRIPTIONS = {
+        all: '当前展示全部数据流路径。点击任意节点查看源码模块、字段契约与不变量；悬停节点高亮直接上下游连线。',
+        light: '规则① 轻页合流 (K=1)：整页满足 fits_single_task(routes, fe, be, out)，合并全部业务原子为 1 个 AnalyzeTask，运行期保留热 KV-Cache 资格。',
+        first_fit: '规则② 重页 First-Fit 合箱：整页超限但单原子满足 _fits_be_out，按共享后端目标与共享文件优先装箱，超大单文件支持零增长合箱防爆炸。',
+        bisect: '规则③ 超载单 Scope 递归二分：单原子仍超预算，按 ① controller_file → ② 静态路由子段 → ③ 去重行数最小增量 递归二分，无绑定按钮归最轻桶。'
+      };
+
+      const state = {
+        activePath: 'all',
+        hashMode: 'content',
+        selectedId: 'aggregate_est',
+        hoveredId: null,
+        zoom: 1.0
+      };
+
+      const svg = document.getElementById('flowSvg');
+
+      function el(tag, attrs = {}, parent = null) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+        }
+        if (parent) parent.appendChild(node);
+        return node;
+      }
+
+      function buildMarkers(defs) {
+        const colors = ['#2563EB', '#0D9488', '#D97706', '#EA580C', '#DC2626', '#4F46E5', '#059669', '#64748B'];
+        colors.forEach(hex => {
+          const id = 'arrow-' + hex.slice(1);
+          const m = el('marker', {
+            id, viewBox: '0 0 10 10', refX: 8, refY: 5,
+            markerWidth: 6.5, markerHeight: 6.5, orient: 'auto-start-reverse'
+          }, defs);
+          el('path', { d: 'M 1 1.5 L 8.5 5 L 1 8.5 z', fill: hex }, m);
+        });
+      }
+
+      function renderDiagram() {
+        svg.innerHTML = '';
+        const defs = el('defs', {}, svg);
+        buildMarkers(defs);
+
+        const shadow = el('filter', { id: 'cardShadow', x: '-6%', y: '-6%', width: '112%', height: '114%' }, defs);
+        el('feDropShadow', { dx: 0, dy: 2, stdDeviation: 3, 'flood-color': '#0F172A', 'flood-opacity': '0.06' }, shadow);
+
+        // Stage swimlanes
+        const stageLayer = el('g', { id: 'layer-stages' }, svg);
+        STAGES.forEach(s => {
+          el('rect', {
+            x: s.x, y: 16, width: s.w, height: 794, rx: 14,
+            fill: s.bg, stroke: s.bd, 'stroke-width': 1.4
+          }, stageLayer);
+          el('path', {
+            d: `M ${s.x} 30 Q ${s.x} 16 ${s.x + 14} 16 L ${s.x + s.w - 14} 16 Q ${s.x + s.w} 16 ${s.x + s.w} 30 L ${s.x + s.w} 62 L ${s.x} 62 Z`,
+            fill: s.color
+          }, stageLayer);
+          const t1 = el('text', {
+            x: s.x + 14, y: 37, fill: '#FFFFFF', 'font-size': 13.5, 'font-weight': 700
+          }, stageLayer);
+          t1.textContent = s.title;
+          const t2 = el('text', {
+            x: s.x + 14, y: 54, fill: 'rgba(255,255,255,0.86)', 'font-size': 10.5, 'font-weight': 500, class: 'mono'
+          }, stageLayer);
+          t2.textContent = s.sub;
+        });
+
+        // FeatureDagPlan frame inside Stage 5
+        el('rect', {
+          x: 1114, y: 80, width: 236, height: 716, rx: 11,
+          fill: 'rgba(224,231,255,0.28)', stroke: '#818CF8', 'stroke-width': 1.2, 'stroke-dasharray': '5 3'
+        }, stageLayer);
+
+        // Edges layer
+        const edgeLayer = el('g', { id: 'layer-edges' }, svg);
+        const labelLayer = el('g', { id: 'layer-labels' }, svg);
+
+        EDGES.forEach(e => {
+          const p = el('path', {
+            id: 'edge-' + e.id,
+            d: e.d,
+            stroke: e.color,
+            'stroke-width': 1.8,
+            'stroke-dasharray': e.dashed ? '5 4' : null,
+            'marker-end': `url(#arrow-${e.color.slice(1)})`,
+            class: 'edge-path',
+            'data-edge': e.id
+          }, edgeLayer);
+          p.dataset.from = e.from;
+          p.dataset.to = e.to;
+
+          if (e.label) {
+            const g = el('g', { class: 'edge-label-wrap', 'data-edge-label': e.id }, labelLayer);
+            const approxW = Math.max(54, e.label.length * 6.8 + 14);
+            el('rect', {
+              x: e.lx - approxW / 2, y: e.ly - 10, width: approxW, height: 19, rx: 5,
+              fill: '#FFFFFF', stroke: '#E2E8F0', 'stroke-width': 1, class: 'edge-label-bg'
+            }, g);
+            const txt = el('text', {
+              x: e.lx, y: e.ly + 3, 'text-anchor': 'middle',
+              fill: '#334155', 'font-size': 10.2, 'font-weight': 600, class: 'edge-label-text mono'
+            }, g);
+            txt.textContent = e.label;
+          }
+        });
+
+        // Nodes layer
+        const nodeLayer = el('g', { id: 'layer-nodes' }, svg);
+        NODES.forEach(n => {
+          const st = STAGE_MAP[n.stage];
+          const g = el('g', {
+            id: 'node-' + n.id,
+            class: 'node-group',
+            'data-node': n.id,
+            tabindex: 0,
+            role: 'button',
+            'aria-label': n.title
+          }, nodeLayer);
+
+          el('rect', {
+            x: n.x, y: n.y, width: n.w, height: n.h, rx: 10,
+            fill: '#FFFFFF', stroke: st.bd, 'stroke-width': 1.6,
+            filter: 'url(#cardShadow)', class: 'node-rect'
+          }, g);
+
+          // Left accent bar
+          el('rect', {
+            x: n.x, y: n.y + 10, width: 4, height: Math.min(34, n.h - 20), rx: 2,
+            fill: st.color
+          }, g);
+
+          const title = el('text', {
+            x: n.x + 12, y: n.y + 24, fill: '#0F172A', 'font-size': 13, 'font-weight': 700
+          }, g);
+          title.textContent = n.title;
+
+          const sub = el('text', {
+            x: n.x + 12, y: n.y + 40, fill: '#64748B', 'font-size': 10.5, 'font-weight': 600, class: 'mono'
+          }, g);
+          sub.textContent = n.subtitle;
+
+          el('line', {
+            x1: n.x + 12, y1: n.y + 49, x2: n.x + n.w - 12, y2: n.y + 49,
+            stroke: '#E2E8F0', 'stroke-width': 1
+          }, g);
+
+          n.lines.forEach((ln, idx) => {
+            const t = el('text', {
+              x: n.x + 12, y: n.y + 68 + idx * 18.5, fill: '#334155', 'font-size': 11
+            }, g);
+            t.textContent = ln;
+          });
+
+          // Bottom badge
+          const bw = n.w - 24;
+          const by = n.y + n.h - 30;
+          el('rect', {
+            x: n.x + 12, y: by, width: bw, height: 21, rx: 5,
+            fill: st.pillBg
+          }, g);
+          const bt = el('text', {
+            x: n.x + 12 + bw / 2, y: by + 14, 'text-anchor': 'middle',
+            fill: st.pillFg, 'font-size': 10.2, 'font-weight': 700, class: 'mono'
+          }, g);
+          bt.textContent = n.badge;
+
+          g.addEventListener('click', () => {
+            state.selectedId = n.id;
+            updateVisualState();
+            renderInspector(n.id);
+          });
+          g.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              state.selectedId = n.id;
+              updateVisualState();
+              renderInspector(n.id);
+            }
+          });
+          g.addEventListener('mouseenter', () => {
+            state.hoveredId = n.id;
+            updateVisualState();
+          });
+          g.addEventListener('mouseleave', () => {
+            state.hoveredId = null;
+            updateVisualState();
+          });
+        });
+      }
+
+      function getNeighbors(nodeId) {
+        const up = new Set();
+        const down = new Set();
+        const incidentEdges = new Set();
+        EDGES.forEach(e => {
+          if (e.to === nodeId) { up.add(e.from); incidentEdges.add(e.id); }
+          if (e.from === nodeId) { down.add(e.to); incidentEdges.add(e.id); }
+        });
+        return { up, down, incidentEdges };
+      }
+
+      function updateVisualState() {
+        const path = state.activePath;
+        const hash = state.hashMode;
+        const hover = state.hoveredId;
+        const hoverInfo = hover ? getNeighbors(hover) : null;
+
+        // Update banner
+        const banner = document.getElementById('pathBanner');
+        banner.className = 'path-banner' + (path !== 'all' ? ` mode-${path}` : '');
+        document.getElementById('pathBannerText').textContent = PATH_DESCRIPTIONS[path];
+        document.getElementById('hashBannerBadge').textContent =
+          hash === 'content'
+            ? 'hash_mode="content" (SHA12) → TaskScheduler'
+            : 'hash_mode="stat" (mtime:size) → AuditRunner';
+
+        // Update nodes
+        NODES.forEach(n => {
+          const g = document.getElementById('node-' + n.id);
+          if (!g) return;
+          const inPath = n.paths.includes(path);
+          const hashMuted = n.hashFocus && n.hashFocus !== hash;
+
+          let dimmed = !inPath || hashMuted;
+          if (hover && hoverInfo) {
+            const isRelated = n.id === hover || hoverInfo.up.has(n.id) || hoverInfo.down.has(n.id);
+            dimmed = !isRelated;
+          }
+
+          g.classList.toggle('dimmed', dimmed);
+          g.classList.toggle('selected', state.selectedId === n.id);
+        });
+
+        // Update edges & labels
+        EDGES.forEach(e => {
+          const p = document.getElementById('edge-' + e.id);
+          const l = svg.querySelector(`[data-edge-label="${e.id}"]`);
+          if (!p) return;
+
+          const inPath = e.paths.includes(path);
+          const hashMatch = !e.hashMode || e.hashMode === hash;
+
+          let dimmed = !inPath || !hashMatch;
+          let highlighted = false;
+          let animated = false;
+
+          if (hover && hoverInfo) {
+            const incident = hoverInfo.incidentEdges.has(e.id);
+            dimmed = !incident;
+            highlighted = incident;
+            animated = incident && !e.dashed;
+          } else if (path !== 'all' && inPath && hashMatch) {
+            highlighted = true;
+            animated = !e.dashed;
+          } else if (e.hashMode === hash && inPath) {
+            highlighted = true;
+          }
+
+          p.classList.toggle('dimmed', dimmed);
+          p.classList.toggle('highlighted', highlighted);
+          p.classList.toggle('animated', animated);
+          if (l) l.classList.toggle('dimmed', dimmed);
+        });
+
+        // Update Tier 1 hash label hint dynamically
+        const tier1Badge = svg.querySelector('#node-tier1_analyze text:last-of-type');
+        if (tier1Badge) {
+          tier1Badge.textContent = hash === 'content'
+            ? '_compute_analyze_hash (SHA12)'
+            : '_compute_analyze_hash (stat)';
+        }
+      }
+
+      function renderInspector(nodeId) {
+        const n = NODE_MAP[nodeId];
+        if (!n) return;
+        const st = STAGE_MAP[n.stage];
+        const nb = getNeighbors(nodeId);
+
+        const stageEl = document.getElementById('insStage');
+        stageEl.textContent = st.title;
+        stageEl.style.background = st.pillBg;
+        stageEl.style.color = st.pillFg;
+
+        document.getElementById('insTitle').textContent = n.title;
+        document.getElementById('insModule').textContent = `${n.module} · ${n.fn}`;
+
+        const body = document.getElementById('insBody');
+        body.innerHTML = '';
+
+        // Description
+        const secDesc = document.createElement('div');
+        secDesc.className = 'detail-section';
+        secDesc.innerHTML = `<h3>职责说明</h3><p class="detail-desc">${n.desc}</p>`;
+        body.appendChild(secDesc);
+
+        // Inputs
+        const secIn = document.createElement('div');
+        secIn.className = 'detail-section';
+        secIn.innerHTML = `<h3>输入契约</h3><div class="chip-list">${n.inputs.map(x => `<span class="chip mono">${x}</span>`).join('')}</div>`;
+        body.appendChild(secIn);
+
+        // Outputs
+        const secOut = document.createElement('div');
+        secOut.className = 'detail-section';
+        secOut.innerHTML = `<h3>输出数据结构</h3><div class="chip-list">${n.outputs.map(x => `<span class="chip mono">${x}</span>`).join('')}</div>`;
+        body.appendChild(secOut);
+
+        // Rules
+        const secRules = document.createElement('div');
+        secRules.className = 'detail-section';
+        secRules.innerHTML = `<h3>核心不变量与算法要点</h3><ul class="detail-list">${n.rules.map(r => `<li>${r}</li>`).join('')}</ul>`;
+        body.appendChild(secRules);
+
+        // Upstream / Downstream navigation
+        const makeNav = (title, ids) => {
+          if (!ids.size) return;
+          const sec = document.createElement('div');
+          sec.className = 'detail-section';
+          sec.innerHTML = `<h3>${title}</h3>`;
+          const wrap = document.createElement('div');
+          wrap.className = 'chip-list';
+          ids.forEach(id => {
+            const target = NODE_MAP[id];
+            if (!target) return;
+            const btn = document.createElement('button');
+            btn.className = 'nav-pill';
+            btn.textContent = target.title;
+            btn.addEventListener('click', () => {
+              state.selectedId = id;
+              updateVisualState();
+              renderInspector(id);
+            });
+            wrap.appendChild(btn);
+          });
+          sec.appendChild(wrap);
+          body.appendChild(sec);
+        };
+
+        makeNav('直接上游节点', nb.up);
+        makeNav('直接下游节点', nb.down);
+      }
+
+      // Bind toolbar controls
+      document.querySelectorAll('#pathControls .seg-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#pathControls .seg-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          state.activePath = btn.dataset.path;
+          updateVisualState();
+        });
+      });
+
+      document.querySelectorAll('#hashControls .seg-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('#hashControls .seg-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          state.hashMode = btn.dataset.hash;
+          updateVisualState();
+        });
+      });
+
+      function applyZoom() {
+        const pct = Math.round(state.zoom * 100);
+        svg.style.width = `${pct}%`;
+        document.getElementById('btnZoomReset').textContent = `${pct}%`;
+      }
+
+      document.getElementById('btnZoomIn').addEventListener('click', () => {
+        state.zoom = Math.min(1.6, +(state.zoom + 0.15).toFixed(2));
+        applyZoom();
+      });
+      document.getElementById('btnZoomOut').addEventListener('click', () => {
+        state.zoom = Math.max(0.75, +(state.zoom - 0.15).toFixed(2));
+        applyZoom();
+      });
+      document.getElementById('btnZoomReset').addEventListener('click', () => {
+        state.zoom = 1.0;
+        applyZoom();
+      });
+
+      document.getElementById('btnReset').addEventListener('click', () => {
+        state.activePath = 'all';
+        state.hashMode = 'content';
+        state.zoom = 1.0;
+        document.querySelectorAll('#pathControls .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.path === 'all'));
+        document.querySelectorAll('#hashControls .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.hash === 'content'));
+        applyZoom();
+        updateVisualState();
+      });
+
+      // Keyboard shortcuts
+      const pathKeys = { '1': 'all', '2': 'light', '3': 'first_fit', '4': 'bisect' };
+      document.addEventListener('keydown', (e) => {
+        if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+        if (pathKeys[e.key]) {
+          const p = pathKeys[e.key];
+          state.activePath = p;
+          document.querySelectorAll('#pathControls .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.path === p));
+          updateVisualState();
+        } else if (e.key === 'Escape') {
+          state.selectedId = null;
+          updateVisualState();
+        }
+      });
+
+      renderDiagram();
+      updateVisualState();
+      renderInspector(state.selectedId);
+    })();
+  </script>
+</body>
+</html>
