@@ -321,7 +321,7 @@
         <div class="title-block">
           <div class="title-row">
             <h1>v5-task-first 四层正交架构：横轴单向任务流水线 × 纵轴单向向下依赖（0 交叉线）</h1>
-            <span class="pill-tag mono">37 FILES · 11,533 LOC · AST DAG GUARDED</span>
+            <span class="pill-tag mono">37 FILES · 12,066 LOC · FACT IR + PARALLEL RENDER</span>
           </div>
           <p class="subtitle-desc">
             <strong>横轴（数据流）</strong>只从左到右：① 0-Read Plan → ② Lazy Load → ③ Analyze → ④ 0-LLM Reduce → ⑤ TestCase → ⑥ Store（6 阶段彼此 0 互调）；<strong>纵轴（依赖方向）</strong>严格单向向下：编排工作流 → 平铺流水线阶段 → 共享运行能力 → Manifest v3 / 双路径图谱底座 + L0 零依赖契约。
@@ -486,11 +486,11 @@
             <text x="542" y="54" font-size="12" fill="var(--muted-foreground)">DROP widget · 双层门禁</text>
 
             <rect x="800" y="14" width="212" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
-            <text x="812" y="36" font-size="13" font-weight="700" fill="var(--foreground)">④ 0-LLM Reduce</text>
+            <text x="812" y="36" font-size="13" font-weight="700" fill="var(--foreground)">④ 0-LLM Reduce → Fact IR</text>
             <text x="812" y="54" font-size="12" fill="var(--chart-2)">归并 / 表锚定 / 热前缀裁决</text>
 
             <rect x="1058" y="14" width="208" height="662" rx="10" fill="var(--content)" stroke="var(--border)" />
-            <text x="1070" y="36" font-size="13" font-weight="700" fill="var(--foreground)">⑤ TestCase &amp; ⑥ Store</text>
+            <text x="1070" y="36" font-size="13" font-weight="700" fill="var(--foreground)">⑤ RenderSRS ∥ TC &amp; ⑥ Store</text>
             <text x="1070" y="54" font-size="12" fill="var(--success)">KV 复用 / 交付防火墙</text>
 
             <!-- 3 Track Guides -->
@@ -578,51 +578,51 @@
       // --- BAND 2: L2 6-Stage Horizontal Pipeline ---
       {
         id: 'st_plan', x: 176, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ① 0-Read 规划 (AST L3)',
-        title: '① Manifest & Plan', subtitle: 'manifest + planner\n→ FeatureDagPlan\n0-LLM · 0 源码读盘',
-        source: 'case_builder/manifest.py:L349-L713, case_builder/planner.py:L69-L615',
-        io: 'In: .casebuilder/manifest.json + GraphStore.query_call_tree_meta()\nOut: FeatureDagPlan(analyze[1..K], reduce, testcase[1..M]) + input_hash\nkeep: os.stat() 字节估算 + SQLite 行跨度估算 + 写/读分片\ndrop: 规划期严禁读取任何前后端源码正文',
-        problem: '[Active Core · KEEP] v5 Task-First 规划枢纽，同时支撑 Build（content hash）与 Audit（stat hash）且 0-Read 不变量由测试机械锁死。',
+        title: '① Manifest & Plan', subtitle: 'manifest + planner\nFirst-Fit 合箱 · 0 读盘\n→ FeatureDagPlan',
+        source: 'case_builder/manifest.py, case_builder/planner.py',
+        io: 'In: .casebuilder/manifest.json (业务原子 Scope) + GraphStore 4级种子/兄弟截断\nOut: FeatureDagPlan(analyze[1..K], reduce, render_srs, testcase[1..M]) + input_hash\nkeep: os.stat() 字节估算 + First-Fit 合箱 + 正交模型上下限\ndrop: 规划期严禁读取任何前后端源码正文',
+        problem: '[Active Core · KEEP] v5 Task-First 规划枢纽，同时支撑 Build（content hash）与 Audit（stat hash + INV06）且 0-Read 不变量由测试机械锁死。',
         signature: 'plan = planner.plan_feature(feat, include_testcases=True, hash_mode="content")'
       },
       {
         id: 'st_load', x: 360, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ② 懒加载裁剪 (AST L3)',
-        title: '② Lazy Loader', subtitle: 'context_loader.py\n→ LoadedContext\n仅 Cache-Miss 读盘',
-        source: 'case_builder/context_loader.py:L18-L519',
-        io: 'In: AnalyzePayload + GraphStore.slice_by_route() + DictCatalog\nOut: LoadedTaskContext(user_prompt, observed_ranges, backend_slices)\nkeep: 私有 payload.files（公平预算）、跨链路去重共享后端片段、ORM 静态表结构\ndrop: 严格禁止内联 widget_refs 源码正文（只渲染指针，不写入 observed_ranges）',
-        problem: '[Active Core · KEEP] 将读盘延迟至缓存未命中瞬间，并严格守住前后端 Token 预算硬顶与跨链路共享代码去重。',
+        title: '② Lazy Loader', subtitle: 'context_loader.py\nBFS + 共享服务优先\n仅 Cache-Miss 读盘',
+        source: 'case_builder/context_loader.py',
+        io: 'In: AnalyzePayload + GraphStore.slice_by_route() + DictCatalog\nOut: LoadedTaskContext(user_prompt, observed_ranges, backend_slices)\nkeep: 私有 payload.files（公平预算）、BFS 共享服务优先后端切片、ORM 静态表结构\ndrop: 严格禁止内联 widget_refs 源码正文（只渲染指针，不写入 observed_ranges）',
+        problem: '[Active Core · KEEP] 将读盘延迟至缓存未命中瞬间，按 BFS 与共享服务优先配额守住前后端 Token 预算硬顶。',
         signature: 'ctx = context_loader.load_analyze_context(task_spec)'
       },
       {
-        id: 'st_analyze', x: 544, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ③ 需求分析执行 (AST L5)',
-        title: '③ Analyze Task', subtitle: 'run_analyze()\n→ TaskResult (SRS)\n双层门禁 + 补丁',
-        source: 'case_builder/agent/executors.py:L341-L512',
-        io: 'In: TaskSpec(analyze) + LoadedTaskContext + TaskExecutionRuntime\nOut: TaskResult(asset, passed, warm_messages, critic_report)\nkeep: 单分片实证规则、静态表结构与 K=1 对话前缀\ndrop: 越界/未观察行号锚点在门禁 Patch 轮次直接拦回修正',
-        problem: '[Active Core · EXTRACT 优化] 执行主干稳健；L366 每次 run_analyze 会重新调用 load_rules() 扫盘，建议直接读取 TaskEngine 注入的规则列表。',
+        id: 'st_analyze', x: 544, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ③ 事实抽取执行 (AST L5)',
+        title: '③ Analyze Task', subtitle: 'run_analyze()\n→ FactDraftOutput\nGate v6 双层门禁',
+        source: 'case_builder/agent/executors.py',
+        io: 'In: TaskSpec(analyze) + LoadedTaskContext + TaskExecutionRuntime\nOut: TaskResult(fact_draft, passed, warm_messages, critic_report)\nkeep: 纯结构化业务事实（规则/契约/表/按钮）与 K=1 对话前缀\ndrop: Stage-1 不再写长篇 SRS 叙述，越界/未观察行号锚点在门禁 Patch 轮次直接拦回',
+        problem: '[Active Core · KEEP] 聚焦客观事实抽取，大幅压缩 Stage-1 输出长度并消除长文截断风险。',
         signature: 'res = run_analyze(task, deps, runtime)'
       },
       {
-        id: 'st_reduce', x: 728, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ④ 0-LLM 归约 (AST L5)',
-        title: '④ Reduce Task', subtitle: 'run_reduce()\n→ 整页 FeatureAsset\n0-LLM · 静态表锚定',
-        source: 'case_builder/agent/executors.py:L513-L762',
-        io: 'In: K × Analyze TaskResult + ReducePayload\nOut: 合并后整页 TaskResult(asset, passed, K=1 透传 warm_messages)\nkeep: BR_xxx 全局递归重排、deduplicate_tables 静态表优先锚定、确定性附录水合\ndrop: 跨分片重复规则与低置信度 LLM 推测表名；K>=2 丢弃 warm_messages',
-        problem: '[Active Core · KEEP] 100% 确定性 0-LLM 归约，无任何大模型调用成本。',
-        signature: 'res = run_reduce(task, deps, runtime)'
+        id: 'st_reduce', x: 728, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ④ 0-LLM 归约与 Fact IR (AST L5)',
+        title: '④ Reduce → Fact IR', subtitle: 'reduce_feature()\n→ ir/{id}.fact.json\n0-LLM · 静态表锚定',
+        source: 'case_builder/agent/executors.py, case_builder/store/repository.py',
+        io: 'In: K × Analyze TaskResult + ReducePayload\nOut: 持久化 FeatureFactIR v1.0 (ir/{feature_id}.fact.json) + warm_br_aligned 校验\nkeep: BR_001..BR_nnn 全局重排、deduplicate_tables 静态表锚定、按钮守恒\ndrop: 跨分片重复规则与低置信度推测表名；K>=2 或 BR 漂移时丢弃 warm_messages',
+        problem: '[Active Core · KEEP] 100% 确定性 0-LLM 归约并产出不可变结构化事实中间层，解耦事实抽取与下游文档/用例渲染。',
+        signature: 'res = reduce_feature(task, deps, runtime) -> persist_fact_ir()'
       },
       {
-        id: 'st_testcase', x: 912, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ⑤ 用例合成 (AST L5)',
-        title: '⑤ TestCase Task', subtitle: 'run_testcase()\n→ TestCaseEntity[]\nK=1 KV / K≥2 独立',
-        source: 'case_builder/agent/executors.py:L763-L845',
-        io: 'In: verified Reduce TaskResult + TestCasePayload (+ K=1 warm_messages)\nOut: TaskResult(test_cases[]) + verify_test_cases 门禁报告\nkeep: K=1 续接 4-msg 对话前缀命中 KV-Cache；K≥2 按规则分桶并行生成',
-        problem: '[Active Core · KEEP] 仅在整页 SRS 归约通过后执行，且 K=1 自动复用热前缀，直接支撑 M4 KV-Cache 命中率 ≥ 95% 目标。',
-        signature: 'res = run_testcase(task, deps, runtime)\nasset, rep = assemble_final_feature_asset(plan, results)'
+        id: 'st_testcase', x: 912, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ⑤ 并行双渲染 (AST L5)',
+        title: '⑤ RenderSRS ∥ TC', subtitle: 'run_render_srs() [5项守恒]\n∥ run_testcase() [K=1 KV]\n单层调度并行执行',
+        source: 'case_builder/agent/executors.py, case_builder/agent/critic.py',
+        io: 'In: FeatureFactIR (绝不读源码给 RenderSRS) + K=1 对齐 warm_messages (给 TC)\nOut: SrsRenderOutput (5 项 0-LLM 守恒门禁自愈) ∥ TestCaseEntity[]\nkeep: 0 代码泄漏、0 内部术语泄漏、按钮 100% 守恒、K=1 用例复用 98%+ KV-Cache',
+        problem: '[Active Core · KEEP] RenderSrsTask 与 TestCaseTask[] 在 Reduce 后并行执行，兼顾零代码泄漏文风与端到端吞吐。',
+        signature: 'run_render_srs(fact_ir) || run_testcase(fact_ir, warm_messages)\nassemble_final_feature_asset(plan, results)'
       },
       {
         id: 'st_store', x: 1096, y: 176, w: 156, h: 90, group: 'stage', layer: 'L2 · 阶段 ⑥ 交付防火墙 (AST L6)',
-        title: '⑥ Delivery Store', subtitle: 'repository+exporters\n→ features/drafts\n唯一交付防火墙',
-        source: 'case_builder/store/repository.py:L19-L218, case_builder/store/exporters.py:L17-L190',
-        io: 'In: assembled FeatureAsset + cumulative + DictCatalog\nOut: PASS → features/*.md|json + 总表/CSV；FAIL → drafts/<sha256>.json\nkeep: critic_passed == True 正式交付物并清理旧 draft\ndrop: 失败资产从 cumulative 与 features/ 彻底撤回并抛出 DeliveryRejected',
+        title: '⑥ Delivery Store', subtitle: 'repository+exporters\nfeatures/ · ir/ · drafts/\n零篡改拼装与隔离',
+        source: 'case_builder/store/repository.py, case_builder/store/exporters.py',
+        io: 'In: 0-LLM 拼装 FeatureAsset (IR 权威附录 + SrsRender 正文 + TC) + DictCatalog\nOut: PASS → features/*.md|json + ir/*.fact.json + 总表/CSV；FAIL → drafts/<sha256>.json\nkeep: critic_passed == True 正式交付物并清理旧 draft\ndrop: 失败资产从 cumulative 与 features/ 彻底撤回并抛出 DeliveryRejected',
         problem: '[Active Core · KEEP] 物理隔离未过门禁的脏产物，杜绝污染 all_features.json 与 test_cases.csv。',
-        signature: 'repository.persist_incremental(asset, cumulative)\nrepository.export_summary_bundle(cumulative)'
+        signature: 'repository.persist_fact_ir(ir)\nrepository.persist_incremental(asset, cumulative)'
       },
 
       // --- BAND 3: L3 Shared Runtime Capabilities ---
@@ -809,20 +809,20 @@
       {
         id: 'f_k1_reduce', x: 812, y: 120, w: 188, h: 112, group: 'adapter', paths: ['k1'],
         layer: '阶段 ④ 0-LLM Reduce (K=1)',
-        title: '水合 + 透传热前缀', subtitle: '0-LLM 附录水合\n表结构静态锚定\n保留内存 warm_messages',
-        source: 'executors.py::run_reduce() [K=1 fast path]',
-        io: 'keep: 内存 warm_messages (≤ stage2_prefix_cache_tokens)\ndrop: 写入磁盘缓存时剥离 warm_messages',
-        problem: '0ms 完成单分片水合，同时把完整对话前缀接力给 Stage-2。',
-        signature: 'warm_msgs = dep.warm_messages if len(deps)==1 else None'
+        title: '落盘 Fact IR + 透传热前缀', subtitle: '0-LLM 归约 → ir/*.fact.json\n校验 warm_br_aligned\n保留内存 warm_messages',
+        source: 'executors.py::reduce_feature() [K=1 fast path]',
+        io: 'keep: ir/{id}.fact.json + 内存 warm_messages (BR 完全对齐且 ≤ 35K)\ndrop: 写入磁盘缓存时剥离 warm_messages',
+        problem: '0ms 完成单分片归约与 Fact IR 持久化，同时把完整对话前缀接力给并行 TestCaseTask。',
+        signature: 'warm_msgs = dep.warm_messages if (len(deps)==1 and warm_br_aligned) else None'
       },
       {
         id: 'f_k1_store', x: 1070, y: 120, w: 184, h: 112, group: 'adapter', paths: ['k1'],
-        layer: '阶段 ⑤ TestCase → ⑥ Store',
-        title: 'KV 复用用例 → 落盘', subtitle: '续接 4-msg 热前缀\nKV-Cache 命中 ≥95%\nPASS → features/',
-        source: 'executors.py::run_testcase() + store/repository.py',
-        io: 'In: verified Asset + warm_messages\nOut: features/*.md|json + all_features.json + test_cases.csv',
-        problem: 'M4 核心验收指标：K=1 轻页复用系统/上下文前缀，大幅压低 Stage-2 prompt 成本。',
-        signature: 'run_testcase(warm_messages) -> persist_incremental()'
+        layer: '阶段 ⑤ RenderSRS ∥ TC → ⑥ Store',
+        title: '并行渲染 + KV 用例 → 落盘', subtitle: 'RenderSRS(5项守恒)\n∥ TC(KV-Cache ≥95%)\nPASS → features/ + ir/',
+        source: 'executors.py::run_render_srs() || run_testcase() + store/repository.py',
+        io: 'In: FeatureFactIR + warm_messages\nOut: features/*.md|json + ir/*.fact.json + 总表/CSV',
+        problem: 'RenderSrsTask 只读 Fact IR 保 0 代码泄漏，TestCaseTask 复用热前缀压低成本，0-LLM 拼装交付。',
+        signature: '(run_render_srs || run_testcase) -> assemble -> persist_incremental()'
       },
       {
         id: 'f_km_sched', x: 284, y: 318, w: 188, h: 130, group: 'workflow', paths: ['kmulti'],
@@ -845,20 +845,20 @@
       {
         id: 'f_km_reduce', x: 812, y: 318, w: 188, h: 130, group: 'stage', paths: ['kmulti'],
         layer: '阶段 ④ 0-LLM Reduce (K≥2)',
-        title: '0-LLM 归并 + 静态锚定', subtitle: 'BR_xxx 递归全局重排\ndeduplicate_tables 锚定\nDROP warm_messages',
-        source: 'executors.py::run_reduce() + deduplicate_tables()',
-        io: 'keep: 归并全部子用例/规则/契约 + 静态 ORM/DDL 表名优先锚定\ndrop: 多分片对话历史无法共享前缀，强制置 warm_messages = None',
-        problem: '纯确定性合并，将 K 个局部草稿收敛为一份完整无冲突的整页 SRS。',
-        signature: 'run_reduce(K deps) -> Merged FeatureAsset (0 LLM)'
+        title: '0-LLM 归约 → Fact IR', subtitle: 'BR_xxx 递归全局重排\ndeduplicate_tables 锚定\n落盘 ir/*.fact.json',
+        source: 'executors.py::reduce_feature() + persist_fact_ir()',
+        io: 'keep: 归并全部事实域/规则/契约 + 静态表锚定 → ir/{id}.fact.json\ndrop: 多分片对话历史无法共享前缀，强制置 warm_messages = None',
+        problem: '纯确定性合并，将 K 个局部事实草稿收敛为一份不可变 FeatureFactIR。',
+        signature: 'reduce_feature(K deps) -> FeatureFactIR (0 LLM)'
       },
       {
         id: 'f_km_store', x: 1070, y: 318, w: 184, h: 130, group: 'stage', paths: ['kmulti'],
-        layer: '阶段 ⑤ TestCase → ⑥ Store',
-        title: 'M 并发用例 → 落盘', subtitle: '独立 Stage-2 (2-msg)\n按规则分桶并发生成\nPASS → features/',
-        source: 'executors.py::run_testcase() + store/repository.py',
-        io: 'In: 整页精简 SRS 序列化摘要\nOut: 合并去重 TC_001..TC_nn → features/ + 总表',
-        problem: '无需携带巨页原始源码历史，用极简结构化 SRS 并发产出全量测试用例。',
-        signature: 'M × run_testcase(standalone) -> assemble -> persist'
+        layer: '阶段 ⑤ RenderSRS ∥ TC → ⑥ Store',
+        title: '并行渲染 + M 用例 → 落盘', subtitle: 'RenderSRS (只读 IR)\n∥ M 并发独立用例\nPASS → features/ + ir/',
+        source: 'executors.py::run_render_srs() || run_testcase() + store/repository.py',
+        io: 'In: 整页 FeatureFactIR 结构化摘要\nOut: 0-LLM 拼装交付物 → features/ + ir/ + 总表',
+        problem: 'RenderSrsTask 与 M 个 TestCaseTask 并行消费同一份 Fact IR，兼顾零代码泄漏与端到端速度。',
+        signature: '(run_render_srs || M × run_testcase) -> assemble -> persist'
       },
       {
         id: 'f_cache_hit', x: 284, y: 530, w: 188, h: 118, group: 'residual', paths: ['fail'],

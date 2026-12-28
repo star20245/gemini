@@ -1,91 +1,79 @@
-# 系统总体架构与模块真源 (`v4.0`)
+# 系统总体架构与模块真源 (`v5.0`)
 
-本文档定义 `code-to-requirements`（`v4.0` 编译优先架构重构后）的 **纯预编译 `v2 sections[]` × 三段式运行引擎 × CodeGraph 双消费工具层** 架构原则、5 层自底向上单向依赖 DAG 及 CLI 交付生命周期，作为当前代码库的唯一架构真源。
+本文档定义 `code-to-requirements`（`v5.0` Task-First 极简架构）的 **Manifest v3 业务原子协议 × 单层全局 Task DAG（Fact IR + 并行双渲染）× CodeGraph 符号级图谱与只读双层门禁** 架构原则、37 模块单向依赖 DAG 及 CLI 交付生命周期，作为当前代码库的架构真源。
 
 ---
 
 ## 一、核心设计原则
 
-1. **纯预编译唯一输入协议（Compile-First `version = 2` `sections[]`）**  
-   彻底删除静态前端启发式猜测器（`vue.py` / `generic.py` / `js_ast.py` / `ui_markup.py` 与前端方言配置），统一由一次性 `code2req-compiler` Skill 精读源码产出 `.casebuilder/entries.json`（或 `.casebuilder/entries/*.json` 分片）。清单严格要求 `version = 2` 且以客观界面区块 `sections[]` 组织每个页面的 `files[]` / `actions[]` / `endpoints[]`（轻页 1 区块，多弹窗重页 N 区块），编译器绝不编造运行期 `tasks`。
-2. **0-LLM 物理任务规划与 80% 常规轻页零退化（Deterministic Plan & Fast-Path）**  
-   彻底删除 S0 摘要、运行期 LLM 规划器与 `reconcile_plan` 修补链，`agent/planner.py` 彻底断开 `IModelProvider`。`ExecutionPlanner` 仅凭 `entry.sections[]` 与 CodeGraph `dedup_exec_chars` 执行 3 条 100% 确定性调度规则：全页 `≤ 6 路由` 且 `≤ 22,000c` 直接合为 `K=1`（零线程池、`AssetMerger` 透传 `messages` 保留 Stage-2 **98%+ KV-Cache**）；超限时按 `1 section = 1 Task` 映射，单区块超载时仅在区块内按 Controller → 静态路径子段 → CodeGraph 最小增量拆为主/从子任务。
-3. **按 Task 独享 24K 前端预算 + CodeGraph L4 双消费工具层**  
-   加载期（`ManifestClientAdapter.extract_ui_rules`）不再做整页 24K 提前截断，改为在 `UnitProjector.project_unit()` 为每个执行 Task 独立按 24,000 字符公平预算渲染其 `files`。CodeGraph 作为 L4 双消费工具层，**A 面（0-Token 5ms）**负责 `dedup_exec_chars`、首屏骨架 + `ISchemaExtractor` 物理表提取、跨层边 `origin_file` 溯源与 `audit` 离线体检；**B 面（Agent Tools）**提供 4 个只读调查工具。
-4. **严格只读双层门禁与单向 Import DAG**  
-   `SourceLedger` 精确登记已观察行区间，`VerificationGate` 严格只读（当 `MISSING_UI_BUTTON` 指向未读 `(source_file, source_line)` 时自动放开 `allow_tools = True` 允许定向补读）。全仓 44 个生产模块（约 11,375 LOC）严格满足自底向上 5 层单向依赖 DAG 与 L2 阶段间隔离守卫。
-5. **Schema 单一事实源（Pydantic-Driven Contracts）**  
-   大模型输出契约、Prompt JSON 示例模板与校验纠偏均由 Layer 0 `case_builder/entities.py` 派生；所有 Prompt 渲染统一收口于 `agent/prompts.py`（`PromptRenderer`），`context/` 严禁拼装提示词或触碰交付实体。
+1. **纯预编译业务原子协议（Manifest `version = 3`：`Feature → Scope`）**  
+   引擎不保留任何静态前端正则/AST 解析器，唯一输入为一次性 `code2req-compiler` Skill 产出的 `.casebuilder/manifest.json`（或分片 `.casebuilder/manifest/*.json`）。L1 `Feature` 对应最终交付文档，L2 `Scope` 按**独立业务原子能力**组织（私有源码 `files[]` 及可选 `lines`、入口符号 `symbols[]`、真实按钮 `actions[]`、可选补漏 `endpoints[]`），共用 UI 组件统一收口于 `feature.widget_refs[]`，允许不同业务原子合法共享同一后端接口。
+2. **Plan 阶段 0-LLM / 0 读盘 + 单层全局 TaskScheduler**  
+   彻底消除双轨执行（`is_progressive` / 嵌套线程池）与运行期 LLM 规划。`TaskPlanner` 仅凭清单 JSON、CodeGraph SQLite 拓扑行区间与 `os.stat()` 字节数规划扁平 DAG：轻页直接合为 `K=1`，重页按业务原子 **First-Fit 合箱**（优先聚合同后端接口与同文件原子）+ 单 Scope 超载二分，并由单层全局 `TaskScheduler` 混合并发调度全仓 Task。
+3. **Fact IR 中间层 + 并行双渲染（`RenderSrsTask || TestCaseTask[]`）**  
+   Stage-1 `AnalyzeTask` 仅抽取客观结构化业务事实（`FactDraftOutput`），经 `ReduceTask` 0-LLM 归约、重排 `BR_001..BR_nnn` 与静态表去重后，持久化标准中间层 `ir/{feature_id}.fact.json`（`FeatureFactIR`，`schema_version="1.0"`）。随后由同一份不可变 Fact IR **并行驱动** `RenderSrsTask`（纯业务 SRS 渲染，绝不读源码，受 5 项 0-LLM 守恒门禁护航）与 `TestCaseTask[]`（端到端用例合成），最后经 0-LLM `assemble_final_feature_asset` 零篡改拼装正式交付物。
+4. **甜点预算与模型物理上下限正交解耦（`ModelBudgetProfile`）**  
+   `budget.py` 提供 `compact-16k` / `standard-32k` / `extended-64k` 三档注意力甜点预设，并与 `--model-context-limit` / `--model-output-limit`（及 `.casebuilder.yml` 中 `budget` 字段）正交叠加，独立控制输入封顶与接口 `api_max_tokens`，既保护大窗口模型不被噪音稀释，也避免小窗口模型超限截断。
+5. **只读双层实证门禁（`CRITIC_GATE_VERSION = "6"`）与单向依赖 DAG**  
+   `SourceLedger` 精确登记已观察行区间，`VerificationGate` 严格只读（未读 `MISSING_UI_BUTTON` 行自动开放 `allow_tools = True` 定向补读）。全仓 37 个生产模块（约 12.1K LOC）受 `test_architecture_guards.py` 机械守卫约束，严禁反向依赖与旧契约回流。
 
 ---
 
-## 二、4 层正交架构与三段式运行引擎
-
-`case_builder/` 共 44 个生产模块（含包入口），同时满足**自底向上单向导入 DAG**（`test_strict_five_layer_import_dag`）、**L2 阶段间隔离**（`test_step2_orthogonal_layer_and_stage_isolation_guards`）与 **`v4.0` 三项防回归机械守卫**（零静态前端适配器、规划器 0-LLM、清单严格 `v2`）：
+## 二、4 层正交架构与单层 DAG 执行流
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ 编译期（一次性 · AI Skill）                                                 │
-│   code2req-compiler Skill ──▶ .casebuilder/entries.json (version=2)        │
-│                                  └──▶ 0-Token audit (v2 闭环 + 0-LLM 体检) │
+│ 编译期（一次性 · code2req-compiler Skill）                                  │
+│   精读源码(含私有子组件/弹窗) ─▶ .casebuilder/manifest[.json] (version=3)   │
+│                                    └─▶ 0-Token/0-Read audit (INV00~INV06)  │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L1 极简编排层 (Orchestration)                                              │
-│   cli.py ──▶ pipeline.py (并发/--resume/Git过滤) / audit.py (同尺体检)     │
-│                    └──▶ agent/runner.py (薄平铺 FeatureRunner)              │
+│ L1 编排与调度层                                                            │
+│   cli.py (5命令) ─▶ scheduler.py (TaskEngine + 单层 TaskScheduler + 缓存)  │
+│                 └─▶ audit.py (0-Read 体检 + 跑前 Token 预估 + 6 黄金基准)   │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L2 三段式核心引擎 (零跨阶段互调; 交接经 PageFacts/UnitScope & ExecutionPlan) │
-│   ① Plan      agent/planner.py   (0-LLM ExecutionPlanner: sections+≤6/≤22k)│
-│   ② Execute   context/progressive.py (每Task独享24K) + agent/stage1.py     │
-│   ③ Aggregate agent/merger.py (0-LLM 归约/K=1透传) + agent/stage2.py (TC)   │
-│   ⑥ Store     store/{repository,exporters}.py (features/ | drafts/)        │
+│ L2 Task DAG 核心引擎（扁平 4 类 Task，全仓混合排程）                        │
+│   ① Plan       planner.py (0-LLM/0-Read: K=1 / First-Fit 合箱 / 超载二分)  │
+│   ② Analyze    context_loader.py (懒加载 BFS) + agent/executors.py (事实)   │
+│                └─▶ VerificationGate v6 (Tier-1 确定性 + Tier-2 语义盲审)   │
+│   ③ Reduce     reduce_feature (0-LLM 归约) ─▶ 落盘 ir/{feature_id}.fact.json│
+│   ④a RenderSrs run_render_srs (只读 Fact IR + 5项 0-LLM 守恒门禁自愈)       │
+│   ④b TestCase  run_testcase (与 RenderSrs 并行; K=1 对齐复用 KV-Cache)      │
+│   ⑤ Store      assemble_final_feature_asset ─▶ features/ | ir/ | drafts/   │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L3 横切核心底座与领域契约                                                   │
-│   agent/{loop,gate,critic,verifier,ledger,tools,prompts,models}.py         │
-│   llm/{provider,schema}.py · context/{builder,formatter,catalog,rules}.py  │
-│   frontend/{manifest,models}.py · entities.py · config.py · languages/utils│
+│ L3 领域契约与通用底座                                                      │
+│   entities.py · tasks.py · manifest.py · budget.py · config.py             │
+│   languages.py · utils.py · llm/{provider,schema}.py                       │
+│   context/{catalog,rules}.py · agent/{critic,verifier,gate,prompts,loop}   │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ L4 CodeGraph & 仓库双消费工具层                                             │
-│   A面 (0-Token 5ms): workspace/{graph_store,schema_extractor,normalizer}   │
-│   B面 (Agent Tools): agent/tools.py (explore/outline/read_lines/search)    │
+│ L4 CodeGraph & 仓库双消费工具层                                            │
+│   A面 (0-Token 5ms): workspace/{graph_store,repo_index,normalizer,schema}  │
+│   B面 (Agent Tools): agent/{ledger,tools}.py (4 个只读工具)                │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 包依赖分层与职责真源
+### 模块职责与分层清单（37 个生产模块）
 
-| 包 / 模块 | 所属逻辑层 | 核心职责 | 机械守卫约束 |
-| :--- | :---: | :--- | :--- |
-| `config.py` / `entities.py` / `languages.py` / `utils.py` | L3 底座 (DAG L0) | `PipelineConfig`、`ProjectConfig`（已删前端方言段）、`ProgressivePolicy`（`enabled` / `max_routes_per_unit=6` / `max_unit_exec_chars=22000` / `max_unit_workers=4` / `unit_backend_budget_ceiling=32000`）、Pydantic 领域实体单一真源（`BehaviorUnitPlan` 含 `section_id` / `is_primary_subtask`，已删 `PageBehaviorPlan`） | 零框架与运行期依赖 |
-| `workspace/` | L4 CodeGraph A面 (DAG L1) | `RepoIndex` 单次遍历缓存；`PathNormalizer` 路由归一化；`models.py`（`CallTreeNode` / `BackendSlice`）；`GraphStore` 只读连接池、递归 CTE、跨层边（保留第 0 跳 `origin_file`）与 FTS5；`schema_extractor.py` 定义 `ISchemaExtractor` SPI 与默认 `JavaOrmSchemaExtractor` | `graph_store.py` 禁止出现 ORM 硬编码与 Java-only 后缀 |
-| `frontend/` | L3 协议加载 (DAG L2) | 唯一适配器 `ManifestClientAdapter`：严格校验 `version == 2` 纯嵌套 `sections[]`、沙箱文件存在、`local` 按钮 `source_file ∈ section.files \| {component_path}`、跨区块端点 `(method, path)` 互斥与 `±3` 行锚点；加载期不提前截断前端源码 | 禁止存在 `vue.py`/`generic.py`/`js_ast.py`/`ui_markup.py` 及 `version == 1` 分支 |
-| `context/` | L2 静态装载与投影 (DAG L3) | `models.py` 定义纯静态 `PageFacts` / `UnitScope` / `AnomalySignal`；`builder.py` 执行双通道静态提取（固定 `ManifestClientAdapter`）；`progressive.py`（无状态 `UnitProjector`）提供 `compute_slice_exec_nodes` / `dedup_exec_chars` 与按 Task 独享 24K 前端渲染的 `project_unit()`；`formatter.py`、`catalog.py`、`rules.py` | 零 LLM、零 `FeatureAsset`、零 `subprocess`、零 S0 Markdown 拼装 |
-| `llm/` | L3 底座 (DAG L4) | `schema.py` 派生紧凑 JSON 模板与结构化纠偏摘要；`provider.py` 实现 `tools XOR json_schema` 网关与 `RunTelemetry` | 严禁重导出 `entities` 符号 |
-| `agent/` | L1 + L2 + L3 (DAG L5) | **L1**：`runner.py`；**L2**：`planner.py`（0-LLM 物理规划）、`stage1.py`（单 Task SRS 合成）、`merger.py`（0-LLM 归约与守恒）、`stage2.py`（后置弹性用例）；**L3**：`models.py`、`prompts.py`、`loop.py`、`gate.py`（含未读按钮行解锁）、`critic.py`、`verifier.py`、`ledger.py`、`tools.py` | `planner.py` 禁止导入 `IModelProvider`/`llm_call_stage`；4 个 L2 阶段文件严禁互相导入 |
-| `store/` | L2 ⑥ Store (DAG L6) | `AssetRepository` 管理 O(1) 单页增量落盘、`drafts/` 墓碑隔离与旧文件撤回；`exporters.py` 导出 Markdown / JSON / CSV 与 `DATA_DICTIONARY.md` | 仅持久化 `critic_passed=True` 资产 |
-| `pipeline.py` / `audit.py` / `cli.py` | L1 编排 (DAG L7) | `PipelineOrchestrator` 并发调度、Git `--changed-since`、`--resume`；`AuditRunner` 接入 0-LLM `ExecutionPlanner` 按真实 Task 同尺统计体量与 6 套 `v2` 黄金基准回归；`cli.py` 5 子命令入口 | 严禁跨层重复附录水合 |
-
----
-
-## 三、双通道跨层对齐与三段式执行流
-
-`ContextBuilder.extract_page_facts()` 消费 `v2 sections[]` 并通过双通道绑定后端切片，产出不可变 `PageFacts`（含按 `entry.sections` 顺序编号的 `route_index: R01..Rnn` 与 `action_index: A01..Ann`）：
-
-1. **通道 A：静态路由归一化 + SQLite 递归 CTE（`PathNormalizer` + `GraphStore.slice_by_route`）**
-   * 对齐 `section.endpoints[]` 与 `.codegraph/codegraph.db` 中的后端路由，沿 `calls` / `references` / `implements` 递归切片，再经 `ISchemaExtractor` SPI 提取物理表结构。
-2. **通道 B：CodeGraph 跨层边（`GraphStore.discover_cross_tier_targets`）**
-   * 消费 `json_extract(edges.metadata, '$.tier') = 'client→server'` 跨层边，沿递归 CTE 透传第 0 跳起点 UI 文件 `origin_file`，补充未显式声明的 RPC/IPC/事件调用。
-3. **三段式运行引擎（Plan → Execute → Aggregate）**
-   * **① Plan（0-LLM `ExecutionPlanner`）**：整页 `≤ 6 路由` 且 `dedup_exec_chars ≤ 22,000` → `K=1`；否则按 `entry.sections[]` 映射 `1 section = 1 Task`（纯 UI 区块保留为独立 0 路由 Task）；单区块超载时按 Controller → 静态路径子段 → CodeGraph 最小增量拆为主/从子任务（整套保留 `section.files`，`api_ref` 按钮跟路由走，通用按钮归主子任务）。
-   * **② Execute（`UnitProjector` + `SrsSynthesizer`）**：每个 Task 在 `project_unit()` 中独享 24,000 字符前端预算与 18K~32K 动态后端预算；经 `AgentLoop` 与只读 `VerificationGate` 闭环（未读 `MISSING_UI_BUTTON` 行自动解锁 `allow_tools = True`）。
-   * **③ Aggregate（`AssetMerger` + `TestCaseSynthesizer`）**：`K=1` 透传 `messages` 保留 98%+ KV-Cache；`K>1` 零 LLM 归约重排 `BR_xxx`、静态物理表并查集去重与 O(1) 按钮守恒，再后置并发生成弹性测试用例。
+| 模块 / 包 | 核心职责 | 关键约束 / 守卫 |
+| :--- | :--- | :--- |
+| `config.py` / `budget.py` / `entities.py` / `tasks.py` / `languages.py` / `utils.py` | `PipelineConfig`、`ProjectConfig`（`.casebuilder.yml` 4 段）、`ModelBudgetProfile`（3 档甜点 + 正交模型上下限）、领域契约（`FactDraftOutput` / `FeatureFactIR` / `SrsRenderOutput` / `FeatureAsset`）、DAG 任务定义 | `CRITIC_GATE_VERSION = "6"`；已彻底清理旧 `SrsDraft*` / `apply_feature_patch` |
+| `manifest.py` | Manifest `v3` 加载、分片目录合并、`ConfigDict(extra="forbid")` 强校验与 `±3` 行流式锚点核验 | 仅接受 `version == 3`；共用组件严禁混入 `scope.files[]` |
+| `workspace/` | `RepoIndex` 按需缓存；`PathNormalizer` 路由归一化；`GraphStore` 只读 SQLite 连接池、4 级符号种子（显式 `symbols` → 局部 `handler` → 行区间 → 独占文件）、兄弟边界截断与跨层边；`ISchemaExtractor` SPI 物理表提取 | Plan 阶段严禁读源码全文；`graph_store.py` 严禁硬编码框架/ORM |
+| `context/` | `DictCatalog`（静态枚举 + `--dict-file`/`--context-file`）；`rules.py`（`.casebuilder/rules.yml` 4 字段便携规则） | 零 LLM、零 Prompt 拼装 |
+| `planner.py` | 0-LLM / 0-Read `TaskPlanner`：轻页 `K=1`、重页按业务原子 First-Fit 合箱、超载单 Scope 兜底二分，生成 `FeatureDagPlan`（含 `render_srs_task`） | 严禁导入 `IModelProvider` 或触发源码全文读盘 |
+| `context_loader.py` | 仅对缓存未命中 `AnalyzeTask` 懒加载私有前端源码与后端调用树切片（BFS + 共享服务优先分配预算），产出 `LoadedTaskContext` 与 `has_gaps` 信号 | 严格排除 `widget_refs`；不读取未声明文件 |
+| `llm/` | `UniversalOpenAICompatibleProvider`（`tools XOR json_schema`、`RunTelemetry`、`api_max_tokens` 透传）与 `schema.py` 紧凑 JSON 模板生成 | 严禁重导出 `entities` |
+| `agent/` | `executors.py`（`run_analyze` / `reduce_feature` / `run_render_srs` / `run_testcase` / `assemble_final_feature_asset`）；`critic.py`（`verify_fact_ir` + 5 项 `verify_rendered_srs`）；`verifier.py`；`gate.py`；`prompts.py`；`loop.py`；`ledger.py`；`tools.py` | `run_render_srs` 绝不接收源码；`VerificationGate` 严格只读 |
+| `store/` | `AssetRepository`（`features/`、`ir/`、`drafts/` 隔离与旧版撤回）与 `MarkdownExporter` / `JsonExporter` / `CsvExporter` | 仅 `critic_passed=True` 资产进入 `features/` |
+| `scheduler.py` / `audit.py` / `cli.py` | 单层全局 `TaskScheduler` + `TaskEngine` + `.cache/tasks/` 原子缓存；`AuditRunner`（`INV00`~`INV06` + 跑前 Token 预估 + 6 套黄金基准）；5 子命令 CLI（`allow_abbrev=False`） | 无双层嵌套线程池；`--model` 与 `--model-*-limit` 零歧义 |
 
 ---
 
-## 四、CLI 5 子命令与产物生命周期
+## 三、CLI 5 子命令与产物生命周期
 
 | 子命令 | 模型调用 | 核心行为与退出码约定 |
 | :--- | :---: | :--- |
-| `scan` | 0 Token | 读取 `.casebuilder/entries[.json]` 列出预编译业务入口，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since` 过滤。 |
-| `audit` | 0 Token | 执行 `v2` 清单 4 条漂移门禁 + 0-LLM `ExecutionPlanner` 同尺 Task 体量体检（输出 `total_planned_tasks` / `max_task_routes` / `max_task_exec_chars`）或 `--golden-dir` 6 套黄金基准回归。 |
-| `build --entry <kw>` | 需要 LLM | 构建单个匹配入口的 SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；支持 `--max-unit-workers`、`--include-flowchart`；未通过门禁时隔离至 `drafts/` 并返回退出码 `1`。 |
-| `all` | 需要 LLM | 批量并发构建全仓或过滤子集（`--workers`、`--limit`、`--resume`、`--changed-since`）；存在失败或驳回入口时返回退出码 `1`。 |
+| `scan` | 0 Token | 读取 `.casebuilder/manifest[.json]` 列出 `Feature` 与 `Scope` 概览，支持 `--include` / `--exclude` / `--only-menu` / `--changed-since`。 |
+| `audit` | 0 Token | 执行 `v3` 清单漂移门禁 + `INV06` 超大整文件预警 + 0-Read `TaskPlanner` 跑前 Token 预估（含 `RenderSrsTask`）；或 `--golden-dir` 跑 6 套黄金基准回归。 |
+| `build --entry <kw>` | 需要 LLM | 构建单个匹配 `Feature` 的 Fact IR + SRS（`--mode srs`）或全套 SRS + 用例（`--mode full`）；支持 `--model`、`--budget-preset`、`--model-context-limit`、`--model-output-limit`、`--include-flowchart`、`--resume`。失败时隔离至 `drafts/` 并返回退出码 `1`。 |
+| `all` | 需要 LLM | 单层线程池（`--workers`）全仓混合并发构建（支持 `--limit`、`--resume`、`--changed-since`）；存在失败入口时返回退出码 `1`。 |
 | `export` | 0 Token | 基于已有 `features/*.json` 与最新 `DictCatalog` 纯离线重新生成 `README.md`、`all_test_cases.json`、`test_cases_matrix.csv` 与 `DATA_DICTIONARY.md`。 |

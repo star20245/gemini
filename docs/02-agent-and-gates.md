@@ -1,79 +1,96 @@
-# 三段式实证引擎与只读双层门禁 (`v4.0`)
+# 实证抽取、Fact IR 与双层守恒门禁 (`v5.0`)
 
-本文档阐述 `case_builder/agent/`、`case_builder/llm/` 与 `case_builder/store/` 在 `v4.0` 架构重构后的 0-LLM 物理任务规划、按 Task 独享 24K 渲染、只读 `VerificationGate`（含未读按钮行解锁）与后置弹性测试用例合成机制。
+本文档阐述 `case_builder/planner.py`、`context_loader.py`、`scheduler.py` 与 `agent/` 在 `v5.0` 中的 0-Read 规划、懒加载切片、Fact IR 结构化中间层、并行双渲染与双层只读门禁机制。
 
 ---
 
-## 一、平铺编排与三段式执行流（`FeatureRunner`）
+## 一、扁平 4 阶段 Task DAG 与单层全局调度
 
-每个预编译 `v2` 业务入口由 L1 薄编排 `FeatureRunner.run()`（`agent/runner.py`，零自我递归、零失败回退单轨）平铺驱动：
+每个 `Feature` 由 `TaskPlanner` 生成扁平 `FeatureDagPlan`，交由单层全局 `TaskScheduler`（`scheduler.py`）全仓混合并发调度：
 
 ```text
-ClientEntry (version=2, sections[])
+ManifestFeature (version=3, business-atomic scopes[])
   │
-  ▼ ① Context (ContextBuilder.extract_page_facts · 0-LLM)
-PageFacts (route_index R01..Rnn, action_index A01..Ann, 不提前截断前端)
+  ▼ ① Plan（0-LLM / 0-Read · TaskPlanner）
+    4级符号种子 + 兄弟边界截断 + First-Fit 合箱 + 正交模型上下限
+    ──▶ FeatureDagPlan (analyze_tasks[1..K] → reduce_task → render_srs_task || testcase_tasks[1..M])
   │
-  ▼ ② Plan (ExecutionPlanner.plan · 0-LLM 100% 确定性)
-ExecutionPlan ──[轻页 ≤6路由 & ≤22k: K=1]──┐
-              └──[重页 sections[] 物理调度: K>1]──┤
-                                                 ▼ ③ Execute (UnitProjector + SrsSynthesizer)
-                                    UnitScope (每 Task 独享 24K 前端 + 18K~32K 后端)
-                                      └──▶ AgentLoop (EXPLORE -> DRAFT/PATCH)
-                                              ▲              │
-                                              │ (驳回反馈)     ▼
-                                              └── VerificationGate.evaluate_srs()
-                                                   (Tier-1 Critic + 未读按钮解锁 + Tier-2 盲审)
-                                                             │
-                                                 ▼ ④ Reduce (AssetMerger.merge_and_hydrate)
-                                    [K=1: 跳过合并 + 附录水合 + 透传 messages]
-                                    [K>1: 0-LLM BR重排 + 静态表去重 + 附录水合 + O(1)按钮守恒]
-                                                             │
-                                                 ▼ (mode == "full" & critic.passed)
-                                                 ⑤ Stage 2 (TestCaseSynthesizer.run)
-                                    [K=1 <=140k: 续接 KV-Cache 前缀 (98%+) | K>1: 弹性分批并行]
-                                    ──▶ VerificationGate.evaluate_cases()
-                                                             │
-                                                 ▼ ⑥ Store (AssetRepository)
-                                        features/*.md,.json | drafts/*.json
+  ▼ ② AnalyzeTask[]（仅缓存未命中触发 · TaskContextLoader + run_analyze）
+    懒加载私有前端 + BFS 共享服务优先后端切片
+    ──▶ AgentLoop (FACT_EXTRACT_SYSTEM_PROMPT -> FactDraftOutput / FactPatchOutput)
+          ▲                     │
+          │ (驳回反馈/未读解锁)   ▼
+          └── VerificationGate.evaluate_fact_ir() [v6]
+               (Tier-1 verify_fact_ir + 未读按钮解锁 + Tier-2 零历史语义盲审)
+  │
+  ▼ ③ ReduceTask（0-LLM · reduce_feature + persist_fact_ir）
+    BR_001..BR_nnn 全局重排 + 静态表去重 + 按钮守恒 + 校验 warm_br_aligned
+    ──▶ 落盘 {output_dir}/ir/{feature_id}.fact.json (FeatureFactIR v1.0)
+  │
+  ├──▶ ④a RenderSrsTask（run_render_srs · 只读 Fact IR，绝不读源码）
+  │         └─ build_render_srs_system_prompt ──▶ SrsRenderOutput
+  │               ▲                 │
+  │               │ (repair_turns)  ▼
+  │               └── verify_rendered_srs()（5 项 0-LLM 守恒门禁）
+  │
+  └──▶ ④b TestCaseTask[]（run_testcase · 与 RenderSrsTask 并行；--mode full 触发）
+            └─ [K=1 且 warm_br_aligned=True: 复用 warm_messages 98%+ KV-Cache]
+               [K>1: 弹性分批并行] ──▶ VerificationGate.evaluate_cases()
+  │
+  ▼ ⑤ Assemble & Store（0-LLM · assemble_final_feature_asset + AssetRepository）
+    将 Fact IR（权威附录/规则/契约/表结构）+ SrsRenderOutput（正文/流程）+ TestCase 零篡改拼装
+    ──▶ PASS: features/{id}.md,.json | FAIL: drafts/{hash}.json（撤回旧版）
 ```
 
-### 1. ② 0-LLM 物理任务规划器（`agent/planner.py`）
-彻底移除 `IModelProvider`、`PageBehaviorPlan`、`reconcile_plan`、`should_decompose` 与 S0 Markdown 拼装，仅保留 2 个物理上限（`max_routes_per_unit = 6`、`max_unit_exec_chars = 22_000`）驱动 3 条确定性规则：
-1. **整页轻 → `K=1`**：全页合并 `len(routes) <= 6` 且 `dedup_exec_chars <= 22_000` 时直接返回单任务 `ExecutionPlan(is_progressive=False)`，零线程池开销并保留 Stage-2 **98%+ KV-Cache**；
-2. **逐区块 1:1 映射**：逐个检查 `entry.sections[]`，满足 `≤ 6` 且 `≤ 22,000` 时直接映射为 `1 section = 1 Task`；0 路由但含活跃必覆按钮的纯 UI 区块独立产出纯 UI Task；
-3. **单区块内部物理拆分**：仅对超限的单个区块按 **Controller → 去除公共前缀后的静态路径子段 → CodeGraph 节点去重最小增量装箱** 递归拆分（单路由自身 `> 22k` 独占 1 任务防死循环）；所有子任务整套保留 `section.files`，绑定 `api_ref` 的按钮跟路由走，无 `api_ref` 通用按钮全部归第 1 个主子任务（`is_primary_subtask=True`），其余从子任务（`is_primary_subtask=False`）通过 Prompt 边界声明聚焦后端接口与业务规则。
+---
 
-### 2. ③ 按 Task 独享 24K 前端渲染与单单元 SRS 合成（`context/progressive.py` + `agent/stage1.py`）
-* **按 Task 独享 24K 预算**：`UnitProjector.project_unit()` 直接从 `client_index` 读取当前 Task 所需的 `frontend_files`（所属 `section.files` ∪ 必检按钮 `source_file`），独占完整的 24,000 字符公平预算，消除加载期整页提前截断。
-* **自适应探索预算与单元内按钮闭环**：`SrsSynthesizer` 按结构化缺口计数（`unread_index_count` / `truncated_snippet_count`）分配探索轮次；首稿已有 `business_rules` 时走 `FeaturePatchOutput` 局部补丁，缺失按钮在单元内即时闭环修复。
-* **单单元异常隔离**：`K>1` 并行单元中任一单元发生非网关异常时，仅隔离重试 1 次（`direct_only=True`）；仍失败则标 `UNIT_EXECUTION_FAILED` 并保留其余健康单元产出直落 `drafts/`。
+## 二、0-Read 规划与懒加载上下文（`planner.py` + `context_loader.py`）
 
-### 3. ④ 确定性归约与 ⑤ 后置弹性测试用例（`agent/merger.py` + `agent/stage2.py`）
-* **`K=1` 快路径**：`AssetMerger.merge_and_hydrate()` 跳过多单元合并、水合附录并原样透传 `messages`，Stage 2 在 `<= 140,000` 字符内直接续接前缀复用 KV-Cache。
-* **`K>1` 零 LLM 归约**：全局重排 `BR_001..BR_nnn`、静态物理表锚定并查集去重、O(1) 整页按钮守恒断言，通过后按单元并发合成弹性测试用例（`compute_case_budget`）并全局重排 `TC_001..TC_nnn`。
+### 1. CodeGraph 4 级种子与兄弟边界截断（`workspace/graph_store.py`）
+* **4 级种子优先级**：显式 `scope.symbols[]`（P0）→ 按钮派生局部 `handler`（P1）→ `files[].lines` 行区间节点（P2）→ 独占整文件节点（P3），避免多原子共享大文件时整文件扇出无关后端接口。
+* **兄弟边界截断**：沿前端 `calls` 追踪跨层边时，一旦命中同页面其他兄弟 `Scope` 声明的专属入口符号即停止向下扩散，防止不同业务原子串台。
+
+### 2. First-Fit 业务原子合箱（`planner.py`）
+* **轻页 `K=1` 快路径**：整页合并估算未超 `max_frontend_tokens` / `max_backend_tokens` / `max_routes_per_task` 时合为单个 `AnalyzeTask`，保留 Stage-2 KV-Cache 前缀复用。
+* **重页 First-Fit 合箱**：多个业务原子按“共享后端路由重叠度 > 共享前端文件”贪心装箱，尽量减少跨箱重复拉取同一份源码；单 `Scope` 自身超限时再按 Controller → 静态路径前缀 → CodeGraph 增量做兜底二分。
+
+### 3. 懒加载与 BFS 共享服务优先切片（`context_loader.py`）
+* `Plan` 与 `audit` 阶段 **0 源码全文读盘**；仅对缓存未命中的 `AnalyzeTask` 触发 `TaskContextLoader.load()`。
+* 后端调用树按 **BFS 广度优先 + 共享 Service 优先配额** 分配 `max_backend_tokens`，保证跨多条路由复用的核心服务逻辑优先完整入屏；当存在截断或未读节点时置 `has_gaps = True`，按需开放 `AgentLoop` 只读探索轮次。
 
 ---
 
-## 二、统一源码账本（`SourceLedger`）与 CodeGraph B 面工具集
+## 三、Fact IR 中间层与并行双渲染（`executors.py` + `critic.py`）
 
-`case_builder/agent/ledger.py` 是单 Task 调查期间唯一的源码可见性真源：
-1. **精确行区间登记（`SourceLedger.from_unit_scope`）**：仅登记当前 Task 的 `source_blocks` 与已内联后端切片 `[start_line, end_line]`；工具调用期间由 `LocalCodeGraphToolkit` 实时登记读取区间。
-2. **4 个只读工具（`case_builder/agent/tools.py`）**：`codegraph_explore`、`read_code_lines`（单次上限 200 行）、`search_code`（单文件上限 3 条/全局 20 条）、`outline_file`（只读预览不污染账本）。
+### 1. Stage-1 纯事实抽取（`FactDraftOutput` → `FeatureFactIR`）
+* `FACT_EXTRACT_SYSTEM_PROMPT` 要求模型只输出结构化业务事实（`fact_scopes`、`business_rules`、`api_contracts`、`table_schemas`、`data_fields`、`access_control`），**不再要求 Stage-1 同时写长篇自然语言 SRS 叙述或 Mermaid 流程图**，显著降低单次输出膨胀与截断风险。
+* `ReduceTask` 0-LLM 归约后落盘标准中间层 `ir/{feature_id}.fact.json`（含 `schema_version="1.0"`、`source_task_ids`、`business_rules`、`api_contracts`、`table_schemas`、`fact_scopes` 等），可供下游 SRS 渲染、测试用例生成或未来其他文档形态独立消费。
+
+### 2. `RenderSrsTask` 与 5 项 0-LLM 守恒门禁（`verify_rendered_srs`）
+`run_render_srs` **只接收 `FeatureFactIR` 摘要，绝不输入原始代码**，并按 `repair_turns` 支持定向自愈。`critic.py` 对 `SrsRenderOutput` 执行 5 项确定性 0-LLM 守恒检查：
+1. **代码与内部术语零泄漏**：拦截函数/文件名/路径/SQL/技术栈标识符及内部工程术语（如 `Scope`、`Fact IR`、`Task`、`CodeGraph`）；
+2. **按钮全集守恒**：Fact IR 中全部活跃必覆按钮必须在渲染后的子用例按钮清单中 100% 出现；
+3. **规则引用合法且达标**：正文中引用的每个 `BR_xxx` 均须存在于 `FeatureFactIR.business_rules`（严禁幻觉编号），且正文 `BR_xxx` 引用覆盖率不低于阈值；
+4. **子用例结构完整**：`summary` 非空、每个子用例具备合法 `scene_type` / `actors` / `post_condition` / `flow_steps`；
+5. **流程图守恒（开启 `--include-flowchart` 时）**：校验 Mermaid 语法合法且无代码符号泄漏。
+
+### 3. `TestCaseTask[]` 并行执行与 `warm_br_aligned` 守卫
+* `TaskScheduler` 在 `ReduceTask` 通过后**同时派发** `RenderSrsTask` 与 `TestCaseTask[]`。
+* 对于 `K=1` 轻页，`reduce_feature` 校验 `BR_xxx` 编号在归约前后是否完全一致（`warm_br_aligned`）；仅在完全对齐且前缀在 `stage2_prefix_cache_tokens` 内时透传 `warm_messages`，既复用 **98%+ KV-Cache** 又杜绝编号错位。
+* `assemble_final_feature_asset` 为纯 0-LLM 拼装：权威附录（规则表、接口契约、物理表结构、权限、字典）直接取自不可变的 `FeatureFactIR`，`RenderSrsTask` 无法篡改任何一条实证事实。
 
 ---
 
-## 三、只读双层实证裁判（`VerificationGate` + `critic.py` + `verifier.py`）
+## 四、只读双层实证门禁（`VerificationGate` v6）与统一账本
 
-`case_builder/agent/gate.py` 封装严格只读的 `VerificationGate`（绝不原地修改 `asset`）：
-* **`evaluate_srs(...)`**：依次执行 Tier-1 确定性门禁（`CRITIC_GATE_VERSION = "5"`）与 Tier-2 零历史语义盲审：
-  * **未读 `MISSING_UI_BUTTON` 自动解锁工具**：当 Tier-1 报 `MISSING_UI_BUTTON` 时，检查缺失 `local` 按钮的 `(source_file, source_line)` 是否已覆盖在 `SourceLedger` 已读区间内；若存在未读按钮行，置 `has_code_gap = True` 自动开放 `allow_tools = True`，允许 Agent 定向 `read_code_lines` 补读（彻底消除深行按钮被 `allow_tools=False` 锁死的僵局）；若已读过则保持 `allow_tools = False` 走紧凑补丁。
-  * **语义矛盾源码回灌**：Tier-2 发现直接冲突时直接附带盲审抽取的磁盘原文片段回灌模型做局部修正，无需重复调工具。
-* **`evaluate_cases(...)`**：专用于 Stage 2 测试用例门禁（拦截 `PSEUDO_UI_INPUT`、`INVALID_RULE_REF` 等）。
+* **`SourceLedger`（`agent/ledger.py`）与 4 个只读工具（`agent/tools.py`）**：精确登记已读前端片段、后端切片及 `codegraph_explore` / `read_code_lines` / `search_code` / `outline_file` 读取行区间。
+* **Tier-1 确定性门禁（`verify_fact_ir`，`CRITIC_GATE_VERSION = "6"`）**：校验行号锚点真实性、必覆按钮闭环、未读 `MISSING_UI_BUTTON` 行自动解锁 `allow_tools = True`、未解析字典防臆造（`UNRESOLVED_DICT_ENUM_HINT`）、内部术语泄漏（`INTERNAL_JARGON_LEAK`）与占位符角色过滤。
+* **Tier-2 零历史语义盲审（`agent/verifier.py`）**：独立无历史上下文逐条核验 `business_rules` 与 `fact_claims` 是否被磁盘真实源码支持；发现直接冲突时附带磁盘原文回灌局部修补。
+* **正交轮数与 Token 硬熔断（`agent/loop.py`）**：使用 `explore_turns` / `repair_turns` / `format_retries` / `testcase_turns` 4 项正交旋钮 + 无进展早停 + 单 Task Token 硬熔断，取代旧版杂糅 `max_steps`。
 
 ---
 
-## 四、交付隔离与内容寻址断点续跑
+## 五、Task 级原子续跑与交付隔离
 
-* **交付隔离闸门（`store/repository.py`）**：`AssetRepository.persist_incremental()` 仅允许 `critic_passed == True` 的资产写入 `features/<name>.md` 与 `.json`；未通过资产写入 `drafts/<sha256(key)>.json` 并撤回历史已发布的同入口正式文件。
-* **内容寻址 `--resume`（`pipeline.py`）**：跳过已交付入口需同时满足 `critic_passed is True`、`critic_gate_version == "5"`、目标交付物非空、`profile_hash`（含 `.casebuilder/entries[.json]` 指纹）一致且 `evidence_hashes` 中全部已观察源码文件未变化。
+* **Task 级内容寻址缓存（`.cache/tasks/{task_id}.{input_hash}.json`）**：`AnalyzeTask`、`RenderSrsTask`（`input_hash` 含 `include_flowchart`）与 `TestCaseTask` 均独立缓存；修改单个文件或开关流程图仅失效受影响 Task，未变更兄弟 Task 0-Token 秒跳过。
+* **交付隔离闸门（`store/repository.py`）**：仅全链路门禁通过的资产写入 `features/{id}.md` & `.json` 与 `ir/{id}.fact.json`；任何环节失败均隔离至 `drafts/{hash}.json` 并自动撤回历史已发布文件。

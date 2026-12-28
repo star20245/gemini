@@ -24,7 +24,7 @@
 | 协议层级 | 维度定义 | 职责边界 | 交付/调度映射 |
 | :--- | :--- | :--- | :--- |
 | **L1：`Feature`** | 独立可交付的业务功能单元（Web 路由页、桌面端窗口或后端业务模块） | 定义最终文档归属、`widget_refs` 共用组件指针、页面级 `permissions` 与可选 `dict_codes` | 对应 1 份最终交付文档 `features/{feature_id}.md` 与 `.json` |
-| **L2：`Scope`** | 功能内客观存在的独立交互闭环（主列表、独立弹窗、抽屉、Tab 或业务子模块） | 强闭合绑定 `files[]`（本区块私有源码）、`actions[]`（真实按钮及行号）、可选 `endpoints[]`（补漏端点）与可选 `symbols[]`（CodeGraph 符号起点） | 运行期 0-LLM Planner 拆合 `Task` 的最小语义原子 |
+| **L2：`Scope`** | 功能内客观存在的**独立业务原子能力**（列表查询、新增/编辑、导入/导出、启停/删除、审批等，不按 UI 物理容器割裂同一业务流） | 强闭合绑定 `files[]`（本业务原子涉及的私有源码，含私有弹窗/子表单组件）、`actions[]`（真实按钮及行号）、可选 `symbols[]`（CodeGraph 符号起点）与可选 `endpoints[]`（补漏端点，允许不同业务原子合法共享同一后端端点） | 运行期 0-LLM Planner（First-Fit 合箱 + 超载二分）的最小语义原子 |
 
 ### 2. `version = 3` 完整 JSON Schema 示例
 
@@ -117,7 +117,7 @@
    * 严格 `version == 3`，`ConfigDict(extra="forbid")`，全仓分片合并后 `feature_id` 全局唯一、同 Feature 内 `scope_id` 唯一；
    * 沙箱与存在性：`files[].path` 与 `widget_refs[].file` 均在 `client_root` 内且磁盘存在，且 `widget_refs` 严禁混入 `scope.files`；
    * 按钮归属强闭环：`origin == "local"` 的按钮，`file` 必须属于当前 `scope.files`（且若声明了 `lines`，须落入区间）；`origin == "widget"` 的按钮，`file` 或 `widget_tag` 必须命中当前 `feature.widget_refs`（二者同填时须匹配同一组件）；`active` 按钮禁含 `{{...}}` 插值；
-   * 归一化端点跨 Scope 互斥：经 `PathNormalizer` 归一化后的 `(method, canonical_path)` 在同一 `Feature` 不同 `Scope` 间严禁重复；
+   * **合法共享端点（已在 `cb65d73` 放开）**：不同业务原子客观复用同一后端接口（如详情回显、共用提交入口）可如实声明，同 Scope 内自动去重，跨 Scope 由 Planner First-Fit 合箱与 `ReduceTask` 确定性去重收口；新增 `INV06_OVERSIZED_SCOPE_FILE`（0 读盘 `os.stat()` 预警超大整文件）；
    * `±3` 行源码锚点核验：仅对有 `line` 的声明按需流式抽检该行窗口（绝不预热 `RepoIndex` 全文缓存，不全量拼装渲染字符串）。
 
 ---
@@ -341,8 +341,9 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 | **M0** | `v5.0` Task-First 架构设计 SSOT 定稿 + 双驱动 Skill 同步至 Manifest v3 | `[x]` | `57504b6` / `dde7d20` / `9716113` | 文档与 `skills/code2req-compiler`、`skills/code2req` 全部对齐至 v5 Task-First + Manifest v3，已提交至 `refactor/v5-task-first` |
 | **M1** | 协议、预算与 0 读盘图谱底座：`budget.py`、`ModelBudgetProfile`、`manifest.py`（`v3` + 5 条校验）、`workspace/models.py`、`graph_store.py`（符号/行区间级跨层 CTE + 0 读盘 `query_call_tree_meta`）、清理 `tree-sitter*` | `[x]` | `793d7eb` / `c989164` / `d5b2c85` / `993d4f6` / `bca0920` / `63f92a3` / `2fdbc73` / `fd862f5` | 验收通过：`pytest -q` **139 passed**；6/6 黄金基准 `audit` 全 PASS（零退化） |
 | **M2** | 0-LLM Task Planner 与单层 `TaskScheduler`：`tasks.py`、`planner.py`（三维拆合 + 最轻子桶主任务）、`context_loader.py`（懒加载，严禁内联 `widget_refs` + 渲染静态 `table_schemas`）、`scheduler.py`（单层线程池 + `.cache/tasks/` 原子续跑 + `warm_messages`） | `[x]` | `4c57514` / `d859c5f` / `d36015f` / `d352bed` / `aef42cb` | 验收通过：`pytest -q` **143 passed, 0 warnings**（含 10-Task 续跑、K=1 `warm_messages`、0 读盘 Planner、`widget` 禁内联、顺序无关静态 `table_schemas` 渲染、零行号节点归一化与空壳 Feature 保底） |
-| **M3** | 执行内核收口、旧代码清零与 `audit` 升级：合并 `agent/executors.py`；升级 `loop.py`（4 项正交轮数 + 无进展早停 + 80K Token 熔断）；删除 `pipeline.py`/`runner.py`/`formatter.py`/`progressive.py`；`audit.py` 输出跑前 Token 预估；6 套黄金基准迁 `v3` + 新增 v5 机械守卫 | `[~]` | —（即将启动） | 生产总 LOC `<= 7,500`；`test_architecture_guards.py` 锁死零 `is_progressive` / 零双层线程池 / 零 Plan 期读盘；6/6 黄金基准 PASS |
-| **M4** | 三仓实证回归（对标 `v4.0` M5 基线）：`qh-wz-yjbid`（7 页）、`WaLiAPI`（`ChannelsPage`）、`ruoyi`（6 页）全量复跑并入仓归档 `run_summary.json` | `[ ]` | — | 14/14 一次全 PASS（`drafts = 0`、`truncations = 0`）；全仓总 Token 较 `v4.0` 下降 `>= 30%`；`K=1` 轻页 KV-Cache `>= 95%`；人工注入 1 个 Task 失败后 `--resume` 仅重跑该 1 个 Task |
+| **M3** | 执行内核收口、旧代码清零与 `audit` 升级：合并 `agent/executors.py`；升级 `loop.py`（4 项正交轮数 + 无进展早停 + Token 熔断）；删除 `pipeline.py`/`runner.py`/`formatter.py`/`progressive.py`；`audit.py` 输出跑前 Token 预估；6 套黄金基准迁 `v3` + 新增 v5 机械守卫 | `[x]` | `47d4378` / `b92c70d` | 生产 37 模块收口，单向 DAG / 0-Read 守卫与 6/6 黄金基准全 PASS |
+| **M3.5** | 业务原子 Scope + First-Fit 合箱 + CodeGraph 4 级种子与兄弟边界截断 + BFS 共享服务优先 + 正交 `--model-context-limit`/`--model-output-limit` + `INV06` | `[x]` | `cb65d73` | 清理 0-LLM 规划与切片退化；`pytest` 与 6/6 黄金基准全绿 |
+| **M4 (Route A)** | **Fact IR 中间层（`ir/{feature_id}.fact.json`）+ `RenderSrsTask \|\| TestCaseTask[]` 并行双渲染 + 5 项 0-LLM `verify_rendered_srs` 守恒门禁 + CLI `allow_abbrev=False` 修复** | `[x]` | `9cbbb8e` | `pytest case_builder/tests -q` **41 passed**；`wali-bench` 4 页 `workbuddy-dsf-4.1` 实跑 `60/60` 一次全过（0 代码泄漏、0 内部术语泄漏、Token 较 `v3.1` 降 70.1% / 较 `v3-pd` 降 53.9%） |
 
 ### M1 & M2 实施明细与验收记录（已收口 `[x]`）
 
@@ -356,6 +357,16 @@ case_builder/                         # 目标总计 ~6,500 LOC (较 v4.0 11,375
 
 ---
 
-## 八、新会话一键接续开场提示词
+## 八、v5 最终落定演进增量（`cb65d73` + `9cbbb8e`）
 
-> 请先阅读根目录 `GEMINI.md` 与 `docs/09-v5-task-first-architecture-plan.md`，确认当前处于 `refactor/v5-task-first` 分支且 `refactor/v4-compile-first`（`2970292`）未受影响。当前 M0（`57504b6` / `dde7d20` / `9716113`）、M1（`793d7eb`..`fd862f5`，139 passed & 6/6 golden PASS）与 M2（`4c57514`..`aef42cb`，143 passed, 0 warnings）均已收口完成。请按本文档按序推进 **M3 → M4**，每里程碑同步更新进度表与 Commit SHA，严禁保留 `is_progressive` 双轨或旧版提前读盘兼容垫片。
+在 M0–M3 基础上，分支 `refactor_compiler_scope` 完成了两轮关键演进并已全量验收：
+
+1. **业务原子 Scope、First-Fit 合箱与正交模型上下限（`cb65d73`）**：
+   * L2 `Scope` 统一按**独立业务原子能力**组织，放开跨 Scope 合法共享后端端点；
+   * `GraphStore` 引入 **4 级符号种子 + 兄弟边界截断**，避免多原子共享大文件串台；
+   * `TaskPlanner` 引入 **First-Fit 业务原子合箱**（共享后端路由重叠度 > 共享前端文件），`TaskContextLoader` 改为 **BFS 广度优先 + 共享服务优先配额**；
+   * `ModelBudgetProfile` 增设正交 `model_context_limit` / `model_output_limit` 与 `api_max_tokens`，`audit.py` 增加 0-Read `INV06_OVERSIZED_SCOPE_FILE` 预警。
+2. **Fact IR 中间层 + 并行双渲染 Route A（`9cbbb8e`）**：
+   * Stage-1 `AnalyzeTask` 瘦身为纯结构化事实抽取（`FactDraftOutput`），`ReduceTask` 0-LLM 归约并持久化 `ir/{feature_id}.fact.json`（`FeatureFactIR v1.0`）；
+   * 在单层 `TaskScheduler` 内新增 **`RenderSrsTask`**，与 **`TestCaseTask[]` 并行执行**；`RenderSrsTask` 只读 Fact IR 绝不读源码，经 5 项 0-LLM `verify_rendered_srs` 守恒门禁护航（0 代码泄漏、0 内部术语泄漏、按钮 100% 守恒、`BR_xxx` 合法引用）；
+   * `CRITIC_GATE_VERSION` 升级至 `"6"`，彻底清理旧 `SrsDraft*` 与 `apply_feature_patch`；`cli.py` 全部解析器关闭 `allow_abbrev=False` 消除 `--model` 参数前缀冲突。

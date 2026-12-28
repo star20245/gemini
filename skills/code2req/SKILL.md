@@ -7,7 +7,7 @@ description: 使用 Code2Req v5（Task-First 极简任务引擎，`code2req` / `
 
 当用户指定目标工程路径并要求扫描、体检或生成需求文档/测试用例时，按以下 5 步执行（共 5 个 CLI 子命令：`scan | audit | build | all | export`）。
 
-> **v5.0 架构前置约定**：引擎已彻底移除静态前端解析器（无 `--framework` / `--include-standalone`）与双层嵌套线程池，**唯一输入协议**为 `version = 3` 的 `.casebuilder/manifest.json`（或分片 `.casebuilder/manifest/*.json`，`Feature → Scope` 两层模型）。运行期由 0-LLM Planner 结合 CodeGraph 行数与 `ModelBudgetProfile` 生成扁平三段 DAG（`AnalyzeTask → ReduceTask → TestCaseTask`），经单层全局 `TaskScheduler` 并发执行并支持 Task 级原子续跑。
+> **v5.0 架构前置约定**：引擎已彻底移除静态前端解析器（无 `--framework` / `--include-standalone`）与双层嵌套线程池，**唯一输入协议**为 `version = 3` 的 `.casebuilder/manifest.json`（或分片 `.casebuilder/manifest/*.json`，`Feature → Scope` 两层模型，L2 `Scope` 按业务原子能力划分）。运行期由 0-LLM Planner 结合 CodeGraph 行数与 `ModelBudgetProfile`（支持正交 `--model-context-limit` / `--model-output-limit`）生成单层扁平 DAG（`AnalyzeTask[] → ReduceTask (落盘 Fact IR) → RenderSrsTask || TestCaseTask[]`），经单层全局 `TaskScheduler` 并发执行并支持 Task 级原子续跑。
 
 ---
 
@@ -30,7 +30,7 @@ description: 使用 Code2Req v5（Task-First 极简任务引擎，`code2req` / `
 # 查看已编译的 Feature / Scope 清单
 python run_builder.py scan --project "<目标工程>"
 
-# 0-Token 离线体检（5 条 v3 清单机械门禁 + 0-LLM Task DAG 规划 + 跑前 Token 预估）
+# 0-Token 离线体检（v3 清单机械门禁 + INV06 超大整文件预警 + 0-LLM Task DAG 规划 + 跑前 Token 预估）
 python run_builder.py audit --project "<目标工程>" --fail-on-regression
 
 # 6 套黄金基准防回归体检
@@ -38,16 +38,16 @@ python run_builder.py audit --golden-dir case_builder/tests/golden_fixtures --fa
 ```
 - 根据 `scan` 输出确认**核心业务模块**与 `--include` / `--exclude` / `--only-menu` 精确匹配的 `Feature` 清单。
 - 核对 `audit` 报告的两类关键指标：
-  1. **机械门禁**：确认 `ANOMALY_MANIFEST_DRIFT = 0`（无路径越界、文件缺失、共用组件混入 `scope.files`、`local`/`widget` 按钮归属越界、跨 `Scope` 归一化端点重复或 `±3` 行锚点漂移）；
-  2. **DAG 与跑前成本预估**：核查总 `AnalyzeTask` 数、轻页 `K=1` 占比、最大单 Task 估算 `T_fe / T_be / T_out` 与全仓预估 Token 区间；若某 `Scope` 出现异常扇出，先收敛 `scope.files[]` / `scope.symbols[]` 再开跑。
+  1. **机械门禁与体量预警**：确认 `ANOMALY_MANIFEST_DRIFT = 0`（无路径越界、文件缺失、共用组件混入 `scope.files`、`local`/`widget` 按钮归属越界或 `±3` 行锚点漂移；允许不同业务原子合法共享同一后端端点），并留意是否存在 `INV06_OVERSIZED_SCOPE_FILE` 超大整文件预警（可按需补 `lines` 切片）；
+  2. **DAG 与跑前成本预估**：核查总 `AnalyzeTask` 数、轻页 `K=1` 占比、最大单 Task 估算 `T_fe / T_be / T_out` 与全仓预估 Token 区间（已计入 `RenderSrsTask`）；若某 `Scope` 出现异常扇出，先收敛 `scope.files[]` / `scope.symbols[]` 再开跑。
 - 当客户端位于非默认子目录（或存在无关 `web/` 目录）时，显式传入 `--client-dir <dir>`；路由前缀重写、预算档位（`compact-16k` / `standard-32k` / `extended-64k`）与后端切片参数统一在目标仓根目录 `.casebuilder.yml` 维护。
 - 如需补充外部字典/菜单/角色先验数据，可传入 `--dict-file <dicts.json>` 或 `--context-file <context.json>`。
 
 ---
 
 ## 4. 单层全局 Task DAG 构建（`build` / `all`）
-- **仅生成需求文档（跳过 `TestCaseTask`）**：加 `--mode srs`
-- **生成需求文档 + 端到端测试用例**：使用默认 `--mode full`（`AnalyzeTask` 经只读双层门禁全部 `PASS` 后触发 0-LLM `ReduceTask`，再派发后置弹性 `TestCaseTask`；轻页 `K=1` 在内存自动透传 `warm_messages` 保留 98%+ KV-Cache）
+- **仅生成需求文档（跳过 `TestCaseTask`）**：加 `--mode srs`（仍执行 `AnalyzeTask → ReduceTask → RenderSrsTask`，落盘 Fact IR 与正式 SRS）
+- **生成需求文档 + 端到端测试用例**：使用默认 `--mode full`（`AnalyzeTask` 经只读双层门禁全部 `PASS` 后触发 0-LLM `ReduceTask` 落盘 `ir/{feature_id}.fact.json`，随后**并行派发** `RenderSrsTask`（受 5 项 0-LLM 守恒门禁护航）与后置弹性 `TestCaseTask[]`；轻页 `K=1` 在 `warm_br_aligned` 对齐时自动透传 `warm_messages` 保留 98%+ KV-Cache）
 - **Mermaid 流程图开关**：默认关闭以节省输出 Token，按需显式加 `--include-flowchart` 开启
 - **单功能调试**：
 ```bash
@@ -59,7 +59,7 @@ python run_builder.py build --project "<目标工程>" --entry "<Feature 标题�
 python run_builder.py all --project "<目标工程>" --include "<核心模块或前缀>" --mode full --workers 4
 ```
 - **预算、轮数与规则控制**：
-  - 预算档位与 4 项正交轮数（`explore_turns` / `repair_turns` / `format_retries` / `testcase_turns`）及单 Task 80K Token 硬熔断器均由 `.casebuilder.yml` 的 `budget_profile` 统一托管（不再使用旧版杂糅 `max_steps`）；
+  - 预算档位（`--budget-preset`）、模型物理上下文/输出上限（`--model-context-limit` / `--model-output-limit`）、正交轮数（`explore_turns` / `repair_turns` / `format_retries` / `testcase_turns`）及单 Task Token 硬熔断器均由 `.casebuilder.yml` 的 `budget` 与 CLI 覆盖统一托管（不再使用旧版杂糅 `max_steps`）；
   - 隔离本机全局规则（基准对比/纯净运行）：加 `--no-user-rules` 或设置 `CASEBUILDER_NO_USER_RULES=1`；
   - 思考模型调优：按需设置 `CODEGRAPH_LLM_REASONING_EFFORT=none`；触发输出截断时 `format_retries` 会自动降思考重试 1 次。
 
@@ -75,6 +75,6 @@ python run_builder.py all --project "<目标工程>" --include "<核心模块或
 python run_builder.py export --project "<目标工程>" --output "<输出目录>"
 ```
 - **产物验收与汇总**：完成后向用户汇报 `<输出目录>` 下的核心资产：
-  - 正式交付：`README.md`、`DATA_DICTIONARY.md`、`features/*.md` & `features/*.json`、`all_test_cases.json`、`test_cases_matrix.csv`；
+  - 正式交付：`README.md`、`DATA_DICTIONARY.md`、`features/*.md` & `features/*.json`、`ir/*.fact.json`（结构化 Fact IR 中间层）、`all_test_cases.json`、`test_cases_matrix.csv`；
   - 运行观测与缓存：`run_summary.json`、`run.log`、`.cache/tasks/`（Task 级原子缓存）及 `drafts/`（确认残留为 `0`）。
 - 若需在目标仓沉淀项目级写作/评审约束，可在目标仓 `.casebuilder/rules.yml` 编写 4 字段规则（`id` / `role` / `when` / `text`），严禁用规则掩盖底层清单、图谱对齐或工具缺陷。
