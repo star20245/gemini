@@ -240,6 +240,23 @@ def test_model_budget_profile_presets_invariants_and_yaml(tmp_path: Path):
     cfg_fb, path_fb = load_project_config(str(tmp_path))
     assert path_fb is None and cfg_fb.is_empty() is True
 
+    # Orthogonal model physical limits: clamp small output, expand circuit breaker for large thinking output, never clobber sweet-spot
+    small_out = ModelBudgetProfile.from_preset("standard-32k").with_model_limits(context_limit=32_768, output_limit=8_192)
+    assert small_out.api_max_tokens == 8_192 and small_out.max_output_tokens == 8_192
+    assert small_out.stage2_prefix_cache_tokens == 32_768 - 8_192
+    assert small_out.max_frontend_tokens == 7_500
+
+    large_think = ModelBudgetProfile.from_preset("standard-32k").with_model_limits(context_limit=1_000_000, output_limit=65_536)
+    assert large_think.api_max_tokens == 65_536 and large_think.max_output_tokens == 16_384
+    assert large_think.max_task_total_tokens >= large_think.peak_input_tokens + 65_536 * 2
+    assert large_think.max_frontend_tokens == 7_500 and large_think.stage2_prefix_cache_tokens == 35_000
+
+    yml.write_text("version: 1\nbudget:\n  preset: extended-64k\n  repair_turns: 2\n  model_context_limit: 200000\n  model_output_limit: 32768\n", encoding="utf-8")
+    cfg_ml, _ = load_project_config(str(tmp_path))
+    assert cfg_ml.budget.profile_name == "extended-64k" and cfg_ml.budget.repair_turns == 2 and cfg_ml.budget.api_max_tokens == 32_768
+    overlaid = cfg_ml.budget.with_model_limits(output_limit=8_192)
+    assert overlaid.profile_name == "extended-64k" and overlaid.repair_turns == 2 and overlaid.api_max_tokens == 8_192
+
 
 def test_workspace_span_normalization_and_merged_backend_budget():
     assert FileSpanSpec(path="./src\\Page.tsx", start_line=260, end_line=100).normalized() == FileSpanSpec(
@@ -374,13 +391,34 @@ def test_manifest_v3_mechanical_gates_and_zero_full_read(tmp_path: Path, monkeyp
         ("widget_tag=`ghost-dialog`", "未登记标签组件按钮"),
         ("不一致", "错配标签组件按钮"),
         ("模板插值占位符", "{{ row.label }}"),
-        ("归一化冲突", "/items/:id/"),
         ("缺少 file", "orphan_cmd"),
         ("行号越界", "oob_cmd"),
         ("未匹配到", "hallucinated_cmd"),
     ):
         assert any(expected[0] in m and expected[1] in m for m in issues), f"Missing {expected} in {issues}"
-    assert not any("GET /items/:id" in m and "归一化冲突" in m for m in issues)
+    # Cross-scope endpoint sharing is allowed for business-atomic scopes (deduplicated by Planner/Reducer)
+    assert not any("归一化冲突" in m for m in issues)
+
+    # Duplicate endpoints within the SAME scope are deduplicated automatically
+    dup_ep_manifest = ManifestV3.model_validate({
+        "version": 3,
+        "features": [{
+            "feature_id": "f_dup_ep",
+            "title": "同原子重复端点去重",
+            "scopes": [{
+                "scope_id": "list_query",
+                "endpoints": [
+                    {"method": "get", "path": "/items/list"},
+                    {"method": "GET", "path": "/items/list"},
+                    {"method": "GET", "path": "/items/meta"},
+                ],
+            }],
+        }],
+    })
+    assert [(e.method, e.path) for e in dup_ep_manifest.features[0].scopes[0].endpoints] == [
+        ("GET", "/items/list"),
+        ("GET", "/items/meta"),
+    ]
 
     # Line-span containment & zero primary_file implicit privilege
     span_bad = json.loads(json.dumps(payload))

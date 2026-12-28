@@ -322,7 +322,11 @@ class TaskEngine:
         self.output_dir = os.path.abspath(config.output_dir or os.path.join(self.project_root, "output_cases"))
         self.mode = config.mode if config.mode in ("full", "srs") else "full"
         self.include_flowchart = bool(config.include_flowchart or self.project_config.project.include_flowchart)
-        self.budget_profile = budget_profile or self.project_config.budget
+        base_budget = budget_profile or self.project_config.budget
+        self.budget_profile = base_budget.with_model_limits(
+            context_limit=config.model_context_limit,
+            output_limit=config.model_output_limit,
+        )
         self.explore_turns = config.explore_turns if explore_turns is None else explore_turns
         self.repair_turns = config.repair_turns if repair_turns is None else repair_turns
         self.format_retries = config.format_retries if format_retries is None else format_retries

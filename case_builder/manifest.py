@@ -240,7 +240,7 @@ class EndpointSpec(LLMBaseModel):
 
 
 class ScopeSpec(LLMBaseModel):
-    """One objective interaction closure (main view, dialog, drawer, tab, or backend sub-module)."""
+    """One atomic business capability (e.g. list query, create/save, delete, export, approve)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -267,6 +267,15 @@ class ScopeSpec(LLMBaseModel):
                 seen_files.add(key)
                 dedup_files.append(fspec)
         self.files = dedup_files
+
+        dedup_eps: List[EndpointSpec] = []
+        seen_eps: Set[Tuple[str, str]] = set()
+        for ep in self.endpoints:
+            ekey = (ep.method, ep.path)
+            if ekey not in seen_eps:
+                seen_eps.add(ekey)
+                dedup_eps.append(ep)
+        self.endpoints = dedup_eps
         return self
 
     def file_paths(self) -> List[str]:
@@ -428,7 +437,7 @@ class ManifestLoader:
 
 
 class ManifestValidator:
-    """Zero-token, zero-full-render mechanical validator enforcing all 5 Manifest v3 invariants."""
+    """Zero-token, zero-full-render mechanical validator enforcing objective Manifest v3 invariants."""
 
     ANCHOR_LINE_WINDOW = 3
 
@@ -561,8 +570,6 @@ class ManifestValidator:
                 widget_tags_by_file.setdefault(wr.file, set()).add(wr.tag)
             _check_file(wr.file, f"共用组件 `{wr.tag or wr.file}` 的 ")
 
-        seen_endpoints: List[Tuple[str, EndpointSpec]] = []
-
         for sc in feature.scopes:
             scope_spans_by_file: Dict[str, List[Optional[Tuple[int, int]]]] = {}
             for fspec in sc.files:
@@ -581,27 +588,8 @@ class ManifestValidator:
                             f"超出文件总行数 ({total})"
                         )
 
-            # Rule 4: Cross-scope normalized endpoint mutual exclusion & Rule 5 anchor check
+            # Rule 4: Endpoint ±3 line source anchor verification (cross-scope endpoint sharing is allowed; deduplicated by Planner/Reducer)
             for ep in sc.endpoints:
-                conflict_scope = next(
-                    (
-                        prev_sid
-                        for prev_sid, prev_ep in seen_endpoints
-                        if prev_sid != sc.scope_id
-                        and self.normalizer.routes_match(
-                            prev_ep.path, ep.path, method_a=prev_ep.method, method_b=ep.method
-                        )
-                    ),
-                    None,
-                )
-                if conflict_scope is not None:
-                    issues.append(
-                        f"端点 `{ep.method} {ep.path}` 与闭环 `{conflict_scope}` 的端点归一化冲突"
-                        "（同一 Feature 内不同 Scope 的端点必须严格互斥）"
-                    )
-                else:
-                    seen_endpoints.append((sc.scope_id, ep))
-
                 non_param = [
                     seg for seg in ep.path.strip("/").split("/")
                     if seg and not seg.startswith((":", "{", "$"))

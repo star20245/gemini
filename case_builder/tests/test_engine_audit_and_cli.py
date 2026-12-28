@@ -465,3 +465,41 @@ def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys)
     cli.main(["audit", "--project", str(repo), "--budget-preset", "compact-16k", "--output", str(audit_json)])
     assert json.loads(audit_json.read_text(encoding="utf-8"))["budget_profile_name"] == "compact-16k"
     assert "预计 Token 消耗" in capsys.readouterr().out
+
+    # 3. CLI --model-context-limit / --model-output-limit overlay preserves .casebuilder.yml preset + INV06 oversized whole-file check
+    (repo / ".casebuilder.yml").write_text("version: 1\nbudget:\n  preset: extended-64k\n  repair_turns: 2\n", encoding="utf-8")
+    cli.main(["build", "--project", str(repo), "--entry", "Orders", "--no-auto-index", "--model-context-limit", "200000", "--model-output-limit", "32768"])
+    ov_eng = captured[-1]
+    assert ov_eng.budget_profile.profile_name == "extended-64k" and ov_eng.budget_profile.repair_turns == 2
+    assert ov_eng.budget_profile.model_context_limit == 200_000 and ov_eng.budget_profile.api_max_tokens == 32_768
+
+    light_file = repo / "src" / "pages" / "LightPage.tsx"
+    light_file.write_text(
+        light_file.read_text(encoding="utf-8") + "\n".join(f"export const big_{i:04d} = 'abcdefghijklmnopqrstuvwxyz0123456789';" for i in range(400)) + "\n",
+        encoding="utf-8",
+    )
+    ov_report = AuditRunner.run(str(repo), budget_profile=ModelBudgetProfile.from_preset("compact-16k"))
+    assert ov_report.metrics.anomaly_counts.get("ANOMALY_OVERSIZED_SCOPE_FILE") == 1
+    assert any(c.cluster_id == "INV06_OVERSIZED_SCOPE_FILE" and c.severity == "MEDIUM" for c in ov_report.clusters)
+
+    # 4. AgentLoop forwards budget_profile.api_max_tokens to provider.chat_turn
+    seen_max_tokens: List[int] = []
+
+    class _MaxTokProvider(IModelProvider):
+        def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
+            seen_max_tokens.append(max_tokens)
+            return TurnResponse(content=json.dumps({"feature_name": "X", "sub_use_cases": [], "business_rules": []}), parsed_dict={"feature_name": "X", "sub_use_cases": [], "business_rules": []})
+
+    from case_builder.agent.loop import AgentLoop, GateResult
+    from case_builder.agent.tools import ToolRegistry
+    from case_builder.entities import SrsDraftOutput
+    loop = AgentLoop(
+        provider=_MaxTokProvider(),
+        tools=ToolRegistry(),
+        output_schema=SrsDraftOutput,
+        gate=lambda _out, _turn: GateResult(passed=True),
+        budget_profile=ModelBudgetProfile.from_preset("standard-32k").with_model_limits(output_limit=32_768),
+        start_with_tools=False,
+    )
+    loop.run("sys", "user")
+    assert seen_max_tokens == [32_768]

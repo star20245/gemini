@@ -352,7 +352,7 @@ class SemanticEvidenceVerifier:
                 turn = provider.chat_turn(
                     [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
                     temperature=0.0,
-                    max_tokens=16384,
+                    max_tokens=budget_profile.api_max_tokens if budget_profile is not None else 16384,
                     reasoning_effort=effort,
                     response_schema=SemanticAuditOutput,
                 )

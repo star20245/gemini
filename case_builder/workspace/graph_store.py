@@ -294,7 +294,7 @@ class GraphStore:
         conn: sqlite3.Connection,
         scope_seeds: Sequence[ScopeSeedSpec],
     ) -> Tuple[List[str], List[Any], Set[str]]:
-        """Build per-file SQL seed arms: explicit symbols (prio 0) -> line spans UNION handler_symbols (prio 1) -> whole file (prio 2)."""
+        """Build 4-tier per-file SQL seed arms: explicit symbols (0) -> handler_symbols (1) -> line spans (2) -> whole file (3)."""
         arms: List[str] = []
         params: List[Any] = []
         all_files: Set[str] = set()
@@ -349,7 +349,7 @@ class GraphStore:
                 if ranged:
                     for fs in ranged:
                         clause, q_args = self._line_span_where(conn, fp, fs.start_line, fs.end_line)  # type: ignore[arg-type]
-                        arms.append(f"SELECT id, 0, ?, file_path, 1 FROM nodes WHERE {clause}")
+                        arms.append(f"SELECT id, 0, ?, file_path, 2 FROM nodes WHERE {clause}")
                         params.extend((sid, *q_args))
                     if hsyms:
                         arms.append(f"SELECT id, 0, ?, file_path, 1 FROM nodes WHERE file_path = ? AND name IN ({h_ph})")
@@ -370,7 +370,7 @@ class GraphStore:
             if whole_files:
                 wf = list(dict.fromkeys(whole_files))
                 w_ph = ",".join(["?"] * len(wf))
-                arms.append(f"SELECT id, 0, ?, file_path, 2 FROM nodes WHERE file_path IN ({w_ph})")
+                arms.append(f"SELECT id, 0, ?, file_path, 3 FROM nodes WHERE file_path IN ({w_ph})")
                 params.extend((sid, *wf))
 
         seed_langs: Set[str] = set()
@@ -412,14 +412,25 @@ class GraphStore:
                 l_ph = ",".join(["?"] * len(fe_langs))
                 seed_sql = "\n                    UNION\n                    ".join(seed_arms)
                 sql = f"""
-                WITH RECURSIVE fe(node_id, depth, origin_scope_id, origin_file, seed_priority) AS (
+                WITH RECURSIVE
+                seeds(node_id, depth, origin_scope_id, origin_file, seed_priority) AS (
                     {seed_sql}
+                ),
+                fe(node_id, depth, origin_scope_id, origin_file, seed_priority) AS (
+                    SELECT node_id, depth, origin_scope_id, origin_file, seed_priority FROM seeds
                     UNION
                     SELECT e.target, fe.depth + 1, fe.origin_scope_id, fe.origin_file, fe.seed_priority
                     FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
                     WHERE fe.depth < ? AND e.kind IN ('calls', 'references') AND t.kind NOT IN ('file', 'route')
                       AND (e.metadata IS NULL OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
                       AND LOWER(COALESCE(t.language, '')) IN ({l_ph})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM seeds sib
+                          WHERE sib.node_id = e.target
+                            AND sib.seed_priority <= 1
+                            AND sib.origin_scope_id != ''
+                            AND sib.origin_scope_id != fe.origin_scope_id
+                      )
                 )
                 SELECT fe.depth, fe.seed_priority, fe.origin_scope_id, fe.origin_file, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
                 FROM fe JOIN edges e ON e.source = fe.node_id JOIN nodes s ON e.source = s.id JOIN nodes t ON e.target = t.id
@@ -432,6 +443,7 @@ class GraphStore:
                 ).fetchall()
 
             results, seen = [], set()
+            precise_claimed: Dict[str, Set[str]] = {}
             for fd, sprio, oscope, ofile, sf, sn, sl, tid, tk, tn, tf, ts, te, tl, rmeta in rows:
                 scope_key = str(oscope or "")
                 dedup_key = (scope_key, str(tid or ""))
@@ -439,6 +451,12 @@ class GraphStore:
                     continue
                 ntf = (tf or "").replace("\\", "/")
                 if not ntf or self.is_ignored_path(ntf) or self._TEST_FILE_RE.search(ntf):
+                    continue
+                norm_ofile = norm_rel_path(ofile or "")
+                prio = int(sprio or 0)
+                if prio <= 2 and norm_ofile:
+                    precise_claimed.setdefault(norm_ofile, set()).add(str(tid))
+                elif prio >= 3 and norm_ofile and str(tid) in precise_claimed.get(norm_ofile, ()):
                     continue
                 try:
                     meta = json.loads(rmeta) if isinstance(rmeta, str) and rmeta.strip() else {}
@@ -452,8 +470,8 @@ class GraphStore:
                     "target_id": tid, "target_kind": str(tk or ""), "target_name": str(tn or ""),
                     "target_file": ntf, "target_start_line": int(ts or 1), "target_end_line": int(te or ts or 1),
                     "target_language": str(tl or "").lower(), "source_file": (sf or "").replace("\\", "/"),
-                    "origin_file": norm_rel_path(ofile or ""), "origin_scope_id": scope_key,
-                    "seed_priority": int(sprio or 0), "source_symbol": str(sn or ""), "source_line": int(sl or 0),
+                    "origin_file": norm_ofile, "origin_scope_id": scope_key,
+                    "seed_priority": prio, "source_symbol": str(sn or ""), "source_line": int(sl or 0),
                     "channel": str(meta.get("channel") or "rpc").strip().lower(),
                     "synthesized_by": str(meta.get("synthesizedBy") or "cross-tier").strip(),
                     "registered_at": str(meta.get("registeredAt") or "").strip(),

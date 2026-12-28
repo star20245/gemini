@@ -801,7 +801,13 @@ def run_testcase(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: Ta
             turn: Optional[TurnResponse] = None
             try:
                 with llm_call_stage("STAGE2"):
-                    turn = tracked_prov.chat_turn(s2_msgs, temperature=0.2, reasoning_effort=effort, response_schema=Stage2TestCasesOutput)
+                    turn = tracked_prov.chat_turn(
+                        s2_msgs,
+                        temperature=0.2,
+                        max_tokens=runtime.budget_profile.api_max_tokens,
+                        reasoning_effort=effort,
+                        response_schema=Stage2TestCasesOutput,
+                    )
                 if turn.truncated:
                     effort = "none"
                     raise ValueError("Stage2 输出截断")

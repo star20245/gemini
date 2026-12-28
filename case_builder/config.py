@@ -148,3 +148,5 @@ class PipelineConfig(BaseModel):
     context_file: Optional[str] = None
     include_user_rules: Optional[bool] = None
     include_flowchart: bool = False
+    model_context_limit: Optional[int] = None
+    model_output_limit: Optional[int] = None

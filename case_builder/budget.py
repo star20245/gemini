@@ -251,12 +251,27 @@ class ModelBudgetProfile(LLMBaseModel):
     format_retries: int = Field(default=1, ge=0)
     testcase_repair_turns: int = Field(default=1, ge=0)
 
+    # Optional orthogonal model physical ceilings (OpenCode-style context/output limits)
+    model_context_limit: Optional[int] = Field(default=None, ge=8_192)
+    model_output_limit: Optional[int] = Field(default=None, ge=1_024)
+
     @model_validator(mode="after")
     def _enforce_envelope_invariants(self) -> "ModelBudgetProfile":
         if self.max_backend_tokens < self.split_backend_tokens:
             self.max_backend_tokens = self.split_backend_tokens
         if self.soft_tool_output_tokens > self.tool_pool_tokens:
             self.soft_tool_output_tokens = self.tool_pool_tokens
+        if self.model_output_limit is not None:
+            if self.model_output_limit < self.max_output_tokens:
+                self.max_output_tokens = self.model_output_limit
+            elif self.model_output_limit > self.max_output_tokens:
+                self.max_task_total_tokens = max(
+                    self.max_task_total_tokens,
+                    self.peak_input_tokens + self.api_max_tokens * 2,
+                )
+        if self.model_context_limit is not None:
+            usable_in = max(4_000, self.model_context_limit - self.api_max_tokens)
+            self.stage2_prefix_cache_tokens = min(self.stage2_prefix_cache_tokens, usable_in)
         return self
 
     @classmethod
@@ -270,6 +285,27 @@ class ModelBudgetProfile(LLMBaseModel):
             if v is not None:
                 merged[k] = v
         return cls.model_validate(merged)
+
+    def with_model_limits(
+        self,
+        *,
+        context_limit: Optional[int] = None,
+        output_limit: Optional[int] = None,
+    ) -> "ModelBudgetProfile":
+        """Overlay orthogonal model physical limits without overwriting task sweet-spot slots."""
+        if context_limit is None and output_limit is None:
+            return self
+        data = self.model_dump()
+        if context_limit is not None:
+            data["model_context_limit"] = int(context_limit)
+        if output_limit is not None:
+            data["model_output_limit"] = int(output_limit)
+        return type(self).model_validate(data)
+
+    @property
+    def api_max_tokens(self) -> int:
+        """Exact `max_tokens` forwarded to provider `chat_turn` calls."""
+        return int(self.model_output_limit) if self.model_output_limit is not None else int(self.max_output_tokens)
 
     @property
     def output_split_threshold_tokens(self) -> int:

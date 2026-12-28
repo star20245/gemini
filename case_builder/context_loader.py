@@ -362,26 +362,30 @@ class TaskContextLoader:
             dest.append(block)
             return True
 
-        # Round 1: Entry layer (depth == 0, non-XML, non-shared)
+        # Strict BFS by depth across chains; within the same depth, inline shared executable methods before private ones
+        exec_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                if nd.depth == 0 and not self._is_xml_node(nd) and self._node_key(nd) not in shared_keys:
-                    _try_inline(nd, chain_blocks[idx])
+                if not self._is_exec_node(nd) or not nd.code_snippet or not nd.file_path:
+                    continue
+                k = self._node_key(nd)
+                is_shared = k in shared_keys
+                cand = (int(nd.depth), 0 if is_shared else 1, idx, nd, is_shared)
+                prev = exec_candidates.get(k)
+                if prev is None or (cand[0], cand[1], cand[2]) < (prev[0], prev[1], prev[2]):
+                    exec_candidates[k] = cand
 
-        # Round 2: Core executable methods (depth >= 1, non-XML, non-shared)
-        for idx, bslice in enumerate(slices):
-            for nd in bslice.call_tree:
-                if nd.depth >= 1 and self._is_exec_node(nd) and self._node_key(nd) not in shared_keys:
-                    _try_inline(nd, chain_blocks[idx])
+        for _, (_, _, idx, nd, is_shared) in sorted(exec_candidates.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2], kv[0])):
+            _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx])
 
-        # Round 3: Shared snippets (once) + remaining XML / class schemas
-        shared_nodes: Dict[Tuple[str, int, int], CallTreeNode] = {}
+        # Remaining non-executable shared nodes + private XML / class schemas
+        shared_rest: Dict[Tuple[str, int, int], CallTreeNode] = {}
         for bslice in slices:
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
-                if k in shared_keys and k not in shared_nodes:
-                    shared_nodes[k] = nd
-        for _, nd in sorted(shared_nodes.items(), key=lambda kv: (0 if self._is_exec_node(kv[1]) else 1, kv[0])):
+                if k in shared_keys and k not in inlined_keys and k not in shared_rest:
+                    shared_rest[k] = nd
+        for _, nd in sorted(shared_rest.items(), key=lambda kv: kv[0]):
             _try_inline(nd, shared_blocks)
 
         for idx, bslice in enumerate(slices):

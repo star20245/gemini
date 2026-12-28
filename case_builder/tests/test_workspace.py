@@ -272,3 +272,117 @@ def test_graph_store_schema_extractor_spi_and_builtin_java_orm(tmp_path: Path):
     java_slice = java_store.slice_by_route(java_route)
     assert [t.table_name for t in java_slice.table_schemas] == ["t_order"]
     assert java_slice.table_schemas[0].primary_key == "id"
+
+
+def test_graph_store_shared_file_priority2_does_not_steal_precise_targets(tmp_path: Path):
+    """Priority-2 whole-file fallback must not steal targets claimed by Priority-0/1 sibling scopes in the same file."""
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("fe:init", "function", "anonymousEffect", "OrderPage.anonymousEffect", "src/pages/OrderPage.tsx", "typescript", 5, 10),
+            ("fe:del", "function", "handleDelete", "OrderPage.handleDelete", "src/pages/OrderPage.tsx", "typescript", 12, 18),
+            ("fe:save", "function", "handleSave", "OrderPage.handleSave", "src/pages/OrderPage.tsx", "typescript", 20, 28),
+            ("fe:view", "function", "handleView", "OrderPage.handleView", "src/pages/OrderPage.tsx", "typescript", 30, 36),
+            ("cmd:list", "function", "list_orders", "orders::list_orders", "src-tauri/src/orders.rs", "rust", 1, 15),
+            ("cmd:del", "function", "delete_order", "orders::delete_order", "src-tauri/src/orders.rs", "rust", 17, 30),
+            ("cmd:save", "function", "save_order", "orders::save_order", "src-tauri/src/orders.rs", "rust", 32, 50),
+            ("cmd:detail", "function", "get_order_detail", "orders::get_order_detail", "src-tauri/src/orders.rs", "rust", 52, 65),
+        ],
+    )
+    meta = lambda cmd: json.dumps({"tier": "client\u2192server", "channel": "ipc", "command": cmd})
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("fe:init", "cmd:list", "calls", meta("list_orders")),
+            ("fe:del", "cmd:del", "calls", meta("delete_order")),
+            ("fe:save", "cmd:save", "calls", meta("save_order")),
+            ("fe:save", "cmd:detail", "calls", meta("get_order_detail")),
+            ("fe:view", "cmd:detail", "calls", meta("get_order_detail")),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False, schema_extractors=[])
+    shared_file = (FileSpanSpec(path="src/pages/OrderPage.tsx"),)
+    hits = store.discover_cross_tier_targets(
+        scope_seeds=[
+            ScopeSeedSpec(scope_id="list_atom", files=shared_file),
+            ScopeSeedSpec(scope_id="delete_atom", files=shared_file, symbols=("handleDelete",)),
+            ScopeSeedSpec(scope_id="save_atom", files=shared_file, handler_symbols=("handleSave",)),
+            ScopeSeedSpec(scope_id="view_atom", files=shared_file, symbols=("handleView",)),
+        ]
+    )
+    by_scope: dict[str, set[str]] = {}
+    for h in hits:
+        by_scope.setdefault(h["origin_scope_id"], set()).add(h["target_id"])
+
+    assert by_scope["delete_atom"] == {"cmd:del"}
+    assert by_scope["save_atom"] == {"cmd:save", "cmd:detail"}
+    assert by_scope["view_atom"] == {"cmd:detail"}
+    # Fallback scope only collects the unclaimed anonymous target, never stealing sibling targets
+    assert by_scope["list_atom"] == {"cmd:list"}
+
+
+def test_graph_store_sibling_seed_boundary_stop_without_breaking_multihop_hooks(tmp_path: Path):
+    """Recursive CTE stops at sibling explicit/handler seeds (prio<=1) but does NOT block shared helpers inside line spans (prio=2)."""
+    db_dir = tmp_path / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("fe:load", "function", "load", "Page.load", "src/pages/Page.tsx", "typescript", 10, 20),
+            ("fe:del", "function", "handleDelete", "Page.handleDelete", "src/pages/Page.tsx", "typescript", 22, 30),
+            ("fe:helper", "function", "useEditHook", "Page.useEditHook", "src/pages/Page.tsx", "typescript", 32, 42),
+            ("fe:fetch", "function", "fetchDetail", "Page.fetchDetail", "src/pages/Page.tsx", "typescript", 44, 50),
+            ("fe:view", "function", "ViewDialog", "Page.ViewDialog", "src/pages/Page.tsx", "typescript", 55, 70),
+            ("fe:edit", "function", "EditForm", "Page.EditForm", "src/pages/Page.tsx", "typescript", 75, 110),
+            ("cmd:list", "function", "list_orders", "orders::list_orders", "src-tauri/src/orders.rs", "rust", 1, 12),
+            ("cmd:del", "function", "delete_order", "orders::delete_order", "src-tauri/src/orders.rs", "rust", 14, 24),
+            ("cmd:detail", "function", "get_order_detail", "orders::get_order_detail", "src-tauri/src/orders.rs", "rust", 26, 40),
+        ],
+    )
+    meta = lambda cmd: json.dumps({"tier": "client\u2192server", "channel": "ipc", "command": cmd})
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("fe:load", "cmd:list", "calls", meta("list_orders")),
+            ("fe:del", "cmd:del", "calls", meta("delete_order")),
+            ("fe:del", "fe:load", "calls", None),  # refresh callback into sibling explicit seed
+            ("fe:view", "cmd:detail", "calls", meta("get_order_detail")),
+            ("fe:edit", "fe:helper", "calls", None),
+            ("fe:helper", "fe:fetch", "calls", None),
+            ("fe:fetch", "cmd:detail", "calls", meta("get_order_detail")),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = GraphStore(str(tmp_path), auto_index=False, schema_extractors=[])
+    f_all = (FileSpanSpec(path="src/pages/Page.tsx"),)
+    hits = store.discover_cross_tier_targets(
+        scope_seeds=[
+            ScopeSeedSpec(scope_id="list_atom", files=f_all, symbols=("load",)),
+            ScopeSeedSpec(scope_id="delete_atom", files=f_all, symbols=("handleDelete",)),
+            ScopeSeedSpec(scope_id="view_atom", files=f_all, symbols=("ViewDialog",)),
+            ScopeSeedSpec(scope_id="edit_atom", files=f_all, symbols=("EditForm",)),
+            # Line-span-only sibling covering useEditHook (seed_priority=2) must NOT block EditForm traversal
+            ScopeSeedSpec(scope_id="span_other", files=(FileSpanSpec(path="src/pages/Page.tsx", start_line=31, end_line=43),)),
+        ]
+    )
+    by_scope: dict[str, set[str]] = {}
+    for h in hits:
+        by_scope.setdefault(h["origin_scope_id"], set()).add(h["target_id"])
+
+    assert by_scope["list_atom"] == {"cmd:list"}
+    assert by_scope["delete_atom"] == {"cmd:del"}
+    assert by_scope["view_atom"] == {"cmd:detail"}
+    assert by_scope["edit_atom"] == {"cmd:detail"}

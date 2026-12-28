@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
-from .budget import ModelBudgetProfile
+from .budget import ModelBudgetProfile, est_frontend_file_tokens
 from .config import load_project_config
 from .context.catalog import load_catalog
 from .manifest import (
@@ -144,6 +144,14 @@ def _build_clusters(metrics: AuditMetrics, records: List[Dict[str, Any]]) -> Lis
         ]
         _add("INV05_ANOMALY_MANIFEST_DRIFT", "INV-05", "HIGH", cnt, f"全仓共 {cnt} 个功能触发 `ANOMALY_MANIFEST_DRIFT`。", samps)
 
+    ov_cnt = metrics.anomaly_counts.get("ANOMALY_OVERSIZED_SCOPE_FILE", 0)
+    if ov_cnt > 0:
+        samps = [
+            SampleEvidence(entry_title=r["entry_title"], route_path=r["route_path"], component_path=r["component_path"], detail=r["anomaly_messages"].get("ANOMALY_OVERSIZED_SCOPE_FILE", "ANOMALY_OVERSIZED_SCOPE_FILE"))
+            for r in records if "ANOMALY_OVERSIZED_SCOPE_FILE" in r.get("anomaly_codes", ())
+        ]
+        _add("INV06_OVERSIZED_SCOPE_FILE", "INV-06", "MEDIUM", ov_cnt, f"全仓共 {ov_cnt} 个功能存在未标 lines 且超过当前前端预算上限的整文件 Scope（请标注 files[].lines 避免渲染截断）。", samps)
+
     clusters.sort(key=lambda c: (-c.impact_score, c.cluster_id))
     return clusters
 
@@ -203,6 +211,8 @@ class AuditRunner:
         context_file: Optional[str] = None,
         profile_path: Optional[str] = None,
         budget_profile: Optional[ModelBudgetProfile] = None,
+        model_context_limit: Optional[int] = None,
+        model_output_limit: Optional[int] = None,
         include_testcases: bool = True,
     ) -> AuditReport:
         """Zero-source-render v5 Manifest v3 offline health audit + DAG topology + pre-run Token cost estimator."""
@@ -210,7 +220,8 @@ class AuditRunner:
         proj_cfg, cfg_src = load_project_config(proj_root, explicit_path=profile_path)
         eff_client_dir = client_dir or proj_cfg.project.client_dir
         cli_root = resolve_v3_client_root(proj_root, eff_client_dir, manifest_path=proj_cfg.project.manifest_path)
-        profile = budget_profile or proj_cfg.budget
+        base_profile = budget_profile or proj_cfg.budget
+        profile = base_profile.with_model_limits(context_limit=model_context_limit, output_limit=model_output_limit)
 
         repo_index = RepoIndex(proj_root)
         client_index = repo_index if os.path.abspath(cli_root) == os.path.abspath(proj_root) else RepoIndex(cli_root)
@@ -272,12 +283,29 @@ class AuditRunner:
 
                 all_dicts.update(d for d in feat.dict_codes if d)
                 all_perms.update(p for p in feat.effective_permissions() if p)
+                oversized_msgs: List[str] = []
+                oversized_seen: set[tuple[str, str]] = set()
                 for sc in feat.scopes:
+                    for fspec in sc.files:
+                        if fspec.lines is not None or not fspec.path:
+                            continue
+                        key_ov = (sc.scope_id, fspec.path)
+                        if key_ov in oversized_seen:
+                            continue
+                        abs_f = os.path.normpath(os.path.join(cli_root, fspec.path))
+                        est_f = est_frontend_file_tokens(abs_f)
+                        if est_f > profile.max_frontend_tokens:
+                            oversized_seen.add(key_ov)
+                            oversized_msgs.append(f"`{sc.scope_id}`:{fspec.path} (~{est_f:,}>{profile.max_frontend_tokens:,} tok)")
                     for act in sc.actions:
                         if act.status == "commented":
                             commented_actions_seen.add((feat.feature_id, act.name, act.file, act.line))
                         elif act.status == "active":
                             active_actions_seen.add((feat.feature_id, act.name, act.position, act.widget_tag))
+                if oversized_msgs:
+                    anomalies["ANOMALY_OVERSIZED_SCOPE_FILE"] += 1
+                    acodes.add("ANOMALY_OVERSIZED_SCOPE_FILE")
+                    amsgs["ANOMALY_OVERSIZED_SCOPE_FILE"] = "; ".join(oversized_msgs[:3])
 
                 plan = planner.plan_feature(feat, include_testcases=include_testcases, hash_mode="stat")
                 total_planned_tasks += len(plan.analyze_tasks)
@@ -362,12 +390,20 @@ class AuditRunner:
             est_total_tokens_baseline=total_base,
             est_total_tokens_with_retry=total_retry,
         )
+        budget_label = profile.profile_name
+        if profile.model_context_limit is not None or profile.model_output_limit is not None:
+            lim_parts = []
+            if profile.model_context_limit is not None:
+                lim_parts.append(f"ctx={profile.model_context_limit}")
+            if profile.model_output_limit is not None:
+                lim_parts.append(f"out={profile.model_output_limit}")
+            budget_label = f"{budget_label} ({', '.join(lim_parts)})"
         return AuditReport(
             project_root=proj_root,
             client_root=cli_root,
             generated_at=datetime.datetime.now().isoformat(timespec="seconds"),
             dialect_profile_used=cfg_src,
-            budget_profile_name=profile.profile_name,
+            budget_profile_name=budget_label,
             metrics=metrics,
             clusters=_build_clusters(metrics, records),
         )

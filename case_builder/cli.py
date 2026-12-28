@@ -53,6 +53,8 @@ def _make_common_parser(with_defaults: bool) -> argparse.ArgumentParser:
     p.add_argument("--dict-file", default=d_none, help="外部字典快照 JSON 路径")
     p.add_argument("--context-file", default=d_none, help="外部先验上下文包 JSON 路径")
     p.add_argument("--budget-preset", choices=sorted(BUDGET_PRESETS.keys()), default=d_none, help="Token 预算档位 (compact-16k | standard-32k | extended-64k)")
+    p.add_argument("--model-context-limit", type=int, default=d_none, help="模型物理上下文窗口上限 (如 128000 / 1000000)")
+    p.add_argument("--model-output-limit", type=int, default=d_none, help="模型物理最大输出上限 (如 8192 / 32768 / 65536)")
     p.add_argument("-v", "--verbose", action="store_true", default=d_false, help="输出 DEBUG 日志")
     p.add_argument("-q", "--quiet", action="store_true", default=d_false, help="静默模式")
     return p
@@ -149,6 +151,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             exclude_patterns=_split_csv(args.exclude), only_menu=args.only_menu,
             dict_file=args.dict_file, context_file=args.context_file, profile_path=args.profile,
             budget_profile=budget_override,
+            model_context_limit=getattr(args, "model_context_limit", None),
+            model_output_limit=getattr(args, "model_output_limit", None),
         )
         diff = compare_audit_reports(AuditRunner.load_report(args.baseline), report) if args.baseline else None
         print(AuditRunner.format_console_summary(report, diff=diff))
@@ -183,6 +187,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         dict_file=args.dict_file, context_file=args.context_file,
         include_user_rules=False if getattr(args, "no_user_rules", False) else None,
         include_flowchart=bool(getattr(args, "include_flowchart", False)),
+        model_context_limit=getattr(args, "model_context_limit", None),
+        model_output_limit=getattr(args, "model_output_limit", None),
     )
     engine = TaskEngine(cfg, model_provider=provider, budget_profile=budget_override)
     if args.command == "scan":

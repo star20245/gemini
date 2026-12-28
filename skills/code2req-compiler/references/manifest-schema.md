@@ -2,7 +2,7 @@
 
 > 支持单文件 `.casebuilder/manifest.json` 或按业务模块分片的 `.casebuilder/manifest/<module>.json` 目录（引擎自动合并所有分片文件并全局校验 `feature_id` 唯一性）。
 >
-> **v5.0 唯一协议（Task-First）**：引擎严格要求 `version = 3`、`ConfigDict(extra="forbid")`，以 **`Feature → Scope`** 两层客观模型组织代码事实；**已彻底废除 `version = 1` 扁平清单与 `version = 2` 的 `entries[]` / `sections[]` 协议**。
+> **v5.0 唯一协议（Task-First）**：引擎严格要求 `version = 3`、`ConfigDict(extra="forbid")`，以 **`Feature → Scope`** 两层客观模型组织代码事实（L1 `Feature` = 交付功能单元，L2 `Scope` = 业务原子能力）；**已彻底废除 `version = 1` 扁平清单与 `version = 2` 的 `entries[]` / `sections[]` 协议**。
 
 ## 1. 完整 JSON 结构示例
 
@@ -32,16 +32,122 @@
       ],
       "scopes": [
         {
-          "scope_id": "main_list",
-          "title": "主列表",
+          "scope_id": "list_query",
+          "title": "渠道列表检索与查看",
           "files": [
-            { "path": "src/pages/ChannelsPage.tsx", "lines": [1, 260] },
+            { "path": "src/pages/ChannelsPage.tsx" },
             { "path": "src/components/MappingChips.tsx" }
           ],
           "symbols": [
-            "ChannelsPage",
-            "handleDelete",
-            "loadChannels"
+            "loadChannels",
+            "handleReset"
+          ],
+          "actions": [
+            {
+              "name": "查询",
+              "position": "筛选栏",
+              "handler": "loadChannels",
+              "api_ref": "IPC list_channels",
+              "file": "src/pages/ChannelsPage.tsx",
+              "line": 120,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "重置",
+              "position": "筛选栏",
+              "handler": "handleReset",
+              "file": "src/pages/ChannelsPage.tsx",
+              "line": 128,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "动态报表导出",
+              "position": "操作列 > 更多",
+              "status": "active",
+              "origin": "runtime"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "IPC",
+              "path": "list_channels",
+              "callee": "listChannels",
+              "file": "src/pages/ChannelsPage.tsx",
+              "line": 84
+            }
+          ]
+        },
+        {
+          "scope_id": "save_channel",
+          "title": "新增与编辑渠道",
+          "files": [
+            { "path": "src/pages/ChannelsPage.tsx" },
+            { "path": "src/components/ChannelForm.tsx" }
+          ],
+          "symbols": [
+            "openChannelForm",
+            "ChannelForm",
+            "handleSubmit"
+          ],
+          "actions": [
+            {
+              "name": "新增",
+              "position": "工具栏",
+              "handler": "openChannelForm()",
+              "permission": "channel:create",
+              "file": "src/pages/ChannelsPage.tsx",
+              "line": 140,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "编辑",
+              "position": "操作列",
+              "handler": "openChannelForm(row)",
+              "permission": "channel:edit",
+              "file": "src/pages/ChannelsPage.tsx",
+              "line": 205,
+              "status": "active",
+              "origin": "local"
+            },
+            {
+              "name": "保存",
+              "position": "弹窗底部",
+              "handler": "handleSubmit",
+              "api_ref": "IPC save_channel",
+              "file": "src/components/ChannelForm.tsx",
+              "line": 1329,
+              "status": "active",
+              "origin": "local"
+            }
+          ],
+          "endpoints": [
+            {
+              "method": "IPC",
+              "path": "get_channel_detail",
+              "callee": "getChannelDetail",
+              "file": "src/components/ChannelForm.tsx",
+              "line": 92
+            },
+            {
+              "method": "IPC",
+              "path": "save_channel",
+              "callee": "saveChannel",
+              "file": "src/components/ChannelForm.tsx",
+              "line": 1280
+            }
+          ]
+        },
+        {
+          "scope_id": "delete_channel",
+          "title": "删除渠道",
+          "files": [
+            { "path": "src/pages/ChannelsPage.tsx" }
+          ],
+          "symbols": [
+            "handleDelete"
           ],
           "actions": [
             {
@@ -66,12 +172,6 @@
               "widget_tag": "confirm-dialog"
             },
             {
-              "name": "动态报表导出",
-              "position": "操作列 > 更多",
-              "status": "active",
-              "origin": "runtime"
-            },
-            {
               "name": "批量删除",
               "file": "src/pages/ChannelsPage.tsx",
               "line": 180,
@@ -88,30 +188,6 @@
               "line": 221
             }
           ]
-        },
-        {
-          "scope_id": "channel_form",
-          "title": "渠道表单弹窗",
-          "files": [
-            { "path": "src/components/ChannelForm.tsx" },
-            { "path": "src/pages/ChannelsPage.tsx", "lines": [261, 360] }
-          ],
-          "symbols": [
-            "ChannelForm",
-            "handleSubmit"
-          ],
-          "actions": [
-            {
-              "name": "保存",
-              "position": "弹窗底部",
-              "handler": "handleSubmit",
-              "file": "src/components/ChannelForm.tsx",
-              "line": 1329,
-              "status": "active",
-              "origin": "local"
-            }
-          ],
-          "endpoints": []
         }
       ],
       "meta": {}
@@ -122,17 +198,17 @@
 
 ---
 
-## 2. `Feature → Scope` 建模原则（严禁编造运行期 `tasks`）
+## 2. `Feature → Scope` 业务原子建模原则（严禁编造运行期 `tasks`）
 
-- **事实与调度彻底解耦**：编译器只需忠实按业务交付边界写 `features[]`，按客观存在的交互闭环（主列表、独立弹窗、抽屉、Tab 或业务子模块）写 `scopes[]`；运行期物理合并（轻页三维均达标自动合为 `K=1` 保留 98%+ KV-Cache）或超载单 `Scope` 内部按 CodeGraph 去重行数拆分，全部由引擎 0-LLM Planner 结合 `ModelBudgetProfile` 自动完成。
-- **轻页与纯后端写法**：单视图普通页面只写 **1 个 `scope`**（如 `scope_id: "main"`）；纯后端服务/API 模块可将 `entry_ref`、`primary_file` 与 `actions[]` 留空，直接通过 `scopes[].files[]` / `endpoints[]` 声明业务入口。
-- **单文件多闭环推荐用 `files[].lines`**：当一个大文件同时承载主列表与多个弹窗时，在各 `scope.files[]` 中声明 `{ "path": "...", "lines": [start, end] }`，既精准控制前端 Token 预算，也为 CodeGraph 提供行区间级起点。
+- **事实与调度彻底解耦**：编译器只需忠实按交付边界写 `features[]`，按**客观业务原子能力**（用户完成一项独立业务目标的最小端到端闭环，跨 UI 容器聚合触发入口、表单弹窗与后端接口；仅调制同一主能力的辅助控件归入同一原子）写 `scopes[]`。运行期轻页自动合并（`K=1` 保留 98%+ KV-Cache）、重页多原子 First-Fit 合箱（优先把共享后端接口与共享前端文件的原子装入同一 Task）以及超载单 `Scope` 兜底二分，全部由引擎 0-LLM Planner 结合 `ModelBudgetProfile` 自动完成。
+- **轻页与纯后端写法**：纯后端服务/API 模块可将 `entry_ref`、`primary_file` 与 `actions[]` 留空，直接按业务原子通过 `scopes[].files[]` / `symbols[]` / `endpoints[]` 声明业务入口。
+- **符号级对齐优先，`files[].lines` 降级为可选优化**：多业务原子共享同一前端文件时，优先通过 `scope.symbols[]` + `actions[].handler` 为 CodeGraph 提供符号级起点（引擎自动防止退化种子窃取同文件兄弟原子的精确目标）；仅在巨型单文件确需缩减前端 Token 预算时再按需加 `lines: [start, end]`。
 - **无 `primary_file` 隐式特权**：`primary_file` 仅作展示元数据；若主入口文件参与某 `Scope` 的逻辑或包含该 `Scope` 的按钮，必须显式写入该 `scope.files[]`。
-- **符号级对齐优先，`endpoints[]` 按需补漏**：单仓且 CodeGraph 跨层边完整时，填写 `scope.symbols[]` 即可精准追踪 `client→server` 边（`endpoints[]` 可留空或仅补动态 URL）；分仓（如 `ruoyi` + `ruoyi-ui`）、桌面端（JavaFX/Qt/WPF）或代理改写路径，应在 `scope.endpoints[]` 中显式补齐。
+- **`endpoints[]` 按需补漏且允许合法复用**：单仓且 CodeGraph 跨层边完整时，`endpoints[]` 可留空或仅补动态 URL；分仓（如 `ruoyi` + `ruoyi-ui`）、桌面端（JavaFX/Qt/WPF）或代理改写路径，应在 `scope.endpoints[]` 中显式补齐。不同业务原子若客观共享同一后端接口（如详情回显、共用提交入口）允许如实声明，同 Scope 内自动去重，跨 Scope 由 Planner 合箱与 Reducer 确定性去重收口。
 
 ---
 
-## 3. 字段语义与 5 条 0-Token 机械校验规则（`ManifestValidator`）
+## 3. 字段语义与 0-Token 机械校验规则（`ManifestValidator`）
 
 ### 顶层与 `features[]` 字段
 
@@ -145,18 +221,18 @@
 | `permissions[]` | 否 | 功能级权限标识列表（自动合并各 `scope` 活跃按钮的 `permission`） | 自动去重 |
 | `dict_codes[]` | 否 | 页面引用的业务字典编码列表（用于对齐 `DictCatalog` 与未解析字典门禁预警） | 自动去重 |
 | `widget_refs[]` | 否 | **共用组件指针**（`tag` / `file` / 1 句 `summary`），**绝不内联源码** | 校验 `file` 在沙箱内、磁盘存在，且**严禁出现在任何 `scope.files[]` 中** |
-| `scopes[]` | 是 | **非空客观交互闭环数组**（`len >= 1`，同 `Feature` 内 `scope_id` 唯一） | 逐 `Scope` 校验文件、符号、按钮归属、归一化端点互斥与行锚点 |
+| `scopes[]` | 是 | **非空业务原子能力数组**（`len >= 1`，同 `Feature` 内 `scope_id` 唯一） | 逐 `Scope` 校验文件、符号、按钮归属与源码行锚点 |
 | `meta` | 否 | 附加元数据（如 `menu_code`） | 透传保留 |
 
 ### `scopes[]` 字段
 
 | 字段 | 必填 | 说明 | `audit` 机械校验规则 |
 | :--- | :---: | :--- | :--- |
-| `scope_id` / `title` | 是 / 否 | 交互闭环标识（同 `Feature` 内唯一）与标题（默认同 `scope_id`） | 非空且同 `Feature` 内唯一 |
+| `scope_id` / `title` | 是 / 否 | 业务原子标识（同 `Feature` 内唯一）与标题（默认同 `scope_id`） | 非空且同 `Feature` 内唯一 |
 | `files[]` | 否 | 私有源码文件列表，元素为 `{ "path": str, "lines"?: [start, end] }` | 校验 `path` 在沙箱内、磁盘存在、未命中 `widget_refs[].file`；有 `lines` 时校验 `1 <= start <= end <= 文件总行数` |
-| `symbols[]` | 否 | 该闭环的 CodeGraph 入口符号名（函数/组件/方法名），供跨层 CTE 第 0 跳精准定位 | 字符串去重 |
-| `actions[]` | 否 | **该闭环唯一按钮真源**（引擎不再回退启发式标记扫描） | 见下方动作校验细则 |
-| `endpoints[]` | 否 | 可选补漏端点（`method` / `path` / `callee` / `file` / `line`） | 同 `Feature` 不同 `scope` 间经 `PathNormalizer` 归一化后的 `(method, canonical_path)` **严格互斥**；有 `line > 0` 时检 `±3` 行锚点 |
+| `symbols[]` | 否 | 该业务原子的 CodeGraph 入口符号名（函数/组件/方法名），供跨层 CTE 第 0 跳精准定位 | 字符串去重 |
+| `actions[]` | 否 | **该业务原子唯一按钮真源**（引擎不再回退启发式标记扫描） | 见下方动作校验细则 |
+| `endpoints[]` | 否 | 可选补漏端点（`method` / `path` / `callee` / `file` / `line`） | 同 `Scope` 内自动按 `(method, path)` 去重；允许跨 `Scope` 合法共享；有 `line > 0` 时检 `±3` 行锚点 |
 
 ### `scopes[].actions[]` 字段与校验细则
 - `position`：按钮在该闭环内的纯展示位置（如 `工具栏`、`操作列 > 更多`、`弹窗底部`）。
@@ -183,11 +259,11 @@
 | Feature 标识 | `entry_id` / `entry_title` / `route_path` / `component_path` | `feature_id` / `title` / `entry_ref` / `primary_file` | 去 Web 强假设，移除 `component_path` 隐式文件特权 |
 | 字典声明 | 无 | `feature.dict_codes[]` | 补齐前端引用字典编码，供门禁核查 |
 | 共用组件 | `widget_refs[].rel_path` | `widget_refs[].file` | 统一文件路径字段名为 `file` |
-| L2 闭环数组 | `sections[]` (`section_id`) | `scopes[]` (`scope_id`) | 语义泛化至 Web/桌面/后端闭环 |
-| 私有文件 | `files: ["a.tsx"]` | `files: [{ "path": "a.tsx", "lines": [1, 260] }]` | 支持单文件行区间精准切分 |
+| L2 业务原子 | `sections[]` (`section_id`) | `scopes[]` (`scope_id`) | 语义泛化至 Web/桌面/后端业务原子能力 |
+| 私有文件 | `files: ["a.tsx"]` | `files: [{ "path": "a.tsx", "lines": [1, 260] }]` | `lines` 为可选优化项，多原子共享文件优先用 `symbols[]` 隔离 |
 | 符号起点 | 无 | `scope.symbols[]` | 供 CodeGraph 符号级精准跨层追踪 |
 | 按钮锚点 | `source_file` / `source_line` | `file` / `line` | 统一简洁命名，增加 `widget` 归属校验 |
-| 端点锚点 | `callee_name` / `api_file` / `source_line` | `callee` / `file` / `line` | 降级为可选补漏，跨 Scope 归一化互斥 |
+| 端点锚点 | `callee_name` / `api_file` / `source_line` | `callee` / `file` / `line` | 降级为可选补漏，允许跨 Scope 合法复用并由 Planner/Reducer 去重 |
 
 ---
 

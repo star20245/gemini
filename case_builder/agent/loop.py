@@ -97,6 +97,7 @@ class AgentLoop:
         self.explore_turns = max(0, int(explore_turns))
         self.repair_turns = max(0, int(repair_turns))
         self.format_retries = max(0, int(format_retries))
+        self.api_max_tokens: int = int(budget_profile.api_max_tokens) if budget_profile is not None else 16_384
 
         self.tool_pool_tokens: int = (
             max(0, int(tool_pool_tokens))
@@ -227,6 +228,7 @@ class AgentLoop:
                         messages=messages,
                         tools=openai_tools if can_tools else None,
                         tool_choice="auto" if can_tools else None,
+                        max_tokens=self.api_max_tokens,
                         reasoning_effort=effort_override,
                         response_schema=active_schema if use_schema else None,
                     )

@@ -264,3 +264,194 @@ def test_dict_catalog_and_project_rules(tmp_path: Path):
     miss = match_rules(rules, role="writer", files=["src/Pay.tsx"], source_corpus="const x = 1;", route_path="/pay", component_path="")
     assert [r.id for r in hit] == ["rule_money"] and miss == []
     assert "金额字段必须保留两位小数" in format_rules_prompt(hit, role="writer")
+
+
+def test_planner_first_fit_atomic_scope_packing_and_sibling_summaries(tmp_path: Path, monkeypatch):
+    """Heavy pages with many business-atomic scopes pack via First-Fit without exploding into N tasks."""
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "backend").mkdir(parents=True)
+    (tmp_path / ".codegraph").mkdir(parents=True)
+
+    (tmp_path / "src" / "pages" / "AtomicPage.tsx").write_text(
+        "\n".join(f"// line {i}: atomic page code" for i in range(1, 31)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (tmp_path / "backend" / "AtomicCtrl.java").write_text(
+        "\n".join(f"    int a_{i} = {i};" for i in range(1, 81)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    conn = sqlite3.connect(str(tmp_path / ".codegraph" / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("r:list", "route", "GET /atomic/list", "GET /atomic/list", "backend/AtomicCtrl.java", "java", 1, 1),
+            ("r:detail", "route", "GET /atomic/detail", "GET /atomic/detail", "backend/AtomicCtrl.java", "java", 15, 15),
+            ("r:edit", "route", "PUT /atomic/edit", "PUT /atomic/edit", "backend/AtomicCtrl.java", "java", 30, 30),
+            ("r:del", "route", "DELETE /atomic/delete", "DELETE /atomic/delete", "backend/AtomicCtrl.java", "java", 45, 45),
+            ("r:exp", "route", "GET /atomic/export", "GET /atomic/export", "backend/AtomicCtrl.java", "java", 60, 60),
+            ("m:list", "method", "list", "AtomicCtrl.list", "backend/AtomicCtrl.java", "java", 1, 12),
+            ("m:detail", "method", "detail", "AtomicCtrl.detail", "backend/AtomicCtrl.java", "java", 15, 26),
+            ("m:edit", "method", "edit", "AtomicCtrl.edit", "backend/AtomicCtrl.java", "java", 30, 42),
+            ("m:del", "method", "delete", "AtomicCtrl.delete", "backend/AtomicCtrl.java", "java", 45, 56),
+            ("m:exp", "method", "export", "AtomicCtrl.export", "backend/AtomicCtrl.java", "java", 60, 72),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [
+            ("r:list", "m:list", "references", None),
+            ("r:detail", "m:detail", "references", None),
+            ("r:edit", "m:edit", "references", None),
+            ("r:del", "m:del", "references", None),
+            ("r:exp", "m:exp", "references", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    shared_f = [{"path": "src/pages/AtomicPage.tsx"}]
+    feat = FeatureSpec.model_validate({
+        "feature_id": "atomic_heavy",
+        "title": "原子重载页",
+        "scopes": [
+            {"scope_id": "list_query", "title": "列表检索", "files": shared_f, "actions": [{"name": "查询", "file": "src/pages/AtomicPage.tsx", "line": 2}], "endpoints": [{"method": "GET", "path": "/atomic/list"}]},
+            {"scope_id": "reset_filter", "title": "重置筛选", "files": shared_f, "actions": [{"name": "重置", "file": "src/pages/AtomicPage.tsx", "line": 4}]},
+            {"scope_id": "view_detail", "title": "查看详情", "files": shared_f, "actions": [{"name": "查看", "file": "src/pages/AtomicPage.tsx", "line": 6}], "endpoints": [{"method": "GET", "path": "/atomic/detail"}]},
+            {"scope_id": "edit_item", "title": "编辑记录", "files": shared_f, "actions": [{"name": "编辑", "file": "src/pages/AtomicPage.tsx", "line": 8}], "endpoints": [{"method": "GET", "path": "/atomic/detail"}, {"method": "PUT", "path": "/atomic/edit"}]},
+            {"scope_id": "delete_item", "title": "删除记录", "files": shared_f, "actions": [{"name": "删除", "file": "src/pages/AtomicPage.tsx", "line": 10}], "endpoints": [{"method": "DELETE", "path": "/atomic/delete"}]},
+            {"scope_id": "export_items", "title": "导出记录", "files": shared_f, "actions": [{"name": "导出", "file": "src/pages/AtomicPage.tsx", "line": 12}], "endpoints": [{"method": "GET", "path": "/atomic/export"}]},
+        ],
+    })
+
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+
+    def _forbid_read(*_a, **_kw):
+        raise AssertionError("Plan stage must perform ZERO source reads")
+
+    monkeypatch.setattr(ridx, "read_lines", _forbid_read)
+    monkeypatch.setattr(ridx, "read_text", _forbid_read)
+    monkeypatch.setattr(store, "slice_by_route", _forbid_read)
+    monkeypatch.setattr(store, "_read_source_snippet", _forbid_read)
+
+    # Whole feature has 5 unique routes (> 3), so Rule ② First-Fit packs 6 atomic scopes into 2 tasks (<= 3 routes each)
+    profile = ModelBudgetProfile(max_routes_per_task=3, split_backend_tokens=2_500, max_backend_tokens=3_500)
+    planner = TaskPlanner(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, budget_profile=profile, repo_index=ridx, client_index=ridx)
+    plan = planner.plan_feature(feat, hash_mode="stat")
+
+    assert len(plan.analyze_tasks) == 2
+    t1, t2 = plan.analyze_tasks[0].analyze, plan.analyze_tasks[1].analyze
+    assert t1 is not None and t2 is not None
+    # Empty-target scope and shared-endpoint scopes are packed into the first bin without duplicating files or targets
+    assert t1.scope_ids == ["list_query", "reset_filter", "view_detail", "edit_item"]
+    assert t2.scope_ids == ["delete_item", "export_items"]
+    assert [f.path for f in t1.files] == ["src/pages/AtomicPage.tsx"]
+    assert len(t1.targets) == 3 and len({t.target_id for t in t1.targets}) == 3
+    assert len(t2.targets) == 2
+    # sibling_summaries preserves ALL packed atomic scope titles joined by ' / '
+    assert "列表检索 / 重置筛选 / 查看详情 / 编辑记录" in t2.sibling_summaries[0]
+    assert "删除记录 / 导出记录" in t1.sibling_summaries[0]
+
+
+def test_planner_oversized_single_file_zero_growth_packing_and_no_false_backend_split(tmp_path: Path):
+    """Oversized whole-file scopes (> max_frontend_tokens) still pack together with zero FE growth and never falsely trigger Rule ③ backend bisection."""
+    (tmp_path / "src" / "pages").mkdir(parents=True)
+    (tmp_path / "backend").mkdir(parents=True)
+    (tmp_path / ".codegraph").mkdir(parents=True)
+
+    # ~36 KB single file -> ~10,800 est frontend tokens (> standard-32k 7,500)
+    (tmp_path / "src" / "pages" / "BigPage.tsx").write_text(
+        "\n".join(f"export const pad_{i:04d} = 'abcdefghijklmnopqrstuvwxyz0123456789';" for i in range(600)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (tmp_path / "backend" / "BigCtrl.java").write_text("\n".join(f"int x_{i} = {i};" for i in range(1, 41)) + "\n", encoding="utf-8")
+
+    conn = sqlite3.connect(str(tmp_path / ".codegraph" / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("r:1", "route", "GET /big/list", "GET /big/list", "backend/BigCtrl.java", "java", 1, 1),
+            ("r:2", "route", "GET /big/detail", "GET /big/detail", "backend/BigCtrl.java", "java", 10, 10),
+            ("r:3", "route", "POST /big/save", "POST /big/save", "backend/BigCtrl.java", "java", 20, 20),
+            ("r:4", "route", "DELETE /big/del", "DELETE /big/del", "backend/BigCtrl.java", "java", 30, 30),
+            ("m:1", "method", "list", "BigCtrl.list", "backend/BigCtrl.java", "java", 1, 8),
+            ("m:2", "method", "detail", "BigCtrl.detail", "backend/BigCtrl.java", "java", 10, 18),
+            ("m:3", "method", "save", "BigCtrl.save", "backend/BigCtrl.java", "java", 20, 28),
+            ("m:4", "method", "del", "BigCtrl.del", "backend/BigCtrl.java", "java", 30, 38),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)",
+        [("r:1", "m:1", "references", None), ("r:2", "m:2", "references", None), ("r:3", "m:3", "references", None), ("r:4", "m:4", "references", None)],
+    )
+    conn.commit()
+    conn.close()
+
+    whole = [{"path": "src/pages/BigPage.tsx"}]
+    feat = FeatureSpec.model_validate({
+        "feature_id": "big_page",
+        "title": "超大单文件页",
+        "scopes": [
+            {"scope_id": "list_atom", "files": whole, "endpoints": [{"method": "GET", "path": "/big/list"}]},
+            {"scope_id": "save_atom", "files": whole, "endpoints": [{"method": "GET", "path": "/big/detail"}, {"method": "POST", "path": "/big/save"}]},
+            {"scope_id": "del_atom", "files": whole, "endpoints": [{"method": "DELETE", "path": "/big/del"}]},
+        ],
+    })
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+    planner = TaskPlanner(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, budget_profile=ModelBudgetProfile.from_preset("standard-32k"), repo_index=ridx, client_index=ridx)
+    plan = planner.plan_feature(feat, hash_mode="stat")
+    assert plan.est_frontend_tokens > 7_500
+    assert len(plan.analyze_tasks) == 1
+    assert plan.analyze_tasks[0].analyze.scope_ids == ["list_atom", "save_atom", "del_atom"]
+
+
+def test_context_loader_bfs_depth_and_same_depth_shared_priority(tmp_path: Path, monkeypatch):
+    """ContextLoader inlines strictly by depth (BFS) and prioritizes shared executable services within the same depth."""
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+
+    pad = lambda tag: "\n".join(f"    String {tag}_{i} = 'payload_padding_0123456789_abcdefghij';" for i in range(1, 18))
+    n_c1 = CallTreeNode(node_id="m:c1", kind="method", name="ctrlA", file_path="backend/Ctrl.java", start_line=1, end_line=17, depth=0, code_snippet=pad("c1"))
+    n_c2 = CallTreeNode(node_id="m:c2", kind="method", name="ctrlB", file_path="backend/Ctrl.java", start_line=20, end_line=36, depth=0, code_snippet=pad("c2"))
+    n_d1_priv = CallTreeNode(node_id="m:p1", kind="method", name="depth1PrivateSvc", file_path="backend/Svc.java", start_line=1, end_line=17, depth=1, code_snippet=pad("p1"))
+    n_d1_shared = CallTreeNode(node_id="m:s1", kind="method", name="depth1SharedSvc", file_path="backend/Shared.java", start_line=1, end_line=17, depth=1, code_snippet=pad("s1"))
+    n_d2_shared = CallTreeNode(node_id="m:s2", kind="method", name="depth2SharedUtil", file_path="backend/Util.java", start_line=1, end_line=17, depth=2, code_snippet=pad("s2"))
+
+    s1 = BackendSlice(matched=True, route_id="r:1", route_method="POST", route_path="/a/save", call_tree=[n_c1, n_d1_priv, n_d1_shared, n_d2_shared])
+    s2 = BackendSlice(matched=True, route_id="r:2", route_method="POST", route_path="/b/save", call_tree=[n_c2, n_d1_shared, n_d2_shared])
+    monkeypatch.setattr(store, "slice_by_route", lambda r, **_kw: s1 if r["id"] == "r:1" else s2)
+
+    task = TaskSpec(
+        task_id="bfs::analyze::01", feature_id="bfs", kind="analyze", input_hash="h",
+        analyze=AnalyzePayload(
+            feature_id="bfs", feature_title="BFS 测试",
+            targets=[
+                ResolvedTarget(target_id="r:1", target_kind="route", method="POST", path="/a/save", matched=True, is_write=True),
+                ResolvedTarget(target_id="r:2", target_kind="route", method="POST", path="/b/save", matched=True, is_write=True),
+            ],
+        ),
+    )
+    # Budget fits 4 blocks (~1,450 tokens): both depth=0 entries + depth=1 shared + depth=1 private, leaving depth=2 shared unread
+    ctx = TaskContextLoader(
+        project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx,
+        budget_profile=ModelBudgetProfile(max_backend_tokens=1_500, split_backend_tokens=1_500, max_single_snippet_tokens=1_000),
+    ).load_analyze_context(task)
+    assert "String s1_1 =" in ctx.backend_text and "String p1_1 =" in ctx.backend_text
+    assert "[仅索引·未内联源码·严禁直接引用] `depth2SharedUtil`" in ctx.backend_text
+
+    # Tighter budget fitting only 3 blocks (~1,050 tokens): both depth=0 entries + depth=1 SHARED beats depth=1 private
+    ctx_tight = TaskContextLoader(
+        project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx,
+        budget_profile=ModelBudgetProfile(max_backend_tokens=1_100, split_backend_tokens=1_100, max_single_snippet_tokens=1_000),
+    ).load_analyze_context(task)
+    assert "String s1_1 =" in ctx_tight.backend_text
+    assert "[仅索引·未内联源码·严禁直接引用] `depth1PrivateSvc`" in ctx_tight.backend_text
