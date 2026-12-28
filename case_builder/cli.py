@@ -96,20 +96,24 @@ def build_parser() -> argparse.ArgumentParser:
     flt_audit = _make_filter_parser(include_changed_since=False)
     bld_opts = _make_build_parser()
 
-    parser = argparse.ArgumentParser(description="Code2Req v5: Task-First 需求规格与测试用例构建系统", parents=[root_common])
+    parser = argparse.ArgumentParser(
+        description="Code2Req v5: Task-First 需求规格与测试用例构建系统",
+        parents=[root_common],
+        allow_abbrev=False,
+    )
     sub = parser.add_subparsers(dest="command", help="子命令: scan | build | all | export | audit")
 
-    sub.add_parser("scan", parents=[sub_common, flt_full], help="纯本地扫描 Manifest v3 业务功能")
+    sub.add_parser("scan", parents=[sub_common, flt_full], allow_abbrev=False, help="纯本地扫描 Manifest v3 业务功能")
 
-    p_build = sub.add_parser("build", parents=[sub_common, flt_full, bld_opts], help="构建单个业务功能")
+    p_build = sub.add_parser("build", parents=[sub_common, flt_full, bld_opts], allow_abbrev=False, help="构建单个业务功能")
     p_build.add_argument("--entry", required=True, help="功能标题、feature_id 或入口关键字")
 
-    p_all = sub.add_parser("all", parents=[sub_common, flt_full, bld_opts], help="批量构建全部或前 N 个功能")
+    p_all = sub.add_parser("all", parents=[sub_common, flt_full, bld_opts], allow_abbrev=False, help="批量构建全部或前 N 个功能")
     p_all.add_argument("--limit", type=int, default=None, help="限制最大处理功能数")
 
-    sub.add_parser("export", parents=[sub_common], help="纯离线重新导出 Markdown/JSON/CSV 交付包")
+    sub.add_parser("export", parents=[sub_common], allow_abbrev=False, help="纯离线重新导出 Markdown/JSON/CSV 交付包")
 
-    p_audit = sub.add_parser("audit", parents=[sub_common, flt_audit], help="离线全仓体检、跑前 Token 预估与黄金基准门禁")
+    p_audit = sub.add_parser("audit", parents=[sub_common, flt_audit], allow_abbrev=False, help="离线全仓体检、跑前 Token 预估与黄金基准门禁")
     p_audit.add_argument("--baseline", default=None, help="历史基线 audit_report.json")
     p_audit.add_argument("--golden-dir", default=None, help="脱敏黄金基准目录")
     p_audit.add_argument("--fail-on-regression", action="store_true", default=False, help="发生退化或 HIGH 告警时以退出码 1 失败")

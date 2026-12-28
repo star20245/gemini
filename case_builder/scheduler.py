@@ -39,7 +39,7 @@ from .workspace import GraphStore, PathNormalizer, RepoIndex
 logger = logging.getLogger(__name__)
 
 _SAFE_CACHE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_KIND_PRIORITY: Dict[TaskKind, int] = {"reduce": 0, "testcase": 1, "analyze": 2}
+_KIND_PRIORITY: Dict[TaskKind, int] = {"reduce": 0, "render_srs": 1, "testcase": 1, "analyze": 2}
 
 TaskExecutorFn = Callable[[TaskSpec, Dict[str, TaskResult]], TaskResult]
 
@@ -492,7 +492,15 @@ class TaskEngine:
 
         try:
             include_tc = self.mode == "full"
-            plans = [self.planner.plan_feature(f, include_testcases=include_tc, hash_mode="content") for f in features]
+            plans = [
+                self.planner.plan_feature(
+                    f,
+                    include_testcases=include_tc,
+                    include_flowchart=self.include_flowchart,
+                    hash_mode="content",
+                )
+                for f in features
+            ]
             logger.info("[TaskEngine] 分析中: 共 %d 个功能, %d 个规划任务 (budget=%s, workers=%d)", len(plans), sum(len(p.all_tasks()) for p in plans), self.budget_profile.profile_name, max(1, int(workers or 1)))
             runtime = TaskExecutionRuntime(
                 project_root=self.project_root,
@@ -532,12 +540,18 @@ class TaskEngine:
 
             for plan in plans:
                 feat = feat_by_id[plan.feature_id]
-                asset, _critic = assemble_final_feature_asset(plan, run_report.results)
+                asset, fact_ir, _critic = assemble_final_feature_asset(plan, run_report.results)
                 if not asset.feature_name or asset.feature_name == "功能名称":
                     asset.feature_name = feat.title
                 asset.menu_path = feat.entry_ref or asset.menu_path or feat.feature_id
                 if bc := self.catalog.resolve_menu_breadcrumb(feat.entry_ref, menu_code=str((feat.meta or {}).get("menu_code", "")), entry_title=feat.title):
                     asset.menu_breadcrumb = bc
+                if fact_ir is not None:
+                    fact_ir.feature_id = feat.feature_id
+                    fact_ir.feature_name = asset.feature_name
+                    fact_ir.menu_path = asset.menu_path
+                    rel_ir = self.repository.persist_fact_ir(fact_ir)
+                    asset.agent_metadata["fact_ir_file"] = rel_ir
                 for v in (asset.agent_metadata or {}).get("semantic_verdicts") or ():
                     if isinstance(v, dict) and str(v.get("rule_id") or "").strip().upper() != "SRS_BODY":
                         sem_checked += 1

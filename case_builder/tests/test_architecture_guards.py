@@ -162,6 +162,7 @@ def test_no_obsolete_directories_legacy_modules_or_compat_shims_exist():
         "max_steps", "max_critic_retries", "max_unit_workers", "max_tool_turns",
         "max_gate_retries", "max_history_tool_chars", "soft_tool_output_chars",
         "_TaskGateView", "_EntryView", "_ActionView", "_NetworkView", "_UIRulesView",
+        "SrsDraftOutput", "SrsDraftWithFlowchartOutput", "FeaturePatchWithFlowchartOutput", "apply_feature_patch",
     )
     for py in sorted(ROOT.rglob("*.py")):
         if "tests" in py.parts or "__pycache__" in py.parts:

@@ -199,8 +199,8 @@ def test_token_estimators_allocation_and_line_boundary_truncation(tmp_path: Path
     assert est_frontend_bytes_tokens(0) == 0 and est_frontend_bytes_tokens(300) == 90
 
     assert est_backend_line_tokens(500) == 6_000
-    assert est_output_tokens(active_actions=10, write_targets=2, read_targets=2) == 3200
-    assert est_output_tokens(active_actions=10, write_targets=2, read_targets=2, thinking_mode=True) == 5760
+    assert est_output_tokens(active_actions=10, write_targets=2, read_targets=2) == 2200
+    assert est_output_tokens(active_actions=10, write_targets=2, read_targets=2, thinking_mode=True) == 3960
 
     assert allocate_token_budget({"a": 500, "b": 4000, "c": 4000}, 4500) == {"a": 500, "b": 2000, "c": 2000}
     body = "\n".join(f"line_{i}: " + ("a" * 80) for i in range(1, 21))

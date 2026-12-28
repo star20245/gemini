@@ -347,6 +347,10 @@ class AuditRunner:
                     est_in_base += min(profile.verifier_batch_tokens, max(800, ap.est_backend_tokens // 3 + 600))
                     est_out_base += 400
 
+                # Stage-2 RenderSrsTask (0 source reads, compiles Fact IR into product-readable SRS)
+                est_in_base += max(1_800, plan.est_output_tokens)
+                est_out_base += min(profile.max_output_tokens, max(1_500, int(plan.est_output_tokens * 1.1)))
+
                 for tct in plan.testcase_tasks:
                     est_in_base += 1_000 if plan.is_light_page else 2_200
                     est_out_base += max(800, min(3_000, tct.est_tokens // 2))

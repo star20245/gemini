@@ -21,21 +21,25 @@ from case_builder.agent import (
     compute_verification_tiers,
     deduplicate_tables,
     rewrite_br_refs,
-    verify_asset,
+    verify_fact_ir,
+    verify_rendered_srs,
 )
 from case_builder.budget import ModelBudgetProfile
 from case_builder.entities import (
     BusinessRuleEntity,
     ButtonLogicSpec,
+    FactDraftOutput,
+    FactScopeSpec,
     FeatureAsset,
+    FeatureFactIR,
     FeaturePatchOutput,
     PageElementSpec,
-    SrsDraftOutput,
-    SubUseCaseSpec,
+    SrsRenderOutput,
+    SubUseCaseCoreSpec,
     TableSchemaEntity,
     TestCaseEntity,
     UseCaseFlowStep,
-    apply_feature_patch,
+    apply_fact_patch,
 )
 from case_builder.llm import IModelProvider, ToolCall, TurnResponse
 from case_builder.tasks import AnalyzePayload, TaskAction
@@ -104,34 +108,130 @@ def test_critic_grounding_buttons_unresolved_dict_and_rule_lint(tmp_path: Path):
         ],
         commented_actions=[TaskAction(name="批量删除", file="src/pages/UserPage.tsx", line=5, status="commented")],
     )
-    bad_asset = FeatureAsset.model_validate({
+    bad_ir = FeatureFactIR.model_validate({
+        "feature_id": "user_page",
         "feature_name": "用户页", "menu_path": "/UserPage", "api_endpoint": "无",
-        "sub_use_cases": [{
-            "use_case_name": "保存用户", "description": "—", "actors": "OPS_ADMIN", "post_condition": "完成", "scene_type": "FORM",
+        "fact_scopes": [{
+            "scope_name": "保存用户", "actors": "OPS_ADMIN", "scene_type": "FORM",
+            "summary_steps": ["填写并提交表单"],
             "form_fields": [{"label": "状态", "widget_type": "select", "dict_code": "STATUS_DICT", "business_rule": "可选值：1启用、2禁用"}],
             "buttons": [{"name": "查询", "logic": "查"}, {"name": "批量删除", "logic": "删"}, {"name": "幻觉按钮", "logic": "无"}],
-            "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_404"}],
+        }, {
+            "scope_name": "坏场景", "actors": "—", "scene_type": "INVALID_SCENE",
+            "summary_steps": ["无结构"],
         }],
+        "api_contracts": [
+            {"endpoint": "POST /api/user/save", "purpose": "由兄弟任务处理保存逻辑"},
+        ],
         "business_rules": [
             {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/NotRead.tsx:10", "description": "所有接口统一校验"},
             {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-999", "description": "越界行号"},
             {"rule_id": "BR_003", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-5 (ghostFn)", "description": "缺符号"},
             {"rule_id": "BR_004", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/pages/UserPage.tsx:1-4", "description": "STATUS_DICT 包括：草稿、完成"},
         ],
-        "test_cases": [
-            {"case_id": "TC_001", "type": "POSITIVE", "title": "测试", "pre_condition": "已登录", "input_and_steps": "将 loading 设为 true", "expected_ui": "ok", "expected_db": "ok", "related_rules": ["BR_999"]},
-        ],
     })
-    rep = verify_asset(bad_asset, ledger, payload=payload, unresolved_dict_codes=["STATUS_DICT"], source_corpus="OPS_ADMIN", require_test_cases=True)
+    rep = verify_fact_ir(bad_ir, ledger, payload=payload, unresolved_dict_codes=["STATUS_DICT"], source_corpus="OPS_ADMIN")
     codes = {f.code for f in rep.findings}
     assert not rep.passed
     assert {
         "UNOBSERVED_ANCHOR", "ANCHOR_LINE_OUT_OF_RANGE", "ANCHOR_SYMBOL_NOT_FOUND",
-        "EMPTY_SUB_USE_CASE_FIELD", "INVALID_STEP_RULE_REF", "PSEUDO_UI_INPUT", "INVALID_RULE_REF",
+        "EMPTY_FACT_SCOPE_FIELD", "INVALID_SCENE_TYPE", "EMPTY_FACT_SCOPE_STRUCTURE", "INTERNAL_JARGON_LEAK",
         "COMMENTED_BUTTON_LISTED", "MISSING_UI_BUTTON", "UNVERIFIED_UI_BUTTON",
         "UNRESOLVED_DICT_ENUM_HINT", "RULE_LINT_GLOBAL_CLAIM",
     } <= codes
     assert "UNVERIFIED_ACTOR" not in codes
+
+
+def test_verify_rendered_srs_5_rule_conservation_gate():
+    fact_ir = FeatureFactIR.model_validate({
+        "feature_id": "keys", "feature_name": "密钥管理", "menu_path": "/keys",
+        "fact_scopes": [
+            {"scope_name": "密钥列表", "scene_type": "LIST", "buttons": [{"name": "查询", "logic": "查询列表"}, {"name": "新建密钥", "logic": "打开新建弹窗"}]},
+            {"scope_name": "新建密钥", "scene_type": "FORM", "buttons": [{"name": "保存", "logic": "提交表单"}]},
+        ],
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Keys.tsx:10", "description": "名称长度 1~64"},
+        ],
+    })
+    bad_render = SrsRenderOutput(
+        summary="该能力在兄弟任务与当前切片中完成",
+        sub_use_cases=[
+            SubUseCaseCoreSpec(
+                use_case_name="密钥列表与新建",
+                description="查看和新建密钥",
+                actors="已登录用户",
+                post_condition="完成",
+                scene_type="FORM",  # Degraded LIST -> FORM
+                flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="保存", business_rule="BR_999")],
+                buttons=[ButtonLogicSpec(name="查询", logic="查询列表")],  # Missing 新建密钥 & 保存
+            ),
+            SubUseCaseCoreSpec(
+                use_case_name="异常场景",
+                description="—",
+                actors="已登录用户",
+                post_condition="ok",
+                scene_type="DIALOG",  # Invalid scene_type
+                buttons=[ButtonLogicSpec(name="保存", logic="提交")],
+            ),
+        ],
+    )
+    bad_codes = {f.code for f in verify_rendered_srs(bad_render, fact_ir)}
+    assert {
+        "RENDER_SCENE_TYPE_DEGRADED",
+        "RENDER_INVALID_SCENE_TYPE",
+        "RENDER_EMPTY_FIELD",
+        "RENDER_MISSING_BUTTON",
+        "RENDER_INVALID_BR_REF",
+        "RENDER_INTERNAL_JARGON",
+    } <= bad_codes
+
+    good_render = SrsRenderOutput(
+        summary="提供密钥列表查看、新建与保存能力。",
+        sub_use_cases=[
+            SubUseCaseCoreSpec(
+                use_case_name="密钥列表展示", description="查看密钥列表", actors="具备当前菜单访问权限的已登录用户",
+                post_condition="展示密钥列表", scene_type="LIST",
+                flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="点击查询刷新列表", business_rule="BR_001")],
+                buttons=[ButtonLogicSpec(name="查询", logic="查询列表"), ButtonLogicSpec(name="新建密钥", logic="打开新建弹窗")],
+            ),
+            SubUseCaseCoreSpec(
+                use_case_name="新建密钥", description="提交新建密钥表单", actors="具备当前菜单访问权限的已登录用户",
+                post_condition="保存成功", scene_type="FORM",
+                flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="填写名称并保存", business_rule="BR_001")],
+                buttons=[ButtonLogicSpec(name="保存", logic="提交表单")],
+            ),
+        ],
+    )
+    assert verify_rendered_srs(good_render, fact_ir) == []
+
+    # Verify run_render_srs self-healing loop: attempt 1 violates gate -> attempt 2 repairs and passes
+    from case_builder.agent.executors import TaskExecutionRuntime, run_render_srs
+    from case_builder.context_loader import TaskContextLoader
+    from case_builder.tasks import RenderSrsPayload, TaskResult, TaskSpec
+    from case_builder.workspace import GraphStore, RepoIndex
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        ridx = RepoIndex(td)
+        gs = GraphStore(td, auto_index=False, repo_index=ridx, schema_extractors=[])
+        loader = TaskContextLoader(project_root=td, client_root=td, graph_store=gs, repo_index=ridx, client_index=ridx)
+        heal_prov = _SeqProvider([
+            TurnResponse(parsed_dict=bad_render.model_dump(), content=json.dumps(bad_render.model_dump(), ensure_ascii=False)),
+            TurnResponse(parsed_dict=good_render.model_dump(), content=json.dumps(good_render.model_dump(), ensure_ascii=False)),
+        ])
+        runtime = TaskExecutionRuntime(project_root=td, client_root=td, provider=heal_prov, graph_store=gs, context_loader=loader, repair_turns=1)
+        rs_task = TaskSpec(
+            task_id="keys::render_srs", feature_id="keys", kind="render_srs", deps=["keys::reduce"], input_hash="hrs",
+            render_srs=RenderSrsPayload(feature_id="keys", feature_title="密钥管理", reduce_task_id="keys::reduce"),
+        )
+        red_res = TaskResult(
+            task_id="keys::reduce", feature_id="keys", kind="reduce", input_hash="hr", passed=True, status="passed",
+            artifact={"fact_ir": fact_ir.model_dump(mode="json"), "mandatory_actions": []},
+        )
+        out_res = run_render_srs(rs_task, {"keys::reduce": red_res}, runtime)
+        assert out_res.passed is True and len(heal_prov.calls) == 2
+        assert out_res.artifact["summary"] == "提供密钥列表查看、新建与保存能力。"
+        assert [u["scene_type"] for u in out_res.artifact["sub_use_cases"]] == ["LIST", "FORM"]
 
 
 def test_semantic_verifier_token_batching_incremental_body_and_multi_anchor(tmp_path: Path):
@@ -148,7 +248,7 @@ def test_semantic_verifier_token_batching_incremental_body_and_multi_anchor(tmp_
         BusinessRuleEntity(rule_id=f"BR_{i:03d}", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor=f"src/Svc.java:{i * 5}-{i * 5 + 4}", description=f"规则 {i}: 边界校验")
         for i in range(1, 9)
     ]
-    asset = FeatureAsset(feature_name="测试", menu_path="/test", business_rules=rules)
+    fact_ir = FeatureFactIR(feature_id="test", feature_name="测试", menu_path="/test", business_rules=rules)
     seen_counts: List[int] = []
     lock = threading.Lock()
 
@@ -159,27 +259,27 @@ def test_semantic_verifier_token_batching_incremental_body_and_multi_anchor(tmp_
                 seen_counts.append(len(batch_rules))
             return TurnResponse(parsed_dict={"verdicts": [{"rule_id": r["rule_id"], "verdict": "SUPPORTED", "reason": "ok"} for r in batch_rules]})
 
-    res = SemanticEvidenceVerifier.verify(asset, ledger, _BatchProvider(), mode="strict", recheck_body=False, budget_profile=ModelBudgetProfile(verifier_batch_max_rules=3, verifier_batch_tokens=2_000))
+    res = SemanticEvidenceVerifier.verify(fact_ir, ledger, _BatchProvider(), mode="strict", recheck_body=False, budget_profile=ModelBudgetProfile(verifier_batch_max_rules=3, verifier_batch_tokens=2_000))
     assert res.checked_count == 8 and res.supported_count == 8 and len(seen_counts) >= 3 and all(c <= 3 for c in seen_counts)
 
     # 2. Previous SEMANTIC_BODY_CONTRADICTION forces body recheck even with recheck_body=False
-    body_asset = FeatureAsset(
-        feature_name="测试", menu_path="/test",
-        sub_use_cases=[SubUseCaseSpec(use_case_name="保存", scene_type="FORM", case_business_rules="写反了")],
+    body_ir = FeatureFactIR(
+        feature_id="test", feature_name="测试", menu_path="/test",
+        fact_scopes=[FactScopeSpec(scope_name="保存", scene_type="FORM", fact_notes="写反了")],
         business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/Svc.java:2-4; src/B.ts:30-32", description="跨文件校验")],
     )
-    items = SemanticEvidenceVerifier.extract_items(body_asset, ledger, radius=1, max_lines=20)
+    items = SemanticEvidenceVerifier.extract_items(body_ir, ledger, radius=1, max_lines=20)
     unobs = SemanticEvidenceVerifier._unobserved_spans_for_items(items, ledger)
     assert any("B.ts" in u and "L1-" in u for u in unobs)
 
     prev = SemanticEvidenceVerifier.verify(
-        body_asset, ledger,
+        body_ir, ledger,
         _SeqProvider([TurnResponse(parsed_dict={"verdicts": [{"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok"}, {"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "正文矛盾"}]})]),
         mode="strict",
     )
     assert any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in prev.findings)
     next_prov = _SeqProvider([TurnResponse(parsed_dict={"verdicts": [{"rule_id": "SRS_BODY", "verdict": "CONTRADICTED", "reason": "仍矛盾"}]})])
-    res2 = SemanticEvidenceVerifier.verify(body_asset, ledger, next_prov, mode="strict", previous_result=prev, changed_rule_ids=set(), recheck_body=False)
+    res2 = SemanticEvidenceVerifier.verify(body_ir, ledger, next_prov, mode="strict", previous_result=prev, changed_rule_ids=set(), recheck_body=False)
     assert len(next_prov.calls) == 1 and any(f.code == "SEMANTIC_BODY_CONTRADICTION" for f in res2.findings)
 
 
@@ -192,23 +292,27 @@ def test_verification_gate_readonly_unread_button_unlock_and_stage2_cases(tmp_pa
 
     deep_btn = TaskAction(name="保存渠道", file="src/ChannelForm.tsx", line=180, origin="local")
     shallow_btn = TaskAction(name="重置表单", file="src/ChannelForm.tsx", line=20, origin="local")
-    base_asset = FeatureAsset(
-        feature_name="渠道表单", menu_path="/channels",
-        sub_use_cases=[SubUseCaseSpec(use_case_name="表单维护", description="维护渠道", actors="已登录用户", post_condition="完成", buttons=[ButtonLogicSpec(name="刷新", logic="刷新")])],
+    base_ir = FeatureFactIR(
+        feature_id="c", feature_name="渠道表单", menu_path="/channels",
+        fact_scopes=[FactScopeSpec(scope_name="表单维护", actors="已登录用户", buttons=[ButtonLogicSpec(name="刷新", logic="刷新")])],
         business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="src/ChannelForm.tsx:1-20", description="表单校验")],
     )
     gate = VerificationGate(None, semantic_critic="off")
-    snap = base_asset.model_dump()
+    snap = base_ir.model_dump()
 
-    res_unread, _ = gate.evaluate_srs(base_asset, AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[deep_btn]), ledger, turn_no=1)
+    res_unread, _ = gate.evaluate_fact_ir(base_ir, AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[deep_btn]), ledger, turn_no=1)
     assert res_unread.passed is False and res_unread.allow_tools is True
 
-    res_read, _ = gate.evaluate_srs(base_asset, AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[shallow_btn]), ledger, turn_no=1)
+    res_read, _ = gate.evaluate_fact_ir(base_ir, AnalyzePayload(feature_id="c", feature_title="渠道", entry_ref="/channels", primary_file="src/ChannelForm.tsx", mandatory_actions=[shallow_btn]), ledger, turn_no=1)
     assert res_read.passed is False and res_read.allow_tools is False
-    assert base_asset.model_dump() == snap
-    assert compute_verification_tiers(base_asset, None) == {"BR_001": "ANCHOR"}
+    assert base_ir.model_dump() == snap
+    assert compute_verification_tiers(base_ir, None) == {"BR_001": "ANCHOR"}
 
-    tc_asset = base_asset.model_copy(update={"test_cases": [TestCaseEntity(case_id="TC_001", type="NEGATIVE", title="伪造输入", pre_condition="已登录", input_and_steps="将 loading 设为 true", expected_ui="错", expected_db="无", related_rules=["BR_999"])]})
+    tc_asset = FeatureAsset(
+        feature_name="渠道表单", menu_path="/channels",
+        business_rules=base_ir.business_rules,
+        test_cases=[TestCaseEntity(case_id="TC_001", type="NEGATIVE", title="伪造输入", pre_condition="已登录", input_and_steps="将 loading 设为 true", expected_ui="错", expected_db="无", related_rules=["BR_999"])],
+    )
     assert {f.code for f in VerificationGate.evaluate_cases(tc_asset)} == {"PSEUDO_UI_INPUT", "INVALID_RULE_REF"}
 
 
@@ -274,7 +378,7 @@ def test_agent_loop_truncation_retry_role_alternation_and_empty_shell():
         TurnResponse(content='{"feature_name": "cut', truncated=True),
         TurnResponse(parsed_dict={"feature_name": "ok", "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}]}),
     ])
-    res_t = AgentLoop(p_trunc, ToolRegistry(), SrsDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
+    res_t = AgentLoop(p_trunc, ToolRegistry(), FactDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
     assert res_t.output is not None and [c["effort"] for c in p_trunc.calls] == [None, "none"]
 
     # 2. Exception retry maintains strict user/assistant role alternation
@@ -287,20 +391,20 @@ def test_agent_loop_truncation_retry_role_alternation_and_empty_shell():
                 raise ValueError("malformed args")
             return TurnResponse(content='{"feature_name":"demo","business_rules":[]}', parsed_dict={"feature_name": "demo", "business_rules": []})
 
-    res_f = AgentLoop(_FlakyProvider(), ToolRegistry(), SrsDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
+    res_f = AgentLoop(_FlakyProvider(), ToolRegistry(), FactDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0).run("sys", "usr")
     assert res_f.output is not None and seen_roles[1] == ["system", "user", "assistant", "user"]
 
     # 3. Empty-shell retry drops response_schema without burning repair turns
     p_empty = _SeqProvider([
-        TurnResponse(parsed_dict={"feature_name": "empty", "sub_use_cases": [], "business_rules": []}),
+        TurnResponse(parsed_dict={"feature_name": "empty", "fact_scopes": [], "business_rules": []}),
         TurnResponse(parsed_dict={"feature_name": "ok", "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "【契约推演】", "description": "ok"}]}),
     ])
-    res_e = AgentLoop(p_empty, ToolRegistry(), SrsDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0, is_empty_output=lambda out: not out.sub_use_cases and not out.business_rules).run("sys", "usr")
+    res_e = AgentLoop(p_empty, ToolRegistry(), FactDraftOutput, lambda _o, _t: GateResult(passed=True), explore_turns=0, is_empty_output=lambda out: not out.fact_scopes and not out.business_rules).run("sys", "usr")
     assert res_e.gate_result is not None and res_e.gate_result.passed is True
-    assert [c["schema"] for c in p_empty.calls] == [SrsDraftOutput, None]
+    assert [c["schema"] for c in p_empty.calls] == [FactDraftOutput, None]
 
 
-def test_deduplicate_tables_and_apply_feature_patch():
+def test_deduplicate_tables_and_apply_fact_patch():
     assert rewrite_br_refs("BR_001, BR_009", {"BR_001": "BR_010"}) == "BR_010"
     assert rewrite_br_refs("必填（BR_009）", {"BR_001": "BR_010"}) == "必填"
 
@@ -315,19 +419,20 @@ def test_deduplicate_tables_and_apply_feature_patch():
     merged = deduplicate_tables([t_zh, t_short, static_doc], static_tables=[static_doc])
     assert len(merged) == 1 and merged[0].table_name == "erp_doc" and set(merged[0].key_columns) == {"id", "title", "author", "summary"}
 
-    base = FeatureAsset(
-        feature_name="详情", menu_path="/detail",
-        sub_use_cases=[SubUseCaseSpec(
-            use_case_name="列表查询", description="查询列表", actors="已登录用户",
+    base = FeatureFactIR(
+        feature_id="detail", feature_name="详情", menu_path="/detail",
+        fact_scopes=[FactScopeSpec(
+            scope_name="列表查询", scene_type="LIST", actors="已登录用户",
+            summary_steps=["点击查询拉取列表"],
             page_elements=[PageElementSpec(element="数据表", description="分页展示")],
             buttons=[ButtonLogicSpec(name="查询", logic="查数据")],
-            flow_steps=[UseCaseFlowStep(step_no=1, actor="用户", system_behavior="点击查询", business_rule="BR_001")],
+            fact_notes="默认每页20条",
         )],
     )
     patch = FeaturePatchOutput.model_validate({
-        "upsert_sub_use_cases": [{"use_case_name": "列表查询", "description": "", "page_elements": [], "buttons": [], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "刷新", "business_rule": "BR_001"}]}]
+        "upsert_fact_scopes": [{"scope_name": "列表查询", "scene_type": "FORM", "fact_notes": "", "page_elements": [], "buttons": [], "summary_steps": ["刷新列表"]}]
     })
-    patched, _, body_changed = apply_feature_patch(base, patch)
-    uc = patched.sub_use_cases[0]
-    assert body_changed is True and uc.description == "查询列表" and uc.flow_steps[0].system_behavior == "刷新"
-    assert len(uc.page_elements) == 1 and [b.name for b in uc.buttons] == ["查询"]
+    patched, _, body_changed = apply_fact_patch(base, patch)
+    sc = patched.fact_scopes[0]
+    assert body_changed is True and sc.scene_type == "LIST" and sc.fact_notes == "默认每页20条" and sc.summary_steps == ["刷新列表"]
+    assert len(sc.page_elements) == 1 and [b.name for b in sc.buttons] == ["查询"]

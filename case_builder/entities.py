@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from .languages import CODE_FILE_PATTERN
 from .utils import LLMBaseModel
 
-CRITIC_GATE_VERSION = "5"
+CRITIC_GATE_VERSION = "6"
 
 _STR_ANCHOR_RE = re.compile(
     CODE_FILE_PATTERN + r"(?::(-?\d+)(?:\s*[-~]\s*(-?\d+))?)?(?:\s*\(([\w$][\w$.#]*)\))?"
@@ -234,56 +234,80 @@ class SubUseCaseSpec(SubUseCaseCoreSpec):
     flow_mermaid: str = Field(default="", description="Mermaid 流程图")
 
 
-class SrsDraftOutput(LLMBaseModel):
-    """Default Stage-1 SRS output schema (excludes Mermaid flowchart fields unless opted in)."""
+class FactScopeSpec(LLMBaseModel):
+    """Compact Stage-1 empirical fact unit per business scene (zero SRS boilerplate)."""
+
+    scope_name: str = Field(description="业务场景名称")
+    scene_type: str = Field(default="FORM", description="LIST | FORM | CUSTOM_PAGE | BACKGROUND")
+    actors: str = Field(default="", description="参与者角色")
+    summary_steps: List[str] = Field(default_factory=list, description="3~6 条客观操作与系统响应要点")
+    form_fields: List[FormFieldSpec] = Field(default_factory=list, description="表单字段说明")
+    list_columns: List[ListColumnSpec] = Field(default_factory=list, description="列表字段说明")
+    filters: List[FilterConditionSpec] = Field(default_factory=list, description="筛选条件")
+    page_elements: List[PageElementSpec] = Field(default_factory=list, description="页面元素说明")
+    buttons: List[ButtonLogicSpec] = Field(default_factory=list, description="操作按钮及逻辑")
+    fact_notes: str = Field(default="", description="关键约束、权限与异常事实备注")
+
+
+class FactDraftOutput(LLMBaseModel):
+    """Stage-1 pure empirical fact extraction schema (replaces heavy SRS prose drafting)."""
 
     feature_name: str = Field(default="", description="功能名称")
     menu_path: str = Field(default="", description="菜单或访问路径")
     api_endpoint: str = Field(default="", description="绑定的 API 端点")
     summary: str = Field(default="", description="1-2句话业务功能概述")
-    sub_use_cases: List[SubUseCaseCoreSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
+    fact_scopes: List[FactScopeSpec] = Field(default_factory=list, description="按业务场景提取的结构化页面与交互事实")
     access_control: Optional[AccessControlSpec] = Field(default=None, description="角色权限与数据范围")
     table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="后端库表与实体映射")
     api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="接口契约明细")
     business_rules: List[DraftBusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")
 
-    def to_feature_asset(self) -> "FeatureAsset":
-        return FeatureAsset.model_validate(self.model_dump())
+    def to_fact_ir(self, *, feature_id: str = "") -> "FeatureFactIR":
+        data = self.model_dump()
+        if feature_id:
+            data["feature_id"] = feature_id
+        return FeatureFactIR.model_validate(data)
 
 
-class SrsDraftWithFlowchartOutput(SrsDraftOutput):
-    """Opt-in Stage-1 SRS output schema including Mermaid flowchart fields (`--include-flowchart`)."""
+class FeatureFactIR(FactDraftOutput):
+    """Formal persisted intermediate Fact IR (SSOT consumed by parallel SRS / TestCase / future target compilers)."""
 
-    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
+    schema_version: str = Field(default="1.0", description="Fact IR 协议版本")
+    feature_id: str = Field(default="", description="功能标识")
+    business_rules: List[BusinessRuleEntity] = Field(default_factory=list, description="带实证锚点与等级的业务规则矩阵")
+    agent_metadata: Dict[str, Any] = Field(default_factory=dict, description="实证门禁与执行元数据")
 
 
 class FeaturePatchOutput(LLMBaseModel):
-    """Default incremental patch schema used on Critic/Semantic rejection retries (without flowchart fields)."""
+    """Incremental patch schema used on Stage-1 Critic/Semantic rejection retries."""
 
     summary: Optional[str] = Field(default=None, description="仅需修正功能概述时填写")
     upsert_business_rules: List[DraftBusinessRuleEntity] = Field(default_factory=list, description="按 rule_id 覆盖或新增的规则（未修改勿重复）")
     remove_rule_ids: List[str] = Field(default_factory=list, description="需删除的无效/臆造 rule_id")
-    upsert_sub_use_cases: List[SubUseCaseCoreSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅正文矛盾时填写）")
-    remove_use_case_names: List[str] = Field(default_factory=list, description="需删除的旧子用例名称")
+    upsert_fact_scopes: List[FactScopeSpec] = Field(default_factory=list, description="按 scope_name 覆盖或新增的事实场景（仅事实矛盾或漏按钮时填写）")
+    remove_scope_names: List[str] = Field(default_factory=list, description="需删除的旧事实场景名称")
 
 
-class FeaturePatchWithFlowchartOutput(FeaturePatchOutput):
-    """Opt-in incremental patch schema including Mermaid flowchart fields (`--include-flowchart`)."""
+class SrsRenderOutput(LLMBaseModel):
+    """Stage-2 RenderSrsTask output schema compiling verified Fact IR into product-readable SRS body."""
 
-    upsert_sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按 use_case_name 覆盖或新增的子用例（仅正文矛盾时填写）")
+    summary: str = Field(default="", description="覆盖整页全部核心能力的 1-2 句话纯业务功能概述")
+    sub_use_cases: List[SubUseCaseCoreSpec] = Field(default_factory=list, description="面向产品经理与业务评审编译的功能用例")
 
 
-_SUB_USE_CASE_DEFAULT_STRS = {
-    "priority": "中",
-    "pre_condition": "用户已登录并具备对应功能权限",
+class SrsRenderWithFlowchartOutput(SrsRenderOutput):
+    """Opt-in RenderSrsTask output schema including Mermaid flowchart fields (`--include-flowchart`)."""
+
+    sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="面向产品经理与业务评审编译的功能用例（含可选流程图）")
+
+
+_FACT_SCOPE_DEFAULT_STRS = {
     "scene_type": "FORM",
-    "permissions": "无",
-    "non_functional_reqs": "无",
 }
 
 
-def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
-    """Apply incremental patch onto base asset; returns (merged_asset, changed_rule_ids, body_changed)."""
+def apply_fact_patch(base: "FeatureFactIR", patch: FeaturePatchOutput):
+    """Apply incremental patch onto base Fact IR; returns (merged_ir, changed_rule_ids, body_changed)."""
     merged = base.model_copy(deep=True)
     changed_rules: set[str] = set()
     if patch.summary and patch.summary.strip():
@@ -313,48 +337,55 @@ def apply_feature_patch(base: "FeatureAsset", patch: FeaturePatchOutput):
                     idx_map[rk] = len(merged.business_rules)
                 merged.business_rules.append(copy_r)
 
-    rm_u = {n.strip() for n in (patch.remove_use_case_names or []) if n and n.strip()}
-    if rm_u:
-        merged.sub_use_cases = [u for u in merged.sub_use_cases if (u.use_case_name or "").strip() not in rm_u]
-    if patch.upsert_sub_use_cases:
-        u_map = {(u.use_case_name or "").strip(): i for i, u in enumerate(merged.sub_use_cases) if (u.use_case_name or "").strip()}
-        for nu in patch.upsert_sub_use_cases:
-            uk = (nu.use_case_name or "").strip()
-            if uk and uk in u_map:
-                existing = merged.sub_use_cases[u_map[uk]]
+    rm_s = {n.strip() for n in (patch.remove_scope_names or []) if n and n.strip()}
+    if rm_s:
+        merged.fact_scopes = [sc for sc in merged.fact_scopes if (sc.scope_name or "").strip() not in rm_s]
+    if patch.upsert_fact_scopes:
+        s_map = {(sc.scope_name or "").strip(): i for i, sc in enumerate(merged.fact_scopes) if (sc.scope_name or "").strip()}
+        for nsc in patch.upsert_fact_scopes:
+            sk = (nsc.scope_name or "").strip()
+            if sk and sk in s_map:
+                existing = merged.fact_scopes[s_map[sk]]
                 updates: Dict[str, Any] = {}
-                for fname in nu.model_fields_set:
-                    if fname == "use_case_name":
+                for fname in nsc.model_fields_set:
+                    if fname == "scope_name":
                         continue
-                    nval = getattr(nu, fname)
+                    nval = getattr(nsc, fname)
                     old_val = getattr(existing, fname)
                     if isinstance(nval, str):
                         ns = nval.strip()
                         es = (old_val or "").strip() if isinstance(old_val, str) else ""
                         if not ns and es:
                             continue
-                        default_sentinel = _SUB_USE_CASE_DEFAULT_STRS.get(fname)
+                        default_sentinel = _FACT_SCOPE_DEFAULT_STRS.get(fname)
                         if default_sentinel is not None and ns == default_sentinel and es and es != ns:
                             continue
                     elif isinstance(nval, list) and not nval and isinstance(old_val, list) and old_val:
                         continue
                     updates[fname] = copy.deepcopy(nval)
                 if updates:
-                    merged.sub_use_cases[u_map[uk]] = existing.model_copy(update=updates)
+                    merged.fact_scopes[s_map[sk]] = existing.model_copy(update=updates)
             else:
-                copy_u = SubUseCaseSpec.model_validate(nu.model_dump())
-                if uk:
-                    u_map[uk] = len(merged.sub_use_cases)
-                merged.sub_use_cases.append(copy_u)
+                copy_sc = FactScopeSpec.model_validate(nsc.model_dump())
+                if sk:
+                    s_map[sk] = len(merged.fact_scopes)
+                merged.fact_scopes.append(copy_sc)
 
-    body_changed = bool(patch.upsert_sub_use_cases or rm_u or (patch.summary and patch.summary.strip()))
+    body_changed = bool(patch.upsert_fact_scopes or rm_s or (patch.summary and patch.summary.strip()))
     return merged, changed_rules, body_changed
 
 
-class FeatureAsset(SrsDraftOutput):
-    """Persisted feature asset with deterministic enrichments and verification metadata."""
+class FeatureAsset(LLMBaseModel):
+    """Persisted final feature deliverable assembled 0-LLM from FeatureFactIR + RenderSrsTask + TestCaseTask[]."""
 
+    feature_name: str = Field(default="", description="功能名称")
+    menu_path: str = Field(default="", description="菜单或访问路径")
+    api_endpoint: str = Field(default="", description="绑定的 API 端点")
+    summary: str = Field(default="", description="1-2句话业务功能概述")
     sub_use_cases: List[SubUseCaseSpec] = Field(default_factory=list, description="按场景拆分的标准功能用例")
+    access_control: Optional[AccessControlSpec] = Field(default=None, description="角色权限与数据范围")
+    table_schemas: List[TableSchemaEntity] = Field(default_factory=list, description="后端库表与实体映射")
+    api_contracts: List[ApiContractEntity] = Field(default_factory=list, description="接口契约明细")
     business_rules: List[BusinessRuleEntity] = Field(default_factory=list, description="业务规则矩阵")
     test_cases: List[TestCaseEntity] = Field(default_factory=list, description="端到端测试用例")
     menu_breadcrumb: str = Field(default="", description="完整多级菜单路径")

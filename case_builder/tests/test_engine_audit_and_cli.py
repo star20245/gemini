@@ -17,7 +17,7 @@ from case_builder.budget import ModelBudgetProfile
 from case_builder.cli import _configure_logging, build_parser
 from case_builder.config import PipelineConfig
 from case_builder.context import DictCatalog, DictDefinition, DictItem
-from case_builder.entities import FeatureAsset, SrsDraftOutput, Stage2TestCasesOutput, TableSchemaEntity
+from case_builder.entities import FactDraftOutput, FeatureAsset, FeatureFactIR, SrsRenderOutput, Stage2TestCasesOutput, TableSchemaEntity
 from case_builder.llm import (
     IModelProvider,
     RunTelemetry,
@@ -29,7 +29,7 @@ from case_builder.llm.provider import summarize_llm_timings
 from case_builder.scheduler import TaskEngine, TaskScheduler
 from case_builder.store import rejection_draft_path
 from case_builder.store.exporters import MarkdownExporter
-from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, TaskResult, TaskSpec, TestCasePayload
+from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, RenderSrsPayload, TaskResult, TaskSpec, TestCasePayload
 from case_builder.workspace import BackendSlice, GraphStore, ISchemaExtractor
 
 
@@ -146,28 +146,31 @@ def test_scheduler_atomic_resume_short_circuit_and_k1_warm_messages(tmp_path: Pa
         for i in range(1, 11)
     ]
     reduce_t = TaskSpec(task_id="big::reduce", feature_id="big", kind="reduce", deps=[t.task_id for t in atasks], input_hash="h_reduce", reduce=ReducePayload(feature_id="big", feature_title="大页", analyze_task_ids=[t.task_id for t in atasks]))
+    render_t = TaskSpec(task_id="big::render_srs", feature_id="big", kind="render_srs", deps=["big::reduce"], input_hash="h_render", est_tokens=4_000, render_srs=RenderSrsPayload(feature_id="big", feature_title="大页", reduce_task_id="big::reduce"))
     tc_tasks = [
         TaskSpec(task_id=f"big::testcase::{i:02d}", feature_id="big", kind="testcase", deps=["big::reduce"], input_hash=f"h_tc_{i:02d}", testcase=TestCasePayload(feature_id="big", feature_title="大页", reduce_task_id="big::reduce", analyze_task_id=atasks[i - 1].task_id, shard_index=i - 1, total_shards=10))
         for i in range(1, 11)
     ]
-    big_plan = FeatureDagPlan(feature_id="big", title="大页", analyze_tasks=atasks, reduce_task=reduce_t, testcase_tasks=tc_tasks)
+    big_plan = FeatureDagPlan(feature_id="big", title="大页", analyze_tasks=atasks, reduce_task=reduce_t, render_srs_task=render_t, testcase_tasks=tc_tasks)
 
     sched = TaskScheduler(output_dir=str(tmp_path / "out_big"), max_workers=4, resume=True)
     rep1 = sched.run([big_plan], lambda t, _d: TaskResult(task_id=t.task_id, feature_id=t.feature_id, kind=t.kind, input_hash=t.input_hash, passed=(t.task_id != "big::analyze::10"), error=("fail_10" if t.task_id == "big::analyze::10" else ""), artifact={"id": t.task_id}))
-    assert rep1.feature_statuses["big"] == "failed" and rep1.results["big::reduce"].status == "skipped"
-    assert rep1.counts == {"total": 21, "passed": 9, "cached": 0, "executed": 9, "failed": 1, "skipped": 11}
+    assert rep1.feature_statuses["big"] == "failed" and rep1.results["big::reduce"].status == "skipped" and rep1.results["big::render_srs"].status == "skipped"
+    assert rep1.counts == {"total": 22, "passed": 9, "cached": 0, "executed": 9, "failed": 1, "skipped": 12}
 
     executed_run2: List[str] = []
     rep2 = sched.run([big_plan], lambda t, _d: (executed_run2.append(t.task_id) or TaskResult(task_id=t.task_id, feature_id=t.feature_id, kind=t.kind, input_hash=t.input_hash, passed=True, artifact={"id": t.task_id})))
     assert rep2.feature_statuses["big"] == "passed"
-    assert rep2.counts == {"total": 21, "passed": 21, "cached": 9, "executed": 12, "failed": 0, "skipped": 0}
+    assert rep2.counts == {"total": 22, "passed": 22, "cached": 9, "executed": 13, "failed": 0, "skipped": 0}
     assert all(f"big::analyze::{i:02d}" not in executed_run2 for i in range(1, 10))
+    assert "big::render_srs" in executed_run2
 
-    # 2. K=1 warm_messages memory-only KV-Cache pass-through (vs K>=2 and oversized drop)
+    # 2. K=1 warm_messages memory-only KV-Cache pass-through + parallel render_srs || testcase
     k1_a = TaskSpec(task_id="light::analyze::01", feature_id="light", kind="analyze", deps=[], input_hash="hk1", analyze=AnalyzePayload(feature_id="light", feature_title="轻页", scope_ids=["main"]))
     k1_r = TaskSpec(task_id="light::reduce", feature_id="light", kind="reduce", deps=["light::analyze::01"], input_hash="hk1_r", reduce=ReducePayload(feature_id="light", feature_title="轻页", analyze_task_ids=["light::analyze::01"]))
+    k1_rs = TaskSpec(task_id="light::render_srs", feature_id="light", kind="render_srs", deps=["light::reduce"], input_hash="hk1_rs", est_tokens=3_000, render_srs=RenderSrsPayload(feature_id="light", feature_title="轻页", reduce_task_id="light::reduce"))
     k1_tc = TaskSpec(task_id="light::testcase::01", feature_id="light", kind="testcase", deps=["light::reduce"], input_hash="hk1_tc", testcase=TestCasePayload(feature_id="light", feature_title="轻页", reduce_task_id="light::reduce", analyze_task_id="light::analyze::01"))
-    k1_plan = FeatureDagPlan(feature_id="light", title="轻页", analyze_tasks=[k1_a], reduce_task=k1_r, testcase_tasks=[k1_tc])
+    k1_plan = FeatureDagPlan(feature_id="light", title="轻页", analyze_tasks=[k1_a], reduce_task=k1_r, render_srs_task=k1_rs, testcase_tasks=[k1_tc])
     k2_plan = FeatureDagPlan(
         feature_id="dual", title="双任务页",
         analyze_tasks=[
@@ -175,11 +178,13 @@ def test_scheduler_atomic_resume_short_circuit_and_k1_warm_messages(tmp_path: Pa
             TaskSpec(task_id="dual::analyze::02", feature_id="dual", kind="analyze", deps=[], input_hash="hd2", analyze=AnalyzePayload(feature_id="dual", feature_title="双任务页", scope_ids=["s2"])),
         ],
         reduce_task=TaskSpec(task_id="dual::reduce", feature_id="dual", kind="reduce", deps=["dual::analyze::01", "dual::analyze::02"], input_hash="hdr", reduce=ReducePayload(feature_id="dual", feature_title="双任务页", analyze_task_ids=["dual::analyze::01", "dual::analyze::02"])),
+        render_srs_task=TaskSpec(task_id="dual::render_srs", feature_id="dual", kind="render_srs", deps=["dual::reduce"], input_hash="hdrs", est_tokens=3_000, render_srs=RenderSrsPayload(feature_id="dual", feature_title="双任务页", reduce_task_id="dual::reduce")),
         testcase_tasks=[TaskSpec(task_id="dual::testcase::01", feature_id="dual", kind="testcase", deps=["dual::reduce"], input_hash="hdtc1", testcase=TestCasePayload(feature_id="dual", feature_title="双任务页", reduce_task_id="dual::reduce", analyze_task_id="dual::analyze::01", shard_index=0, total_shards=2))],
     )
 
     seen_warm: Dict[str, Any] = {}
     conc = [0, 0]
+    stage2_conc = [0, 0]
     lock = threading.Lock()
 
     def _exec_warm(t: TaskSpec, deps: Dict[str, TaskResult]) -> TaskResult:
@@ -191,13 +196,20 @@ def test_scheduler_atomic_resume_short_circuit_and_k1_warm_messages(tmp_path: Pa
             with lock:
                 conc[0] -= 1
             return TaskResult(task_id=t.task_id, feature_id=t.feature_id, kind=t.kind, input_hash=t.input_hash, passed=True, warm_messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "USR"}])
-        if t.kind == "testcase":
-            seen_warm[t.task_id] = deps[t.deps[0]].warm_messages
+        if t.kind in ("render_srs", "testcase"):
+            with lock:
+                stage2_conc[0] += 1
+                stage2_conc[1] = max(stage2_conc[1], stage2_conc[0])
+            time.sleep(0.02)
+            with lock:
+                stage2_conc[0] -= 1
+            if t.kind == "testcase":
+                seen_warm[t.task_id] = deps[t.deps[0]].warm_messages
         return TaskResult(task_id=t.task_id, feature_id=t.feature_id, kind=t.kind, input_hash=t.input_hash, passed=True)
 
     sched_w = TaskScheduler(output_dir=str(tmp_path / "out_warm"), max_workers=3, resume=True)
     assert sched_w.run([k1_plan, k2_plan], _exec_warm).feature_statuses == {"light": "passed", "dual": "passed"}
-    assert conc[1] >= 2
+    assert conc[1] >= 2 and stage2_conc[1] >= 2
     assert seen_warm["light::testcase::01"] == [{"role": "system", "content": "SYS"}, {"role": "user", "content": "USR"}]
     assert seen_warm["dual::testcase::01"] is None
     assert "warm_messages" not in json.loads(Path(sched_w.cache.cache_path(k1_a.task_id, k1_a.input_hash)).read_text(encoding="utf-8"))
@@ -224,23 +236,24 @@ def test_task_engine_k1_warm_k2_reduce_resume_invalidation_and_draft_isolation(t
         def __init__(self) -> None:
             self.calls = 0
             self.stage2_msg_lens: Dict[str, int] = {}
+            self.render_prompts: Dict[str, str] = {}
 
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             self.calls += 1
             joined = "\n".join(str(m.get("content") or "") for m in messages)
-            if response_schema is SrsDraftOutput:
+            if response_schema is FactDraftOutput:
                 assert not tools
                 if "`light_page`" in joined:
                     d = {
                         "feature_name": "轻量列表页", "menu_path": "/light", "api_endpoint": "GET /light/list", "summary": "轻量查询",
-                        "sub_use_cases": [{"use_case_name": "列表查询", "description": "查询列表", "actors": "已登录用户", "post_condition": "展示", "scene_type": "LIST", "buttons": [{"name": "查询", "logic": "调 /light/list"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "点击查询", "business_rule": "BR_001"}]}],
+                        "fact_scopes": [{"scope_name": "列表查询", "actors": "已登录用户", "scene_type": "LIST", "summary_steps": ["点击查询拉取列表"], "buttons": [{"name": "查询", "logic": "调 /light/list"}]}],
                         "api_contracts": [{"endpoint": "GET /light/list", "purpose": "查询"}],
                         "business_rules": [{"rule_id": "BR_001", "rule_type": "WORKFLOW", "tier": "CLIENT_UI", "code_anchor": "src/pages/LightPage.tsx:2-3", "description": "点击查询调用 /light/list"}],
                     }
                 elif "* `POST /heavy/save`" in joined:
                     d = {
                         "feature_name": "重载双任务页", "menu_path": "/heavy", "api_endpoint": "POST /heavy/save", "summary": "保存",
-                        "sub_use_cases": [{"use_case_name": "保存表单", "description": "提交", "actors": "已登录用户", "post_condition": "落库", "scene_type": "FORM", "buttons": [{"name": "保存", "logic": "调 /heavy/save"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交", "business_rule": "BR_001"}]}],
+                        "fact_scopes": [{"scope_name": "保存表单", "actors": "已登录用户", "scene_type": "FORM", "summary_steps": ["提交保存"], "buttons": [{"name": "保存", "logic": "调 /heavy/save"}]}],
                         "table_schemas": [{"table_name": "heavy", "entity_name": "HeavyEntity", "primary_key": "id", "key_columns": ["id"]}],
                         "api_contracts": [{"endpoint": "POST /heavy/save", "purpose": "保存"}],
                         "business_rules": [{"rule_id": "BR_001", "rule_type": "WORKFLOW", "tier": "BACKEND_SERVICE", "code_anchor": "backend/HeavyCtrl.java:2-5", "description": "保存主记录"}],
@@ -248,11 +261,29 @@ def test_task_engine_k1_warm_k2_reduce_resume_invalidation_and_draft_isolation(t
                 else:
                     d = {
                         "feature_name": "重载双任务页", "menu_path": "/heavy", "api_endpoint": "GET /light/info", "summary": "详情",
-                        "sub_use_cases": [{"use_case_name": "查看详情", "description": "详情", "actors": "已登录用户", "post_condition": "展示", "scene_type": "FORM", "buttons": [{"name": "详情", "logic": "调 /light/info"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "详情", "business_rule": "BR_001"}]}],
+                        "fact_scopes": [{"scope_name": "查看详情", "actors": "已登录用户", "scene_type": "FORM", "summary_steps": ["查看详情"], "buttons": [{"name": "详情", "logic": "调 /light/info"}]}],
                         "api_contracts": [{"endpoint": "GET /light/info", "purpose": "详情"}],
                         "business_rules": [{"rule_id": "BR_001", "rule_type": "WORKFLOW", "tier": "BACKEND_SERVICE", "code_anchor": "backend/LightCtrl.java:3", "description": "查询详情"}],
                     }
                 return TurnResponse(parsed_dict=d, content=json.dumps(d, ensure_ascii=False), raw_assistant_msg={"role": "assistant", "content": json.dumps(d, ensure_ascii=False)})
+            if response_schema is SrsRenderOutput:
+                assert not tools and "export function" not in joined and "class HeavyCtrl" not in joined
+                if "轻量列表页" in joined:
+                    self.render_prompts["light"] = joined
+                    r = {
+                        "summary": "提供轻量列表的实时检索与展示能力。",
+                        "sub_use_cases": [{"use_case_name": "列表查询", "description": "按条件查询列表数据", "actors": "已登录用户", "post_condition": "列表刷新展示", "scene_type": "LIST", "buttons": [{"name": "查询", "logic": "发起查询"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "点击查询刷新列表", "business_rule": "BR_001"}]}],
+                    }
+                else:
+                    self.render_prompts["heavy"] = joined
+                    r = {
+                        "summary": "提供重载记录的保存提交与详情查看能力。",
+                        "sub_use_cases": [
+                            {"use_case_name": "保存记录", "description": "提交保存记录", "actors": "已登录用户", "post_condition": "保存落库", "scene_type": "FORM", "buttons": [{"name": "保存", "logic": "提交保存"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "提交记录", "business_rule": "BR_001"}]},
+                            {"use_case_name": "查看详情", "description": "查看记录详情", "actors": "已登录用户", "post_condition": "展示详情", "scene_type": "FORM", "buttons": [{"name": "详情", "logic": "查看详情"}], "flow_steps": [{"step_no": 1, "actor": "用户", "system_behavior": "点击详情", "business_rule": "BR_002"}]},
+                        ],
+                    }
+                return TurnResponse(parsed_dict=r, content=json.dumps(r, ensure_ascii=False))
             if response_schema is Stage2TestCasesOutput:
                 tag = "light" if "轻量列表页" in joined else ("heavy_save" if "保存表单" in joined else "heavy_info")
                 self.stage2_msg_lens[tag] = len(messages)
@@ -262,7 +293,7 @@ def test_task_engine_k1_warm_k2_reduce_resume_invalidation_and_draft_isolation(t
             # Tier-2 semantic verifier response
             payload = json.loads(messages[-1]["content"])
             verdicts = [{"rule_id": r["rule_id"], "verdict": "SUPPORTED", "reason": "ok"} for r in (payload.get("rules") or [])]
-            if payload.get("srs_claims"):
+            if payload.get("fact_claims"):
                 verdicts.append({"rule_id": "SRS_BODY", "verdict": "SUPPORTED", "reason": "ok"})
             return TurnResponse(parsed_dict={"verdicts": verdicts})
 
@@ -281,18 +312,27 @@ def test_task_engine_k1_warm_k2_reduce_resume_invalidation_and_draft_isolation(t
     assert len(delivered) == 2 and engine.last_failed_entries == []
     by_menu = {a.menu_path: a for a in delivered}
 
-    # K=1 light_page reused warm_messages prefix (4 messages)
+    # K=1 light_page reused warm_messages prefix (4 messages) + persisted Fact IR + rendered SRS summary
     light = by_menu["/light"]
     assert light.agent_metadata["stage2_shared_prefix"] is True and prov.stage2_msg_lens["light"] == 4
     assert light.business_rules[0].verification_tier == "SEMANTIC"
+    assert light.summary == "提供轻量列表的实时检索与展示能力。"
+    light_ir_path = out_dir / "ir" / "light_page.fact.json"
+    heavy_ir_path = out_dir / "ir" / "heavy_page.fact.json"
+    assert light_ir_path.is_file() and heavy_ir_path.is_file()
+    heavy_ir = FeatureFactIR.model_validate_json(heavy_ir_path.read_text(encoding="utf-8"))
+    assert [r.rule_id for r in heavy_ir.business_rules] == ["BR_001", "BR_002"]
+    assert [t.table_name for t in heavy_ir.table_schemas] == ["t_heavy"]
 
-    # K=2 heavy_page renumbered BR/TC, anchored static `t_heavy`, and hydrated permissions
+    # K=2 heavy_page renumbered BR/TC, anchored static `t_heavy`, hydrated permissions, and preserved untouched appendices
     heavy = by_menu["/heavy"]
     assert heavy.agent_metadata["stage2_shared_prefix"] is False
+    assert heavy.agent_metadata["fact_ir_file"] == "ir/heavy_page.fact.json"
     assert [r.rule_id for r in heavy.business_rules] == ["BR_001", "BR_002"]
     assert [tc.case_id for tc in heavy.test_cases] == ["TC_001", "TC_002"]
     assert [t.table_name for t in heavy.table_schemas] == ["t_heavy"]
     assert "heavy:edit" in (heavy.access_control.roles_or_permissions if heavy.access_control else [])
+    assert heavy.summary == "提供重载记录的保存提交与详情查看能力。"
 
     run_log = (out_dir / "run.log").read_text(encoding="utf-8")
     assert "分析中:" in run_log and "完成:" in run_log
@@ -314,7 +354,7 @@ def test_task_engine_k1_warm_k2_reduce_resume_invalidation_and_draft_isolation(t
 
     class _BadProvider(IModelProvider):
         def chat_turn(self, messages, **_kw):
-            bad = {"feature_name": "轻量列表页", "menu_path": "/light", "sub_use_cases": [{"use_case_name": "查", "description": "查", "actors": "已登录用户", "post_condition": "ok"}], "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Missing.tsx:99", "description": "坏锚点"}]}
+            bad = {"feature_name": "轻量列表页", "menu_path": "/light", "fact_scopes": [{"scope_name": "查", "actors": "已登录用户"}], "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "Missing.tsx:99", "description": "坏锚点"}]}
             return TurnResponse(parsed_dict=bad, content=json.dumps(bad, ensure_ascii=False))
 
     eng_bad = TaskEngine(PipelineConfig(project_root=str(repo), output_dir=str(out_dir), auto_index=False, semantic_critic="off", repair_turns=0), model_provider=_BadProvider(), budget_profile=profile)
@@ -371,9 +411,9 @@ def test_provider_xor_429_retry_pseudo_stop_think_and_telemetry(monkeypatch):
     monkeypatch.setattr("case_builder.llm.provider.time.sleep", lambda _s: None)
     prov = UniversalOpenAICompatibleProvider("http://mock.local/v1", "k", "m", max_retries=3)
 
-    _, p_tools = prov._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "auto", 0.2, 1024, None, SrsDraftOutput)
+    _, p_tools = prov._build_payload([{"role": "user", "content": "hi"}], [{"type": "function"}], "auto", 0.2, 1024, None, FactDraftOutput)
     assert "tools" in p_tools and "response_format" not in p_tools
-    _, p_schema = prov._build_payload([{"role": "user", "content": "hi"}], None, None, 0.2, 1024, None, SrsDraftOutput)
+    _, p_schema = prov._build_payload([{"role": "user", "content": "hi"}], None, None, 0.2, 1024, None, FactDraftOutput)
     assert "response_format" in p_schema and "tools" not in p_schema
 
     class _FakeResp:
@@ -434,8 +474,16 @@ def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys)
 
     # 2. CLI 5 commands & v5 budget/turn flags propagation
     parser = build_parser()
-    for cmd in (["scan"], ["build", "--entry", "foo"], ["all", "--limit", "5"], ["export"], ["audit", "--golden-dir", "x"]):
+    for cmd in (
+        ["scan"],
+        ["build", "--entry", "foo", "--model", "workbuddy-dsf-4.1"],
+        ["all", "--limit", "5", "--model", "workbuddy-dsf-4.1", "--model-context-limit", "200000", "--model-output-limit", "32768"],
+        ["export"],
+        ["audit", "--golden-dir", "x"],
+    ):
         assert parser.parse_args(cmd).command == cmd[0]
+    parsed_all = parser.parse_args(["all", "--model", "workbuddy-dsf-4.1", "--model-context-limit", "200000", "--model-output-limit", "32768"])
+    assert parsed_all.model == "workbuddy-dsf-4.1" and parsed_all.model_context_limit == 200_000 and parsed_all.model_output_limit == 32_768
 
     captured: List[TaskEngine] = []
 
@@ -488,15 +536,14 @@ def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys)
     class _MaxTokProvider(IModelProvider):
         def chat_turn(self, messages, tools=None, tool_choice=None, temperature=0.2, max_tokens=16384, reasoning_effort=None, *, response_schema=None):
             seen_max_tokens.append(max_tokens)
-            return TurnResponse(content=json.dumps({"feature_name": "X", "sub_use_cases": [], "business_rules": []}), parsed_dict={"feature_name": "X", "sub_use_cases": [], "business_rules": []})
+            return TurnResponse(content=json.dumps({"feature_name": "X", "fact_scopes": [], "business_rules": []}), parsed_dict={"feature_name": "X", "fact_scopes": [], "business_rules": []})
 
     from case_builder.agent.loop import AgentLoop, GateResult
     from case_builder.agent.tools import ToolRegistry
-    from case_builder.entities import SrsDraftOutput
     loop = AgentLoop(
         provider=_MaxTokProvider(),
         tools=ToolRegistry(),
-        output_schema=SrsDraftOutput,
+        output_schema=FactDraftOutput,
         gate=lambda _out, _turn: GateResult(passed=True),
         budget_profile=ModelBudgetProfile.from_preset("standard-32k").with_model_limits(output_limit=32_768),
         start_with_tools=False,

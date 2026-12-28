@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..context.catalog import DictCatalog
-from ..entities import FeatureAsset
+from ..entities import FeatureAsset, FeatureFactIR
+from ..utils import atomic_write_json
 from .exporters import CsvExporter, JsonExporter, MarkdownExporter
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ class AssetRepository:
     @property
     def feature_dir(self) -> str:
         return os.path.join(self.output_dir, "features")
+
+    @property
+    def ir_dir(self) -> str:
+        return os.path.join(self.output_dir, "ir")
 
     @property
     def catalog_path(self) -> str:
@@ -163,6 +168,15 @@ class AssetRepository:
         for rel_md, key in failed_files:
             self._withdraw_feature(rel_md, key)
         return cumulative
+
+    def persist_fact_ir(self, fact_ir: FeatureFactIR) -> str:
+        """Atomically persist verified intermediate FeatureFactIR under `{output_dir}/ir/{feature_id}.fact.json`."""
+        with self._lock:
+            os.makedirs(self.ir_dir, exist_ok=True)
+            rel_ir = f"ir/{self.safe_filename(fact_ir.feature_id or fact_ir.feature_name)}.fact.json"
+            abs_ir = os.path.join(self.output_dir, rel_ir.replace("/", os.sep))
+            atomic_write_json(abs_ir, fact_ir.model_dump(mode="json"))
+            return rel_ir
 
     def persist_incremental(self, asset: FeatureAsset, cumulative: Dict[str, FeatureAsset]) -> None:
         with self._lock:

@@ -6,11 +6,11 @@ from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from ..budget import ModelBudgetProfile, truncate_to_token_budget
 from ..context.rules import ProjectRule
-from ..entities import FeatureAsset
+from ..entities import FeatureAsset, FeatureFactIR, SrsRenderOutput
 from ..llm.provider import IModelProvider
 from ..tasks import AnalyzePayload, TaskAction
 from ..workspace import BackendSlice
-from .critic import CriticFinding, find_missing_ui_actions, verify_asset, verify_test_cases
+from .critic import CriticFinding, find_missing_ui_actions, verify_fact_ir, verify_rendered_srs, verify_test_cases
 from .ledger import SourceLedger
 from .loop import GateResult
 from .verifier import SemanticEvidenceVerifier, SemanticVerificationResult
@@ -40,13 +40,13 @@ def extract_issue_signatures(findings: Sequence[CriticFinding]) -> Tuple[str, ..
 
 
 def compute_verification_tiers(
-    asset: FeatureAsset,
+    fact_ir: FeatureFactIR,
     sem: Optional[SemanticVerificationResult],
 ) -> Dict[str, Literal["ANCHOR", "SEMANTIC", "INFERRED"]]:
-    """Purely compute per-rule verification tiers without mutating `asset`."""
+    """Purely compute per-rule verification tiers without mutating `fact_ir`."""
     verdict_map = {(v.rule_id or "").strip().upper(): v.verdict for v in (sem.verdicts if sem else ())}
     tiers: Dict[str, Literal["ANCHOR", "SEMANTIC", "INFERRED"]] = {}
-    for idx, rule in enumerate(asset.business_rules, 1):
+    for idx, rule in enumerate(fact_ir.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
         if (rule.anchor and rule.anchor.grounding == "inferred") or "契约推演" in (rule.code_anchor or ""):
             tiers[rid] = "INFERRED"
@@ -57,21 +57,21 @@ def compute_verification_tiers(
     return tiers
 
 
-def apply_verification_tiers(asset: FeatureAsset, sem: Optional[SemanticVerificationResult]) -> None:
-    """Apply computed verification tiers onto `asset.business_rules` in place."""
-    tiers = compute_verification_tiers(asset, sem)
-    for idx, rule in enumerate(asset.business_rules, 1):
+def apply_verification_tiers(fact_ir: FeatureFactIR, sem: Optional[SemanticVerificationResult]) -> None:
+    """Apply computed verification tiers onto `fact_ir.business_rules` in place."""
+    tiers = compute_verification_tiers(fact_ir, sem)
+    for idx, rule in enumerate(fact_ir.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip().upper()
         rule.verification_tier = tiers.get(rid, "ANCHOR")
 
 
 def _has_unread_missing_button_source(
-    asset: FeatureAsset,
+    fact_ir: FeatureFactIR,
     actions: Sequence[TaskAction],
     ledger: SourceLedger,
 ) -> bool:
     """Return True when any missing local UI button points to a `(file, line)` not yet observed in `ledger`."""
-    for act in find_missing_ui_actions(asset, actions):
+    for act in find_missing_ui_actions(fact_ir, actions):
         if act.origin != "local" or not act.file or act.line <= 0:
             continue
         matched = ledger.match(act.file)
@@ -102,9 +102,9 @@ class VerificationGate:
         self.loaded_rules = list(loaded_rules) if loaded_rules is not None else None
         self.budget_profile = budget_profile
 
-    def evaluate_srs(
+    def evaluate_fact_ir(
         self,
-        asset: FeatureAsset,
+        fact_ir: FeatureFactIR,
         payload: AnalyzePayload,
         ledger: SourceLedger,
         *,
@@ -118,23 +118,22 @@ class VerificationGate:
         recheck_body: bool = True,
         loaded_rules: Optional[Sequence[ProjectRule]] = None,
     ) -> Tuple[GateResult, Optional[SemanticVerificationResult]]:
-        """Evaluate Stage-1 SRS draft against Tier-1 Critic and Tier-2 SemanticVerifier (never mutates `asset`)."""
-        rep = verify_asset(
-            asset,
+        """Evaluate Stage-1 Fact IR draft against Tier-1 Critic and Tier-2 SemanticVerifier (never mutates `fact_ir`)."""
+        rep = verify_fact_ir(
+            fact_ir,
             ledger,
             payload=payload,
             slices=slices,
             unresolved_dict_codes=unresolved_dict_codes,
             known_roles=known_roles,
             source_corpus=source_corpus,
-            require_test_cases=False,
         )
         sem: Optional[SemanticVerificationResult] = None
         if rep.passed and self.semantic_critic != "off":
             eff_rules = loaded_rules if loaded_rules is not None else self.loaded_rules
             comp_path = payload.primary_file or (payload.files[0].path if payload.files else "")
             sem = SemanticEvidenceVerifier.verify(
-                asset,
+                fact_ir,
                 ledger,
                 self.verifier_provider,
                 mode=self.semantic_critic,
@@ -152,7 +151,7 @@ class VerificationGate:
         active_sem = sem if sem is not None else previous_sem
         rec = {
             "turn": turn_no,
-            "stage": "STAGE1_SRS",
+            "stage": "STAGE1_FACT",
             "passed": rep.passed,
             "grounding_score": rep.grounding_score,
             "semantic_verified_ratio": active_sem.verified_ratio if active_sem else None,
@@ -165,7 +164,7 @@ class VerificationGate:
 
         has_code_gap = any(f.severity == "ISSUE" and f.code in CODE_DISCOVERY_CODES for f in rep.findings)
         if not has_code_gap and any(f.severity == "ISSUE" and f.code == "MISSING_UI_BUTTON" for f in rep.findings):
-            has_code_gap = _has_unread_missing_button_source(asset, payload.mandatory_actions, ledger)
+            has_code_gap = _has_unread_missing_button_source(fact_ir, payload.mandatory_actions, ledger)
         has_sem_issue = any(
             f.severity == "ISSUE" and f.code in ("SEMANTIC_CONTRADICTION", "SEMANTIC_BODY_CONTRADICTION")
             for f in rep.findings
@@ -184,16 +183,16 @@ class VerificationGate:
                 "\n\n#### [未证实子句缺口]\n"
                 + "\n".join(f"- {k}: {'; '.join(v)}" for k, v in list(sem.unverifiable_clauses.items())[:5])
             )
-        if asset.business_rules:
+        if fact_ir.business_rules:
             if need_tools:
                 fb += (
                     "\n\n【补查后增量修正】请先调用工具补齐缺失文件/行号源码（尽量单轮并行批量调用），"
-                    "然后仅返回需要修改或删除的局部补丁 JSON（upsert_business_rules / remove_rule_ids / upsert_sub_use_cases）。"
+                    "然后仅返回需要修改或删除的局部补丁 JSON（upsert_business_rules / remove_rule_ids / upsert_fact_scopes / remove_scope_names）。"
                 )
             else:
                 fb += (
                     "\n\n【增量修正模式】请只返回需要修改或删除的局部补丁 JSON"
-                    "（upsert_business_rules / remove_rule_ids / upsert_sub_use_cases），严禁重复输出未改动的条目。"
+                    "（upsert_business_rules / remove_rule_ids / upsert_fact_scopes / remove_scope_names），严禁重复输出未改动的条目。"
                 )
 
         if self.budget_profile is not None:
@@ -215,6 +214,16 @@ class VerificationGate:
             ),
             active_sem,
         )
+
+    @staticmethod
+    def evaluate_rendered_srs(
+        rendered: SrsRenderOutput,
+        fact_ir: FeatureFactIR,
+        *,
+        mandatory_actions: Sequence[TaskAction] = (),
+    ) -> List[CriticFinding]:
+        """Strictly read-only 0-LLM Stage-2 RenderSrsTask conservation gate."""
+        return verify_rendered_srs(rendered, fact_ir, mandatory_actions=mandatory_actions)
 
     @staticmethod
     def evaluate_cases(asset: FeatureAsset) -> List[CriticFinding]:

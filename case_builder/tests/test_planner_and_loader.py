@@ -13,7 +13,7 @@ from case_builder.context_loader import TaskContextLoader
 from case_builder.entities import TableSchemaEntity
 from case_builder.manifest import FeatureSpec, ManifestV3, ScopeSpec
 from case_builder.planner import TaskPlanner
-from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, ResolvedTarget, TaskSpec
+from case_builder.tasks import AnalyzePayload, FeatureDagPlan, ReducePayload, RenderSrsPayload, ResolvedTarget, TaskSpec
 from case_builder.workspace import BackendSlice, CallTreeNode, GraphStore, ISchemaExtractor, RepoIndex
 
 
@@ -133,6 +133,11 @@ def test_planner_zero_read_light_merge_overloaded_split_and_content_hash(tmp_pat
     p_light, p_heavy = planner.plan_manifest(manifest, hash_mode="stat")
 
     assert p_light.is_light_page is True and len(p_light.analyze_tasks) == 1 and len(p_light.testcase_tasks) == 1
+    assert p_light.render_srs_task.kind == "render_srs" and p_light.render_srs_task.deps == [p_light.reduce_task.task_id]
+    p_light_fc = planner.plan_feature(manifest.features[0], include_flowchart=True, hash_mode="stat")
+    assert p_light_fc.render_srs_task.input_hash != p_light.render_srs_task.input_hash
+    assert p_light_fc.analyze_tasks[0].input_hash == p_light.analyze_tasks[0].input_hash
+    assert p_light_fc.testcase_tasks[0].input_hash == p_light.testcase_tasks[0].input_hash
     assert len(p_heavy.analyze_tasks) == 2
     by_primary = {t.analyze.is_primary_ui: t for t in p_heavy.analyze_tasks}
     assert by_primary[True].analyze.est_backend_tokens == 120
@@ -154,6 +159,7 @@ def test_planner_zero_read_light_merge_overloaded_split_and_content_hash(tmp_pat
         FeatureDagPlan(
             feature_id="bad", title="Bad", analyze_tasks=[],
             reduce_task=TaskSpec(task_id="bad::reduce", feature_id="bad", kind="reduce", input_hash="h", reduce=ReducePayload(feature_id="bad", feature_title="Bad")),
+            render_srs_task=TaskSpec(task_id="bad::render_srs", feature_id="bad", kind="render_srs", deps=["bad::reduce"], input_hash="hr", render_srs=RenderSrsPayload(feature_id="bad", feature_title="Bad", reduce_task_id="bad::reduce")),
         )
 
     # Content hash invalidates only the edited feature

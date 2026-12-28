@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..budget import ModelBudgetProfile, est_tokens, truncate_to_token_budget
 from ..context.rules import ProjectRule, format_rules_prompt, load_rules, match_rules
-from ..entities import CodeAnchor, FeatureAsset
+from ..entities import CodeAnchor, FeatureFactIR
 from ..llm.provider import GatewayRequestError, IModelProvider, llm_call_stage
 from ..llm.schema import parse_model_list_resilient
 from ..utils import LLMBaseModel
@@ -64,13 +64,13 @@ class SemanticVerificationResult(BaseModel):
 
 
 SEMANTIC_VERIFIER_SYSTEM_PROMPT = """你是一个独立、冷酷的代码实证审计裁判。
-你的唯一任务是：逐条核对输入 JSON 中 `rules` 的 `description` 是否被对应 `code_excerpt` 源码片段**在语义上支持**，并检查 `srs_claims` 正文是否存在**明确的代码矛盾**。
+你的唯一任务是：逐条核对输入 JSON 中 `rules` 的 `description` 是否被对应 `code_excerpt` 源码片段**在语义上支持**，并检查 `fact_claims` 事实摘要是否存在**明确的代码矛盾**。
 
 【重点核查项】
 1. **数值边界与开闭区间**：例如 `length() > 200` 抛异常表示上限 200 而非 201；严禁混淆 `>` 与 `>=`、`<` 与 `<=`。
 2. **逻辑方向与取反**：注意 `!`、`!=`、`else`、放行 vs 拦截、启用 vs 禁用条件是否写反。
 3. **必填、权限、枚举与异常处理**：核查必填条件、权限码、状态值与异常提示是否与源码一致。
-4. **正文一致性（若输入含 `srs_claims`）**：结合 `supplemental_context` 与源码切片，**仅当**正文与已展示源码存在明确相反的直接冲突时，输出 `rule_id="SRS_BODY"`、`verdict="CONTRADICTED"`；注意单批次 `rules` 仅包含当前页部分切片，**切片中未见到某按钮/字段实现时严禁按缺失判 `SRS_BODY` 矛盾**（不要输出无冲突的 SRS_BODY 条目）。
+4. **事实摘要一致性（若输入含 `fact_claims`）**：结合 `supplemental_context` 与源码切片，**仅当**事实摘要与已展示源码存在明确相反的直接冲突时，输出 `rule_id="SRS_BODY"`、`verdict="CONTRADICTED"`；注意单批次 `rules` 仅包含当前页部分切片，**切片中未见到某按钮/字段实现时严禁按缺失判 `SRS_BODY` 矛盾**（不要输出无冲突的 SRS_BODY 条目）。
 5. **证据区间诚实性（区分“直接冲突”与“缺失证伪”）**：
    - **直接冲突**：展示片段中存在明确反向逻辑时，**必须判 `CONTRADICTED`**；
    - **缺失证伪**：仅当需要断言“代码未实现/未配置某能力”，且 `unobserved_spans` 显示文件存在未观察区间时，严禁按“未见到即不存在”判 `CONTRADICTED`，须判 `UNVERIFIABLE`。
@@ -153,9 +153,9 @@ class SemanticEvidenceVerifier:
         return merged
 
     @classmethod
-    def extract_items(cls, asset: FeatureAsset, ledger: SourceLedger, *, radius: int = 8, max_lines: int = 60) -> List[RuleEvidenceItem]:
+    def extract_items(cls, fact_ir: FeatureFactIR, ledger: SourceLedger, *, radius: int = 8, max_lines: int = 60) -> List[RuleEvidenceItem]:
         items: List[RuleEvidenceItem] = []
-        for idx, rule in enumerate(asset.business_rules, 1):
+        for idx, rule in enumerate(fact_ir.business_rules, 1):
             refs = [r for r in CodeAnchor.references(rule.code_anchor or "") if r.file and r.grounding != "inferred"]
             if not refs and rule.anchor and rule.anchor.file and rule.anchor.grounding != "inferred":
                 refs = [rule.anchor]
@@ -180,15 +180,21 @@ class SemanticEvidenceVerifier:
         return items
 
     @staticmethod
-    def _extract_srs_claims(asset: FeatureAsset, max_tokens: int = 900) -> List[Dict[str, Any]]:
+    def _extract_fact_claims(fact_ir: FeatureFactIR, max_tokens: int = 900) -> List[Dict[str, Any]]:
         claims: List[Dict[str, Any]] = []
         used = 0
-        for uc in asset.sub_use_cases[:6]:
-            item = {"use_case_name": uc.use_case_name, "scene_type": uc.scene_type, "case_business_rules": uc.case_business_rules[:600]}
-            if uc.form_fields:
-                item["form_fields"] = [f"{f.label}: {f.business_rule}" for f in uc.form_fields[:8] if f.business_rule]
-            if uc.buttons:
-                item["buttons"] = [f"{b.name}: {b.logic}" for b in uc.buttons[:6] if b.logic]
+        for sc in fact_ir.fact_scopes[:8]:
+            item: Dict[str, Any] = {
+                "scope_name": sc.scope_name,
+                "scene_type": sc.scene_type,
+                "fact_notes": sc.fact_notes[:500],
+            }
+            if sc.summary_steps:
+                item["summary_steps"] = [s[:160] for s in sc.summary_steps[:6] if s]
+            if sc.form_fields:
+                item["form_fields"] = [f"{f.label}: {f.business_rule}" for f in sc.form_fields[:8] if f.business_rule]
+            if sc.buttons:
+                item["buttons"] = [f"{b.name}: {b.logic}" for b in sc.buttons[:6] if b.logic]
             btok = est_tokens(json.dumps(item, ensure_ascii=False))
             if used + btok > max_tokens and claims:
                 break
@@ -248,7 +254,7 @@ class SemanticEvidenceVerifier:
     @classmethod
     def verify(
         cls,
-        asset: FeatureAsset,
+        fact_ir: FeatureFactIR,
         ledger: SourceLedger,
         provider: Optional[IModelProvider],
         *,
@@ -268,7 +274,7 @@ class SemanticEvidenceVerifier:
         if eff_mode == "off" or provider is None:
             return res
 
-        items = cls.extract_items(asset, ledger)
+        items = cls.extract_items(fact_ir, ledger)
         if not items:
             return res
 
@@ -297,19 +303,19 @@ class SemanticEvidenceVerifier:
         )
         judge_rules_block = format_rules_prompt(judge_rules, role="judge")
         res.applied_judge_rules = [r.id for r in judge_rules]
-        srs_claims = cls._extract_srs_claims(asset) if need_body_check else []
+        fact_claims = cls._extract_fact_claims(fact_ir) if need_body_check else []
         rule_batches = (
             cls._pack_batches(items_to_check, max_rules=batch_max_rules, max_tokens=batch_max_tokens)
             if items_to_check else []
         )
         batch0_covers_all = bool(rule_batches and len(rule_batches) == 1 and len(rule_batches[0]) == len(items))
         tasks: List[Tuple[str, List[RuleEvidenceItem], bool, bool]] = []
-        if srs_claims and batch0_covers_all:
+        if fact_claims and batch0_covers_all:
             tasks.append(("1/1", rule_batches[0], False, True))
         else:
             for b_idx, batch in enumerate(rule_batches):
                 tasks.append((f"{b_idx + 1}/{len(rule_batches)}", batch, False, False))
-            if srs_claims:
+            if fact_claims:
                 body_refs = cls._select_body_reference_items(items, max_tokens=batch_max_tokens)
                 if body_refs:
                     tasks.append(("body", body_refs, True, True))
@@ -343,8 +349,8 @@ class SemanticEvidenceVerifier:
                 ]
             if unobs := cls._unobserved_spans_for_items(batch, ledger):
                 payload["unobserved_spans"] = unobs
-            if include_body and srs_claims:
-                payload["srs_claims"] = srs_claims
+            if include_body and fact_claims:
+                payload["fact_claims"] = fact_claims
                 if supplemental_context:
                     payload["supplemental_context"] = truncate_to_token_budget(supplemental_context, 900)[0]
             user_prompt = json.dumps(payload, ensure_ascii=False)
@@ -382,7 +388,7 @@ class SemanticEvidenceVerifier:
                     if effort is None:
                         logger.warning("[SemanticVerifier] 批次 %s 首轮异常，自动降思考重试: %s", label, exc)
 
-            if include_body and not body_only and srs_claims:
+            if include_body and not body_only and fact_claims:
                 rv, rf = _execute_resilient(f"{label}:rules", batch, body_only=False, include_body=False)
                 bv, bf = _execute_resilient(
                     f"{label}:body", cls._select_body_reference_items(items, max_tokens=batch_max_tokens), body_only=True, include_body=True

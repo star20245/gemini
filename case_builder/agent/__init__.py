@@ -1,5 +1,13 @@
 """v5 Task-First Agent runtime: SourceLedger, Toolkit, Critic, SemanticVerifier, VerificationGate, AgentLoop, and stateless Task executors."""
-from .critic import CriticFinding, CriticReport, run_rule_lint, verify_asset, verify_test_cases
+from .critic import (
+    CriticFinding,
+    CriticReport,
+    collect_required_render_buttons,
+    run_rule_lint,
+    verify_fact_ir,
+    verify_rendered_srs,
+    verify_test_cases,
+)
 from .executors import (
     TaskExecutionRuntime,
     assemble_final_feature_asset,
@@ -10,6 +18,7 @@ from .executors import (
     rewrite_br_refs_recursive,
     run_analyze,
     run_reduce,
+    run_render_srs,
     run_testcase,
 )
 from .gate import VerificationGate, apply_verification_tiers, compute_verification_tiers, extract_issue_signatures
@@ -38,6 +47,7 @@ __all__ = [
     "apply_verification_tiers",
     "assemble_final_feature_asset",
     "build_task_executor",
+    "collect_required_render_buttons",
     "compute_case_budget",
     "compute_verification_tiers",
     "deduplicate_tables",
@@ -47,8 +57,10 @@ __all__ = [
     "rewrite_br_refs_recursive",
     "run_analyze",
     "run_reduce",
+    "run_render_srs",
     "run_rule_lint",
     "run_testcase",
-    "verify_asset",
+    "verify_fact_ir",
+    "verify_rendered_srs",
     "verify_test_cases",
 ]

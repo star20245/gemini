@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from .utils import LLMBaseModel, norm_rel_path
 
-TaskKind = Literal["analyze", "reduce", "testcase"]
+TaskKind = Literal["analyze", "reduce", "render_srs", "testcase"]
 TaskStatus = Literal["pending", "running", "passed", "failed", "skipped", "cached"]
 TargetKind = Literal["route", "symbol", "external"]
 TargetSource = Literal["codegraph", "manifest"]
@@ -161,6 +161,17 @@ class ReducePayload(LLMBaseModel):
     all_targets: List[ResolvedTarget] = Field(default_factory=list)
 
 
+class RenderSrsPayload(LLMBaseModel):
+    """Immutable input payload for one post-reduce `RenderSrsTask` target compilation node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feature_id: str
+    feature_title: str
+    reduce_task_id: str
+    include_flowchart: bool = Field(default=False)
+
+
 class TestCasePayload(LLMBaseModel):
     """Immutable input payload for one post-reduce `TestCaseTask` shard."""
 
@@ -190,11 +201,17 @@ class TaskSpec(LLMBaseModel):
     est_tokens: int = Field(default=0, ge=0)
     analyze: Optional[AnalyzePayload] = Field(default=None)
     reduce: Optional[ReducePayload] = Field(default=None)
+    render_srs: Optional[RenderSrsPayload] = Field(default=None)
     testcase: Optional[TestCasePayload] = Field(default=None)
 
     @model_validator(mode="after")
     def _validate_payload_binding(self) -> "TaskSpec":
-        expected = {"analyze": self.analyze, "reduce": self.reduce, "testcase": self.testcase}
+        expected = {
+            "analyze": self.analyze,
+            "reduce": self.reduce,
+            "render_srs": self.render_srs,
+            "testcase": self.testcase,
+        }
         if expected[self.kind] is None:
             raise ValueError(f"TaskSpec `{self.task_id}` (kind={self.kind}) 缺少对应的 {self.kind} payload")
         return self
@@ -219,7 +236,7 @@ class TaskResult(LLMBaseModel):
 
 
 class FeatureDagPlan(LLMBaseModel):
-    """Standard 3-tier sub-DAG (`AnalyzeTask[] -> ReduceTask -> TestCaseTask[]`) for one Feature."""
+    """Standard 3-tier sub-DAG (`AnalyzeTask[] -> ReduceTask -> RenderSrsTask || TestCaseTask[]`) for one Feature."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -228,6 +245,7 @@ class FeatureDagPlan(LLMBaseModel):
     module: str = Field(default="")
     analyze_tasks: List[TaskSpec] = Field(default_factory=list)
     reduce_task: TaskSpec
+    render_srs_task: TaskSpec
     testcase_tasks: List[TaskSpec] = Field(default_factory=list)
     est_frontend_tokens: int = Field(default=0, ge=0)
     est_backend_tokens: int = Field(default=0, ge=0)
@@ -240,7 +258,7 @@ class FeatureDagPlan(LLMBaseModel):
         return self
 
     def all_tasks(self) -> List[TaskSpec]:
-        return [*self.analyze_tasks, self.reduce_task, *self.testcase_tasks]
+        return [*self.analyze_tasks, self.reduce_task, self.render_srs_task, *self.testcase_tasks]
 
     @property
     def is_light_page(self) -> bool:
@@ -252,6 +270,7 @@ __all__ = [
     "AnalyzePayload",
     "FeatureDagPlan",
     "ReducePayload",
+    "RenderSrsPayload",
     "ResolvedTarget",
     "TargetKind",
     "TargetSource",

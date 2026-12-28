@@ -1,18 +1,20 @@
-"""Tier-1 deterministic Critic gate + 3 language-agnostic rule-alignment lint checks (pure v5 contracts)."""
+"""Tier-1 deterministic Critic gate for Fact IR + 0-LLM conservation gate for RenderSrsTask + Stage-2 test case gate."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset
+from ..entities import CRITIC_GATE_VERSION, CodeAnchor, FeatureAsset, FeatureFactIR, SrsRenderOutput
 from ..languages import BACKEND_LINE_REF_PATTERN
 from ..tasks import AnalyzePayload, TaskAction
 from ..workspace import BackendSlice
 from .ledger import SourceLedger
 
 IMPLICIT_DIALOG_BUTTONS: frozenset[str] = frozenset({"确定", "确认", "取消", "关闭", "知道了", "我知道了"})
+VALID_SCENE_TYPES: frozenset[str] = frozenset({"LIST", "FORM", "CUSTOM_PAGE", "BACKGROUND"})
 MAX_ACTIVE_UI_BUTTONS: int = 80
 WRITE_ENDPOINT_STEMS: frozenset[str] = frozenset({
     "save", "create", "add", "update", "edit", "delete", "remove", "submit",
@@ -24,6 +26,10 @@ PSEUDO_INPUT_RE = re.compile(
     re.I,
 )
 HALLUCINATED_ENUM_RE = re.compile(r"(?:如|例如|包括|可选值|枚举值|选项)\s*[：:]\s*[^，。；\n]{2,}")
+INTERNAL_JARGON_RE = re.compile(
+    r"(?:兄弟任务|本轮展示|源码切片|当前切片|本切片|该切片|切片未体现|切片未包含|切片边界|"
+    r"切片中未体现|切片中未包含|所示前后端代码|所示代码中|AnalyzeTask|ReduceTask|RenderSrsTask|TestCaseTask)"
+)
 GENERIC_ACTOR_HINTS = (
     "已登录用户", "登录用户", "匿名", "免登录", "访客", "所有用户", "普通用户",
     "权限管理动态配置", "访问权限", "系统", "定时任务", "后台任务", "调用方", "外部应用", "第三方",
@@ -41,12 +47,13 @@ _CONST_BLACKLIST = frozenset({
 })
 _PAREN_SUFFIX_RE = re.compile(r"[（(][^（）()]*[）)]$")
 _PLACEHOLDERS = frozenset({"-", "--", "---", "—", "n/a", "na", "null", "none", "暂无", "待补充"})
+_BR_REF_RE = re.compile(r"\bBR_[A-Za-z0-9_]+\b", re.IGNORECASE)
 
 
 class CriticFinding(BaseModel):
     code: str
     severity: str = "ISSUE"  # ISSUE | WARNING
-    stage: str = "STAGE1_SRS"  # STAGE1_SRS | STAGE2_CASES
+    stage: str = "STAGE1_FACT"  # STAGE1_FACT | STAGE2_RENDER_SRS | STAGE2_CASES
     message: str
 
 
@@ -79,16 +86,16 @@ class CriticReport(BaseModel):
             self.grounding_score = round(max(0.0, self.grounding_score - 0.15 * added_issues), 4)
 
 
-def run_rule_lint(asset: FeatureAsset, ledger: SourceLedger) -> Tuple[List[CriticFinding], Dict[str, Any]]:
+def run_rule_lint(fact_ir: FeatureFactIR, ledger: SourceLedger) -> Tuple[List[CriticFinding], Dict[str, Any]]:
     """Three language-agnostic alignment lint checks (always WARNING, never hard block)."""
     findings: List[CriticFinding] = []
     by_code: Dict[str, List[str]] = {}
 
     def _warn(code: str, rid: str, msg: str) -> None:
         by_code.setdefault(code, []).append(rid)
-        findings.append(CriticFinding(code=code, severity="WARNING", stage="STAGE1_SRS", message=msg))
+        findings.append(CriticFinding(code=code, severity="WARNING", stage="STAGE1_FACT", message=msg))
 
-    for idx, rule in enumerate(asset.business_rules, 1):
+    for idx, rule in enumerate(fact_ir.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip()
         desc = (rule.description or "").strip()
         if not desc:
@@ -146,8 +153,7 @@ def _btn_matches(expected: str, actual_norms: Sequence[str]) -> bool:
     return False
 
 
-def find_missing_ui_actions(asset: FeatureAsset, actions: Sequence[TaskAction]) -> List[TaskAction]:
-    """Return statically confirmed unconditional active `TaskAction` items missing from asset buttons."""
+def _filter_unconditional_active_actions(actions: Sequence[TaskAction]) -> List[TaskAction]:
     required: List[TaskAction] = []
     seen: Set[str] = set()
     for a in actions:
@@ -158,15 +164,21 @@ def find_missing_ui_actions(asset: FeatureAsset, actions: Sequence[TaskAction]) 
             continue
         seen.add(rn)
         required.append(a)
-    if not (0 < len(required) <= MAX_ACTIVE_UI_BUTTONS):
+    return required if (0 < len(required) <= MAX_ACTIVE_UI_BUTTONS) else []
+
+
+def find_missing_ui_actions(fact_ir: FeatureFactIR, actions: Sequence[TaskAction]) -> List[TaskAction]:
+    """Return statically confirmed unconditional active `TaskAction` items missing from `fact_ir.fact_scopes`."""
+    required = _filter_unconditional_active_actions(actions)
+    if not required:
         return []
-    output_norms = [_norm_btn(b.name) for uc in asset.sub_use_cases for b in (uc.buttons or []) if (b.name or "").strip()]
+    output_norms = [_norm_btn(b.name) for sc in fact_ir.fact_scopes for b in (sc.buttons or []) if (b.name or "").strip()]
     return [a for a in required if not _btn_matches(a.name, output_norms)]
 
 
-def check_missing_ui_buttons(asset: FeatureAsset, actions: Sequence[TaskAction]) -> List[CriticFinding]:
-    """Enforce coverage of statically confirmed unconditional active `TaskAction` items."""
-    missing = find_missing_ui_actions(asset, actions)
+def check_missing_ui_buttons(fact_ir: FeatureFactIR, actions: Sequence[TaskAction]) -> List[CriticFinding]:
+    """Enforce coverage of statically confirmed unconditional active `TaskAction` items on `FeatureFactIR`."""
+    missing = find_missing_ui_actions(fact_ir, actions)
     if not missing:
         return []
 
@@ -178,8 +190,126 @@ def check_missing_ui_buttons(asset: FeatureAsset, actions: Sequence[TaskAction])
     desc = "、".join(_fmt(a) for a in missing[:8])
     return [CriticFinding(
         code="MISSING_UI_BUTTON",
-        message=f"源码可见操作按钮遗漏，未出现在任何子用例的 `buttons` 表中: {desc}。请按源码文案补齐至对应子用例的 `buttons`。",
+        message=f"源码可见操作按钮遗漏，未出现在任何 `fact_scopes` 的 `buttons` 表中: {desc}。请按源码文案补齐至对应 `fact_scopes[].buttons`。",
     )]
+
+
+def collect_required_render_buttons(
+    fact_ir: FeatureFactIR,
+    mandatory_actions: Sequence[TaskAction] = (),
+) -> List[str]:
+    """Build deterministic deduplicated button list that `RenderSrsTask` must conserve verbatim."""
+    ordered: List[str] = []
+    seen: Set[str] = set()
+    for sc in fact_ir.fact_scopes:
+        for b in sc.buttons or ():
+            name = (b.name or "").strip()
+            nk = _norm_btn(name)
+            if name and nk and nk not in seen:
+                seen.add(nk)
+                ordered.append(name)
+    for act in _filter_unconditional_active_actions(mandatory_actions):
+        nk = _norm_btn(act.name)
+        if nk not in seen:
+            seen.add(nk)
+            ordered.append(act.name.strip())
+    return ordered
+
+
+def verify_rendered_srs(
+    rendered: SrsRenderOutput,
+    fact_ir: FeatureFactIR,
+    *,
+    mandatory_actions: Sequence[TaskAction] = (),
+) -> List[CriticFinding]:
+    """0-LLM 5-rule conservation gate for `RenderSrsTask` (buttons, BR_xxx, scene_type, jargon, structural hygiene)."""
+    findings: List[CriticFinding] = []
+    stage = "STAGE2_RENDER_SRS"
+
+    if not rendered.sub_use_cases and (fact_ir.fact_scopes or fact_ir.business_rules):
+        findings.append(CriticFinding(code="RENDER_EMPTY_USE_CASES", stage=stage, message="渲染后的 sub_use_cases 为空，必须输出完整的功能用例。"))
+        return findings
+
+    # 1. Structural hygiene & scene_type validity
+    rendered_scene_types: Set[str] = set()
+    for uc in rendered.sub_use_cases:
+        st = (uc.scene_type or "").strip().upper()
+        if st not in VALID_SCENE_TYPES:
+            findings.append(CriticFinding(
+                code="RENDER_INVALID_SCENE_TYPE",
+                stage=stage,
+                message=f"子用例 `{uc.use_case_name}` 的 `scene_type={uc.scene_type!r}` 非法，仅允许 LIST | FORM | CUSTOM_PAGE | BACKGROUND。",
+            ))
+        else:
+            rendered_scene_types.add(st)
+
+        for fname, fval in (("description(描述)", uc.description), ("post_condition(后置条件)", uc.post_condition), ("actors(参与者)", uc.actors)):
+            if (fval or "").strip().lower() in _PLACEHOLDERS:
+                findings.append(CriticFinding(
+                    code="RENDER_EMPTY_FIELD",
+                    stage=stage,
+                    message=f"子用例 `{uc.use_case_name}` 的 `{fname}` 为无效占位符 `{fval!r}`，请补全真实业务语义。",
+                ))
+
+        if (
+            uc.flow_steps
+            and st != "BACKGROUND"
+            and not (uc.buttons or uc.form_fields or uc.list_columns or uc.page_elements or (uc.case_business_rules or "").strip())
+        ):
+            findings.append(CriticFinding(
+                code="RENDER_EMPTY_STRUCTURE",
+                stage=stage,
+                message=f"子用例 `{uc.use_case_name}` 缺失结构化详情（`buttons` / `case_business_rules` / `page_elements` / `form_fields` / `list_columns` 全为空）。",
+            ))
+
+    # 2. scene_type non-degradation (e.g., LIST must never silently degrade to FORM)
+    ir_scene_types = {
+        (sc.scene_type or "").strip().upper()
+        for sc in fact_ir.fact_scopes
+        if (sc.scene_type or "").strip().upper() in VALID_SCENE_TYPES
+    }
+    for protected_st in ("LIST", "BACKGROUND", "CUSTOM_PAGE"):
+        if protected_st in ir_scene_types and protected_st not in rendered_scene_types:
+            findings.append(CriticFinding(
+                code="RENDER_SCENE_TYPE_DEGRADED",
+                stage=stage,
+                message=f"Fact IR 包含 `{protected_st}` 场景，但渲染结果缺少 `{protected_st}` 类型子用例（禁止退化为默认 `FORM`）。",
+            ))
+
+    # 3. 100% UI button conservation
+    required_buttons = collect_required_render_buttons(fact_ir, mandatory_actions)
+    if required_buttons:
+        out_norms = [_norm_btn(b.name) for uc in rendered.sub_use_cases for b in (uc.buttons or []) if (b.name or "").strip()]
+        missing = [btn for btn in required_buttons if not _btn_matches(btn, out_norms)]
+        if missing:
+            findings.append(CriticFinding(
+                code="RENDER_MISSING_BUTTON",
+                stage=stage,
+                message=f"渲染正文遗漏或改写了 Fact IR 中的业务按钮: {'、'.join(f'「{b}」' for b in missing[:8])}。请按原样名称补回对应子用例的 `buttons` 表。",
+            ))
+
+    # 4. Zero hallucinated BR_xxx citations
+    body_blob = "\n".join([rendered.summary or "", json.dumps([u.model_dump() for u in rendered.sub_use_cases], ensure_ascii=False)])
+    valid_br_ids = {(r.rule_id or "").strip().upper() for r in fact_ir.business_rules if (r.rule_id or "").strip()}
+    cited_brs = list(dict.fromkeys(m.upper() for m in _BR_REF_RE.findall(body_blob)))
+    invalid_brs = [rid for rid in cited_brs if rid not in valid_br_ids]
+    if invalid_brs:
+        findings.append(CriticFinding(
+            code="RENDER_INVALID_BR_REF",
+            stage=stage,
+            message=f"渲染正文引用了 Fact IR 中不存在的规则编号: {', '.join(invalid_brs[:8])}。",
+        ))
+
+    # 5. Zero internal scheduling jargon
+    jargon_hits = list(dict.fromkeys(INTERNAL_JARGON_RE.findall(body_blob)))
+    if jargon_hits:
+        findings.append(CriticFinding(
+            code="RENDER_INTERNAL_JARGON",
+            stage=stage,
+            message=f"渲染正文包含内部任务调度词: {', '.join(jargon_hits[:6])}。请改写为面向产品与业务的自然表述。",
+        ))
+
+    return findings
 
 
 def verify_test_cases(asset: FeatureAsset) -> List[CriticFinding]:
@@ -198,8 +328,8 @@ def verify_test_cases(asset: FeatureAsset) -> List[CriticFinding]:
     return findings
 
 
-def verify_asset(
-    asset: FeatureAsset,
+def verify_fact_ir(
+    fact_ir: FeatureFactIR,
     ledger: SourceLedger,
     *,
     payload: Optional[AnalyzePayload] = None,
@@ -207,49 +337,57 @@ def verify_asset(
     unresolved_dict_codes: Sequence[str] = (),
     known_roles: Sequence[str] = (),
     source_corpus: str = "",
-    require_test_cases: bool = False,
 ) -> CriticReport:
-    """Run deterministic Tier-1 grounding, contract, and anti-hallucination checks against pure v5 `AnalyzePayload`."""
+    """Run deterministic Tier-1 grounding, contract, and anti-hallucination checks against pure v5 `FeatureFactIR`."""
     findings: List[CriticFinding] = []
 
     # 1. Core non-empty & structural checks
-    if not asset.sub_use_cases and not asset.business_rules:
-        findings.append(CriticFinding(code="EMPTY_CORE", message="既未提取到 sub_use_cases 也未提取到 business_rules。"))
-    if not asset.business_rules:
+    if not fact_ir.fact_scopes and not fact_ir.business_rules:
+        findings.append(CriticFinding(code="EMPTY_CORE", message="既未提取到 fact_scopes 也未提取到 business_rules。"))
+    if not fact_ir.business_rules:
         findings.append(CriticFinding(code="EMPTY_RULES", message="business_rules 为空，必须提炼可实证的业务规则。"))
-    if require_test_cases or asset.test_cases:
-        findings.extend(verify_test_cases(asset))
 
-    rule_ids = {(r.rule_id or "").strip().upper() for r in asset.business_rules if (r.rule_id or "").strip()}
-    for uc in asset.sub_use_cases:
-        for fname, fval in (("description(描述)", uc.description), ("post_condition(后置条件)", uc.post_condition), ("actors(参与者)", uc.actors)):
-            if (fval or "").strip().lower() in _PLACEHOLDERS:
-                findings.append(CriticFinding(
-                    code="EMPTY_SUB_USE_CASE_FIELD",
-                    message=f"子用例 `{uc.use_case_name}` 的 `{fname}` 为无效占位符 `{fval!r}`，请基于源码补全真实语义。",
-                ))
+    for sc in fact_ir.fact_scopes:
+        st = (sc.scene_type or "").strip().upper()
+        if st not in VALID_SCENE_TYPES:
+            findings.append(CriticFinding(
+                code="INVALID_SCENE_TYPE",
+                message=f"事实场景 `{sc.scope_name}` 的 `scene_type={sc.scene_type!r}` 非法，仅允许 LIST | FORM | CUSTOM_PAGE | BACKGROUND。",
+            ))
+        if (sc.actors or "").strip().lower() in _PLACEHOLDERS:
+            findings.append(CriticFinding(
+                code="EMPTY_FACT_SCOPE_FIELD",
+                message=f"事实场景 `{sc.scope_name}` 的 `actors(参与者)` 为无效占位符 `{sc.actors!r}`，请补全真实语义。",
+            ))
         if (
-            uc.flow_steps
-            and (uc.scene_type or "").strip().upper() != "BACKGROUND"
-            and not (uc.buttons or uc.form_fields or uc.list_columns or uc.page_elements or (uc.case_business_rules or "").strip())
+            sc.summary_steps
+            and st != "BACKGROUND"
+            and not (sc.buttons or sc.form_fields or sc.list_columns or sc.page_elements or (sc.fact_notes or "").strip())
         ):
             findings.append(CriticFinding(
-                code="EMPTY_SUB_USE_CASE_STRUCTURE",
-                message=f"子用例 `{uc.use_case_name}` 缺失结构化详情（`buttons` / `case_business_rules` / `page_elements` / `form_fields` / `list_columns` 全为空），请补全该子用例对应的操作按钮、权限及用例级规则。",
+                code="EMPTY_FACT_SCOPE_STRUCTURE",
+                message=f"事实场景 `{sc.scope_name}` 缺失结构化详情（`buttons` / `fact_notes` / `page_elements` / `form_fields` / `list_columns` 全为空）。",
             ))
-        if rule_ids:
-            for st in uc.flow_steps:
-                bad_refs = [ref for ref in re.findall(r"\bBR_[A-Za-z0-9_]+\b", st.business_rule or "", flags=re.IGNORECASE) if ref.upper() not in rule_ids]
-                if bad_refs:
-                    findings.append(CriticFinding(
-                        code="INVALID_STEP_RULE_REF",
-                        message=f"子用例 `{uc.use_case_name}` 步骤 {st.step_no} 引用了不存在的规则编号: {', '.join(bad_refs)}。",
-                    ))
+
+    # 1b. Zero internal scheduling jargon in Fact IR contracts/rules/notes (protects Appendices A/B)
+    jargon_texts = [
+        fact_ir.summary or "",
+        *(c.purpose or "" for c in fact_ir.api_contracts),
+        *(c.error_handling or "" for c in fact_ir.api_contracts),
+        *(r.description or "" for r in fact_ir.business_rules),
+        *(sc.fact_notes or "" for sc in fact_ir.fact_scopes),
+    ]
+    ir_jargon = list(dict.fromkeys(INTERNAL_JARGON_RE.findall("\n".join(jargon_texts))))
+    if ir_jargon:
+        findings.append(CriticFinding(
+            code="INTERNAL_JARGON_LEAK",
+            message=f"Fact IR（接口用途/规则/备注）包含内部任务调度词: {', '.join(ir_jargon[:6])}。请改写为纯业务客观事实。",
+        ))
 
     # 2. Source anchor grounding & line-span verification
-    total_rules = len(asset.business_rules)
+    total_rules = len(fact_ir.business_rules)
     grounded_count = 0
-    for idx, rule in enumerate(asset.business_rules, 1):
+    for idx, rule in enumerate(fact_ir.business_rules, 1):
         rid = (rule.rule_id or f"BR_{idx:03d}").strip()
         raw_ca = (rule.code_anchor or "").strip()
         refs = CodeAnchor.references(raw_ca)
@@ -303,7 +441,7 @@ def verify_asset(
 
     # 3. External backend honesty (unmatched backend must not forge backend line anchors)
     if slices and not any(s.matched for s in slices):
-        for rule in asset.business_rules:
+        for rule in fact_ir.business_rules:
             if rule.tier == "BACKEND_SERVICE" and re.search(BACKEND_LINE_REF_PATTERN, rule.code_anchor or ""):
                 if not any(ledger.match(r.file) is not None for r in CodeAnchor.references(rule.code_anchor or "")):
                     findings.append(CriticFinding(code="FORGED_EXTERNAL_BACKEND_ANCHOR", message=f"外部未命中后端接口的规则 {rule.rule_id} 伪造了后端行号锚点 `{rule.code_anchor}`。"))
@@ -311,16 +449,16 @@ def verify_asset(
     # 4. Unresolved dictionary hallucination guard (WARNING)
     if unresolved_dict_codes:
         warned_dict_keys: Set[Tuple[str, str]] = set()
-        for uc in asset.sub_use_cases:
-            for fld in uc.form_fields:
+        for sc in fact_ir.fact_scopes:
+            for fld in sc.form_fields:
                 fld_txt = f"{fld.dict_code} {fld.business_rule}".strip()
                 for code in unresolved_dict_codes:
                     if (fld.dict_code == code or code in fld_txt) and HALLUCINATED_ENUM_RE.search(fld.business_rule or ""):
-                        k = (code, f"field:{uc.use_case_name}:{fld.label}")
+                        k = (code, f"field:{sc.scope_name}:{fld.label}")
                         if k not in warned_dict_keys:
                             warned_dict_keys.add(k)
                             findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"表单字段 `{fld.label}` 引用的字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
-        for idx, r in enumerate(asset.business_rules, 1):
+        for idx, r in enumerate(fact_ir.business_rules, 1):
             rid = (r.rule_id or f"BR_{idx:03d}").strip()
             desc = r.description or ""
             for code in unresolved_dict_codes:
@@ -333,9 +471,9 @@ def verify_asset(
     # 5. Actor grounding (WARNING, zero-hardcoding reverse corpus check including tool-read corpus)
     corpus_lower = (ledger.get_source_corpus() or source_corpus or "").lower()
     known_roles_lower = [r.strip().lower() for r in known_roles if r and r.strip()]
-    for uc in asset.sub_use_cases:
-        act = (uc.actors or "").strip()
-        if not act:
+    for sc in fact_ir.fact_scopes:
+        act = (sc.actors or "").strip()
+        if not act or act.lower() in _PLACEHOLDERS:
             continue
         cleaned = re.sub(r"[（(][^（）()]*[）)]", " ", act)
         for tok in (t.strip() for t in re.split(r"[,，、/|；;\s]+", cleaned) if t.strip()):
@@ -344,13 +482,13 @@ def verify_asset(
             tl = tok.lower()
             if any(kr in tl or tl in kr for kr in known_roles_lower) or (tl and tl in corpus_lower):
                 continue
-            findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"子用例 `{uc.use_case_name}` 提及角色 `{tok}` 未在实证角色快照或本轮源码中出现。"))
+            findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"事实场景 `{sc.scope_name}` 提及角色 `{tok}` 未在实证角色快照或本轮源码中出现。"))
             break
 
     # 6. Write targets coverage & deterministic UI button grounding directly from AnalyzePayload
     if payload is not None:
-        if payload.targets and asset.api_contracts:
-            covered_eps = {" ".join(c.endpoint.split()).lower() for c in asset.api_contracts}
+        if payload.targets and fact_ir.api_contracts:
+            covered_eps = {" ".join(c.endpoint.split()).lower() for c in fact_ir.api_contracts}
             for tgt in payload.targets:
                 stem = (tgt.path or "").strip("/").split("/")[-1].split(".")[0].lower()
                 if (tgt.is_write or stem in WRITE_ENDPOINT_STEMS) and not any(tgt.path.lower() in ep for ep in covered_eps):
@@ -359,7 +497,7 @@ def verify_asset(
         mandatory_actions = [a for a in payload.mandatory_actions if a.status == "active" and a.name]
         commented_actions = [a for a in payload.commented_actions if a.name]
         if mandatory_actions or commented_actions:
-            output_btn_names = [(b.name or "").strip() for uc in asset.sub_use_cases for b in (uc.buttons or []) if (b.name or "").strip()]
+            output_btn_names = [(b.name or "").strip() for sc in fact_ir.fact_scopes for b in (sc.buttons or []) if (b.name or "").strip()]
             output_norms = [_norm_btn(n) for n in output_btn_names]
             active_norms = [_norm_btn(a.name) for a in mandatory_actions]
 
@@ -375,7 +513,7 @@ def verify_asset(
                     ))
 
             if mandatory_actions:
-                findings.extend(check_missing_ui_buttons(asset, mandatory_actions))
+                findings.extend(check_missing_ui_buttons(fact_ir, mandatory_actions))
 
             if mandatory_actions and output_btn_names:
                 unverified = [
@@ -391,7 +529,7 @@ def verify_asset(
                     ))
 
     # 7. Language-agnostic rule lint
-    lint_findings, lint_summary = run_rule_lint(asset, ledger)
+    lint_findings, lint_summary = run_rule_lint(fact_ir, ledger)
     findings.extend(lint_findings)
 
     issues = [f.message for f in findings if f.severity == "ISSUE"]

@@ -175,12 +175,12 @@ def est_output_tokens(
     read_targets: int = 0,
     thinking_mode: bool = False,
 ) -> int:
-    """Estimate Stage-1 SRS completion tokens to guard against long-output truncation during planning."""
+    """Estimate Stage-1 FactDraft completion tokens to guard against long-output truncation during planning."""
     base = (
-        500
-        + 70 * max(0, int(active_actions or 0))
-        + 650 * max(0, int(write_targets or 0))
-        + 350 * max(0, int(read_targets or 0))
+        350
+        + 45 * max(0, int(active_actions or 0))
+        + 450 * max(0, int(write_targets or 0))
+        + 250 * max(0, int(read_targets or 0))
     )
     return math.ceil(round(base * THINKING_OUTPUT_MULTIPLIER, 9)) if thinking_mode else base
 

@@ -13,6 +13,7 @@ from .tasks import (
     AnalyzePayload,
     FeatureDagPlan,
     ReducePayload,
+    RenderSrsPayload,
     ResolvedTarget,
     TaskAction,
     TaskFileSpec,
@@ -26,8 +27,8 @@ from .workspace.models import CallTreeMeta, estimate_merged_backend_budget, merg
 from .workspace.normalizer import PathNormalizer
 from .workspace.repo_index import RepoIndex
 
-DEFAULT_PROMPT_VERSION = "v5.0"
-DEFAULT_GATE_VERSION = "5"
+DEFAULT_PROMPT_VERSION = "v5.1"
+DEFAULT_GATE_VERSION = "6"
 _EST_BYTES_PER_LINE = 42
 _WRITE_METHODS = frozenset({"PUT", "DELETE", "PATCH"})
 _WRITE_ENDPOINT_STEMS = frozenset({
@@ -417,9 +418,10 @@ class TaskPlanner:
         feature: FeatureSpec,
         *,
         include_testcases: bool = True,
+        include_flowchart: bool = False,
         hash_mode: Literal["content", "stat"] = "content",
     ) -> FeatureDagPlan:
-        """Build a deterministic 3-tier Task sub-DAG (`AnalyzeTask[] -> ReduceTask -> TestCaseTask[]`) with 0 source reads."""
+        """Build a deterministic 3-tier Task sub-DAG (`AnalyzeTask[] -> ReduceTask -> RenderSrsTask || TestCaseTask[]`) with 0 source reads."""
         widget_refs = [TaskWidgetRef(tag=w.tag, file=w.file, summary=w.summary) for w in feature.widget_refs]
         widget_files = {w.file for w in widget_refs}
         eff_perms = feature.effective_permissions()
@@ -639,6 +641,30 @@ class TaskPlanner:
             ),
         )
 
+        render_srs_est_in = max(1_800, feat_out)
+        render_srs_est_out = min(self.budget_profile.max_output_tokens, max(1_500, int(feat_out * 1.1)))
+        render_srs_task = TaskSpec(
+            task_id=f"{feature.feature_id}::render_srs",
+            feature_id=feature.feature_id,
+            kind="render_srs",
+            deps=[reduce_id],
+            input_hash=self._compute_downstream_hash(
+                "render_srs",
+                {
+                    "feature_id": feature.feature_id,
+                    "reduce_hash": reduce_hash,
+                    "include_flowchart": bool(include_flowchart),
+                },
+            ),
+            est_tokens=render_srs_est_in + render_srs_est_out,
+            render_srs=RenderSrsPayload(
+                feature_id=feature.feature_id,
+                feature_title=feature.title,
+                reduce_task_id=reduce_id,
+                include_flowchart=bool(include_flowchart),
+            ),
+        )
+
         testcase_tasks: List[TaskSpec] = []
         if include_testcases:
             total_shards = len(analyze_tasks)
@@ -665,7 +691,8 @@ class TaskPlanner:
 
         return FeatureDagPlan(
             feature_id=feature.feature_id, title=feature.title, module=feature.module,
-            analyze_tasks=analyze_tasks, reduce_task=reduce_task, testcase_tasks=testcase_tasks,
+            analyze_tasks=analyze_tasks, reduce_task=reduce_task,
+            render_srs_task=render_srs_task, testcase_tasks=testcase_tasks,
             est_frontend_tokens=feat_fe, est_backend_tokens=feat_be, est_output_tokens=feat_out,
         )
 
@@ -674,10 +701,19 @@ class TaskPlanner:
         manifest: ManifestV3,
         *,
         include_testcases: bool = True,
+        include_flowchart: bool = False,
         hash_mode: Literal["content", "stat"] = "content",
     ) -> List[FeatureDagPlan]:
         """Plan every feature in a ManifestV3 into flat 3-tier Task sub-DAGs."""
-        return [self.plan_feature(feat, include_testcases=include_testcases, hash_mode=hash_mode) for feat in manifest.features]
+        return [
+            self.plan_feature(
+                feat,
+                include_testcases=include_testcases,
+                include_flowchart=include_flowchart,
+                hash_mode=hash_mode,
+            )
+            for feat in manifest.features
+        ]
 
 
 __all__ = [
