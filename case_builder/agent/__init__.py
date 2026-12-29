@@ -10,16 +10,18 @@ from .critic import (
 )
 from .executors import (
     TaskExecutionRuntime,
-    assemble_final_feature_asset,
     build_task_executor,
     compute_case_budget,
+    run_analyze,
+    run_render_srs,
+    run_testcase,
+)
+from .reducer import (
+    assemble_final_feature_asset,
     deduplicate_tables,
     rewrite_br_refs,
     rewrite_br_refs_recursive,
-    run_analyze,
     run_reduce,
-    run_render_srs,
-    run_testcase,
 )
 from .gate import VerificationGate, apply_verification_tiers, compute_verification_tiers, extract_issue_signatures
 from .ledger import SourceLedger

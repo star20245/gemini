@@ -14,7 +14,8 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .agent.executors import TaskExecutionRuntime, assemble_final_feature_asset, build_task_executor
+from .agent.executors import TaskExecutionRuntime, build_task_executor
+from .agent.reducer import assemble_final_feature_asset
 from .budget import ModelBudgetProfile, est_messages_tokens
 from .config import PipelineConfig, ProjectConfig, load_project_config
 from .context.catalog import DictCatalog, load_catalog
