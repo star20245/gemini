@@ -15,12 +15,14 @@ from case_builder.agent import (
     LocalCodeGraphToolkit,
     SemanticEvidenceVerifier,
     SourceLedger,
+    TaskExecutionRuntime,
     ToolRegistry,
     ToolSpec,
     VerificationGate,
     compute_verification_tiers,
     deduplicate_tables,
     rewrite_br_refs,
+    run_render_srs,
     verify_fact_ir,
     verify_rendered_srs,
 )
@@ -42,7 +44,7 @@ from case_builder.entities import (
     apply_fact_patch,
 )
 from case_builder.llm import IModelProvider, ToolCall, TurnResponse
-from case_builder.tasks import AnalyzePayload, TaskAction
+from case_builder.tasks import AnalyzePayload, RenderSrsPayload, TaskAction, TaskResult, TaskSpec
 from case_builder.workspace import GraphStore, RepoIndex
 
 
@@ -447,3 +449,89 @@ def test_deduplicate_tables_and_apply_fact_patch():
     sc = patched.fact_scopes[0]
     assert body_changed is True and sc.scene_type == "LIST" and sc.fact_notes == "默认每页20条" and sc.summary_steps == ["刷新列表"]
     assert len(sc.page_elements) == 1 and [b.name for b in sc.buttons] == ["查询"]
+
+
+def test_run_render_srs_adaptive_batching_and_single_call_fastpath(tmp_path: Path):
+    from case_builder.workspace.normalizer import PathNormalizer
+
+    class _EchoRenderProvider(IModelProvider):
+        def __init__(self) -> None:
+            self.prompts: List[str] = []
+
+        def chat_turn(self, messages, **_kw) -> TurnResponse:
+            user_txt = str(messages[-1]["content"])
+            self.prompts.append(user_txt)
+            raw = user_txt.split("Fact IR），请编译输出产品可读版 SRS 正文 JSON：\n", 1)[1]
+            data = json.loads(raw)
+            ucs = [
+                {
+                    "use_case_name": sc["scope_name"],
+                    "scene_type": sc.get("scene_type", "LIST"),
+                    "actors": "具备当前菜单访问权限的已登录用户",
+                    "description": f"{sc['scope_name']}业务功能描述",
+                    "post_condition": "操作完成",
+                    "buttons": [{"name": b["name"], "logic": b.get("logic") or "执行操作"} for b in sc.get("buttons", [])],
+                    "case_business_rules": "，".join(r["rule_id"] for r in data.get("verified_business_rules", [])[:2]) or "无",
+                }
+                for sc in data.get("fact_scopes", [])
+            ]
+            # Attach any required global button absent from scope buttons
+            present = {b["name"] for u in ucs for b in u["buttons"]}
+            for btn in data.get("mandatory_buttons", []):
+                if btn not in present and ucs:
+                    ucs[0]["buttons"].append({"name": btn, "logic": "执行操作"})
+            payload = {"summary": f"覆盖{len(ucs)}个业务场景", "sub_use_cases": ucs}
+            return TurnResponse(content=json.dumps(payload, ensure_ascii=False), parsed_dict=payload)
+
+    def _mk_runtime(prov: IModelProvider, profile: ModelBudgetProfile) -> TaskExecutionRuntime:
+        ri = RepoIndex(str(tmp_path))
+        return TaskExecutionRuntime(
+            project_root=str(tmp_path), client_root=str(tmp_path), provider=prov,
+            graph_store=GraphStore(str(tmp_path), auto_index=False, repo_index=ri),
+            context_loader=None,  # type: ignore[arg-type]
+            repo_index=ri, client_index=ri, normalizer=PathNormalizer(), budget_profile=profile,
+        )
+
+    # 1. Small Fact IR stays on single-call fast path
+    small_ir = FeatureFactIR(
+        feature_id="f_small", feature_name="小页面", menu_path="/small",
+        fact_scopes=[FactScopeSpec(scope_name=f"场景{i}", scene_type="LIST", buttons=[ButtonLogicSpec(name=f"按钮{i}", logic="操作")]) for i in range(3)],
+        business_rules=[BusinessRuleEntity(rule_id=f"BR_00{i+1}", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="【契约推演】", description=f"规则{i+1}") for i in range(3)],
+    )
+    red_small = TaskResult(
+        task_id="f_small::reduce", feature_id="f_small", kind="reduce", input_hash="h", passed=True, status="passed",
+        artifact={"fact_ir": small_ir.model_dump(mode="json"), "shard_views": {}, "mandatory_actions": []},
+    )
+    t_small = TaskSpec(
+        task_id="f_small::render_srs", feature_id="f_small", kind="render_srs", input_hash="h",
+        deps=["f_small::reduce"], render_srs=RenderSrsPayload(feature_id="f_small", feature_title="小页面", reduce_task_id="f_small::reduce"),
+    )
+    p_small = _EchoRenderProvider()
+    res_small = run_render_srs(t_small, {"f_small::reduce": red_small}, _mk_runtime(p_small, ModelBudgetProfile()))
+    assert res_small.passed is True and len(p_small.prompts) == 1 and res_small.metrics["render_batches"] == 1
+
+    # 2. Oversized Fact IR with shard_views batches automatically and passes full-page conservation gate
+    pad = "详细业务校验与边界说明" * 160
+    shard_views = {}
+    all_scopes, all_rules = [], []
+    for s_idx in range(4):
+        scs = [FactScopeSpec(scope_name=f"分片{s_idx}_场景{j}", scene_type="LIST" if j == 0 else "FORM", buttons=[ButtonLogicSpec(name=f"B{s_idx}_{j}", logic="操作")]) for j in range(3)]
+        rs = [BusinessRuleEntity(rule_id=f"BR_{s_idx * 3 + j + 1:03d}", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="【契约推演】", description=f"{pad}_{s_idx}_{j}") for j in range(3)]
+        all_scopes.extend(scs)
+        all_rules.extend(rs)
+        s_ir = FeatureFactIR(feature_id="f_big", feature_name="巨页", menu_path="/big", fact_scopes=scs, business_rules=rs)
+        shard_views[f"f_big::analyze::{s_idx+1:02d}"] = {"fact_ir": s_ir.model_dump(mode="json")}
+
+    big_ir = FeatureFactIR(feature_id="f_big", feature_name="巨页", menu_path="/big", fact_scopes=all_scopes, business_rules=all_rules)
+    red_big = TaskResult(
+        task_id="f_big::reduce", feature_id="f_big", kind="reduce", input_hash="h", passed=True, status="passed",
+        artifact={"fact_ir": big_ir.model_dump(mode="json"), "shard_views": shard_views, "mandatory_actions": []},
+    )
+    t_big = TaskSpec(
+        task_id="f_big::render_srs", feature_id="f_big", kind="render_srs", input_hash="h",
+        deps=["f_big::reduce"], render_srs=RenderSrsPayload(feature_id="f_big", feature_title="巨页", reduce_task_id="f_big::reduce"),
+    )
+    p_big = _EchoRenderProvider()
+    res_big = run_render_srs(t_big, {"f_big::reduce": red_big}, _mk_runtime(p_big, ModelBudgetProfile(max_output_tokens=4_096)))
+    assert res_big.passed is True and len(p_big.prompts) >= 2 and res_big.metrics["render_batches"] >= 2
+    assert len(res_big.artifact["sub_use_cases"]) == 12

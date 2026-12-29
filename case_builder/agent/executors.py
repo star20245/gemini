@@ -851,8 +851,214 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
     )
 
 
+def _merge_fact_ir_for_batch(irs: Sequence[FeatureFactIR], *, base_ir: FeatureFactIR) -> FeatureFactIR:
+    """Deterministically merge a group of `shard_views` Fact IRs into one render batch."""
+    merged_scopes: List[FactScopeSpec] = []
+    scope_idx: Dict[str, int] = {}
+    merged_apis: List[ApiContractEntity] = []
+    api_idx: Dict[str, int] = {}
+    merged_rules: List[BusinessRuleEntity] = []
+    seen_rids: Set[str] = set()
+
+    for sub in irs:
+        for sc in sub.fact_scopes:
+            skey = re.sub(r"\s+", "", (sc.scope_name or "").strip()).lower()
+            if skey and skey in scope_idx:
+                merged_scopes[scope_idx[skey]] = _merge_fact_scope_pair(merged_scopes[scope_idx[skey]], sc)
+            else:
+                if skey:
+                    scope_idx[skey] = len(merged_scopes)
+                merged_scopes.append(sc.model_copy(deep=True))
+        for ac in sub.api_contracts:
+            ek = " ".join((ac.endpoint or "").split()).upper()
+            if ek and ek not in api_idx:
+                api_idx[ek] = len(merged_apis)
+                merged_apis.append(ac.model_copy(deep=True))
+        for r in sub.business_rules:
+            rid = (r.rule_id or "").strip().upper()
+            if rid and rid not in seen_rids:
+                seen_rids.add(rid)
+                merged_rules.append(r.model_copy(deep=True))
+
+    return FeatureFactIR(
+        feature_id=base_ir.feature_id,
+        feature_name=base_ir.feature_name,
+        menu_path=base_ir.menu_path,
+        api_endpoint=base_ir.api_endpoint,
+        summary=base_ir.summary,
+        fact_scopes=merged_scopes,
+        access_control=base_ir.access_control,
+        table_schemas=base_ir.table_schemas,
+        api_contracts=merged_apis,
+        business_rules=merged_rules,
+    )
+
+
+def _build_render_srs_batches(
+    fact_ir: FeatureFactIR,
+    shard_views: Dict[str, Any],
+    mandatory_actions: Sequence[TaskAction],
+    *,
+    batch_token_cap: int,
+    max_scopes_per_batch: int = 7,
+) -> List[Tuple[FeatureFactIR, List[TaskAction]]]:
+    """Pack `shard_views` (or `fact_scopes` fallback) into safe input-token batches while conserving every required button."""
+    unit_irs: List[FeatureFactIR] = []
+    if len(shard_views) >= 2:
+        for raw_info in shard_views.values():
+            if isinstance(raw_info, dict) and raw_info.get("fact_ir"):
+                unit_irs.append(FeatureFactIR.model_validate(raw_info["fact_ir"]))
+
+    groups: List[FeatureFactIR] = []
+    if len(unit_irs) >= 2:
+        cur_group: List[FeatureFactIR] = []
+        cur_tok = 0
+        cur_scopes = 0
+        for u_ir in unit_irs:
+            u_tok = est_tokens(render_srs_user_prompt(u_ir))
+            u_sc = max(1, len(u_ir.fact_scopes))
+            if cur_group and (cur_tok + u_tok > batch_token_cap or cur_scopes + u_sc > max_scopes_per_batch):
+                groups.append(_merge_fact_ir_for_batch(cur_group, base_ir=fact_ir))
+                cur_group, cur_tok, cur_scopes = [], 0, 0
+            cur_group.append(u_ir)
+            cur_tok += u_tok
+            cur_scopes += u_sc
+        if cur_group:
+            groups.append(_merge_fact_ir_for_batch(cur_group, base_ir=fact_ir))
+    else:
+        cur_sc: List[FactScopeSpec] = []
+        cur_tok = 0
+        for sc in fact_ir.fact_scopes:
+            s_tok = est_tokens(json.dumps(sc.model_dump(), ensure_ascii=False))
+            if cur_sc and (cur_tok + s_tok > batch_token_cap or len(cur_sc) >= max_scopes_per_batch):
+                groups.append(fact_ir.model_copy(update={"fact_scopes": list(cur_sc)}))
+                cur_sc, cur_tok = [], 0
+            cur_sc.append(sc)
+            cur_tok += s_tok
+        if cur_sc:
+            groups.append(fact_ir.model_copy(update={"fact_scopes": list(cur_sc)}))
+
+    if len(groups) <= 1:
+        return [(fact_ir, list(mandatory_actions))]
+
+    # Ensure every unconditional active button is assigned to at least one batch
+    def _norm_b(s: str) -> str:
+        return re.sub(r"[\s\-_/]+", "", (s or "").strip().lower())
+
+    batch_actions: List[List[TaskAction]] = [[] for _ in groups]
+    batch_btn_norms: List[Set[str]] = [
+        {_norm_b(b.name) for sc in g.fact_scopes for b in (sc.buttons or ()) if (b.name or "").strip()}
+        for g in groups
+    ]
+    batch_weights = [len(g.fact_scopes) for g in groups]
+    for act in mandatory_actions:
+        if (act.status or "active").strip().lower() != "active":
+            continue
+        nk = _norm_b(act.name)
+        if not nk:
+            continue
+        hit_idx = next((i for i, norms in enumerate(batch_btn_norms) if nk in norms), None)
+        if hit_idx is None:
+            hit_idx = min(range(len(groups)), key=lambda i: (batch_weights[i], i))
+            batch_btn_norms[hit_idx].add(nk)
+            batch_weights[hit_idx] += 1
+        batch_actions[hit_idx].append(act)
+    return list(zip(groups, batch_actions))
+
+
+def _render_srs_single_call(
+    batch_ir: FeatureFactIR,
+    batch_mandatory_actions: Sequence[TaskAction],
+    *,
+    render_schema: type[SrsRenderOutput],
+    sys_prompt: str,
+    tracked_prov: _TrackedProvider,
+    runtime: TaskExecutionRuntime,
+    max_attempts: int,
+) -> Tuple[Optional[SrsRenderOutput], List[CriticFinding], str]:
+    mandatory_buttons = collect_required_render_buttons(batch_ir, batch_mandatory_actions)
+    user_prompt = render_srs_user_prompt(batch_ir, mandatory_buttons=mandatory_buttons)
+    rs_msgs: List[Dict[str, Any]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    rendered: Optional[SrsRenderOutput] = None
+    final_issues: List[CriticFinding] = []
+    last_err = ""
+    effort: Optional[str] = None
+
+    for attempt in range(max_attempts):
+        turn: Optional[TurnResponse] = None
+        try:
+            with llm_call_stage("RENDER_SRS"):
+                turn = tracked_prov.chat_turn(
+                    rs_msgs,
+                    temperature=0.2,
+                    max_tokens=runtime.budget_profile.api_max_tokens,
+                    reasoning_effort=effort,
+                    response_schema=render_schema,
+                )
+            if turn.truncated:
+                effort = "none"
+                last_err = "RenderSRS 输出截断"
+                if attempt + 1 < max_attempts:
+                    rs_msgs.extend([
+                        {"role": "assistant", "content": "(上轮输出截断)"},
+                        {"role": "user", "content": RENDER_SRS_TRUNCATION_RETRY_PROMPT},
+                    ])
+                    continue
+                raise ValueError(last_err)
+            if not isinstance(turn.parsed_dict, dict):
+                raise ValueError("RenderSRS 输出非合法 JSON")
+            parsed = render_schema.model_validate(turn.parsed_dict)
+            rs_issues = VerificationGate.evaluate_rendered_srs(parsed, batch_ir, mandatory_actions=batch_mandatory_actions)
+            if not rs_issues:
+                rendered, final_issues = parsed, []
+                break
+            rendered, last_err = parsed, "; ".join(f.message for f in rs_issues)
+            if attempt + 1 < max_attempts:
+                rs_msgs.extend([
+                    turn.raw_assistant_msg or {"role": "assistant", "content": turn.content},
+                    {
+                        "role": "user",
+                        "content": "产品可读版 SRS 守恒门禁未通过，请严格修正以下问题并重新输出完整 JSON：\n"
+                        + "\n".join(f"- {f.message}" for f in rs_issues),
+                    },
+                ])
+            else:
+                final_issues = rs_issues
+        except GatewayRequestError:
+            raise
+        except Exception as exc:
+            err = format_validation_error(
+                exc,
+                raw_data=getattr(turn, "parsed_dict", None),
+                root_model=render_schema,
+                max_groups=4,
+                max_chars=500,
+            )
+            last_err = err
+            if attempt + 1 < max_attempts:
+                if turn is not None and not turn.truncated:
+                    rs_msgs.append(AgentLoop._compact_assistant_msg(turn.content))
+                else:
+                    rs_msgs.append({"role": "assistant", "content": "(上轮输出格式异常)"})
+                rs_msgs.append({
+                    "role": "user",
+                    "content": f"RenderSRS JSON Schema 校验失败，请严格按上述字段名修正后重新输出合法 JSON：\n{err}",
+                })
+
+    if rendered is None and not final_issues:
+        final_issues.append(CriticFinding(
+            code="RENDER_SRS_EMPTY",
+            stage="STAGE2_RENDER_SRS",
+            message=f"RenderSrsTask 未能产出合法 SRS 正文: {last_err or '空响应'}",
+        ))
+    return rendered, final_issues, last_err
+
+
 def run_render_srs(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: TaskExecutionRuntime) -> TaskResult:
-    """Execute one post-Reduce `RenderSrsTask` (0 source reads, 0 tools, 5-rule 0-LLM conservation gate)."""
+    """Execute one post-Reduce `RenderSrsTask` (0 source reads, adaptive shard batching, 5-rule 0-LLM conservation gate)."""
     if task.kind != "render_srs" or task.render_srs is None:
         raise ValueError(f"run_render_srs 仅接受 kind='render_srs' 任务，收到 {task.kind!r}")
     payload = task.render_srs
@@ -865,94 +1071,61 @@ def run_render_srs(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: 
 
     art = reduce_res.artifact or {}
     fact_ir = FeatureFactIR.model_validate(art.get("fact_ir") or {})
+    shard_views = art.get("shard_views") or {}
     mandatory_actions = [TaskAction.model_validate(raw_a) for raw_a in (art.get("mandatory_actions") or ())]
-    mandatory_buttons = collect_required_render_buttons(fact_ir, mandatory_actions)
+    full_mandatory_buttons = collect_required_render_buttons(fact_ir, mandatory_actions)
 
     render_schema = SrsRenderWithFlowchartOutput if payload.include_flowchart else SrsRenderOutput
     sys_prompt = build_render_srs_system_prompt(include_flowchart=payload.include_flowchart)
-    user_prompt = render_srs_user_prompt(fact_ir, mandatory_buttons=mandatory_buttons)
-    rs_msgs: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
+    full_prompt_tok = est_tokens(render_srs_user_prompt(fact_ir, mandatory_buttons=full_mandatory_buttons))
+
+    api_max = int(runtime.budget_profile.api_max_tokens)
+    split_trigger = max(12_000, int(api_max * 0.85))
+    if full_prompt_tok > split_trigger and len(fact_ir.fact_scopes) > 6:
+        batch_cap = max(5_000, int(api_max * 0.45))
+        batches = _build_render_srs_batches(
+            fact_ir, shard_views, mandatory_actions, batch_token_cap=batch_cap, max_scopes_per_batch=7,
+        )
+    else:
+        batches = [(fact_ir, mandatory_actions)]
 
     tracker = _TaskTokenTracker()
     tracked_prov = _TrackedProvider(runtime.provider, tracker)
-    rendered: Optional[SrsRenderOutput] = None
-    final_issues: List[CriticFinding] = []
-    last_err = ""
-    effort: Optional[str] = None
     eff_repair = max(0, int(runtime.budget_profile.repair_turns if runtime.repair_turns is None else runtime.repair_turns))
     max_attempts = 1 + eff_repair
+    rendered_parts: List[SrsRenderOutput] = []
+    final_issues: List[CriticFinding] = []
 
     with telemetry_entry_scope(task.task_id):
-        for attempt in range(max_attempts):
-            turn: Optional[TurnResponse] = None
-            try:
-                with llm_call_stage("RENDER_SRS"):
-                    turn = tracked_prov.chat_turn(
-                        rs_msgs,
-                        temperature=0.2,
-                        max_tokens=runtime.budget_profile.api_max_tokens,
-                        reasoning_effort=effort,
-                        response_schema=render_schema,
-                    )
-                if turn.truncated:
-                    effort = "none"
-                    last_err = "RenderSRS 输出截断"
-                    if attempt + 1 < max_attempts:
-                        rs_msgs.extend([
-                            {"role": "assistant", "content": "(上轮输出截断)"},
-                            {"role": "user", "content": RENDER_SRS_TRUNCATION_RETRY_PROMPT},
-                        ])
-                        continue
-                    raise ValueError(last_err)
-                if not isinstance(turn.parsed_dict, dict):
-                    raise ValueError("RenderSRS 输出非合法 JSON")
-                parsed = render_schema.model_validate(turn.parsed_dict)
-                rs_issues = VerificationGate.evaluate_rendered_srs(parsed, fact_ir, mandatory_actions=mandatory_actions)
-                if not rs_issues:
-                    rendered, final_issues = parsed, []
-                    break
-                rendered, last_err = parsed, "; ".join(f.message for f in rs_issues)
-                if attempt + 1 < max_attempts:
-                    rs_msgs.extend([
-                        turn.raw_assistant_msg or {"role": "assistant", "content": turn.content},
-                        {
-                            "role": "user",
-                            "content": "产品可读版 SRS 守恒门禁未通过，请严格修正以下问题并重新输出完整 JSON：\n"
-                            + "\n".join(f"- {f.message}" for f in rs_issues),
-                        },
-                    ])
-                else:
-                    final_issues = rs_issues
-            except GatewayRequestError:
-                raise
-            except Exception as exc:
-                err = format_validation_error(
-                    exc,
-                    raw_data=getattr(turn, "parsed_dict", None),
-                    root_model=render_schema,
-                    max_groups=4,
-                    max_chars=500,
+        for b_idx, (b_ir, b_acts) in enumerate(batches, 1):
+            part, issues, _ = _render_srs_single_call(
+                b_ir, b_acts,
+                render_schema=render_schema, sys_prompt=sys_prompt,
+                tracked_prov=tracked_prov, runtime=runtime, max_attempts=max_attempts,
+            )
+            if part is None or issues:
+                prefix = f"[批次 {b_idx}/{len(batches)}] " if len(batches) > 1 else ""
+                final_issues.extend(
+                    CriticFinding(code=f.code, severity=f.severity, stage=f.stage, message=f"{prefix}{f.message}")
+                    for f in (issues or [CriticFinding(code="RENDER_SRS_EMPTY", stage="STAGE2_RENDER_SRS", message="空响应")])
                 )
-                last_err = err
-                if attempt + 1 < max_attempts:
-                    if turn is not None and not turn.truncated:
-                        rs_msgs.append(AgentLoop._compact_assistant_msg(turn.content))
-                    else:
-                        rs_msgs.append({"role": "assistant", "content": "(上轮输出格式异常)"})
-                    rs_msgs.append({
-                        "role": "user",
-                        "content": f"RenderSRS JSON Schema 校验失败，请严格按上述字段名修正后重新输出合法 JSON：\n{err}",
-                    })
+                rendered_parts = []
+                break
+            rendered_parts.append(part)
 
-    if rendered is None and not final_issues:
-        final_issues.append(CriticFinding(
-            code="RENDER_SRS_EMPTY",
-            stage="STAGE2_RENDER_SRS",
-            message=f"RenderSrsTask 未能产出合法 SRS 正文: {last_err or '空响应'}",
-        ))
+    rendered: Optional[SrsRenderOutput] = None
+    if rendered_parts:
+        if len(rendered_parts) == 1:
+            rendered = rendered_parts[0]
+        else:
+            summaries: List[str] = []
+            for p in rendered_parts:
+                s = (p.summary or "").strip()
+                if s and s not in summaries:
+                    summaries.append(s)
+            merged_ucs = [uc for p in rendered_parts for uc in p.sub_use_cases]
+            rendered = render_schema(summary=" ".join(summaries[:3]) or fact_ir.summary, sub_use_cases=merged_ucs)
+            final_issues = VerificationGate.evaluate_rendered_srs(rendered, fact_ir, mandatory_actions=mandatory_actions)
 
     passed = bool(rendered is not None and not final_issues)
     out_ucs = [
@@ -972,6 +1145,7 @@ def run_render_srs(task: TaskSpec, dep_results: Dict[str, TaskResult], runtime: 
             "llm_calls": tracker.total_calls(),
             "total_tokens": tracker.total_tokens(),
             "sub_use_cases_count": len(out_ucs),
+            "render_batches": len(batches),
         },
     )
 
