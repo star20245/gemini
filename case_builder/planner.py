@@ -388,7 +388,10 @@ class TaskPlanner:
         backend_hashes = [(bf, self._file_hash(self.project_root, bf, index=self.repo_index, hash_mode=hash_mode)) for bf in backend_files]
         canonical = json.dumps(
             {
-                "kind": "analyze", "feature_id": payload.feature_id, "scope_ids": payload.scope_ids,
+                "kind": "analyze", "feature_id": payload.feature_id, "feature_title": payload.feature_title,
+                "module": payload.module, "entry_ref": payload.entry_ref, "primary_file": payload.primary_file,
+                "scope_ids": payload.scope_ids, "scope_titles": payload.scope_titles,
+                "sibling_summaries": payload.sibling_summaries,
                 "files": [f.model_dump(mode="json") for f in payload.files],
                 "local_hashes": local_hashes, "backend_hashes": backend_hashes,
                 "targets": [

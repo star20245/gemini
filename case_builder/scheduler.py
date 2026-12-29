@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextvars
 import datetime
+import hashlib
 import heapq
 import json
 import logging
@@ -359,8 +360,16 @@ class TaskEngine:
         self.last_failed_entries: List[str] = []
 
         loaded_rules = load_rules(self.project_root, include_user_rules=config.include_user_rules)
-        rules_fp = ",".join(f"{r.id}:{r.role}" for r in loaded_rules)
-        dict_fp = ",".join(sorted(self.catalog.dictionaries.keys()))
+        rules_fp = hashlib.sha256(
+            json.dumps([r.model_dump(mode="json") for r in loaded_rules], sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
+        dict_fp = hashlib.sha256(
+            json.dumps(
+                {k: v.model_dump(mode="json") for k, v in sorted(self.catalog.dictionaries.items())},
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
         self.planner = TaskPlanner(
             project_root=self.project_root,
             client_root=self.client_root,

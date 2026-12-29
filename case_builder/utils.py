@@ -1,5 +1,6 @@
 import json
 import os
+import posixpath
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, get_args, get_origin
@@ -113,11 +114,16 @@ def is_path_within(base_dir: str, target_path: str) -> bool:
 
 
 def norm_rel_path(raw_path: str) -> str:
-    """Normalize a relative path to forward slashes and strip leading `./` segments without touching dotfiles."""
+    """Normalize a relative path to forward slashes, collapsing `//`, `.`, and internal `..` without touching dotfiles."""
     s = (raw_path or "").strip().replace("\\", "/")
+    if not s:
+        return ""
     while s.startswith("./"):
         s = s[2:]
-    return s
+    if not s:
+        return ""
+    norm = posixpath.normpath(s)
+    return "" if norm == "." else norm
 
 
 def safe_resolve_within(

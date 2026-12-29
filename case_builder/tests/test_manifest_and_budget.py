@@ -444,3 +444,90 @@ def test_manifest_v3_mechanical_gates_and_zero_full_read(tmp_path: Path, monkeyp
     monkeypatch.setattr(ridx, "read_text", _forbid_full_cache)
     monkeypatch.setattr(ridx, "line_count", _forbid_full_cache)
     assert ManifestValidator(repo_index=ridx).validate_manifest(str(repo), ManifestV3.model_validate(payload)) == {}
+
+
+def test_p2_input_hash_invalidates_on_rule_text_dict_items_title_and_siblings(tmp_path: Path):
+    from case_builder.config import PipelineConfig
+    from case_builder.manifest import EndpointSpec, FeatureSpec, ScopeFileSpec, ScopeSpec
+    from case_builder.planner import TaskPlanner
+    from case_builder.scheduler import TaskEngine
+    from case_builder.workspace.graph_store import GraphStore
+
+    (tmp_path / ".casebuilder").mkdir()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.vue").write_text("<template>A</template>\n", encoding="utf-8")
+    (tmp_path / ".casebuilder" / "rules.yml").write_text("rules:\n  - id: r1\n    role: writer\n    text: RULE V1\n", encoding="utf-8")
+    dict_path = tmp_path / "dicts.json"
+    dict_path.write_text(json.dumps({"ORDER_STATUS": {"dict_name": "Status", "items": [{"value": "1", "label": "Open"}]}}), encoding="utf-8")
+    manifest_path = tmp_path / ".casebuilder" / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "version": 3,
+        "features": [{"feature_id": "f1", "title": "Title V1", "entry_ref": "/v1", "scopes": [{"scope_id": "s1", "files": [{"path": "src/a.vue"}]}]}],
+    }), encoding="utf-8")
+
+    cfg = PipelineConfig(project_root=str(tmp_path), output_dir=str(tmp_path / "out"), dict_file=str(dict_path), auto_index=False, include_user_rules=False)
+    e1 = TaskEngine(cfg)
+    h_base = e1.planner.plan_feature(e1.scan_features()[0]).analyze_tasks[0].input_hash
+
+    (tmp_path / ".casebuilder" / "rules.yml").write_text("rules:\n  - id: r1\n    role: writer\n    text: RULE V2 CHANGED\n", encoding="utf-8")
+    e2 = TaskEngine(cfg)
+    h_rule = e2.planner.plan_feature(e2.scan_features()[0]).analyze_tasks[0].input_hash
+    assert h_rule != h_base
+
+    dict_path.write_text(json.dumps({"ORDER_STATUS": {"dict_name": "Status", "items": [{"value": "1", "label": "Closed"}]}}), encoding="utf-8")
+    e3 = TaskEngine(cfg)
+    h_dict = e3.planner.plan_feature(e3.scan_features()[0]).analyze_tasks[0].input_hash
+    assert h_dict != h_rule
+
+    manifest_path.write_text(json.dumps({
+        "version": 3,
+        "features": [{"feature_id": "f1", "title": "Title V2", "entry_ref": "/v2", "scopes": [{"scope_id": "s1", "files": [{"path": "src/a.vue"}]}]}],
+    }), encoding="utf-8")
+    e4 = TaskEngine(cfg)
+    h_meta = e4.planner.plan_feature(e4.scan_features()[0]).analyze_tasks[0].input_hash
+    assert h_meta != h_dict
+
+    for name in ("x.vue", "y.vue"):
+        (tmp_path / "src" / name).write_text("<template>X</template>\n" * 600, encoding="utf-8")
+    planner = TaskPlanner(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=GraphStore(str(tmp_path), auto_index=False), budget_profile=ModelBudgetProfile.from_preset("compact-16k"))
+    p_sib1 = planner.plan_feature(FeatureSpec(feature_id="fs", title="Sib", scopes=[
+        ScopeSpec(scope_id="s1", title="S1", files=[ScopeFileSpec(path="src/x.vue")], endpoints=[EndpointSpec(method="GET", path="/api/s1")]),
+        ScopeSpec(scope_id="s2", title="OldS2", files=[ScopeFileSpec(path="src/y.vue")], endpoints=[EndpointSpec(method="POST", path="/api/old")]),
+    ]), include_testcases=False)
+    p_sib2 = planner.plan_feature(FeatureSpec(feature_id="fs", title="Sib", scopes=[
+        ScopeSpec(scope_id="s1", title="S1", files=[ScopeFileSpec(path="src/x.vue")], endpoints=[EndpointSpec(method="GET", path="/api/s1")]),
+        ScopeSpec(scope_id="s2", title="NewS2", files=[ScopeFileSpec(path="src/y.vue")], endpoints=[EndpointSpec(method="POST", path="/api/new")]),
+    ]), include_testcases=False)
+    assert p_sib1.analyze_tasks[0].input_hash != p_sib2.analyze_tasks[0].input_hash
+
+
+def test_p2_norm_rel_path_collapses_dotdot_and_slashes_closing_widget_bypass(tmp_path: Path):
+    from case_builder.manifest import FeatureSpec, ScopeFileSpec, ScopeSpec, WidgetRefSpec
+    from case_builder.utils import norm_rel_path
+
+    assert norm_rel_path("src/views/../components/W.vue") == "src/components/W.vue"
+    assert norm_rel_path("src//components/W.vue") == "src/components/W.vue"
+    assert norm_rel_path("./.casebuilder/manifest.json") == ".casebuilder/manifest.json"
+    assert norm_rel_path("../outside.py") == "../outside.py"
+
+    (tmp_path / "src" / "components").mkdir(parents=True)
+    (tmp_path / "src" / "views").mkdir(parents=True)
+    (tmp_path / "src" / "components" / "W.vue").write_text("<template>W</template>\n", encoding="utf-8")
+    (tmp_path / "src" / "views" / "P.vue").write_text("<template>P</template>\n", encoding="utf-8")
+    feat = FeatureSpec(
+        feature_id="f_w", title="W",
+        widget_refs=[WidgetRefSpec(tag="W", file="src/components/W.vue")],
+        scopes=[ScopeSpec(scope_id="s1", files=[
+            ScopeFileSpec(path="src/views/P.vue"),
+            ScopeFileSpec(path="src/views/../components/W.vue"),
+        ])],
+    )
+    issues = ManifestValidator().validate_feature(str(tmp_path), feat)
+    assert any("widget_refs" in m for m in issues)
+
+
+def test_p2_budget_with_equal_context_and_output_limit_preserves_stage2_prefix_cache():
+    bp = ModelBudgetProfile.from_preset("compact-16k").with_model_limits(context_limit=32_768, output_limit=32_768)
+    assert bp.max_output_tokens == 8_192
+    assert bp.api_max_tokens == 32_768
+    assert bp.stage2_prefix_cache_tokens == 16_000

@@ -256,7 +256,7 @@ class ModelBudgetProfile(LLMBaseModel):
         if self.model_output_limit is not None and self.model_output_limit < self.max_output_tokens:
             self.max_output_tokens = self.model_output_limit
         if self.model_context_limit is not None:
-            usable_in = max(4_000, self.model_context_limit - self.api_max_tokens)
+            usable_in = max(4_000, self.model_context_limit - self.max_output_tokens)
             self.stage2_prefix_cache_tokens = min(self.stage2_prefix_cache_tokens, usable_in)
         return self
 
