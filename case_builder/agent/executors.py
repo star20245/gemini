@@ -40,6 +40,8 @@ from ..workspace import GraphStore, PathNormalizer, RepoIndex
 from .critic import (
     CriticFinding,
     CriticReport,
+    _btn_matches,
+    _norm_btn,
     collect_required_render_buttons,
     run_rule_lint,
 )
@@ -439,26 +441,22 @@ def _build_render_srs_batches(
     if len(groups) <= 1:
         return [(fact_ir, list(mandatory_actions))]
 
-    # Ensure every unconditional active button is assigned to at least one batch
-    def _norm_b(s: str) -> str:
-        return re.sub(r"[\s\-_/]+", "", (s or "").strip().lower())
-
     batch_actions: List[List[TaskAction]] = [[] for _ in groups]
-    batch_btn_norms: List[Set[str]] = [
-        {_norm_b(b.name) for sc in g.fact_scopes for b in (sc.buttons or ()) if (b.name or "").strip()}
+    batch_btn_norms: List[List[str]] = [
+        [_norm_btn(b.name) for sc in g.fact_scopes for b in (sc.buttons or ()) if (b.name or "").strip()]
         for g in groups
     ]
     batch_weights = [len(g.fact_scopes) for g in groups]
     for act in mandatory_actions:
         if (act.status or "active").strip().lower() != "active":
             continue
-        nk = _norm_b(act.name)
+        nk = _norm_btn(act.name)
         if not nk:
             continue
-        hit_idx = next((i for i, norms in enumerate(batch_btn_norms) if nk in norms), None)
+        hit_idx = next((i for i, norms in enumerate(batch_btn_norms) if _btn_matches(act.name, norms)), None)
         if hit_idx is None:
             hit_idx = min(range(len(groups)), key=lambda i: (batch_weights[i], i))
-            batch_btn_norms[hit_idx].add(nk)
+            batch_btn_norms[hit_idx].append(nk)
             batch_weights[hit_idx] += 1
         batch_actions[hit_idx].append(act)
     return list(zip(groups, batch_actions))

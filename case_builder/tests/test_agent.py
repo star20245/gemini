@@ -706,3 +706,122 @@ def test_p0_mixed_source_and_inferred_anchor_still_verified_by_tier2(tmp_path: P
     )
     items = SemanticEvidenceVerifier.extract_items(ir, lg)
     assert len(items) == 1 and items[0].rule_id == "BR_001"
+
+
+def test_p1_strict_verifier_fails_closed_when_all_rules_omitted(tmp_path: Path):
+    from case_builder.tasks import AnalyzePayload
+
+    java_file = tmp_path / "Order.java"
+    java_file.write_text("class Order {\n  void pay(int amt) { if (amt <= 0) throw new IllegalArgumentException(); }\n}\n", encoding="utf-8")
+    lg = SourceLedger(project_root=str(tmp_path))
+    lg.register("Order.java", start_line=1, end_line=3)
+
+    class _EmptyVerdictProvider(IModelProvider):
+        def chat_turn(self, messages, **_kw):
+            return TurnResponse(parsed_dict={"verdicts": []}, content='{"verdicts": []}')
+
+    ir = FeatureFactIR(
+        feature_id="f_omit",
+        fact_scopes=[FactScopeSpec(scope_name="支付", scene_type="FORM", actors="已登录用户")],
+        business_rules=[
+            BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="Order.java:2", description="金额必须大于0"),
+            BusinessRuleEntity(rule_id="BR_002", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="Order.java:2", description="金额非法抛异常"),
+        ],
+    )
+    gr, sem = VerificationGate(_EmptyVerdictProvider(), semantic_critic="strict").evaluate_fact_ir(
+        ir, AnalyzePayload(feature_id="f_omit", feature_title="支付", entry_ref="/pay"), lg, turn_no=1,
+    )
+    assert gr.passed is False
+    assert sem is not None and sem.omitted_count == 2
+    assert any(f.code == "SEMANTIC_OMITTED" and f.severity == "ISSUE" for f in sem.findings)
+
+
+def test_p1_deduplicate_tables_preserves_distinct_ascii_tables_sharing_entity_name():
+    static_t = [TableSchemaEntity(table_name="t_order", entity_name="OrderMapper")]
+    llm_t = [
+        TableSchemaEntity(table_name="t_order", entity_name="OrderMapper", primary_key="id", key_columns=["id", "order_no"]),
+        TableSchemaEntity(table_name="t_order_item", entity_name="OrderMapper", primary_key="item_id", key_columns=["item_id", "sku_id"]),
+        TableSchemaEntity(table_name="t_order_log", entity_name="OrderMapper", primary_key="log_id", key_columns=["log_id", "action"]),
+    ]
+    out = deduplicate_tables(llm_t, static_tables=static_t)
+    assert {t.table_name for t in out} == {"t_order", "t_order_item", "t_order_log"}
+
+
+def test_p1_run_reduce_retains_duplicate_and_empty_local_id_rules_in_shard_views():
+    from case_builder.agent.reducer import run_reduce
+    from case_builder.tasks import ReducePayload, TaskResult, TaskSpec
+
+    ir1 = FeatureFactIR(
+        feature_id="f_dup", feature_name="订单",
+        fact_scopes=[FactScopeSpec(scope_name="S1", buttons=[ButtonLogicSpec(name="保存")])],
+        business_rules=[
+            BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="a.py:1", description="Rule A"),
+            BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="a.py:2", description="Rule B"),
+            BusinessRuleEntity(rule_id="", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="a.py:3", description="Rule C"),
+        ],
+    )
+    dep = TaskResult(
+        task_id="t1", feature_id="f_dup", kind="analyze", input_hash="h", passed=True, status="passed",
+        artifact={"fact_ir": ir1.model_dump(mode="json"), "critic": {"passed": True, "grounding_score": 1.0}},
+    )
+    t_red = TaskSpec(
+        task_id="f_dup::reduce", feature_id="f_dup", kind="reduce", input_hash="h",
+        reduce=ReducePayload(feature_id="f_dup", feature_title="订单", analyze_task_ids=["t1"]),
+    )
+    res = run_reduce(t_red, {"t1": dep})
+    merged_ids = [r["rule_id"] for r in res.artifact["fact_ir"]["business_rules"]]
+    shard_ids = [r["rule_id"] for r in res.artifact["shard_views"]["t1"]["fact_ir"]["business_rules"]]
+    assert merged_ids == ["BR_001", "BR_002", "BR_003"]
+    assert shard_ids == ["BR_001", "BR_002", "BR_003"]
+
+
+def test_p1_render_srs_batches_assigns_buttons_via_critic_btn_matches():
+    from case_builder.agent.executors import _build_render_srs_batches
+    from case_builder.tasks import TaskAction
+
+    scopes = [
+        FactScopeSpec(scope_name="S0", buttons=[ButtonLogicSpec(name="新增（弹窗）")]),
+        *(FactScopeSpec(scope_name=f"S{i}", buttons=[ButtonLogicSpec(name=f"按钮{i}")]) for i in range(1, 7)),
+        FactScopeSpec(scope_name="S7", buttons=[ButtonLogicSpec(name="导出")]),
+    ]
+    ir = FeatureFactIR(
+        feature_id="f_btn", feature_name="订单", fact_scopes=scopes,
+        business_rules=[BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE", code_anchor="a.py:1", description="R1")],
+    )
+    batches = _build_render_srs_batches(ir, {}, [TaskAction(name="新增", status="active")], batch_token_cap=50_000, max_scopes_per_batch=7)
+    assert len(batches) == 2
+    assert [a.name for a in batches[0][1]] == ["新增"]
+    assert batches[1][1] == []
+
+
+def test_p1_no_progress_early_stop_allows_partial_missing_button_progress():
+    from case_builder.tasks import AnalyzePayload, TaskAction
+
+    lg = SourceLedger()
+    lg.register("src/Page.vue", start_line=1, end_line=50)
+    payload = AnalyzePayload(
+        feature_id="f_prog", feature_title="订单", entry_ref="/orders",
+        mandatory_actions=[TaskAction(name=n, status="active", file="src/Page.vue", line=i) for i, n in enumerate(["新增", "编辑", "删除", "导出", "导入"], 1)],
+    )
+    gate = VerificationGate(verifier_provider=None, semantic_critic="off")
+
+    def _draft(btns: List[str]) -> Dict[str, Any]:
+        return {
+            "feature_name": "订单",
+            "fact_scopes": [{"scope_name": "订单列表", "scene_type": "LIST", "actors": "已登录用户", "buttons": [{"name": n, "logic": "do"} for n in btns]}],
+            "business_rules": [{"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "CLIENT_UI", "code_anchor": "src/Page.vue:1", "description": "校验"}],
+        }
+
+    prov = _SeqProvider([
+        TurnResponse(parsed_dict=_draft([])),
+        TurnResponse(parsed_dict=_draft(["新增", "编辑", "删除", "导出"])),
+        TurnResponse(parsed_dict=_draft(["新增", "编辑", "删除", "导出", "导入"])),
+    ])
+    res = AgentLoop(
+        prov, ToolRegistry(), FactDraftOutput,
+        lambda d, t: gate.evaluate_fact_ir(d.to_fact_ir(feature_id="f_prog"), payload, lg, turn_no=t)[0],
+        explore_turns=0, repair_turns=3,
+    ).run("sys", "user")
+    assert res.aborted_reason == ""
+    assert res.gate_result is not None and res.gate_result.passed is True
+    assert res.llm_calls == 3

@@ -34,7 +34,12 @@ def extract_issue_signatures(findings: Sequence[CriticFinding]) -> Tuple[str, ..
             continue
         msg = (f.message or "").strip()
         tokens = [next((g for g in m.groups() if g), "").strip() for m in _SIG_TOKEN_RE.finditer(msg)]
-        target = "|".join(dict.fromkeys(t for t in tokens if t))[:96] if tokens else re.sub(r"\s+", " ", msg)[:64]
+        uniq_tokens = list(dict.fromkeys(t for t in tokens if t))
+        if f.code in ("MISSING_UI_BUTTON", "RENDER_MISSING_BUTTON") and uniq_tokens:
+            for tok in uniq_tokens:
+                sigs.add(f"{f.code}:{tok[:96]}")
+            continue
+        target = "|".join(uniq_tokens)[:96] if uniq_tokens else re.sub(r"\s+", " ", msg)[:64]
         sigs.add(f"{f.code}:{target}")
     return tuple(sorted(sigs))
 

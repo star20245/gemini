@@ -150,6 +150,7 @@ def deduplicate_tables(tables: Sequence[TableSchemaEntity], *, static_tables: Se
                 return by_compact[cp]
             if tn in by_suffix:
                 return by_suffix[tn]
+            return None
         return by_entity.get(ent) if (ent and len(ent) >= 3) else None
 
     anchors = [_resolve_anchor(ts) for ts in valid]
@@ -305,10 +306,12 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
     merged_rules: List[BusinessRuleEntity] = []
     rule_dedup: Dict[Tuple[str, str], str] = {}
     unit_br_maps: Dict[str, Dict[str, str]] = {}
+    unit_gids: Dict[str, Set[str]] = {}
     all_verdicts: List[Dict[str, Any]] = []
 
     for dep, u_ir, _ in unit_irs:
         u_map: Dict[str, str] = {}
+        u_gids: Set[str] = set()
         old_verdicts = {
             str(v.get("rule_id", "")).strip().upper(): v
             for v in ((u_ir.agent_metadata or {}).get("semantic_verdicts") or ())
@@ -328,9 +331,11 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
                     vcopy = dict(old_verdicts[local_id])
                     vcopy["rule_id"] = gid
                     all_verdicts.append(vcopy)
+            u_gids.add(gid)
             if local_id:
                 u_map[local_id] = gid
         unit_br_maps[dep.task_id] = u_map
+        unit_gids[dep.task_id] = u_gids
 
     merged_scopes: List[FactScopeSpec] = []
     scope_idx_map: Dict[str, int] = {}
@@ -382,7 +387,7 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
             if u_ir.access_control.data_scope and u_ir.access_control.data_scope not in data_scopes:
                 data_scopes.append(u_ir.access_control.data_scope)
 
-        gid_set = set(u_map.values())
+        gid_set = unit_gids[dep.task_id]
         art = dep.artifact or {}
         shard_views[dep.task_id] = {
             "fact_ir": FeatureFactIR(

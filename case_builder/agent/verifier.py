@@ -441,7 +441,8 @@ class SemanticEvidenceVerifier:
                     reason="盲审器未返回该规则裁决", degraded=False, omitted=True,
                 ))
         if res.omitted_rule_ids:
-            res.findings.append(CriticFinding(code="SEMANTIC_OMITTED", severity="WARNING", message=f"盲审器遗漏 {len(res.omitted_rule_ids)} 条规则: {', '.join(res.omitted_rule_ids[:6])}"))
+            omit_sev = "ISSUE" if (eff_mode == "strict" and len(res.omitted_rule_ids) >= len(items)) else "WARNING"
+            res.findings.append(CriticFinding(code="SEMANTIC_OMITTED", severity=omit_sev, message=f"盲审器遗漏 {len(res.omitted_rule_ids)} 条规则: {', '.join(res.omitted_rule_ids[:6])}"))
 
         severity_on_contradict = "ISSUE" if eff_mode == "strict" else "WARNING"
         for v in all_verdicts:

@@ -189,7 +189,7 @@ class TaskScheduler:
                 if not self._warm_messages_eligible(res, analyze_cnt):
                     res.warm_messages = None
             elif task.kind == "reduce":
-                if res.passed and analyze_cnt == 1 and len(task.deps) == 1:
+                if res.passed and not res.cached and analyze_cnt == 1 and len(task.deps) == 1:
                     single_dep = dep_results.get(task.deps[0])
                     if single_dep is not None and self._warm_messages_eligible(single_dep, analyze_cnt):
                         if res.warm_messages is None:

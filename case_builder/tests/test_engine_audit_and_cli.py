@@ -593,3 +593,36 @@ def test_markdown_exporter_and_cli_v5_flags(tmp_path: Path, monkeypatch, capsys)
     )
     loop.run("sys", "user")
     assert seen_max_tokens == [32_768]
+
+
+def test_p1_scheduler_does_not_attach_fresh_warm_messages_to_cached_reduce(tmp_path: Path):
+    from case_builder.scheduler import TaskCacheStore
+
+    plan = FeatureDagPlan(
+        feature_id="f1", title="F1",
+        analyze_tasks=[TaskSpec(task_id="f1::analyze::01", feature_id="f1", kind="analyze", deps=[], input_hash="h_a", analyze=AnalyzePayload(feature_id="f1", feature_title="F1"))],
+        reduce_task=TaskSpec(task_id="f1::reduce", feature_id="f1", kind="reduce", deps=["f1::analyze::01"], input_hash="h_r", reduce=ReducePayload(feature_id="f1", feature_title="F1", analyze_task_ids=["f1::analyze::01"])),
+        render_srs_task=TaskSpec(task_id="f1::render_srs", feature_id="f1", kind="render_srs", deps=["f1::reduce"], input_hash="h_s", render_srs=RenderSrsPayload(feature_id="f1", feature_title="F1", reduce_task_id="f1::reduce")),
+        testcase_tasks=[TaskSpec(task_id="f1::testcase::01", feature_id="f1", kind="testcase", deps=["f1::reduce"], input_hash="h_t", testcase=TestCasePayload(feature_id="f1", feature_title="F1", reduce_task_id="f1::reduce", analyze_task_id="f1::analyze::01"))],
+    )
+    cache = TaskCacheStore(str(tmp_path))
+    cache.save(TaskResult(
+        task_id="f1::reduce", feature_id="f1", kind="reduce", input_hash="h_r", passed=True, status="passed",
+        artifact={"fact_ir": {"business_rules": [{"rule_id": "BR-OLD"}]}},
+    ))
+    seen: Dict[str, Any] = {}
+
+    def _exec(task: TaskSpec, deps: Dict[str, TaskResult]) -> TaskResult:
+        if task.kind == "analyze":
+            return TaskResult(
+                task_id=task.task_id, feature_id=task.feature_id, kind="analyze", input_hash=task.input_hash,
+                passed=True, status="passed", warm_messages=[{"role": "assistant", "content": "BR-NEW"}],
+            )
+        if task.kind == "testcase":
+            seen["cached"] = deps["f1::reduce"].cached
+            seen["warm_messages"] = deps["f1::reduce"].warm_messages
+        return TaskResult(task_id=task.task_id, feature_id=task.feature_id, kind=task.kind, input_hash=task.input_hash, passed=True, status="passed")
+
+    TaskScheduler(output_dir=str(tmp_path), max_workers=2, resume=True, cache_store=cache).run([plan], _exec)
+    assert seen["cached"] is True
+    assert seen["warm_messages"] is None
