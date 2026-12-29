@@ -19,7 +19,7 @@ from ..entities import (
 from ..tasks import FeatureDagPlan, ReducePayload, TaskResult, TaskSpec
 from .critic import CriticFinding, CriticReport, check_missing_ui_buttons
 
-_BR_ID_RE = re.compile(r"\bBR_\d+\b", re.IGNORECASE)
+_BR_ID_RE = re.compile(r"(?<![A-Za-z0-9_])BR_\d+(?![A-Za-z0-9_])", re.IGNORECASE)
 _GENERIC_TABLE_PREFIXES = frozenset({"t", "tb", "tbl", "sys"})
 
 

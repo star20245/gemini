@@ -535,3 +535,174 @@ def test_run_render_srs_adaptive_batching_and_single_call_fastpath(tmp_path: Pat
     res_big = run_render_srs(t_big, {"f_big::reduce": red_big}, _mk_runtime(p_big, ModelBudgetProfile(max_output_tokens=4_096)))
     assert res_big.passed is True and len(p_big.prompts) >= 2 and res_big.metrics["render_batches"] >= 2
     assert len(res_big.artifact["sub_use_cases"]) == 12
+
+
+def test_p0_source_ledger_match_rejects_cross_directory_basename_hijack(tmp_path: Path):
+    for d in ("order", "user"):
+        p = tmp_path / "src" / "views" / d / "index.vue"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"<template><div>{d}</div></template>\n" * 5, encoding="utf-8")
+
+    lg = SourceLedger(project_root=str(tmp_path))
+    lg.register("src/views/order/index.vue", start_line=1, end_line=5)
+
+    assert lg.match("src/views/user/index.vue") is None
+    assert lg.match("src/nonexistent/index.vue") is None
+    assert lg.match("index.vue") is not None
+
+    ir = FeatureFactIR(
+        feature_id="f_user",
+        fact_scopes=[FactScopeSpec(scope_name="用户页", scene_type="LIST", actors="已登录用户")],
+        business_rules=[
+            BusinessRuleEntity(
+                rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI",
+                code_anchor="src/views/user/index.vue:1-3", description="用户页校验",
+            )
+        ],
+    )
+    rep = verify_fact_ir(ir, lg)
+    assert rep.passed is False
+    assert any(f.code == "UNOBSERVED_ANCHOR" for f in rep.findings)
+
+
+def test_p0_tier2_incremental_dirty_state_survives_intervening_tier1_failure(tmp_path: Path):
+    from case_builder.agent.executors import TaskExecutionRuntime, run_analyze
+    from case_builder.context_loader import TaskContextLoader
+    from case_builder.tasks import AnalyzePayload, TaskFileSpec, TaskSpec
+    from case_builder.workspace import GraphStore, PathNormalizer, RepoIndex
+
+    java_file = tmp_path / "Order.java"
+    java_file.write_text(
+        "class Order {\n"
+        "  void a(int x) { if (x > 10) throw new RuntimeException(); }\n"
+        "  void b(int y) { if (y > 20) throw new RuntimeException(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    draft1 = {
+        "feature_name": "订单", "menu_path": "/order",
+        "fact_scopes": [{"scope_name": "订单", "scene_type": "FORM", "actors": "已登录用户", "fact_notes": "正常下单"}],
+        "business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Order.java:2", "description": "x 大于 10 抛异常"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Order.java:3", "description": "y 小于 20 抛异常"},
+        ],
+    }
+    patch2 = {
+        "upsert_business_rules": [
+            {"rule_id": "BR_001", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Order.java:2", "description": "x 必须小于 -999"},
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Order.java:999", "description": "y 大于 20 抛异常"},
+        ],
+        "upsert_fact_scopes": [{"scope_name": "订单", "scene_type": "FORM", "actors": "已登录用户", "fact_notes": "被篡改的正文"}],
+    }
+    patch3 = {
+        "upsert_business_rules": [
+            {"rule_id": "BR_002", "rule_type": "VALIDATION", "tier": "BACKEND_SERVICE", "code_anchor": "Order.java:3", "description": "y 大于 20 抛异常"},
+        ],
+    }
+
+    main_turns = [
+        TurnResponse(parsed_dict=draft1, content=json.dumps(draft1, ensure_ascii=False)),
+        TurnResponse(parsed_dict=patch2, content=json.dumps(patch2, ensure_ascii=False)),
+        TurnResponse(parsed_dict=patch3, content=json.dumps(patch3, ensure_ascii=False)),
+    ]
+    verifier_calls: List[Dict[str, Any]] = []
+    verifier_turns = [
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": ""},
+            {"rule_id": "BR_002", "verdict": "CONTRADICTED", "reason": "方向相反", "evidence_quote": "if (y > 20)"},
+        ]}),
+        TurnResponse(parsed_dict={"verdicts": [
+            {"rule_id": "BR_001", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": ""},
+            {"rule_id": "BR_002", "verdict": "SUPPORTED", "reason": "ok", "evidence_quote": ""},
+        ]}),
+    ]
+
+    class _MainProv(IModelProvider):
+        def chat_turn(self, messages, **_kw):
+            return main_turns.pop(0)
+
+    class _VerProv(IModelProvider):
+        def chat_turn(self, messages, **_kw):
+            verifier_calls.append(json.loads(messages[-1]["content"]))
+            return verifier_turns.pop(0)
+
+    ri = RepoIndex(str(tmp_path))
+    gs = GraphStore(str(tmp_path), auto_index=False, repo_index=ri)
+    rt = TaskExecutionRuntime(
+        project_root=str(tmp_path), client_root=str(tmp_path),
+        provider=_MainProv(), verifier_provider=_VerProv(),
+        graph_store=gs,
+        context_loader=TaskContextLoader(
+            project_root=str(tmp_path), client_root=str(tmp_path),
+            graph_store=gs, repo_index=ri, client_index=ri,
+        ),
+        repo_index=ri, client_index=ri, normalizer=PathNormalizer(),
+        budget_profile=ModelBudgetProfile(), semantic_critic="strict",
+        explore_turns=0, repair_turns=3,
+    )
+    task = TaskSpec(
+        task_id="f_order::analyze::01", feature_id="f_order", kind="analyze", input_hash="h",
+        analyze=AnalyzePayload(feature_id="f_order", feature_title="订单", entry_ref="/order", files=[TaskFileSpec(path="Order.java")]),
+    )
+    res = run_analyze(task, rt)
+    assert res.passed is True
+    assert len(verifier_calls) == 2
+    second_call = verifier_calls[1]
+    sent_ids = {r["rule_id"] for r in second_call.get("rules", [])}
+    assert sent_ids == {"BR_001", "BR_002"}
+    assert "fact_claims" in second_call
+
+
+def test_p0_cjk_adjacent_br_refs_rewrite_and_critic():
+    from case_builder.entities import SrsRenderOutput, SubUseCaseCoreSpec
+
+    assert rewrite_br_refs("触发BR_001校验", {"BR_001": "BR_004"}) == "触发BR_004校验"
+    assert rewrite_br_refs("满足BR_001和BR_002条件", {"BR_001": "BR_004", "BR_002": "BR_005"}) == "满足BR_004和BR_005条件"
+    assert rewrite_br_refs("FOOBR_001BAR", {"BR_001": "BR_004"}) == "FOOBR_001BAR"
+
+    fact_ir = FeatureFactIR(
+        feature_id="f_cjk",
+        fact_scopes=[FactScopeSpec(scope_name="订单页", scene_type="FORM", actors="已登录用户")],
+        business_rules=[
+            BusinessRuleEntity(rule_id="BR_001", rule_type="VALIDATION", tier="CLIENT_UI", code_anchor="Order.vue:1", description="金额大于0")
+        ],
+    )
+    rendered = SrsRenderOutput(
+        summary="遵循BR_999规定执行校验",
+        sub_use_cases=[
+            SubUseCaseCoreSpec(
+                use_case_name="提交订单", scene_type="FORM", description="触发BR_888校验",
+                post_condition="订单创建成功", actors="已登录用户",
+            )
+        ],
+    )
+    findings = verify_rendered_srs(rendered, fact_ir)
+    assert any(f.code == "RENDER_INVALID_BR_REF" and "BR_999" in f.message and "BR_888" in f.message for f in findings)
+
+
+def test_p0_mixed_source_and_inferred_anchor_still_verified_by_tier2(tmp_path: Path):
+    from case_builder.entities import CodeAnchor
+
+    java_file = tmp_path / "Order.java"
+    java_file.write_text("class Order {\n  void check(int x) { if (x > 100) throw new RuntimeException(); }\n}\n", encoding="utf-8")
+    lg = SourceLedger(project_root=str(tmp_path))
+    lg.register("Order.java", start_line=1, end_line=3)
+
+    mixed_refs = CodeAnchor.references("Order.java:2; 【契约推演】POST /api/order")
+    assert len(mixed_refs) == 1 and mixed_refs[0].grounding == "source"
+    pure_inferred = CodeAnchor.parse_from_str("【契约推演】POST /api/order")
+    assert pure_inferred is not None and pure_inferred.grounding == "inferred"
+
+    ir = FeatureFactIR(
+        feature_id="f_mix",
+        fact_scopes=[FactScopeSpec(scope_name="订单", scene_type="FORM", actors="已登录用户")],
+        business_rules=[
+            BusinessRuleEntity(
+                rule_id="BR_001", rule_type="VALIDATION", tier="BACKEND_SERVICE",
+                code_anchor="Order.java:2; 【契约推演】POST /api/order", description="x 大于 100 抛异常",
+            )
+        ],
+    )
+    items = SemanticEvidenceVerifier.extract_items(ir, lg)
+    assert len(items) == 1 and items[0].rule_id == "BR_001"

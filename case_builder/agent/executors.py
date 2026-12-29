@@ -246,10 +246,9 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
                 prev_draft.to_fact_ir(feature_id=payload.feature_id), payload
             )
             merged, changed_rules, body_changed = apply_fact_patch(base_ir, patch_obj)
-            has_unconsumed = bool(state["from_patch"] and state["changed_rules"] is not None)
             state["fact_ir"] = merged
-            state["changed_rules"] = (state["changed_rules"] | changed_rules) if has_unconsumed else set(changed_rules)
-            state["body_changed"] = bool((state["body_changed"] if has_unconsumed else False) or body_changed)
+            state["changed_rules"] = set(changed_rules) if state["changed_rules"] is None else (state["changed_rules"] | changed_rules)
+            state["body_changed"] = bool(state["body_changed"] or body_changed)
             state["from_patch"] = True
             state["patch_retries"] += 1
             return draft_schema.model_validate(merged.model_dump())
@@ -265,14 +264,18 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
                 state["sem"] = None
                 state["changed_rules"] = None
                 state["body_changed"] = True
+            prev_sem = state["sem"]
             gate_res, active_sem = gate.evaluate_fact_ir(
                 fact_ir, payload, ledger, turn_no=turn_no,
                 slices=loaded_ctx.slices, unresolved_dict_codes=unresolved_dicts,
                 known_roles=known_roles, source_corpus=corpus,
-                previous_sem=state["sem"], changed_rule_ids=state["changed_rules"],
+                previous_sem=prev_sem, changed_rule_ids=state["changed_rules"],
                 recheck_body=bool(state["body_changed"]), loaded_rules=loaded_rules,
             )
             state["sem"] = active_sem
+            if active_sem is not prev_sem:
+                state["changed_rules"] = set()
+                state["body_changed"] = False
             return gate_res
 
         loop = AgentLoop(

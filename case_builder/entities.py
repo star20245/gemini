@@ -74,32 +74,34 @@ class CodeAnchor(LLMBaseModel):
     @classmethod
     def references(cls, text: str) -> List["CodeAnchor"]:
         anchors: List[CodeAnchor] = []
-        for m in _STR_ANCHOR_RE.finditer(text or ""):
-            lstart = int(m.group(2)) if m.group(2) else None
-            lend = int(m.group(3)) if m.group(3) else lstart
-            raw_file = m.group(1).replace("\\", "/")
-            norm_file = posixpath.normpath(raw_file) if ".." in raw_file.split("/") else raw_file
-            anchor = cls(
-                file=norm_file if not norm_file.startswith("..") else raw_file,
-                line_start=lstart,
-                line_end=lend,
-                symbol=m.group(4) or "",
-                grounding="inferred" if "契约推演" in text else "source",
-            )
-            anchors.append(anchor)
-            if lstart is None:
-                continue
-            position = m.end()
-            while continuation := _COMMA_ANCHOR_RANGE_RE.match(text, position):
-                first, last, symbol = continuation.groups()
-                anchors.append(cls(
-                    file=anchor.file,
-                    line_start=int(first),
-                    line_end=int(last or first),
-                    symbol=symbol or "",
-                    grounding=anchor.grounding,
-                ))
-                position = continuation.end()
+        for seg in re.split(r"[;；\n]+", text or ""):
+            seg_grounding: Literal["source", "inferred"] = "inferred" if "契约推演" in seg else "source"
+            for m in _STR_ANCHOR_RE.finditer(seg):
+                lstart = int(m.group(2)) if m.group(2) else None
+                lend = int(m.group(3)) if m.group(3) else lstart
+                raw_file = m.group(1).replace("\\", "/")
+                norm_file = posixpath.normpath(raw_file) if ".." in raw_file.split("/") else raw_file
+                anchor = cls(
+                    file=norm_file if not norm_file.startswith("..") else raw_file,
+                    line_start=lstart,
+                    line_end=lend,
+                    symbol=m.group(4) or "",
+                    grounding=seg_grounding,
+                )
+                anchors.append(anchor)
+                if lstart is None:
+                    continue
+                position = m.end()
+                while continuation := _COMMA_ANCHOR_RANGE_RE.match(seg, position):
+                    first, last, symbol = continuation.groups()
+                    anchors.append(cls(
+                        file=anchor.file,
+                        line_start=int(first),
+                        line_end=int(last or first),
+                        symbol=symbol or "",
+                        grounding=anchor.grounding,
+                    ))
+                    position = continuation.end()
         return anchors
 
     @classmethod

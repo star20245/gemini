@@ -163,13 +163,13 @@ class SourceLedger:
             if p in self._observed_paths:
                 return p
             cands = self._by_name.get(p.name, set())
-            if len(cands) == 1:
-                return next(iter(cands))
             if p.parent != Path("."):
                 parts = tuple(x.lower() for x in p.parts)
                 hits = [obs for obs in cands if len(obs.parts) >= len(parts) and tuple(x.lower() for x in obs.parts[-len(parts):]) == parts]
                 if len(hits) == 1:
                     return hits[0]
+            elif len(cands) == 1:
+                return next(iter(cands))
         return None
 
     def read_lines(self, source: Path) -> Optional[List[str]]:

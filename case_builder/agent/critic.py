@@ -47,7 +47,7 @@ _CONST_BLACKLIST = frozenset({
 })
 _PAREN_SUFFIX_RE = re.compile(r"[（(][^（）()]*[）)]$")
 _PLACEHOLDERS = frozenset({"-", "--", "---", "—", "n/a", "na", "null", "none", "暂无", "待补充"})
-_BR_REF_RE = re.compile(r"\bBR_[A-Za-z0-9_]+\b", re.IGNORECASE)
+_BR_REF_RE = re.compile(r"(?<![A-Za-z0-9_])BR_[A-Za-z0-9_]+(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 class CriticFinding(BaseModel):
