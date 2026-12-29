@@ -64,10 +64,6 @@ logger = logging.getLogger(__name__)
 _STAGE2_SYSTEM_PROMPT = "你是资深 QA 测试架构师，请基于已核实的功能事实（Fact IR）与业务规则输出结构化测试用例 JSON。"
 
 
-# ---------------------------------------------------------------------------
-# Thread-safe per-Task token tracker (accounts for Explore + Draft/Patch + Verifier)
-# ---------------------------------------------------------------------------
-
 class _TaskTokenTracker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -146,10 +142,6 @@ def _hydrate_entry_defaults(fact_ir: FeatureFactIR, payload: AnalyzePayload) -> 
         )
     return fact_ir
 
-
-# ---------------------------------------------------------------------------
-# Runtime services & 3 stateless Task executors
-# ---------------------------------------------------------------------------
 
 @dataclass
 class TaskExecutionRuntime:
@@ -296,8 +288,8 @@ def run_analyze(task: TaskSpec, runtime: TaskExecutionRuntime) -> TaskResult:
 
         if state["fact_ir"] is not None:
             fact_ir = state["fact_ir"]
-        elif loop_res.output is not None:
-            fact_ir = _hydrate_entry_defaults(loop_res.output.to_fact_ir(feature_id=payload.feature_id), payload)  # type: ignore[union-attr]
+        elif isinstance(loop_res.output, FactDraftOutput):
+            fact_ir = _hydrate_entry_defaults(loop_res.output.to_fact_ir(feature_id=payload.feature_id), payload)
         else:
             fact_ir = _hydrate_entry_defaults(FeatureFactIR(feature_id=payload.feature_id), payload)
 

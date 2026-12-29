@@ -52,8 +52,8 @@ _BR_REF_RE = re.compile(r"\bBR_[A-Za-z0-9_]+\b", re.IGNORECASE)
 
 class CriticFinding(BaseModel):
     code: str
-    severity: str = "ISSUE"  # ISSUE | WARNING
-    stage: str = "STAGE1_FACT"  # STAGE1_FACT | STAGE2_RENDER_SRS | STAGE2_CASES
+    severity: str = "ISSUE"
+    stage: str = "STAGE1_FACT"
     message: str
 
 
@@ -230,7 +230,6 @@ def verify_rendered_srs(
         findings.append(CriticFinding(code="RENDER_EMPTY_USE_CASES", stage=stage, message="渲染后的 sub_use_cases 为空，必须输出完整的功能用例。"))
         return findings
 
-    # 1. Structural hygiene & scene_type validity
     rendered_scene_types: Set[str] = set()
     for uc in rendered.sub_use_cases:
         st = (uc.scene_type or "").strip().upper()
@@ -262,7 +261,6 @@ def verify_rendered_srs(
                 message=f"子用例 `{uc.use_case_name}` 缺失结构化详情（`buttons` / `case_business_rules` / `page_elements` / `form_fields` / `list_columns` 全为空）。",
             ))
 
-    # 2. scene_type non-degradation (e.g., LIST must never silently degrade to FORM)
     ir_scene_types = {
         (sc.scene_type or "").strip().upper()
         for sc in fact_ir.fact_scopes
@@ -276,7 +274,6 @@ def verify_rendered_srs(
                 message=f"Fact IR 包含 `{protected_st}` 场景，但渲染结果缺少 `{protected_st}` 类型子用例（禁止退化为默认 `FORM`）。",
             ))
 
-    # 3. 100% UI button conservation
     required_buttons = collect_required_render_buttons(fact_ir, mandatory_actions)
     if required_buttons:
         out_norms = [_norm_btn(b.name) for uc in rendered.sub_use_cases for b in (uc.buttons or []) if (b.name or "").strip()]
@@ -288,7 +285,6 @@ def verify_rendered_srs(
                 message=f"渲染正文遗漏或改写了 Fact IR 中的业务按钮: {'、'.join(f'「{b}」' for b in missing[:8])}。请按原样名称补回对应子用例的 `buttons` 表。",
             ))
 
-    # 4. Zero hallucinated BR_xxx citations
     body_blob = "\n".join([rendered.summary or "", json.dumps([u.model_dump() for u in rendered.sub_use_cases], ensure_ascii=False)])
     valid_br_ids = {(r.rule_id or "").strip().upper() for r in fact_ir.business_rules if (r.rule_id or "").strip()}
     cited_brs = list(dict.fromkeys(m.upper() for m in _BR_REF_RE.findall(body_blob)))
@@ -300,7 +296,6 @@ def verify_rendered_srs(
             message=f"渲染正文引用了 Fact IR 中不存在的规则编号: {', '.join(invalid_brs[:8])}。",
         ))
 
-    # 5. Zero internal scheduling jargon
     jargon_hits = list(dict.fromkeys(INTERNAL_JARGON_RE.findall(body_blob)))
     if jargon_hits:
         findings.append(CriticFinding(
@@ -341,7 +336,6 @@ def verify_fact_ir(
     """Run deterministic Tier-1 grounding, contract, and anti-hallucination checks against pure v5 `FeatureFactIR`."""
     findings: List[CriticFinding] = []
 
-    # 1. Core non-empty & structural checks
     if not fact_ir.fact_scopes and not fact_ir.business_rules:
         findings.append(CriticFinding(code="EMPTY_CORE", message="既未提取到 fact_scopes 也未提取到 business_rules。"))
     if not fact_ir.business_rules:
@@ -369,7 +363,6 @@ def verify_fact_ir(
                 message=f"事实场景 `{sc.scope_name}` 缺失结构化详情（`buttons` / `fact_notes` / `page_elements` / `form_fields` / `list_columns` 全为空）。",
             ))
 
-    # 1b. Zero internal scheduling jargon in Fact IR contracts/rules/notes (protects Appendices A/B)
     jargon_texts = [
         fact_ir.summary or "",
         *(c.purpose or "" for c in fact_ir.api_contracts),
@@ -384,7 +377,6 @@ def verify_fact_ir(
             message=f"Fact IR（接口用途/规则/备注）包含内部任务调度词: {', '.join(ir_jargon[:6])}。请改写为纯业务客观事实。",
         ))
 
-    # 2. Source anchor grounding & line-span verification
     total_rules = len(fact_ir.business_rules)
     grounded_count = 0
     for idx, rule in enumerate(fact_ir.business_rules, 1):
@@ -439,14 +431,12 @@ def verify_fact_ir(
         if all_ok:
             grounded_count += 1
 
-    # 3. External backend honesty (unmatched backend must not forge backend line anchors)
     if slices and not any(s.matched for s in slices):
         for rule in fact_ir.business_rules:
             if rule.tier == "BACKEND_SERVICE" and re.search(BACKEND_LINE_REF_PATTERN, rule.code_anchor or ""):
                 if not any(ledger.match(r.file) is not None for r in CodeAnchor.references(rule.code_anchor or "")):
                     findings.append(CriticFinding(code="FORGED_EXTERNAL_BACKEND_ANCHOR", message=f"外部未命中后端接口的规则 {rule.rule_id} 伪造了后端行号锚点 `{rule.code_anchor}`。"))
 
-    # 4. Unresolved dictionary hallucination guard (WARNING)
     if unresolved_dict_codes:
         warned_dict_keys: Set[Tuple[str, str]] = set()
         for sc in fact_ir.fact_scopes:
@@ -468,7 +458,6 @@ def verify_fact_ir(
                         warned_dict_keys.add(k)
                         findings.append(CriticFinding(code="UNRESOLVED_DICT_ENUM_HINT", severity="WARNING", message=f"规则 {rid} 引用的字典 `{code}` 未解析，请确认未臆造其枚举选项值。"))
 
-    # 5. Actor grounding (WARNING, zero-hardcoding reverse corpus check including tool-read corpus)
     corpus_lower = (ledger.get_source_corpus() or source_corpus or "").lower()
     known_roles_lower = [r.strip().lower() for r in known_roles if r and r.strip()]
     for sc in fact_ir.fact_scopes:
@@ -485,7 +474,6 @@ def verify_fact_ir(
             findings.append(CriticFinding(code="UNVERIFIED_ACTOR", severity="WARNING", message=f"事实场景 `{sc.scope_name}` 提及角色 `{tok}` 未在实证角色快照或本轮源码中出现。"))
             break
 
-    # 6. Write targets coverage & deterministic UI button grounding directly from AnalyzePayload
     if payload is not None:
         if payload.targets and fact_ir.api_contracts:
             covered_eps = {" ".join(c.endpoint.split()).lower() for c in fact_ir.api_contracts}
@@ -528,7 +516,6 @@ def verify_fact_ir(
                         message=f"以下 `buttons` 条目未在静态提取的活跃模板按钮清单中命中，请确认非脚本残留孤儿方法或文案改写: {', '.join(dedup_unv[:6])}。",
                     ))
 
-    # 7. Language-agnostic rule lint
     lint_findings, lint_summary = run_rule_lint(fact_ir, ledger)
     findings.extend(lint_findings)
 

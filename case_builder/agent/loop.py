@@ -358,9 +358,9 @@ class AgentLoop:
                 and (use_patch or any(k in self.patch_schema.model_fields for k in turn.parsed_dict))
             )
             try:
-                if is_patch_payload:
-                    patch_obj = self.patch_schema.model_validate(turn.parsed_dict)  # type: ignore[union-attr]
-                    draft_obj = self.patch_merger(result.output, patch_obj)  # type: ignore[misc]
+                if is_patch_payload and self.patch_schema is not None and self.patch_merger is not None:
+                    patch_obj = self.patch_schema.model_validate(turn.parsed_dict)
+                    draft_obj = self.patch_merger(result.output, patch_obj)
                 else:
                     draft_obj = self.output_schema.model_validate(turn.parsed_dict)
             except Exception as exc:
@@ -421,7 +421,6 @@ class AgentLoop:
             if gate_res.passed or turn_no >= max_total_turns:
                 return result
 
-            # Hard rule #1: No-Progress Early Stop (allow Tier-1 evidence -> Tier-2 semantic progression)
             if gate_res.issue_signatures:
                 cur_sigs = set(gate_res.issue_signatures)
                 if prev_issue_sigs is not None:
@@ -434,7 +433,6 @@ class AgentLoop:
                 prev_issue_sigs = cur_sigs
                 prev_retry_kind = gate_res.retry_kind
 
-            # Hard rule #2: Safety effective-call ceiling before spending another repair turn
             if cb_reason := self._check_circuit_breaker(effective_llm_calls):
                 result.aborted_reason = cb_reason
                 result.error_message = f"触发单 Task 熔断 ({cb_reason}): effective_llm_calls={effective_llm_calls}, llm_calls={result.llm_calls}"

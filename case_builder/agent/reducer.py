@@ -465,7 +465,6 @@ def run_reduce(task: TaskSpec, dep_results: Dict[str, TaskResult]) -> TaskResult
     merged_critic.rule_lint_summary = merged_rule_lint
     merged_critic.grounding_score = round(weighted_g / total_w, 4) if total_w else 1.0
 
-    # O(1) whole-feature mandatory UI button conservation assertion directly over v5 TaskAction[]
     if payload.all_mandatory_actions:
         merged_critic.merge(check_missing_ui_buttons(merged_ir, payload.all_mandatory_actions))
 
@@ -533,7 +532,6 @@ def assemble_final_feature_asset(
     fact_ir = FeatureFactIR.model_validate(reduce_res.artifact["fact_ir"])
     critic = CriticReport.model_validate(reduce_res.artifact.get("critic") or {"passed": reduce_res.passed, "grounding_score": 1.0})
 
-    # Physically isolate verified Fact IR appendices (A/B) from downstream target renderers
     asset = FeatureAsset(
         feature_name=fact_ir.feature_name,
         menu_path=fact_ir.menu_path,
