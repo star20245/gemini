@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from .budget import ModelBudgetProfile, est_frontend_bytes_tokens, est_output_tokens
-from .manifest import ActionSpec, FeatureSpec, ManifestV3
+from .manifest import ActionSpec, FeatureSpec, ManifestV3, ScopeSpec
 from .tasks import (
     AnalyzePayload,
     FeatureDagPlan,
@@ -65,6 +67,38 @@ def _scope_action_to_task_action(scope_id: str, act: ActionSpec) -> TaskAction:
         permission=act.permission, trigger_condition=act.trigger_condition, api_ref=act.api_ref,
         file=act.file, line=act.line, status=act.status, origin=act.origin, widget_tag=act.widget_tag,
     )
+
+
+@dataclass(frozen=True)
+class _PartitionUnit:
+    order: Tuple[int, int]
+    scope_id: str
+    title: str
+    files: Tuple[TaskFileSpec, ...]
+    targets: Tuple[ResolvedTarget, ...]
+    active_actions: Tuple[TaskAction, ...]
+    commented_actions: Tuple[TaskAction, ...]
+    is_primary: bool
+    fe_tokens: int
+    be_tokens: int
+    out_tokens: int
+
+
+@dataclass
+class _TaskBin:
+    order: Tuple[int, int]
+    scope_ids: List[str]
+    scope_titles: List[str]
+    files: List[TaskFileSpec]
+    targets: List[ResolvedTarget]
+    active_actions: List[TaskAction]
+    commented_actions: List[TaskAction]
+    target_ids: Set[str]
+    file_paths: Set[str]
+    is_primary: bool
+    fe_tokens: int
+    be_tokens: int
+    out_tokens: int
 
 
 class TaskPlanner:
@@ -379,6 +413,228 @@ class TaskPlanner:
             *self._split_overloaded_targets(right, action_count_fn=action_count_fn, meta_by_target=meta_by_target),
         ]
 
+    def _fits_be_out(self, routes: int, be_tok: int, out_tok: int) -> bool:
+        return (
+            int(routes) <= self.budget_profile.max_routes_per_task
+            and int(be_tok) <= self.budget_profile.split_backend_tokens
+            and int(out_tok) <= self.budget_profile.output_split_threshold_tokens
+        )
+
+    @staticmethod
+    def _merge_targets(left: Sequence[ResolvedTarget], right: Sequence[ResolvedTarget]) -> List[ResolvedTarget]:
+        out = list(left)
+        seen = {t.target_id for t in out}
+        for t in right:
+            if t.target_id not in seen:
+                seen.add(t.target_id)
+                out.append(t)
+        return out
+
+    def _split_frontend_files(
+        self,
+        sc_idx: int,
+        sc: ScopeSpec,
+        sc_files: List[TaskFileSpec],
+        sc_targets: List[ResolvedTarget],
+        sc_active: List[TaskAction],
+        sc_commented: List[TaskAction],
+        widget_files: Set[str],
+        meta_by_target: Dict[str, CallTreeMeta],
+    ) -> List[_PartitionUnit]:
+        file_groups: List[List[TaskFileSpec]] = []
+        cur: List[TaskFileSpec] = []
+        for fspec in sc_files:
+            cand = [*cur, fspec]
+            if cur and self._estimate_files_tokens(cand, widget_files) > self.budget_profile.max_frontend_tokens:
+                file_groups.append(cur)
+                cur = [fspec]
+            else:
+                cur = cand
+        if cur:
+            file_groups.append(cur)
+        if len(file_groups) <= 1:
+            sc_fe = self._estimate_files_tokens(sc_files, widget_files)
+            sc_be = self._estimate_targets_backend_tokens(sc_targets, meta_by_target)
+            sc_out = self._estimate_bucket_output_tokens(sc_targets, len(sc_active))
+            return [_PartitionUnit(
+                order=(sc_idx, 0), scope_id=sc.scope_id, title=sc.title,
+                files=tuple(sc_files), targets=tuple(sc_targets),
+                active_actions=tuple(sc_active), commented_actions=tuple(sc_commented),
+                is_primary=True, fe_tokens=sc_fe, be_tokens=sc_be, out_tokens=sc_out,
+            )]
+
+        group_paths = [{f.path for f in grp} for grp in file_groups]
+        group_acts: List[List[TaskAction]] = [[] for _ in file_groups]
+        for act in sc_active:
+            hit = next((i for i, ps in enumerate(group_paths) if act.file and act.file in ps), 0)
+            group_acts[hit].append(act)
+        group_tgts: List[List[ResolvedTarget]] = [[] for _ in file_groups]
+        for tgt in sc_targets:
+            hit = next((i for i, ps in enumerate(group_paths) if tgt.source_file and tgt.source_file in ps), 0)
+            group_tgts[hit].append(tgt)
+
+        units: List[_PartitionUnit] = []
+        for idx, grp in enumerate(file_groups):
+            is_primary = idx == 0
+            g_tgts = group_tgts[idx]
+            g_acts = group_acts[idx]
+            g_fe = self._estimate_files_tokens(grp, widget_files)
+            g_be = self._estimate_targets_backend_tokens(g_tgts, meta_by_target)
+            g_out = self._estimate_bucket_output_tokens(g_tgts, len(g_acts))
+            units.append(_PartitionUnit(
+                order=(sc_idx, idx), scope_id=sc.scope_id,
+                title=f"{sc.title}（子任务 {idx + 1}/{len(file_groups)}）",
+                files=tuple(grp), targets=tuple(g_tgts),
+                active_actions=tuple(g_acts), commented_actions=tuple(sc_commented if is_primary else ()),
+                is_primary=is_primary, fe_tokens=g_fe, be_tokens=g_be, out_tokens=g_out,
+            ))
+        return units
+
+    def _decompose_scope(
+        self,
+        sc_idx: int,
+        sc: ScopeSpec,
+        raw_targets: Sequence[ResolvedTarget],
+        widget_files: Set[str],
+        meta_by_target: Dict[str, CallTreeMeta],
+    ) -> List[_PartitionUnit]:
+        sc_files = self._dedup_files([TaskFileSpec(path=f.path, lines=f.lines) for f in sc.files], widget_files)
+        sc_targets = list(raw_targets)
+        sc_active = [_scope_action_to_task_action(sc.scope_id, a) for a in sc.actions if a.status == "active"]
+        sc_commented = [_scope_action_to_task_action(sc.scope_id, a) for a in sc.actions if a.status != "active"]
+        if not (sc_targets or sc_active or sc_files):
+            return []
+
+        sc_fe = self._estimate_files_tokens(sc_files, widget_files)
+        sc_be = self._estimate_targets_backend_tokens(sc_targets, meta_by_target)
+        sc_out = self._estimate_bucket_output_tokens(sc_targets, len(sc_active))
+
+        if len(sc_targets) <= 1 or self._fits_be_out(len(sc_targets), sc_be, sc_out):
+            if len(sc_files) >= 2 and sc_fe > self.budget_profile.max_frontend_tokens:
+                return self._split_frontend_files(
+                    sc_idx, sc, sc_files, sc_targets, sc_active, sc_commented, widget_files, meta_by_target,
+                )
+            return [_PartitionUnit(
+                order=(sc_idx, 0), scope_id=sc.scope_id, title=sc.title,
+                files=tuple(sc_files), targets=tuple(sc_targets),
+                active_actions=tuple(sc_active), commented_actions=tuple(sc_commented),
+                is_primary=True, fe_tokens=sc_fe, be_tokens=sc_be, out_tokens=sc_out,
+            )]
+
+        unassigned_total = sum(
+            1 for a in sc_active
+            if not (a.api_ref and any(self.normalizer.routes_match(a.api_ref, t.path, method_b=t.method) for t in sc_targets))
+        )
+        total_t = len(sc_targets)
+
+        def _est_action_cnt(sub_targets: Sequence[ResolvedTarget]) -> int:
+            matched = sum(
+                1 for a in sc_active
+                if a.api_ref and any(self.normalizer.routes_match(a.api_ref, t.path, method_b=t.method) for t in sub_targets)
+            )
+            if not unassigned_total:
+                return matched
+            if len(sub_targets) >= total_t:
+                return matched + unassigned_total
+            return matched + math.ceil(unassigned_total * len(sub_targets) / total_t)
+
+        buckets = self._split_overloaded_targets(sc_targets, action_count_fn=_est_action_cnt, meta_by_target=meta_by_target)
+        bucket_actions: List[List[TaskAction]] = [[] for _ in buckets]
+        unassigned: List[TaskAction] = []
+        for act in sc_active:
+            placed = False
+            if act.api_ref:
+                for b_idx, b_targets in enumerate(buckets):
+                    if any(self.normalizer.routes_match(act.api_ref, t.path, method_b=t.method) for t in b_targets):
+                        bucket_actions[b_idx].append(act)
+                        placed = True
+                        break
+            if not placed:
+                unassigned.append(act)
+
+        bucket_be = [self._estimate_targets_backend_tokens(bt, meta_by_target) for bt in buckets]
+        lightest_idx = min(range(len(buckets)), key=lambda idx: (bucket_be[idx], len(buckets[idx]), idx))
+        if len(buckets) >= 2 and unassigned:
+            cand_out = self._estimate_bucket_output_tokens(buckets[lightest_idx], len(bucket_actions[lightest_idx]) + len(unassigned))
+            if cand_out <= self.budget_profile.output_split_threshold_tokens:
+                bucket_actions[lightest_idx].extend(unassigned)
+            else:
+                for act in unassigned:
+                    best_i = min(
+                        range(len(buckets)),
+                        key=lambda i: (self._estimate_bucket_output_tokens(buckets[i], len(bucket_actions[i])), len(bucket_actions[i]), i),
+                    )
+                    bucket_actions[best_i].append(act)
+        else:
+            bucket_actions[lightest_idx].extend(unassigned)
+
+        units: List[_PartitionUnit] = []
+        for b_idx, b_targets in enumerate(buckets):
+            is_primary = b_idx == lightest_idx
+            b_acts = bucket_actions[b_idx]
+            title = f"{sc.title}（子任务 {b_idx + 1}/{len(buckets)}）" if len(buckets) >= 2 else sc.title
+            units.append(_PartitionUnit(
+                order=(sc_idx, b_idx), scope_id=sc.scope_id, title=title,
+                files=tuple(sc_files), targets=tuple(b_targets),
+                active_actions=tuple(b_acts), commented_actions=tuple(sc_commented if is_primary else ()),
+                is_primary=is_primary, fe_tokens=sc_fe, be_tokens=bucket_be[b_idx],
+                out_tokens=self._estimate_bucket_output_tokens(b_targets, len(b_acts)),
+            ))
+        return units
+
+    def _pack_units(
+        self,
+        units: Sequence[_PartitionUnit],
+        widget_files: Set[str],
+        meta_by_target: Dict[str, CallTreeMeta],
+    ) -> List[_TaskBin]:
+        bins: List[_TaskBin] = []
+        for u in units:
+            u_tids = {t.target_id for t in u.targets}
+            u_fpaths = {f.path for f in u.files}
+            best_choice: Optional[Tuple[Tuple[int, int, int], int, List[TaskFileSpec], List[ResolvedTarget], int, int, int]] = None
+            for b_idx, b in enumerate(bins):
+                m_files = self._dedup_files([*b.files, *u.files], widget_files)
+                m_targets = self._merge_targets(b.targets, u.targets)
+                m_fe = self._estimate_files_tokens(m_files, widget_files)
+                m_be = self._estimate_targets_backend_tokens(m_targets, meta_by_target)
+                m_out = self._estimate_bucket_output_tokens(m_targets, len(b.active_actions) + len(u.active_actions))
+                if not self._fits_be_out(len(m_targets), m_be, m_out):
+                    continue
+                if m_fe > self.budget_profile.max_frontend_tokens:
+                    if not (b.file_paths & u_fpaths) or m_fe > max(b.fe_tokens, u.fe_tokens):
+                        continue
+                shared_t = len(b.target_ids & u_tids)
+                shared_f = len(b.file_paths & u_fpaths)
+                rank = (-shared_t, -shared_f, b_idx)
+                if best_choice is None or rank < best_choice[0]:
+                    best_choice = (rank, b_idx, m_files, m_targets, m_fe, m_be, m_out)
+
+            if best_choice is not None:
+                _, b_idx, m_files, m_targets, m_fe, m_be, m_out = best_choice
+                b = bins[b_idx]
+                if u.scope_id not in b.scope_ids:
+                    b.scope_ids.append(u.scope_id)
+                b.scope_titles.append(u.title)
+                b.files = m_files
+                b.targets = m_targets
+                b.active_actions.extend(u.active_actions)
+                b.commented_actions.extend(u.commented_actions)
+                b.target_ids.update(u_tids)
+                b.file_paths.update(u_fpaths)
+                b.is_primary = b.is_primary or u.is_primary
+                b.fe_tokens, b.be_tokens, b.out_tokens = m_fe, m_be, m_out
+            else:
+                bins.append(_TaskBin(
+                    order=u.order, scope_ids=[u.scope_id], scope_titles=[u.title],
+                    files=list(u.files), targets=list(u.targets),
+                    active_actions=list(u.active_actions), commented_actions=list(u.commented_actions),
+                    target_ids=set(u_tids), file_paths=set(u_fpaths),
+                    is_primary=u.is_primary, fe_tokens=u.fe_tokens, be_tokens=u.be_tokens, out_tokens=u.out_tokens,
+                ))
+        bins.sort(key=lambda b: b.order)
+        return bins
+
     def _compute_analyze_hash(self, payload: AnalyzePayload, *, hash_mode: Literal["content", "stat"]) -> str:
         local_hashes = sorted(
             (f.path, self._file_hash(self.client_root, f.path, index=self.client_index, hash_mode=hash_mode))
@@ -468,130 +724,17 @@ class TaskPlanner:
                 is_primary=True, fe_tok=feat_fe, be_tok=feat_be, out_tok=feat_out,
             ))
         else:
-            # Rule ② & Rule ③: First-Fit atomic Scope packing (decoupled from single-file frontend overflow) + backend bisection
-            def _fits_be_out(routes: int, be_tok: int, out_tok: int) -> bool:
-                return (
-                    int(routes) <= self.budget_profile.max_routes_per_task
-                    and int(be_tok) <= self.budget_profile.split_backend_tokens
-                    and int(out_tok) <= self.budget_profile.output_split_threshold_tokens
-                )
-
-            def _merge_targets(left: Sequence[ResolvedTarget], right: Sequence[ResolvedTarget]) -> List[ResolvedTarget]:
-                out = list(left)
-                seen = {t.target_id for t in out}
-                for t in right:
-                    if t.target_id not in seen:
-                        seen.add(t.target_id)
-                        out.append(t)
-                return out
-
-            packed_bins: List[Dict[str, Any]] = []
-            overloaded_entries: List[Tuple[int, AnalyzePayload]] = []
-
+            units: List[_PartitionUnit] = []
             for sc_idx, sc in enumerate(feature.scopes):
-                sc_files = self._dedup_files([TaskFileSpec(path=f.path, lines=f.lines) for f in sc.files], widget_files)
-                sc_targets = list(targets_by_scope[sc.scope_id])
-                sc_active = [_scope_action_to_task_action(sc.scope_id, a) for a in sc.actions if a.status == "active"]
-                sc_commented = [_scope_action_to_task_action(sc.scope_id, a) for a in sc.actions if a.status != "active"]
-                sc_fe = self._estimate_files_tokens(sc_files, widget_files)
-                sc_be = self._estimate_targets_backend_tokens(sc_targets, meta_by_target)
-                sc_out = self._estimate_bucket_output_tokens(sc_targets, len(sc_active))
-
-                if len(sc_targets) <= 1 or _fits_be_out(len(sc_targets), sc_be, sc_out):
-                    if not (sc_targets or sc_active or sc_files):
-                        continue
-                    sc_tids = {t.target_id for t in sc_targets}
-                    sc_fpaths = {f.path for f in sc_files}
-                    best_choice: Optional[Tuple[Tuple[int, int, int], int, List[TaskFileSpec], List[ResolvedTarget], int, int, int]] = None
-                    for b_idx, b in enumerate(packed_bins):
-                        m_files = self._dedup_files([*b["files"], *sc_files], widget_files)
-                        m_targets = _merge_targets(b["targets"], sc_targets)
-                        m_fe = self._estimate_files_tokens(m_files, widget_files)
-                        m_be = self._estimate_targets_backend_tokens(m_targets, meta_by_target)
-                        m_out = self._estimate_bucket_output_tokens(m_targets, len(b["active"]) + len(sc_active))
-                        if not _fits_be_out(len(m_targets), m_be, m_out):
-                            continue
-                        if m_fe > self.budget_profile.max_frontend_tokens:
-                            # Allow zero-growth same-file packing so oversized single files do not explode into N duplicate tasks
-                            if not (b["fpaths"] & sc_fpaths) or m_fe > max(b["fe_tok"], sc_fe):
-                                continue
-                        shared_t = len(b["tids"] & sc_tids)
-                        shared_f = len(b["fpaths"] & sc_fpaths)
-                        rank = (-shared_t, -shared_f, b_idx)
-                        if best_choice is None or rank < best_choice[0]:
-                            best_choice = (rank, b_idx, m_files, m_targets, m_fe, m_be, m_out)
-
-                    if best_choice is not None:
-                        _, b_idx, m_files, m_targets, m_fe, m_be, m_out = best_choice
-                        b = packed_bins[b_idx]
-                        b["scope_ids"].append(sc.scope_id)
-                        b["scope_titles"].append(sc.title)
-                        b["files"] = m_files
-                        b["targets"] = m_targets
-                        b["active"].extend(sc_active)
-                        b["commented"].extend(sc_commented)
-                        b["tids"].update(sc_tids)
-                        b["fpaths"].update(sc_fpaths)
-                        b["fe_tok"], b["be_tok"], b["out_tok"] = m_fe, m_be, m_out
-                    else:
-                        packed_bins.append({
-                            "order": sc_idx, "scope_ids": [sc.scope_id], "scope_titles": [sc.title],
-                            "files": sc_files, "targets": sc_targets, "active": list(sc_active), "commented": list(sc_commented),
-                            "tids": set(sc_tids), "fpaths": set(sc_fpaths),
-                            "fe_tok": sc_fe, "be_tok": sc_be, "out_tok": sc_out,
-                        })
-                    continue
-
-                def _est_action_cnt(sub_targets: Sequence[ResolvedTarget]) -> int:
-                    return sum(
-                        1 for a in sc_active
-                        if a.api_ref and any(self.normalizer.routes_match(a.api_ref, t.path, method_b=t.method) for t in sub_targets)
-                    )
-
-                buckets = self._split_overloaded_targets(sc_targets, action_count_fn=_est_action_cnt, meta_by_target=meta_by_target)
-                bucket_actions: List[List[TaskAction]] = [[] for _ in buckets]
-                unassigned: List[TaskAction] = []
-                for act in sc_active:
-                    placed = False
-                    if act.api_ref:
-                        for b_idx, b_targets in enumerate(buckets):
-                            if any(self.normalizer.routes_match(act.api_ref, t.path, method_b=t.method) for t in b_targets):
-                                bucket_actions[b_idx].append(act)
-                                placed = True
-                                break
-                    if not placed:
-                        unassigned.append(act)
-
-                bucket_be = [self._estimate_targets_backend_tokens(bt, meta_by_target) for bt in buckets]
-                lightest_idx = min(range(len(buckets)), key=lambda idx: (bucket_be[idx], len(buckets[idx]), idx))
-                bucket_actions[lightest_idx].extend(unassigned)
-
-                for b_idx, b_targets in enumerate(buckets):
-                    is_primary = b_idx == lightest_idx
-                    b_acts = bucket_actions[b_idx]
-                    overloaded_entries.append((
-                        sc_idx,
-                        _make_payload(
-                            [sc.scope_id], [f"{sc.title}（子任务 {b_idx + 1}/{len(buckets)}）"],
-                            sc_files, b_targets, b_acts, sc_commented if is_primary else [],
-                            is_primary=is_primary, fe_tok=sc_fe, be_tok=bucket_be[b_idx],
-                            out_tok=self._estimate_bucket_output_tokens(b_targets, len(b_acts)),
-                        ),
-                    ))
-
-            ordered_payloads: List[Tuple[int, AnalyzePayload]] = [
-                (
-                    b["order"],
-                    _make_payload(
-                        b["scope_ids"], b["scope_titles"], b["files"], b["targets"], b["active"], b["commented"],
-                        is_primary=True, fe_tok=b["fe_tok"], be_tok=b["be_tok"], out_tok=b["out_tok"],
-                    ),
-                )
-                for b in packed_bins
-            ]
-            ordered_payloads.extend(overloaded_entries)
-            ordered_payloads.sort(key=lambda item: item[0])
-            analyze_payloads.extend(p for _, p in ordered_payloads)
+                units.extend(self._decompose_scope(
+                    sc_idx, sc, targets_by_scope[sc.scope_id], widget_files, meta_by_target,
+                ))
+            bins = self._pack_units(units, widget_files, meta_by_target)
+            for b in bins:
+                analyze_payloads.append(_make_payload(
+                    b.scope_ids, b.scope_titles, b.files, b.targets, b.active_actions, b.commented_actions,
+                    is_primary=b.is_primary, fe_tok=b.fe_tokens, be_tok=b.be_tokens, out_tok=b.out_tokens,
+                ))
 
         # Defensive fallback: guarantee at least 1 AnalyzeTask even if all scopes were empty shells
         if not analyze_payloads:

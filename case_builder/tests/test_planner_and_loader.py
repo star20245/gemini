@@ -525,3 +525,63 @@ def test_context_loader_truncation_header_and_non_exec_depth_priority(tmp_path: 
     assert "z_domain/SysPost.java" in ctx.observed_ranges
     assert "a_common/LoginUser.java" not in ctx.observed_ranges
     assert "- 共享片段引用（详见文末共享片段节）:" in ctx.backend_text
+
+
+def test_planner_split_then_pack_overloaded_actions_repack_and_multifile_frontend(tmp_path: Path):
+    from case_builder.manifest import ActionSpec, EndpointSpec, ScopeFileSpec
+
+    # 1. Overloaded scope with 120 actions lacking api_ref actually splits across 2 targets (no 1/1 fake split)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "p.vue").write_text("<template>P</template>\n", encoding="utf-8")
+    bp_compact = ModelBudgetProfile.from_preset("compact-16k")
+    planner_c = TaskPlanner(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=GraphStore(str(tmp_path), auto_index=False), budget_profile=bp_compact)
+    feat_over = FeatureSpec(
+        feature_id="f_over_act", title="超载按钮页",
+        scopes=[ScopeSpec(
+            scope_id="sc1", title="主区",
+            files=[ScopeFileSpec(path="src/p.vue")],
+            actions=[ActionSpec(name=f"Act{i}", file="src/p.vue") for i in range(120)],
+            endpoints=[EndpointSpec(method="POST", path="/api/a"), EndpointSpec(method="POST", path="/api/b")],
+        )],
+    )
+    plan_over = planner_c.plan_feature(feat_over, include_testcases=False)
+    assert len(plan_over.analyze_tasks) == 2
+    assert all("1/1" not in t for task in plan_over.analyze_tasks for t in task.analyze.scope_titles)
+    assert sum(len(task.analyze.mandatory_actions) for task in plan_over.analyze_tasks) == 120
+    assert all(task.analyze.est_output_tokens <= bp_compact.output_split_threshold_tokens for task in plan_over.analyze_tasks)
+
+    # 2. Light sub-bucket produced by overloaded scope bisection repacks with adjacent sibling light scope
+    repo, manifest, ridx, store = _build_planner_fixture_repo(tmp_path / "repack_repo")
+    heavy_with_sibling = manifest.features[1].model_copy(update={
+        "feature_id": "heavy_plus_sib",
+        "scopes": [
+            manifest.features[1].scopes[0],
+            ScopeSpec(
+                scope_id="light_sib", title="轻量辅区",
+                files=[ScopeFileSpec(path="src/pages/LightPage.tsx")],
+                actions=[ActionSpec(name="刷新", file="src/pages/LightPage.tsx", line=2)],
+            ),
+        ],
+    })
+    bp_repack = ModelBudgetProfile(max_routes_per_task=2, split_backend_tokens=1_600, max_backend_tokens=2_500)
+    plan_repack = TaskPlanner(project_root=str(repo), client_root=str(repo), graph_store=store, budget_profile=bp_repack, repo_index=ridx, client_index=ridx).plan_feature(heavy_with_sibling, include_testcases=False, hash_mode="stat")
+    assert len(plan_repack.analyze_tasks) == 2
+    assert any("light_sib" in task.analyze.scope_ids and "overloaded" in task.analyze.scope_ids for task in plan_repack.analyze_tasks)
+
+    # 3. Multi-file frontend overflow with <=1 backend target splits by file without duplicating files
+    for idx in range(3):
+        (tmp_path / "src" / f"part{idx}.tsx").write_text((f"export const part_{idx} = '" + ("x" * 60) + "';\n") * 120, encoding="utf-8")
+    feat_fe = FeatureSpec(
+        feature_id="f_fe_big", title="多文件大前端",
+        scopes=[ScopeSpec(
+            scope_id="fe_scope", title="大表单",
+            files=[ScopeFileSpec(path=f"src/part{idx}.tsx") for idx in range(3)],
+            actions=[ActionSpec(name=f"Btn{idx}", file=f"src/part{idx}.tsx", line=1) for idx in range(3)],
+        )],
+    )
+    bp_fe = ModelBudgetProfile(max_frontend_tokens=4_000)
+    plan_fe = TaskPlanner(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=GraphStore(str(tmp_path), auto_index=False), budget_profile=bp_fe).plan_feature(feat_fe, include_testcases=False)
+    assert len(plan_fe.analyze_tasks) >= 2
+    all_fe_files = [f.path for task in plan_fe.analyze_tasks for f in task.analyze.files]
+    assert sorted(all_fe_files) == ["src/part0.tsx", "src/part1.tsx", "src/part2.tsx"]
+    assert {a.name for task in plan_fe.analyze_tasks for a in task.analyze.mandatory_actions} == {"Btn0", "Btn1", "Btn2"}
