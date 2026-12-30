@@ -672,3 +672,60 @@ def test_ctx_llm_p0_provider_telemetry_on_parse_error_and_non_json_gateway_wrapp
         monkeypatch.setattr(p2._get_session(), "post", lambda *a, _r=bad_resp, **kw: _r)
         with pytest.raises(GatewayRequestError):
             p2._request_with_retries({}, {})
+
+
+def test_ctx_llm_p12_provider_think_truncation_and_schema_unions():
+    from enum import Enum
+    from typing import Literal, Optional
+    from pydantic import BaseModel, Field
+    from case_builder.llm.schema import format_validation_error, render_pydantic_prompt_template
+
+    p = UniversalOpenAICompatibleProvider("http://example.test", "k", "m")
+    # #8: multi <think>, uppercase <THINK>, closing-only </think>, single-line fence
+    for raw in (
+        '<think>a</think>\n<think>b</think>\n{"ok": 1}',
+        '<THINK>a</THINK>\n{"ok": 1}',
+        'reasoning text</think>\n{"ok": 1}',
+        '```json {"ok": 1}```',
+    ):
+        obj, repaired = p._parse_json_object(raw)
+        assert obj == {"ok": 1} and repaired is False
+
+    # #9: mid-string truncated JSON is marked truncated=True (not silently repaired into partial dict)
+    t_cut = p._parse_message({"content": '{"items": [{"id": 1}, {"id": 2, "name": "cut'}, truncated=False, completion_tokens=100, max_tokens=16384)
+    assert t_cut.truncated is True and t_cut.parsed_dict is None
+
+    # #10: PEP 604 X | None, Literal, Enum, List[Dict], recursive cycle guard, Optional[List[SubModel]] typo hint
+    class _Status(str, Enum):
+        OPEN = "open"
+
+    class _Child(BaseModel):
+        label: str = Field(description="子标签")
+
+    class _Root(BaseModel):
+        opt_child: _Child | None = None
+        mode: Literal["fast", "slow"]
+        status: _Status
+        meta_list: List[Dict[str, Any]]
+        items: Optional[List[_Child]] = None
+
+    tpl = json.loads(render_pydantic_prompt_template(_Root, indent=None))
+    assert tpl["opt_child"] == {"label": "子标签"}
+    assert tpl["mode"] == "fast"
+    assert tpl["status"] == "open"
+    assert tpl["meta_list"] == [{}]
+
+    class _Node(BaseModel):
+        name: str
+        children: List["_Node"] = []
+
+    _Node.model_rebuild()
+    rec_tpl = json.loads(render_pydantic_prompt_template(_Node, indent=None))
+    assert rec_tpl["name"] == "string"
+
+    raw_bad = {"mode": "fast", "status": "open", "meta_list": [], "items": [{"labe": "typo"}]}
+    try:
+        _Root.model_validate(raw_bad)
+    except Exception as exc:
+        msg = format_validation_error(exc, raw_data=raw_bad, root_model=_Root)
+        assert "检测到未定义字段: labe" in msg

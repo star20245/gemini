@@ -426,16 +426,19 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         raw_msg = {"role": "assistant", "content": content}
         if truncated:
             return TurnResponse(content=content, raw_assistant_msg=raw_msg, truncated=True)
+        unclosed_json = False
         try:
             parsed, repaired = self._parse_json_object(content)
-        except ValueError:
+        except ValueError as exc:
             parsed, repaired = None, False
-        if max_tokens > 0 and completion_tokens >= max_tokens and (repaired or parsed is None or not content.strip()):
+            unclosed_json = str(exc) == "JSON 对象未闭合"
+        if unclosed_json or (max_tokens > 0 and completion_tokens >= max_tokens and (repaired or parsed is None or not content.strip())):
             with self._usage_lock:
                 self.total_length_truncations += 1
             return TurnResponse(content=content, parsed_dict=None, raw_assistant_msg=raw_msg, truncated=True)
         if parsed is not None and "tool_calls" in parsed:
             parsed = None
+            repaired = False
         if repaired:
             with self._usage_lock:
                 self.total_json_repairs += 1
@@ -443,8 +446,11 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
 
     @staticmethod
     def _parse_json_object(raw_text: str) -> Tuple[Dict[str, Any], bool]:
-        text = re.sub(r"^<think>.*?</think>\s*", "", (raw_text or "").strip(), count=1, flags=re.S)
-        if m := re.fullmatch(r"```(?:json)?\s*\n(.*)\n?\s*```", text, re.S | re.I):
+        text = (raw_text or "").strip()
+        text = re.sub(r"^(?:<think>.*?</think>\s*)+", "", text, flags=re.S | re.I)
+        if not text.startswith("{") and (m_close := re.search(r"</think>\s*", text, flags=re.I)):
+            text = text[m_close.end():].strip()
+        if m := re.fullmatch(r"```(?:json)?\s*(?:\n|\s+)(.*?)\s*```", text, re.S | re.I):
             text = m[1].strip()
         if not text.startswith("{"):
             raise ValueError("结构化输出必须是 JSON 对象")
@@ -452,6 +458,8 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         try:
             obj = json.loads(text)
         except ValueError:
+            if not text.rstrip().endswith("}"):
+                raise ValueError("JSON 对象未闭合")
             obj = json_repair.loads(text)
             repaired = True
         if not isinstance(obj, dict):

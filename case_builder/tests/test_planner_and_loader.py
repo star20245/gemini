@@ -640,3 +640,48 @@ def test_ctx_llm_p0_missing_backend_file_not_observed_and_sql_mapper_gap_honest(
     bp_s = ModelBudgetProfile(max_backend_tokens=1_600, split_backend_tokens=1_600, max_single_snippet_tokens=1_200)
     ctx_s = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx, budget_profile=bp_s).load_analyze_context(t_s)
     assert "sql/order.sql" in ctx_s.observed_ranges and ctx_s.backend_unread_count == 0
+
+
+def test_ctx_llm_p12_context_loader_node_key_single_line_trunc_and_widget_case(tmp_path: Path):
+    from case_builder.budget import est_tokens
+    from case_builder.tasks import TaskWidgetRef
+
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+
+    # #3: Distinct methods sharing 0-0 span in the same file must both be retained
+    sl = BackendSlice(matched=True, route_id="r:1", route_method="POST", route_path="/z", call_tree=[
+        CallTreeNode(node_id="m:1", kind="method", name="methodA", file_path="backend/Z.java", start_line=0, end_line=0, depth=0, code_snippet="void methodA() { checkAuth(); }"),
+        CallTreeNode(node_id="m:2", kind="method", name="methodB", file_path="backend/Z.java", start_line=0, end_line=0, depth=0, code_snippet="void methodB() { deductMoney(); }"),
+    ])
+    store.slice_by_route = lambda *_a, **_kw: sl
+    t3 = TaskSpec(task_id="t3", feature_id="f3", kind="analyze", input_hash="h3", analyze=AnalyzePayload(
+        feature_id="f3", feature_title="Zero",
+        targets=[ResolvedTarget(target_id="r:1", target_kind="route", method="POST", path="/z", matched=True, is_write=True)],
+    ))
+    ctx3 = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx).load_analyze_context(t3)
+    assert "methodA" in ctx3.backend_text and "methodB" in ctx3.backend_text
+
+    # #4: Single-line oversized file must actually truncate within budget when marked truncated
+    min_js = tmp_path / "src" / "min.js"
+    min_js.parent.mkdir(parents=True, exist_ok=True)
+    min_js.write_text('const x = "' + ("a" * 5000) + '";\n', encoding="utf-8")
+    t4 = TaskSpec(task_id="t4", feature_id="f4", kind="analyze", input_hash="h4", analyze=AnalyzePayload(
+        feature_id="f4", feature_title="Min", files=[TaskFileSpec(path="src/min.js")],
+    ))
+    ctx4 = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx, budget_profile=ModelBudgetProfile(max_frontend_tokens=1_000)).load_analyze_context(t4)
+    assert ctx4.frontend_truncated_count == 1
+    assert ("a" * 5000) not in ctx4.frontend_text
+    assert est_tokens(ctx4.frontend_text) <= 1_050
+
+    # #5: Widget exclusion respects OS path case normalization (Windows case-insensitive)
+    wfile = tmp_path / "src" / "components" / "ConfirmDialog.tsx"
+    wfile.parent.mkdir(parents=True, exist_ok=True)
+    wfile.write_text("export const SECRET_WIDGET_CASE = 42;\n", encoding="utf-8")
+    t5 = TaskSpec(task_id="t5", feature_id="f5", kind="analyze", input_hash="h5", analyze=AnalyzePayload(
+        feature_id="f5", feature_title="WidgetCase",
+        files=[TaskFileSpec(path="src/components/confirmdialog.tsx")],
+        widget_refs=[TaskWidgetRef(tag="d", file="src/components/ConfirmDialog.tsx")],
+    ))
+    ctx5 = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx).load_analyze_context(t5)
+    assert "SECRET_WIDGET_CASE" not in ctx5.user_prompt

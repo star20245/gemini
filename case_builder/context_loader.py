@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .budget import ModelBudgetProfile, allocate_token_budget, est_tokens
+from .budget import ModelBudgetProfile, allocate_token_budget, est_tokens, truncate_to_token_budget
 from .languages import fence_language_for_path
 from .tasks import AnalyzePayload, ResolvedTarget, TaskSpec
 from .utils import is_path_within, norm_rel_path
@@ -67,6 +67,11 @@ def _render_numbered_by_token_budget(
     for offset, (formatted, ln_tok) in enumerate(zip(numbered, line_toks)):
         if out and used + ln_tok > body_cap:
             break
+        if not out and ln_tok > body_cap:
+            clipped, _ = truncate_to_token_budget(formatted, body_cap, truncation_hint="")
+            out.append(clipped)
+            last_disp = display_start_line + offset
+            break
         out.append(formatted)
         used += ln_tok
         last_disp = display_start_line + offset
@@ -112,12 +117,13 @@ class TaskContextLoader:
         observed[norm] = merge_line_spans(cur)
 
     @staticmethod
-    def _node_key(nd: CallTreeNode) -> Tuple[str, int, int]:
-        """Canonical normalized `(rel_path, start_line, end_line)` key shared across indexing, inlining, and rendering."""
+    def _node_key(nd: CallTreeNode) -> Tuple[str, int, int, str]:
+        """Canonical normalized `(rel_path, start_line, end_line, symbol)` key shared across indexing, inlining, and rendering."""
         fp = norm_rel_path(nd.file_path)
         s_ln = max(1, int(nd.start_line or 1))
         e_ln = max(s_ln, int(nd.end_line or s_ln))
-        return fp, s_ln, e_ln
+        sym = (nd.name or nd.node_id or "").strip()
+        return fp, s_ln, e_ln, sym
 
     def _safe_client_abs(self, rel_path: str) -> Optional[str]:
         norm = norm_rel_path(rel_path)
@@ -132,11 +138,11 @@ class TaskContextLoader:
         observed: Dict[str, List[Tuple[int, int]]],
     ) -> Tuple[str, int]:
         """Lazily read and fairly budget ONLY private `payload.files` (strictly excludes `widget_refs`)."""
-        widget_files = {w.file for w in payload.widget_refs}
+        widget_files = {os.path.normcase(w.file) for w in payload.widget_refs if w.file}
         blocks: List[Tuple[str, str, int, List[str]]] = []
 
         for fspec in payload.files:
-            if not fspec.path or fspec.path in widget_files:
+            if not fspec.path or os.path.normcase(fspec.path) in widget_files:
                 continue
             abs_p = self._safe_client_abs(fspec.path)
             if not abs_p:
@@ -321,7 +327,7 @@ class TaskContextLoader:
             s = (snippet or "").strip()
             return bool(s and not s.startswith("// [文件未在磁盘找到:"))
 
-        node_chain_refs: Dict[Tuple[str, int, int], Set[int]] = {}
+        node_chain_refs: Dict[Tuple[str, int, int, str], Set[int]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
                 if not _has_real_snippet(nd.code_snippet) or not nd.file_path:
@@ -329,7 +335,7 @@ class TaskContextLoader:
                 node_chain_refs.setdefault(self._node_key(nd), set()).add(idx)
 
         shared_keys = {k for k, refs in node_chain_refs.items() if len(refs) >= 2}
-        inlined_keys: Set[Tuple[str, int, int]] = set()
+        inlined_keys: Set[Tuple[str, int, int, str]] = set()
         inlined_exec_spans: Dict[str, List[Tuple[int, int]]] = {}
         max_be_tok = self.budget_profile.max_backend_tokens
         max_snip_tok = self.budget_profile.max_single_snippet_tokens
@@ -343,8 +349,8 @@ class TaskContextLoader:
 
         def _try_inline(nd: CallTreeNode, dest: List[str], *, is_exec: bool = False, extra_budget_left: Optional[int] = None) -> int:
             nonlocal used_tokens, trunc_cnt
-            fp, s_ln, e_ln = self._node_key(nd)
-            key = (fp, s_ln, e_ln)
+            key = self._node_key(nd)
+            fp, s_ln, e_ln, _ = key
             if not fp or key in inlined_keys or not _has_real_snippet(nd.code_snippet):
                 return 0
             lines = nd.code_snippet.splitlines()
@@ -377,7 +383,7 @@ class TaskContextLoader:
             return btok
 
         # 1. Strict BFS by depth across chains; within the same depth, inline shared executable methods before private ones
-        exec_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
+        exec_candidates: Dict[Tuple[str, int, int, str], Tuple[int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
                 if not self._is_exec_node(nd) or not _has_real_snippet(nd.code_snippet) or not nd.file_path:
@@ -393,14 +399,14 @@ class TaskContextLoader:
             _try_inline(nd, shared_blocks if is_shared else chain_blocks[idx], is_exec=True)
 
         # 2. Non-executable nodes: XML mappings first, then type/constant nodes sorted by (min_depth, span_lines) under a 25% sub-budget
-        xml_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
-        type_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, int, CallTreeNode, bool]] = {}
+        xml_candidates: Dict[Tuple[str, int, int, str], Tuple[int, int, int, CallTreeNode, bool]] = {}
+        type_candidates: Dict[Tuple[str, int, int, str], Tuple[int, int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
                 if k in inlined_keys or not _has_real_snippet(nd.code_snippet) or not nd.file_path:
                     continue
-                fp, s_ln, e_ln = k
+                fp, s_ln, e_ln, _ = k
                 is_shared = k in shared_keys
                 if self._is_xml_node(nd):
                     cand_x = (int(nd.depth), 0 if is_shared else 1, idx, nd, is_shared)
@@ -433,7 +439,7 @@ class TaskContextLoader:
         for k, (depth_v, span_lines, _, idx, nd, is_shared) in sorted(
             type_candidates.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2], kv[0])
         ):
-            fp, s_ln, e_ln = k
+            fp, s_ln, e_ln, _ = k
             if span_lines >= 20 and _exec_coverage_ratio(fp, s_ln, e_ln) >= 0.50:
                 continue
             left = non_exec_cap - non_exec_used
@@ -452,11 +458,11 @@ class TaskContextLoader:
                 continue
             hdr = f"#### 链路 {idx}: `{tgt.display_endpoint}` [{rw} | 源码实证]{callsite}"
             body_parts = [hdr, *chain_blocks[idx - 1]]
-            seen_chain_refs: Set[Tuple[str, int, int]] = set()
+            seen_chain_refs: Set[Tuple[str, int, int, str]] = set()
             shared_ref_names: List[str] = []
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
-                fp, s_ln, e_ln = k
+                fp, s_ln, e_ln, _ = k
                 if not fp or k in seen_chain_refs:
                     continue
                 seen_chain_refs.add(k)

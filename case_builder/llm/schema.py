@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import types
 from dataclasses import dataclass, field
-from typing import Any, Dict, Generic, Iterable, List, Optional, Sequence, Set, Tuple, Type, TypeVar, Union, get_args, get_origin
+from enum import Enum
+from typing import Any, Dict, FrozenSet, Generic, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Type, TypeVar, Union, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
@@ -12,7 +14,7 @@ T = TypeVar("T", bound=BaseModel)
 
 
 def _unwrap_optional(annotation: Any) -> Any:
-    if get_origin(annotation) is Union:
+    if get_origin(annotation) in (Union, types.UnionType):
         args = [a for a in get_args(annotation) if a is not type(None)]
         if len(args) == 1:
             return args[0]
@@ -26,6 +28,7 @@ def _build_field_example(
     exclude_paths: Set[str],
     field_examples: Dict[str, Any],
     empty_collections: bool,
+    seen_models: FrozenSet[Type[BaseModel]] = frozenset(),
 ) -> Any:
     if field_path in field_examples:
         return field_examples[field_path]
@@ -33,16 +36,39 @@ def _build_field_example(
     unwrapped = _unwrap_optional(annotation)
     origin = get_origin(unwrapped)
 
+    if origin is Literal:
+        largs = get_args(unwrapped)
+        return largs[0] if largs else "string"
+
+    if isinstance(unwrapped, type) and issubclass(unwrapped, Enum):
+        members = list(unwrapped)
+        return members[0].value if members else "string"
+
     if isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel):
-        return _model_to_example_dict(unwrapped, f"{field_path}.", exclude_paths, field_examples, empty_collections)
+        if unwrapped in seen_models:
+            return {}
+        return _model_to_example_dict(unwrapped, f"{field_path}.", exclude_paths, field_examples, empty_collections, seen_models)
 
     if origin in (list, set, tuple):
         if empty_collections:
             return []
         args = get_args(unwrapped)
         elem = _unwrap_optional(args[0]) if args else str
+        elem_origin = get_origin(elem)
         if isinstance(elem, type) and issubclass(elem, BaseModel):
-            return [_model_to_example_dict(elem, f"{field_path}[].", exclude_paths, field_examples, empty_collections)]
+            if elem in seen_models:
+                return []
+            return [_model_to_example_dict(elem, f"{field_path}[].", exclude_paths, field_examples, empty_collections, seen_models)]
+        if elem_origin is dict:
+            return [{}]
+        if elem_origin in (list, set, tuple):
+            return [[]]
+        if elem_origin is Literal:
+            largs = get_args(elem)
+            return [largs[0]] if largs else ["string"]
+        if isinstance(elem, type) and issubclass(elem, Enum):
+            members = list(elem)
+            return [members[0].value] if members else ["string"]
         if elem is int:
             return [1]
         if elem is float:
@@ -75,13 +101,15 @@ def _model_to_example_dict(
     exclude_paths: Set[str],
     field_examples: Dict[str, Any],
     empty_collections: bool,
+    seen_models: FrozenSet[Type[BaseModel]] = frozenset(),
 ) -> Dict[str, Any]:
+    next_seen = seen_models | {model_cls}
     out: Dict[str, Any] = {}
     for fname, finfo in model_cls.model_fields.items():
         fpath = f"{prefix}{fname}"
         if fname in exclude_paths or fpath in exclude_paths:
             continue
-        out[fname] = _build_field_example(finfo.annotation, finfo, fpath, exclude_paths, field_examples, empty_collections)
+        out[fname] = _build_field_example(finfo.annotation, finfo, fpath, exclude_paths, field_examples, empty_collections, next_seen)
     return out
 
 
@@ -111,13 +139,17 @@ def _resolve_submodel(root_model: Optional[Type[BaseModel]], loc: Tuple[Any, ...
             if finfo is None:
                 return None
             ann = finfo.annotation
-            origin = get_origin(ann)
-            if origin in (list, tuple, set, Sequence):
-                args = get_args(ann)
-                ann = args[0] if args else None
-            elif origin is not None:
-                non_none = [a for a in get_args(ann) if a is not type(None)]
-                ann = non_none[0] if len(non_none) == 1 else None
+            for _ in range(4):
+                ann = _unwrap_optional(ann)
+                origin = get_origin(ann)
+                if origin in (list, tuple, set, Sequence):
+                    args = get_args(ann)
+                    ann = args[0] if args else None
+                elif origin is dict:
+                    args = get_args(ann)
+                    ann = args[1] if len(args) == 2 else None
+                else:
+                    break
             cur = ann if (isinstance(ann, type) and issubclass(ann, BaseModel)) else None
         else:
             return None
