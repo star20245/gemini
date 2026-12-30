@@ -386,3 +386,95 @@ def test_graph_store_sibling_seed_boundary_stop_without_breaking_multihop_hooks(
     assert by_scope["delete_atom"] == {"cmd:del"}
     assert by_scope["view_atom"] == {"cmd:detail"}
     assert by_scope["edit_atom"] == {"cmd:detail"}
+
+
+def test_workspace_hardening_graph_store_repo_index_schema_and_normalizer(tmp_path: Path):
+    from case_builder.config import ProjectConfig
+    from case_builder.workspace.models import BackendSlice, CallTreeNode
+    from case_builder.workspace.normalizer import PathNormalizer
+    from case_builder.workspace.repo_index import RepoIndex
+    from case_builder.workspace.schema_extractor import JavaOrmSchemaExtractor
+
+    # 1. RepoIndex sandboxing + extra_roots precedence consistency
+    outer = tmp_path / "outer"
+    repo_dir, extra_dir = outer / "repo", outer / "extra"
+    (repo_dir / "src").mkdir(parents=True)
+    (extra_dir / "src").mkdir(parents=True)
+    (outer / "secret.txt").write_text("SECRET\n", encoding="utf-8")
+    (repo_dir / "src" / "a.ts").write_text("repo\n", encoding="utf-8")
+    (extra_dir / "src" / "a.ts").write_text("extra\n", encoding="utf-8")
+    (extra_dir / "src" / "only_extra.ts").write_text("only_extra\n", encoding="utf-8")
+    ri = RepoIndex(str(repo_dir))
+    assert ri.read_text("../secret.txt") is None
+    assert ri.read_text(str(outer / "secret.txt")) is None
+    assert ri.sha12("../secret.txt") == ""
+    h = ri.compute_hashes(["src/a.ts", "src/only_extra.ts"], extra_roots=[str(extra_dir)])
+    assert ri.is_fresh(h, extra_roots=[str(extra_dir)]) is True
+
+    # 2. GraphStore: empty-string metadata resilience, boundary-safe DTO filter, null route name/start_line safety
+    db_dir = repo_dir / ".codegraph"
+    db_dir.mkdir()
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.executescript(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, start_line INT, end_line INT, language TEXT);"
+        "CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, metadata TEXT);"
+    )
+    conn.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)", [
+        ("fe1", "function", "onSubmit", "onSubmit", "src/form.ts", 1, 10, "typescript"),
+        ("r1", "route", "POST /cart", "POST /cart", "src/cart_ctrl.ts", None, None, "typescript"),
+        ("r_null", "route", None, None, "src/bad.ts", 1, 5, "typescript"),
+        ("r2", "route", "GET /ping", "GET /ping", "src/ping.ts", 1, 5, "typescript"),
+        ("m1", "method", "handle", "handle", "src/cart_ctrl.ts", 1, 10, "typescript"),
+        ("m2", "function", "add", "add", "src/addToCart.ts", 1, 40, "typescript"),
+        ("m3", "function", "verify", "verify", "src/readToken.ts", 1, 40, "typescript"),
+        ("m4", "function", "chat", "chat", "src/convo.ts", 1, 40, "typescript"),
+        ("m_dto", "method", "toMap", "toMap", "src/dto/User.ts", 1, 20, "typescript"),
+    ])
+    conn.executemany("INSERT INTO edges VALUES (?,?,?,?)", [
+        ("fe1", "r1", "calls", json.dumps({"tier": "client\u2192server", "channel": "http", "method": "POST", "href": "/cart"})),
+        ("m1", "m2", "calls", ""),
+        ("r1", "m1", "references", None),
+        ("m1", "m3", "calls", None),
+        ("m1", "m4", "calls", None),
+        ("m1", "m_dto", "calls", None),
+    ])
+    conn.commit()
+    conn.close()
+
+    gs = GraphStore(str(repo_dir), auto_index=False, schema_extractors=[])
+    assert [(h["method"], h["path"]) for h in gs.discover_cross_tier_targets(["src/form.ts"])] == [("POST", "/cart")]
+    meta_ids = {n.node_id for n in gs.query_call_tree_meta("r1", target_kind="route", lang="typescript").nodes}
+    assert {"m1", "m2", "m3", "m4"} <= meta_ids and "m_dto" not in meta_ids
+    routes = gs.get_all_routes()
+    assert {r["id"] for r in routes} == {"r1", "r2"}
+    r1_route = next(r for r in routes if r["id"] == "r1")
+    assert gs.slice_by_route(r1_route).controller_line == 0
+
+    # 3. JavaOrmSchemaExtractor: JpaRepository<Entity, ID>, MyBatis XML comment/tag hygiene, @TableName(value=...) / @Table(schema=..., name=...)
+    assert [m.group(1) or m.group(2) for m in JavaOrmSchemaExtractor._GENERIC_ENTITY_RE.finditer("JpaRepository<Invoice, Long> ServiceImpl<OrderMapper, Order>")] == ["Invoice", "Order"]
+    xml = (
+        '<mapper namespace="com.acme.OrderMapper">'
+        '<!-- <resultMap id="Old" type="OldOrder"><id column="legacy_pk" property="id"/></resultMap> -->'
+        '<resultMap id="Base" type="com.acme.Order"><id column="order_id" property="id"/></resultMap>'
+        '<update parameterType="com.acme.Order" id="u">UPDATE t_order SET name=#{name}</update>'
+        "</mapper>"
+    )
+    bs = BackendSlice(endpoint="POST /orders", call_tree=[
+        CallTreeNode(node_id="x1", kind="sql_mapper", name="OrderMapper.xml", file_path="OrderMapper.xml", start_line=1, end_line=5, depth=2, code_snippet=xml),
+        CallTreeNode(node_id="e1", kind="class", name="Order", file_path="Order.java", start_line=1, end_line=2, depth=3, code_snippet='@TableName(value = "t_order_v2", autoResultMap = true)\npublic class Order {}'),
+        CallTreeNode(node_id="e2", kind="class", name="User", file_path="User.java", start_line=1, end_line=2, depth=3, code_snippet='@Table(schema = "public", name = "t_user")\npublic class User {}'),
+    ])
+    JavaOrmSchemaExtractor._extract_table_schemas(bs)
+    by_tbl = {t.table_name: t for t in bs.table_schemas}
+    assert "parameterType" not in by_tbl
+    assert by_tbl["t_order"].primary_key == "order_id"
+    assert "t_order_v2" in by_tbl and "t_user" in by_tbl
+
+    # 4. PathNormalizer: stacked prefixes, ANY priority, method=None safety, wildcard overlap rejection, Spring regex braces
+    norm = PathNormalizer()
+    assert norm.routes_match("/backend/api/users", "/users") is True
+    assert norm.routes_match("/gateway/api/users", "/users") is True
+    assert PathNormalizer._normalize_path_params("/files/{code:[a-z]{2,4}}") == "/files/{param}"
+    assert norm.find_best_route_match("/users/{id}", "GET", [{"method": "DELETE", "path": "/users/{id}"}, {"method": "ANY", "path": "/users/{id}"}])["method"] == "ANY"
+    assert norm.find_best_route_match("/users", "GET", [{"method": None, "path": "/users"}]) is not None
+    assert norm.find_best_route_match("/orders/{id}/{action}", "GET", [{"method": "GET", "path": "/{tenant}/{resource}"}]) is None

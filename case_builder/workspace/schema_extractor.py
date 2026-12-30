@@ -44,7 +44,7 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
     _NS_RE = re.compile(r'<mapper\b[^>]*\bnamespace\s*=\s*[\'"]([^\'"]+)[\'"]', re.I)
     _TBL_ANN_RE = re.compile(r"@(?:Table|TableName)\s*\(")
     _GENERIC_ENTITY_RE = re.compile(
-        r"(?:BaseMapper|JpaRepository|CrudRepository|IService|ServiceImpl)\s*<\s*(?:[A-Z]\w*\s*,\s*)?([A-Z][A-Za-z0-9_]+)"
+        r"(?:(?:BaseMapper|JpaRepository|CrudRepository|IService)\s*<\s*([A-Z][A-Za-z0-9_]+)|ServiceImpl\s*<\s*[A-Z]\w*\s*,\s*([A-Z][A-Za-z0-9_]+))"
     )
 
     def __init__(self, project_config: Optional[ProjectConfig] = None) -> None:
@@ -136,10 +136,10 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                     _add_k(m.group(1))
                 if re.search(r"(?:Mapper|Dao|Repository|ServiceImpl|Service)\.(?:java|kt)$", item.file_path, re.I):
                     for gm in self._GENERIC_ENTITY_RE.finditer(_read_snippet(repo_index, item.file_path, 1, 30)):
-                        _add_k(gm.group(1))
+                        _add_k(gm.group(1) or gm.group(2) or "")
             if item.code_snippet:
                 for gm in self._GENERIC_ENTITY_RE.finditer(item.code_snippet):
-                    _add_k(gm.group(1))
+                    _add_k(gm.group(1) or gm.group(2) or "")
                 for sm in re.finditer(r"['\"]([A-Za-z_]\w+)\.[A-Za-z_]\w+['\"]", item.code_snippet):
                     _add_k(sm.group(1))
         if controller_file:
@@ -208,15 +208,16 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                 clean = re.sub(r"<!--[\s\S]*?-->", "", code)
                 rm = re.search(r'<resultMap[^>]+type\s*=\s*[\'"]([^\'"]+)[\'"]', clean)
                 ent = rm.group(1).split(".")[-1] if rm else ""
+                sql_only = re.sub(r"<[^>]+>", " ", clean)
                 found: List[str] = []
-                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_]\w*[`"\']?\.[`"\']?)?([A-Za-z_]\w*)[`"\']?', clean, re.I):
+                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_]\w*[`"\']?\.[`"\']?)?([A-Za-z_]\w*)[`"\']?', sql_only, re.I):
                     t = tm.group(1)
                     if t.upper() not in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR") and t.lower() not in {x.lower() for x in found}:
                         found.append(t)
-                id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', code)
+                id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', clean)
                 pk_col = id_m.group(1) if id_m else ""
                 cols: List[str] = []
-                for gm in re.finditer(r"<(?:id|result)\b([^>]+)>", code):
+                for gm in re.finditer(r"<(?:id|result)\b([^>]+)>", clean):
                     cm = re.search(r'\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
                     pm = re.search(r'\bproperty\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
                     if cm and pm:
@@ -230,8 +231,11 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                         if c not in tb["key_columns"]:
                             tb["key_columns"].append(c)
             elif item.file_path.endswith((".java", ".kt")):
-                if tm := re.search(r'@(?:Table|TableName)\s*\(\s*(?:name\s*=\s*)?[\'"]([^\'"]+)[\'"]', code):
-                    _ensure(tm.group(1), item.file_path, item.name)
+                if am := re.search(r"@(?:Table|TableName)\s*\(([^)]*)\)", code):
+                    args_str = am.group(1)
+                    nm = re.search(r'\b(?:name|value)\s*=\s*[\'"]([^\'"]+)[\'"]', args_str) or re.match(r'\s*[\'"]([^\'"]+)[\'"]', args_str)
+                    if nm:
+                        _ensure(nm.group(1), item.file_path, item.name)
         bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]
 
     def enrich_slice(

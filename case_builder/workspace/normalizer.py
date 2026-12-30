@@ -110,7 +110,7 @@ class PathNormalizer:
     @staticmethod
     def _normalize_path_params(path: str) -> str:
         path = re.sub(r"\$\{[^}]+\}", "{param}", path)
-        path = re.sub(r"\{[^}]+\}", "{param}", path)
+        path = re.sub(r"\{(?:[^{}]|\{[^{}]*\})+\}", "{param}", path)
         return re.sub(r"/:([A-Za-z_]\w*)", "/{param}", path)
 
     @staticmethod
@@ -123,12 +123,21 @@ class PathNormalizer:
             return []
         cleaned = self._clean_path(raw_path)
         cands: Set[str] = {cleaned, self._normalize_path_params(cleaned)}
-        for p in self.prefixes + self.context_paths:
-            for base in list(cands):
-                if base.startswith(p + "/"):
-                    cands.add("/" + base[len(p):].lstrip("/"))
-                elif base == p:
-                    cands.add("/")
+        all_prefixes = self.prefixes + self.context_paths
+        changed = True
+        while changed:
+            changed = False
+            for p in all_prefixes:
+                for base in list(cands):
+                    if base.startswith(p + "/"):
+                        nxt = "/" + base[len(p):].lstrip("/")
+                    elif base == p:
+                        nxt = "/"
+                    else:
+                        continue
+                    if nxt not in cands:
+                        cands.add(nxt)
+                        changed = True
         for p in self.context_paths:
             for base in list(cands):
                 if base != "/":
@@ -172,19 +181,25 @@ class PathNormalizer:
             return None
         http_method = (http_method or "GET").upper()
         norm_routes = [
-            (r, r.get("method", "").upper(), self._normalize_path_params(self._clean_path(r["path"])))
+            (r, (r.get("method") or "").upper(), self._normalize_path_params(self._clean_path(r["path"])))
             for r in registered_routes if r.get("path")
         ]
         cand_lower = {c.lower() for c in candidates}
         for r, rm, rc in norm_routes:
             if rm == http_method and rc.lower() in cand_lower:
                 return r
+        for r, rm, rc in norm_routes:
+            if self.methods_compatible(rm, http_method) and rc.lower() in cand_lower:
+                return r
+        for r, rm, _ in norm_routes:
+            if self.methods_compatible(rm, http_method) and self.routes_match(raw_path, r["path"], method_a=http_method, method_b=rm):
+                return r
         for r, _, rc in norm_routes:
             if rc.lower() in cand_lower:
                 return r
 
         def _safe_overlap(ov: List[str], fc: List[str], fr: List[str]) -> bool:
-            if len(ov) < 2:
+            if len(ov) < 2 or all(seg == "{param}" for seg in ov):
                 return False
             return not (len(ov) == 2 and (len(fc) > 2 or len(fr) > 2) and ov[0] in self.GENERIC_TAIL_SEGMENTS)
 

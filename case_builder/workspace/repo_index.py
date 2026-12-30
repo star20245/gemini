@@ -75,14 +75,17 @@ class RepoIndex:
         if not path_or_rel:
             return None
         if os.path.isabs(path_or_rel):
-            return path_or_rel if os.path.isfile(path_or_rel) else None
+            cand = os.path.normpath(path_or_rel)
+            return cand if (is_path_within(self.root, cand) and os.path.isfile(cand)) else None
         norm = norm_rel_path(path_or_rel)
+        if not norm:
+            return None
         self._ensure_walked()
         item = self._by_rel.get(norm)
         if item and os.path.isfile(item.abs_path):
             return item.abs_path
-        cand = os.path.join(self.root, norm.replace("/", os.sep))
-        return cand if os.path.isfile(cand) else None
+        cand = os.path.normpath(os.path.join(self.root, norm.replace("/", os.sep)))
+        return cand if (is_path_within(self.root, cand) and os.path.isfile(cand)) else None
 
     def read_text(self, path_or_rel: str) -> Optional[str]:
         abs_p = self.resolve_abs(path_or_rel)
@@ -131,10 +134,7 @@ class RepoIndex:
         lines = self.read_lines(path_or_rel)
         return len(lines) if lines is not None else None
 
-    def sha12(self, path_or_rel: str) -> str:
-        abs_p = self.resolve_abs(path_or_rel)
-        if not abs_p:
-            return ""
+    def _sha12_abs(self, abs_p: str) -> str:
         try:
             st = os.stat(abs_p)
             sig = (st.st_mtime_ns, st.st_size)
@@ -156,9 +156,13 @@ class RepoIndex:
             self._hash_cache[abs_p] = (sig[0], sig[1], digest)
         return digest
 
+    def sha12(self, path_or_rel: str) -> str:
+        abs_p = self.resolve_abs(path_or_rel)
+        return self._sha12_abs(abs_p) if abs_p else ""
+
     def compute_hashes(self, paths: Iterable[str], *, extra_roots: Sequence[str] = ()) -> Dict[str, str]:
         """Compute `{rel_to_root: sha256[:12]}` for content-addressed resume checks."""
-        bases = tuple(dict.fromkeys([*extra_roots, self.root]))
+        bases = tuple(dict.fromkeys([self.root, *extra_roots]))
         hashes: Dict[str, str] = {}
         seen_abs: set = set()
         for raw in paths:
@@ -168,7 +172,7 @@ class RepoIndex:
             if not hit or hit[2] in seen_abs:
                 continue
             seen_abs.add(hit[2])
-            if digest := self.sha12(hit[2]):
+            if digest := self._sha12_abs(hit[2]):
                 rel = (
                     os.path.relpath(hit[2], self.root).replace("\\", "/")
                     if is_path_within(self.root, hit[2])
@@ -185,6 +189,6 @@ class RepoIndex:
             if not rel_p or not expected:
                 return False
             hit = safe_resolve_within(bases, rel_p, require_file=True)
-            if not hit or self.sha12(hit[2]) != expected:
+            if not hit or self._sha12_abs(hit[2]) != expected:
                 return False
         return True

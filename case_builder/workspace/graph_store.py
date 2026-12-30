@@ -138,7 +138,8 @@ class GraphStore:
         fp = f"REPLACE(LOWER(COALESCE({alias}.file_path, '')), '\\', '/')"
         return (
             f"AND NOT ({alias}.kind IN ('method', 'function') AND ("
-            f"{fp} LIKE '%dto%' OR {fp} LIKE '%vo.%' OR {fp} LIKE '%vos.%' "
+            f"{fp} LIKE '%/dto/%' OR {fp} LIKE 'dto/%' OR {fp} LIKE '%/dtos/%' OR {fp} LIKE 'dtos/%' "
+            f"OR {fp} LIKE '%dto.%' OR {fp} LIKE '%dtos.%' "
             f"OR {fp} LIKE '%/vo/%' OR {fp} LIKE '%/vos/%' OR {fp} LIKE 'vo/%' OR {fp} LIKE 'vos/%'"
             f")) "
             f"AND NOT ({alias}.kind IN ('method', 'function') "
@@ -422,7 +423,7 @@ class GraphStore:
                     SELECT e.target, fe.depth + 1, fe.origin_scope_id, fe.origin_file, fe.seed_priority
                     FROM edges e JOIN fe ON e.source = fe.node_id JOIN nodes t ON e.target = t.id
                     WHERE fe.depth < ? AND e.kind IN ('calls', 'references') AND t.kind NOT IN ('file', 'route')
-                      AND (e.metadata IS NULL OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
+                      AND (e.metadata IS NULL OR NOT json_valid(e.metadata) OR COALESCE(json_extract(e.metadata, '$.tier'), '') != ?)
                       AND LOWER(COALESCE(t.language, '')) IN ({l_ph})
                       AND NOT EXISTS (
                           SELECT 1 FROM seeds sib
@@ -434,7 +435,7 @@ class GraphStore:
                 )
                 SELECT fe.depth, fe.seed_priority, fe.origin_scope_id, fe.origin_file, s.file_path, s.name, s.start_line, t.id, t.kind, t.name, t.file_path, t.start_line, t.end_line, t.language, e.metadata
                 FROM fe JOIN edges e ON e.source = fe.node_id JOIN nodes s ON e.source = s.id JOIN nodes t ON e.target = t.id
-                WHERE json_extract(e.metadata, '$.tier') = ?
+                WHERE json_valid(e.metadata) AND json_extract(e.metadata, '$.tier') = ?
                 ORDER BY fe.seed_priority ASC, fe.depth ASC, fe.origin_scope_id ASC, t.file_path ASC, t.start_line ASC
                 """
                 rows = conn.execute(
@@ -722,10 +723,13 @@ class GraphStore:
                 for nid, name, fpath, sline, lang in conn.execute("SELECT id, name, file_path, start_line, language FROM nodes WHERE kind = 'route'").fetchall():
                     if self._is_test_route_file(fpath) or self.is_ignored_path(fpath):
                         continue
-                    parts = name.split(" ", 1)
+                    raw_name = (name or "").strip()
+                    if not raw_name:
+                        continue
+                    parts = raw_name.split(" ", 1)
                     routes.append({
-                        "id": nid, "name": name, "method": parts[0] if len(parts) > 1 else "GET",
-                        "path": parts[1] if len(parts) > 1 else parts[0], "file_path": fpath, "start_line": sline, "language": lang,
+                        "id": nid, "name": raw_name, "method": parts[0] if len(parts) > 1 else "GET",
+                        "path": parts[1] if len(parts) > 1 else parts[0], "file_path": fpath, "start_line": int(sline or 0), "language": lang,
                     })
             self._routes_cache = routes
         except Exception as e:
@@ -872,7 +876,7 @@ class GraphStore:
                 return self._route_slice_cache[(rid, max_depth)].model_copy(deep=True)
         bslice = BackendSlice(
             matched=True, route_id=rid, route_name=route_dict.get("name", ""), route_method=route_dict.get("method", "GET"),
-            route_path=route_dict.get("path", ""), controller_file=route_dict.get("file_path", ""), controller_line=route_dict.get("start_line", 0),
+            route_path=route_dict.get("path", ""), controller_file=route_dict.get("file_path", ""), controller_line=int(route_dict.get("start_line") or 0),
         )
         self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth)
         if not bslice.notes.startswith("切片过程发生异常"):
