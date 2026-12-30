@@ -585,3 +585,58 @@ def test_planner_split_then_pack_overloaded_actions_repack_and_multifile_fronten
     all_fe_files = [f.path for task in plan_fe.analyze_tasks for f in task.analyze.files]
     assert sorted(all_fe_files) == ["src/part0.tsx", "src/part1.tsx", "src/part2.tsx"]
     assert {a.name for task in plan_fe.analyze_tasks for a in task.analyze.mandatory_actions} == {"Btn0", "Btn1", "Btn2"}
+
+
+def test_ctx_llm_p0_missing_backend_file_not_observed_and_sql_mapper_gap_honest(tmp_path: Path):
+    # 1. Missing backend file sentinel must NOT be inlined or recorded in observed_ranges
+    ghost_dir = tmp_path / "ghost"
+    (ghost_dir / ".codegraph").mkdir(parents=True)
+    conn = sqlite3.connect(str(ghost_dir / ".codegraph" / "codegraph.db"))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT)")
+    conn.execute("CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT)")
+    conn.executemany("INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+        ("r:1", "route", "POST /ghost", "POST /ghost", "backend/GhostCtrl.java", "java", 1, 1),
+        ("m:1", "method", "ghostSave", "GhostCtrl.ghostSave", "backend/GhostCtrl.java", "java", 10, 50),
+    ])
+    conn.execute("INSERT INTO edges (source, target, kind, metadata) VALUES (?, ?, ?, ?)", ("r:1", "m:1", "references", None))
+    conn.commit()
+    conn.close()
+    ridx_g = RepoIndex(str(ghost_dir))
+    store_g = GraphStore(str(ghost_dir), auto_index=False, repo_index=ridx_g, schema_extractors=[])
+    t_g = TaskSpec(task_id="tg", feature_id="fg", kind="analyze", input_hash="hg", analyze=AnalyzePayload(
+        feature_id="fg", feature_title="Ghost",
+        targets=[ResolvedTarget(target_id="r:1", target_kind="route", method="POST", path="/ghost", matched=True, is_write=True)],
+    ))
+    ctx_g = TaskContextLoader(project_root=str(ghost_dir), client_root=str(ghost_dir), graph_store=store_g, repo_index=ridx_g, client_index=ridx_g).load_analyze_context(t_g)
+    assert "backend/GhostCtrl.java" not in ctx_g.observed_ranges
+    assert "文件未在磁盘找到" not in ctx_g.backend_text
+    assert ctx_g.backend_unread_count == 1 and ctx_g.has_gaps is True
+
+    # 2. Dropped XML sql_mapper emits unread stub + has_gaps=True, and .sql sql_mapper uses xml pass (not 25% cap)
+    ridx = RepoIndex(str(tmp_path))
+    store = GraphStore(str(tmp_path), auto_index=False, repo_index=ridx, schema_extractors=[])
+    sl = BackendSlice(matched=True, route_id="r:1", route_method="POST", route_path="/o", call_tree=[
+        CallTreeNode(node_id="m:1", kind="method", name="createOrder", file_path="backend/C.java", start_line=1, end_line=34, depth=0, code_snippet="\n".join(f'String c_{i} = "padding_0123456789_abcdefghij";' for i in range(1, 35))),
+        CallTreeNode(node_id="x:1", kind="sql_mapper", name="insertOrder", file_path="mapper/M.xml", start_line=1, end_line=29, depth=1, code_snippet="\n".join(f'<select id="q{i}">SELECT * FROM orders WHERE id={i} AND tenant=1</select>' for i in range(1, 30))),
+    ])
+    store.slice_by_route = lambda *_a, **_kw: sl
+    t_x = TaskSpec(task_id="tx", feature_id="fx", kind="analyze", input_hash="hx", analyze=AnalyzePayload(
+        feature_id="fx", feature_title="Order",
+        targets=[ResolvedTarget(target_id="r:1", target_kind="route", method="POST", path="/o", matched=True, is_write=True)],
+    ))
+    bp = ModelBudgetProfile(max_backend_tokens=1_000, split_backend_tokens=1_000, max_single_snippet_tokens=1_000)
+    ctx_x = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx, budget_profile=bp).load_analyze_context(t_x)
+    assert "mapper/M.xml" in ctx_x.backend_text and "[仅索引·未内联源码·严禁直接引用]" in ctx_x.backend_text
+    assert ctx_x.backend_unread_count == 1 and ctx_x.has_gaps is True
+
+    sl_sql = BackendSlice(matched=True, route_id="r:s", route_method="GET", route_path="/s", call_tree=[
+        CallTreeNode(node_id="x:s", kind="sql_mapper", name="selectOrder", file_path="sql/order.sql", start_line=1, end_line=44, depth=0, code_snippet="\n".join(f"SELECT col_{i} FROM t_order WHERE id = #{i}; -- padding_0123456789" for i in range(1, 45))),
+    ])
+    store.slice_by_route = lambda *_a, **_kw: sl_sql
+    t_s = TaskSpec(task_id="ts", feature_id="fs", kind="analyze", input_hash="hs", analyze=AnalyzePayload(
+        feature_id="fs", feature_title="SQL",
+        targets=[ResolvedTarget(target_id="r:s", target_kind="route", method="GET", path="/s", matched=True)],
+    ))
+    bp_s = ModelBudgetProfile(max_backend_tokens=1_600, split_backend_tokens=1_600, max_single_snippet_tokens=1_200)
+    ctx_s = TaskContextLoader(project_root=str(tmp_path), client_root=str(tmp_path), graph_store=store, repo_index=ridx, client_index=ridx, budget_profile=bp_s).load_analyze_context(t_s)
+    assert "sql/order.sql" in ctx_s.observed_ranges and ctx_s.backend_unread_count == 0

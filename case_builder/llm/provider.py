@@ -316,6 +316,8 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                     resp = self._get_session().post(self.endpoint, headers=headers, json=payload, timeout=self.timeout)
                     resp.raise_for_status()
                     data = resp.json()
+                if not isinstance(data, dict):
+                    raise _TransientEmptyChoicesError(f"模型网关返回非对象 JSON: {type(data).__name__}")
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices:
                     raise _TransientEmptyChoicesError(f"模型网关返回空 choices: {str(data)[:200]}")
@@ -346,7 +348,7 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
                     body = (e.response.text or "").strip()[:300] if e.response is not None else ""
                     raise GatewayRequestError(f"调用大模型网关失败 (HTTP {status}): {e}" + (f" - {body}" if body else "")) from e
                 reason = f"HTTP {status}"
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, _TransientEmptyChoicesError) as e:
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, requests.exceptions.JSONDecodeError, ValueError, _TransientEmptyChoicesError) as e:
                 if attempt >= effective_retries:
                     raise GatewayRequestError(f"调用大模型网关失败: {e}") from e
                 reason = type(e).__name__
@@ -371,25 +373,29 @@ class UniversalOpenAICompatibleProvider(IModelProvider):
         t0 = time.monotonic()
         msg, truncated, usage = self._request_with_retries(headers, payload)
         c_tok = usage["completion_tokens"]
-        turn = self._parse_message(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
         rf = payload.get("response_format")
         rf_type = rf.get("type") if isinstance(rf, dict) else False
-        if turn.truncated and rf_type == "json_schema":
-            self.downgrade_json_schema("max_tokens_truncation")
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        stage = _ACTIVE_STAGE.get()
-        logger.info(
-            "[LLM] stage=%s | %sms | in=%s(cached=%s) out=%s(think=%s) | tools=%s schema=%s",
-            stage, elapsed_ms, usage["prompt_tokens"], usage["cached_tokens"], c_tok, usage["reasoning_tokens"],
-            "tools" in payload, rf_type,
-        )
-        if tel := _ACTIVE_TELEMETRY.get():
-            tel.record({
-                "stage": stage, "elapsed_ms": elapsed_ms, **usage,
-                "has_tools": "tools" in payload, "has_schema": "response_format" in payload,
-                "truncated": turn.truncated,
-            })
-        return turn
+        turn: Optional[TurnResponse] = None
+        try:
+            turn = self._parse_message(msg, truncated, completion_tokens=c_tok, max_tokens=max_tokens)
+            if turn.truncated and rf_type == "json_schema":
+                self.downgrade_json_schema("max_tokens_truncation")
+            return turn
+        finally:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            stage = _ACTIVE_STAGE.get()
+            is_trunc = turn.truncated if turn is not None else truncated
+            logger.info(
+                "[LLM] stage=%s | %sms | in=%s(cached=%s) out=%s(think=%s) | tools=%s schema=%s",
+                stage, elapsed_ms, usage["prompt_tokens"], usage["cached_tokens"], c_tok, usage["reasoning_tokens"],
+                "tools" in payload, rf_type,
+            )
+            if tel := _ACTIVE_TELEMETRY.get():
+                tel.record({
+                    "stage": stage, "elapsed_ms": elapsed_ms, **usage,
+                    "has_tools": "tools" in payload, "has_schema": "response_format" in payload,
+                    "truncated": is_trunc,
+                })
 
     def _parse_message(
         self, msg: Dict[str, Any], truncated: bool, *, completion_tokens: int = 0, max_tokens: int = 0

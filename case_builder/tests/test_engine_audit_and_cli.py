@@ -626,3 +626,49 @@ def test_p1_scheduler_does_not_attach_fresh_warm_messages_to_cached_reduce(tmp_p
     TaskScheduler(output_dir=str(tmp_path), max_workers=2, resume=True, cache_store=cache).run([plan], _exec)
     assert seen["cached"] is True
     assert seen["warm_messages"] is None
+
+
+def test_ctx_llm_p0_provider_telemetry_on_parse_error_and_non_json_gateway_wrapping(monkeypatch):
+    import pytest
+    import requests
+    from case_builder.llm.provider import GatewayRequestError
+
+    # 1. RunTelemetry records call/tokens even when _parse_message raises on truncated tool_calls
+    p = UniversalOpenAICompatibleProvider("http://example.test", "k", "m", max_retries=1)
+    tel = RunTelemetry()
+
+    class _Resp:
+        def __init__(self, body=None, err=None):
+            self._body, self._err = body, err
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            if self._err is not None:
+                raise self._err
+            return self._body
+
+    monkeypatch.setattr(
+        p._get_session(),
+        "post",
+        lambda *a, **kw: _Resp({
+            "choices": [{"finish_reason": "length", "message": {"content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "read", "arguments": '{"p": 1'}}]}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 200},
+        }),
+    )
+    with bind_run_telemetry(tel):
+        with pytest.raises(ValueError, match="原生工具调用不完整"):
+            p.chat_turn([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "read"}}])
+    summary = tel.summary(provider_usage=p.get_usage_stats())["usage"]
+    assert summary["calls"] == 1 and summary["prompt_tokens"] == 500 and summary["completion_tokens"] == 200 and summary["length_truncations"] == 1
+
+    # 2. HTTP 200 non-JSON or non-dict body retries and raises GatewayRequestError (never raw JSONDecodeError/AttributeError)
+    for bad_resp in (
+        _Resp(err=requests.exceptions.JSONDecodeError("Expecting value", "<html>502</html>", 0)),
+        _Resp(body=["unexpected_list"]),
+    ):
+        p2 = UniversalOpenAICompatibleProvider("http://example.test", "k", "m", max_retries=1)
+        monkeypatch.setattr(p2._get_session(), "post", lambda *a, _r=bad_resp, **kw: _r)
+        with pytest.raises(GatewayRequestError):
+            p2._request_with_retries({}, {})

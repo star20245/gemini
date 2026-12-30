@@ -317,10 +317,14 @@ class TaskContextLoader:
         slices = [self._slice_target(t) for t in ordered_targets]
         unmatched_cnt = sum(1 for t in ordered_targets if not t.matched)
 
+        def _has_real_snippet(snippet: Optional[str]) -> bool:
+            s = (snippet or "").strip()
+            return bool(s and not s.startswith("// [文件未在磁盘找到:"))
+
         node_chain_refs: Dict[Tuple[str, int, int], Set[int]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                if not nd.code_snippet or not nd.file_path:
+                if not _has_real_snippet(nd.code_snippet) or not nd.file_path:
                     continue
                 node_chain_refs.setdefault(self._node_key(nd), set()).add(idx)
 
@@ -341,7 +345,7 @@ class TaskContextLoader:
             nonlocal used_tokens, trunc_cnt
             fp, s_ln, e_ln = self._node_key(nd)
             key = (fp, s_ln, e_ln)
-            if not fp or key in inlined_keys or not nd.code_snippet:
+            if not fp or key in inlined_keys or not _has_real_snippet(nd.code_snippet):
                 return 0
             lines = nd.code_snippet.splitlines()
             rendered, kept_end, is_trunc = _render_numbered_by_token_budget(
@@ -376,7 +380,7 @@ class TaskContextLoader:
         exec_candidates: Dict[Tuple[str, int, int], Tuple[int, int, int, CallTreeNode, bool]] = {}
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
-                if not self._is_exec_node(nd) or not nd.code_snippet or not nd.file_path:
+                if not self._is_exec_node(nd) or not _has_real_snippet(nd.code_snippet) or not nd.file_path:
                     continue
                 k = self._node_key(nd)
                 is_shared = k in shared_keys
@@ -394,11 +398,11 @@ class TaskContextLoader:
         for idx, bslice in enumerate(slices):
             for nd in bslice.call_tree:
                 k = self._node_key(nd)
-                if k in inlined_keys or not nd.code_snippet or not nd.file_path:
+                if k in inlined_keys or not _has_real_snippet(nd.code_snippet) or not nd.file_path:
                     continue
                 fp, s_ln, e_ln = k
                 is_shared = k in shared_keys
-                if fp.lower().endswith(".xml"):
+                if self._is_xml_node(nd):
                     cand_x = (int(nd.depth), 0 if is_shared else 1, idx, nd, is_shared)
                     prev_x = xml_candidates.get(k)
                     if prev_x is None or (cand_x[0], cand_x[1], cand_x[2]) < (prev_x[0], prev_x[1], prev_x[2]):
@@ -461,10 +465,10 @@ class TaskContextLoader:
                         label = f"`{nd.name}`" if nd.name else f"`{fp}:{s_ln}`"
                         if label not in shared_ref_names:
                             shared_ref_names.append(label)
-                    elif self._is_exec_node(nd):
+                    elif self._is_exec_node(nd) or self._is_xml_node(nd):
                         unread_cnt += 1
                         body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
-                elif k not in inlined_keys and self._is_exec_node(nd):
+                elif k not in inlined_keys and (self._is_exec_node(nd) or self._is_xml_node(nd)):
                     unread_cnt += 1
                     body_parts.append(f"- [仅索引·未内联源码·严禁直接引用] `{nd.name}` (`{fp}:{s_ln}-{e_ln}`)")
             if shared_ref_names:
