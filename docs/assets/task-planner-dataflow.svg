@@ -1,0 +1,435 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1860 1100" width="1860" height="1100" role="img" aria-label="Code2Req v5 任务计划 (TaskPlanner) 数据流转图">
+  <defs>
+    <style>
+      .font-ui { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+      .font-mono { font-family: 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace; }
+      .title { font-size: 27px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 13.5px; font-weight: 500; fill: #475569; }
+      .badge-top { font-size: 11.5px; font-weight: 600; fill: #334155; }
+      .lane-title { font-size: 15.5px; font-weight: 700; fill: #FFFFFF; }
+      .lane-sub { font-size: 11.5px; font-weight: 500; fill: #E2E8F0; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 11px; font-weight: 600; fill: #64748B; }
+      .body { font-size: 11.5px; fill: #334155; }
+      .body-sm { font-size: 11px; fill: #334155; }
+      .body-bold { font-size: 11.5px; font-weight: 700; fill: #1E293B; }
+      .pill-text { font-size: 11px; font-weight: 600; }
+      .edge-label { font-size: 11px; font-weight: 600; fill: #475569; }
+      .code-hi { font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace; font-size: 11px; font-weight: 600; fill: #0F172A; }
+    </style>
+
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="1860" height="1100" fill="#FFFFFF"/>
+
+  <!-- ==================== HEADER ==================== -->
+  <text x="36" y="48" class="font-ui title">Code2Req v5 任务计划 (TaskPlanner) 数据流转图</text>
+  <text x="36" y="78" class="font-ui subtitle">0-LLM · 0 源码读取 · 确定性编译  |  静态事实协议 → 跨层目标对齐 → 三维预算估算 → 自适应三规则划分 → 扁平三层 DAG</text>
+
+  <!-- Top-Right Metadata Pills -->
+  <g transform="translate(1078, 26)">
+    <rect x="0" y="0" width="194" height="28" rx="6" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="97" y="18" text-anchor="middle" class="font-mono badge-top">branch: refactor/v5-task-first</text>
+
+    <rect x="204" y="0" width="106" height="28" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+    <text x="257" y="18" text-anchor="middle" class="font-ui badge-top" fill="#1D4ED8">0-LLM 静态编译</text>
+
+    <rect x="320" y="0" width="84" height="28" rx="6" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+    <text x="362" y="18" text-anchor="middle" class="font-ui badge-top" fill="#0F766E">零源码读取</text>
+
+    <rect x="414" y="0" width="186" height="28" rx="6" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+    <text x="507" y="18" text-anchor="middle" class="font-ui badge-top" fill="#4338CA">FeatureDagPlan 确定性拓扑</text>
+
+    <rect x="610" y="0" width="136" height="28" rx="6" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="678" y="18" text-anchor="middle" class="font-ui badge-top" fill="#047857">任务级断点续传</text>
+  </g>
+
+  <!-- ==================== COLUMN 1: INPUTS ==================== -->
+  <g id="col-1">
+    <rect x="36" y="106" width="328" height="926" rx="14" fill="#F8FBFF" stroke="#BFDBFE" stroke-width="1.5"/>
+    <path d="M 36 120 Q 36 106 50 106 L 350 106 Q 364 106 364 120 L 364 162 L 36 162 Z" fill="#2563EB"/>
+    <text x="52" y="140" class="font-ui lane-title">1. 输入源 (0-LLM 静态事实)</text>
+
+    <!-- Card 1.1: ManifestV3 -->
+    <g filter="url(#cardShadow)">
+      <rect x="50" y="178" width="300" height="292" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5"/>
+    </g>
+    <text x="64" y="203" class="font-ui card-title">ManifestV3 / FeatureSpec</text>
+    <text x="64" y="221" class="font-mono card-sub">业务原子能力定义 (case_builder/manifest.py)</text>
+    <line x1="64" y1="232" x2="336" y2="232" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="64" y="253" class="font-ui body">• <tspan class="code-hi">scopes[]</tspan>: 按业务原子能力组织的范围</text>
+    <text x="64" y="275" class="font-ui body">• <tspan class="code-hi">files[]</tspan>: 私有源码路径及可选 <tspan class="code-hi">lines</tspan> 区间</text>
+    <text x="64" y="297" class="font-ui body">• <tspan class="code-hi">symbols[]</tspan>: 入口符号起点 (Prio 0)</text>
+    <text x="64" y="319" class="font-ui body">• <tspan class="code-hi">actions[]</tspan>: 活跃/注释按钮与 <tspan class="code-hi">handler</tspan></text>
+    <text x="64" y="341" class="font-ui body">• <tspan class="code-hi">endpoints[]</tspan>: 声明式补漏 API 端点</text>
+    <text x="64" y="363" class="font-ui body">• <tspan class="code-hi">widget_refs[]</tspan>: 共用组件指针</text>
+    <text x="74" y="381" class="font-ui body-sm" fill="#64748B">(严格排除在私有文件读取之外)</text>
+    <text x="64" y="403" class="font-ui body">• <tspan class="code-hi">permissions[]</tspan> / <tspan class="code-hi">dict_codes[]</tspan></text>
+
+    <rect x="64" y="428" width="112" height="26" rx="6" fill="#DBEAFE"/>
+    <text x="120" y="445" text-anchor="middle" class="font-ui pill-text" fill="#1D4ED8">静态协议 Input</text>
+
+    <!-- Card 1.2: CodeGraph SQLite -->
+    <g filter="url(#cardShadow)">
+      <rect x="50" y="490" width="300" height="222" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5"/>
+    </g>
+    <text x="64" y="515" class="font-ui card-title">CodeGraph SQLite</text>
+    <text x="64" y="533" class="font-mono card-sub">代码图谱元数据 (.codegraph/codegraph.db)</text>
+    <line x1="64" y1="544" x2="336" y2="544" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="64" y="566" class="font-ui body">• 跨层调用边: <tspan class="code-hi">client → server</tspan> 边关系</text>
+    <text x="64" y="590" class="font-ui body">• 注册路由表: 全量后端路由元数据</text>
+    <text x="64" y="614" class="font-ui body">• <tspan class="code-hi">CallTreeMeta</tspan>: 节点起止行号与路径</text>
+    <text x="74" y="634" class="font-ui body-sm" fill="#64748B">(零源码读取，不渲染任何后端代码正文)</text>
+
+    <rect x="64" y="670" width="94" height="26" rx="6" fill="#DBEAFE"/>
+    <text x="111" y="687" text-anchor="middle" class="font-ui pill-text" fill="#1D4ED8">图谱元数据</text>
+
+    <!-- Card 1.3: ModelBudgetProfile -->
+    <g filter="url(#cardShadow)">
+      <rect x="50" y="732" width="300" height="284" rx="10" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5"/>
+    </g>
+    <text x="64" y="757" class="font-ui card-title">ModelBudgetProfile &amp; 环境指纹</text>
+    <text x="64" y="775" class="font-mono card-sub">预算与缓存约束 (case_builder/budget.py)</text>
+    <line x1="64" y1="786" x2="336" y2="786" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="64" y="808" class="font-ui body">• 预算档位: <tspan class="code-hi">compact-16k</tspan> / <tspan class="code-hi">standard-32k</tspan></text>
+    <text x="74" y="826" class="font-ui body">/ <tspan class="code-hi">extended-64k</tspan></text>
+    <text x="64" y="849" class="font-ui body">• 拆分阈值: <tspan class="code-hi">max_routes_per_task</tspan>,</text>
+    <text x="74" y="867" class="font-ui body"><tspan class="code-hi">max_frontend</tspan> / <tspan class="code-hi">split_backend_tokens</tspan></text>
+    <text x="64" y="890" class="font-ui body">• 正交模型上限: <tspan class="code-hi">context</tspan> / <tspan class="code-hi">output_limit</tspan></text>
+    <text x="64" y="913" class="font-ui body">• 环境指纹: <tspan class="code-hi">_budget_fp</tspan>, <tspan class="code-hi">rules_fp</tspan>, <tspan class="code-hi">dict_fp</tspan></text>
+    <text x="74" y="933" class="font-ui body"><tspan class="code-hi">prompt_version (v5.1)</tspan>, <tspan class="code-hi">gate (v6)</tspan></text>
+
+    <rect x="64" y="974" width="94" height="26" rx="6" fill="#DBEAFE"/>
+    <text x="111" y="991" text-anchor="middle" class="font-ui pill-text" fill="#1D4ED8">预算与指纹</text>
+  </g>
+
+  <!-- ==================== COLUMN 2: DUAL-CHANNEL ALIGNMENT ==================== -->
+  <g id="col-2">
+    <rect x="394" y="106" width="336" height="926" rx="14" fill="#F5FDFC" stroke="#99F6E4" stroke-width="1.5"/>
+    <path d="M 394 120 Q 394 106 408 106 L 716 106 Q 730 106 730 120 L 730 162 L 394 162 Z" fill="#0D9488"/>
+    <text x="410" y="132" class="font-ui lane-title">2. 双通道目标对齐</text>
+    <text x="410" y="151" class="font-mono lane-sub">_resolve_feature_targets()</text>
+
+    <!-- Card 2.1: Channel 1 -->
+    <g filter="url(#cardShadow)">
+      <rect x="408" y="178" width="298" height="270" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.5"/>
+    </g>
+    <text x="422" y="203" class="font-ui card-title">Channel 1: 4 级种子跨层 CTE</text>
+    <text x="422" y="221" class="font-mono card-sub">discover_cross_tier_targets(depth=4)</text>
+    <line x1="422" y1="232" x2="692" y2="232" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="422" y="254" class="font-ui body">• 4 级优先级起点: <tspan class="code-hi">symbols</tspan> (Prio 0) →</text>
+    <text x="432" y="273" class="font-ui body"><tspan class="code-hi">handler</tspan> (1) → <tspan class="code-hi">lines</tspan> (2) → 整文件 (3)</text>
+    <text x="422" y="297" class="font-ui body">• 兄弟边界熔断: 遇同文件兄弟原子精确</text>
+    <text x="432" y="316" class="font-ui body">种子 (Prio ≤ 1) 即停止，防止跨原子串台</text>
+    <text x="422" y="340" class="font-ui body">• <tspan class="code-hi">precise_claimed</tspan> 保护: Prio 3 跳过已被</text>
+    <text x="432" y="359" class="font-ui body">Prio 0~2 认领的目标</text>
+    <text x="422" y="383" class="font-ui body">• 产出 <tspan class="code-hi">route</tspan> | <tspan class="code-hi">symbol</tspan> (<tspan class="code-hi">matched=True</tspan>)</text>
+
+    <rect x="422" y="406" width="114" height="26" rx="6" fill="#CCFBF1"/>
+    <text x="479" y="423" text-anchor="middle" class="font-ui pill-text" fill="#0F766E">跨层图谱 CTE</text>
+
+    <!-- Card 2.2: Channel 2 -->
+    <g filter="url(#cardShadow)">
+      <rect x="408" y="476" width="298" height="218" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.5"/>
+    </g>
+    <text x="422" y="501" class="font-ui card-title">Channel 2: 声明式端点补漏</text>
+    <text x="422" y="519" class="font-mono card-sub">PathNormalizer 路由对齐</text>
+    <line x1="422" y1="530" x2="692" y2="530" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="422" y="552" class="font-ui body">• 过滤 Channel 1 已命中路由 (<tspan class="code-hi">routes_match</tspan>)</text>
+    <text x="422" y="576" class="font-ui body">• 匹配图谱路由表: 命中 → <tspan class="code-hi">matched=True</tspan></text>
+    <text x="432" y="595" class="font-ui body">(<tspan class="code-hi">target_kind="route"</tspan>, <tspan class="code-hi">source="manifest"</tspan>)</text>
+    <text x="422" y="619" class="font-ui body">• 未命中降级: <tspan class="code-hi">matched=False</tspan></text>
+    <text x="432" y="638" class="font-ui body">(<tspan class="code-hi">external</tspan>, <tspan class="code-hi">ext:METHOD:PATH</tspan>)</text>
+
+    <rect x="422" y="654" width="102" height="26" rx="6" fill="#CCFBF1"/>
+    <text x="473" y="671" text-anchor="middle" class="font-ui pill-text" fill="#0F766E">路由对齐兜底</text>
+
+    <!-- Internal arrows Col 2: Ch1 (right gutter) & Ch2 (center) -> Card 2.3 -->
+    <path d="M 706 312 L 718 312 L 718 796 L 708 796" fill="none" stroke="#0D9488" stroke-width="1.8" marker-end="url(#arrowTeal)"/>
+    <line x1="557" y1="694" x2="557" y2="736" stroke="#0D9488" stroke-width="1.8" marker-end="url(#arrowTeal)"/>
+    <text x="546" y="720" text-anchor="end" class="font-ui edge-label" fill="#0F766E">匹配目标</text>
+    <text x="568" y="720" class="font-mono edge-label" fill="#0F766E">ResolvedTarget</text>
+
+    <!-- Card 2.3: CallTreeMeta -->
+    <g filter="url(#cardShadow)">
+      <rect x="408" y="744" width="298" height="272" rx="10" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.5"/>
+    </g>
+    <text x="422" y="769" class="font-ui card-title">CallTreeMeta 挂载与读写分类</text>
+    <text x="422" y="787" class="font-mono card-sub">_attach_meta() &amp; is_write_target()</text>
+    <line x1="422" y1="798" x2="692" y2="798" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="422" y="820" class="font-ui body">• 对 <tspan class="code-hi">matched=True</tspan> 查询轻量 <tspan class="code-hi">CallTreeMeta</tspan></text>
+    <text x="422" y="843" class="font-ui body">• 挂载 <tspan class="code-hi">est_backend_lines</tspan> / <tspan class="code-hi">tokens</tspan></text>
+    <text x="432" y="861" class="font-ui body">与去重 <tspan class="code-hi">backend_files</tspan></text>
+    <text x="422" y="885" class="font-ui body">• 标注 <tspan class="code-hi">is_write</tspan> (按 HTTP 方法与路径尾动词)</text>
+    <text x="422" y="909" class="font-ui body">• 缓存至 <tspan class="code-hi">meta_by_target</tspan> 供后续复用</text>
+    <text x="422" y="933" class="font-ui body">• 输出 <tspan class="code-hi">targets_by_scope</tspan> 映射</text>
+
+    <rect x="422" y="974" width="218" height="26" rx="6" fill="#CCFBF1"/>
+    <text x="531" y="991" text-anchor="middle" class="font-mono pill-text" fill="#0F766E">ResolvedTarget + meta_by_target</text>
+  </g>
+
+  <!-- ==================== COLUMN 3: ESTIMATION & 3-RULE PARTITIONING ==================== -->
+  <g id="col-3">
+    <rect x="760" y="106" width="364" height="926" rx="14" fill="#FFFCF5" stroke="#FDE68A" stroke-width="1.5"/>
+    <path d="M 760 120 Q 760 106 774 106 L 1110 106 Q 1124 106 1124 120 L 1124 162 L 760 162 Z" fill="#D97706"/>
+    <text x="776" y="140" class="font-ui lane-title">3. 三维估算与三规则划分</text>
+
+    <!-- Card 3.1: 3D Token Estimation -->
+    <g filter="url(#cardShadow)">
+      <rect x="774" y="178" width="336" height="202" rx="10" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.5"/>
+    </g>
+    <text x="788" y="203" class="font-ui card-title">零读取三维 Token 估算</text>
+    <text x="788" y="221" class="font-ui card-sub">全页去重汇聚 (_dedup_files · 排除 widget_refs)</text>
+    <line x1="788" y1="232" x2="1096" y2="232" stroke="#FEF3C7" stroke-width="1.2"/>
+
+    <text x="788" y="254" class="font-ui body">• <tspan class="body-bold">前端 feat_fe</tspan>: <tspan class="code-hi">os.stat().st_size</tspan> (行段按42B/行)</text>
+    <text x="788" y="278" class="font-ui body">• <tspan class="body-bold">后端 feat_be</tspan>: <tspan class="code-hi">estimate_merged_backend_budget</tspan></text>
+    <text x="798" y="297" class="font-ui body-sm" fill="#64748B">(按图谱节点去重行数，共享 Service 仅计一次)</text>
+    <text x="788" y="321" class="font-ui body">• <tspan class="body-bold">输出 feat_out</tspan>: <tspan class="code-hi">350 + 45×actions + 450×writes</tspan></text>
+    <text x="798" y="340" class="font-ui body"><tspan class="code-hi">+ 250×reads</tspan> (思考模式乘系数)</text>
+    <text x="788" y="364" class="font-ui body-sm" fill="#92400E">★ 跨原子共享后端端点按 target_id 自动去重</text>
+
+    <!-- Branching trunk (left) & Merging trunk (right) for 3 Rules -->
+    <path d="M 942 380 L 942 396 L 782 396 L 782 756" fill="none" stroke="#D97706" stroke-width="1.8"/>
+    <line x1="782" y1="468" x2="794" y2="468" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <line x1="782" y1="604" x2="794" y2="604" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <line x1="782" y1="756" x2="794" y2="756" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+
+    <!-- Card 3.2: Rule 1 -->
+    <g filter="url(#cardShadow)">
+      <rect x="802" y="410" width="292" height="114" rx="10" fill="#FFFFFF" stroke="#FBBF24" stroke-width="1.5"/>
+    </g>
+    <text x="816" y="434" class="font-ui card-title">规则① 轻页自动合流 (K = 1)</text>
+    <text x="816" y="456" class="font-ui body">• 条件: <tspan class="code-hi">fits_single_task == True</tspan></text>
+    <text x="816" y="477" class="font-ui body">• 策略: 合并全部 <tspan class="code-hi">scopes</tspan> 为 1 个 Payload</text>
+    <text x="816" y="498" class="font-ui body">• 特性: 保留热 KV-Cache (<tspan class="code-hi">is_primary_ui=True</tspan>)</text>
+
+    <!-- Card 3.3: Rule 2 -->
+    <g filter="url(#cardShadow)">
+      <rect x="802" y="542" width="292" height="126" rx="10" fill="#FFFFFF" stroke="#FBBF24" stroke-width="1.5"/>
+    </g>
+    <text x="816" y="566" class="font-ui card-title">规则② 重页 First-Fit 合箱</text>
+    <text x="816" y="588" class="font-ui body">• 条件: 整页超限且单原子满足 <tspan class="code-hi">_fits_be_out</tspan></text>
+    <text x="816" y="609" class="font-ui body">• 策略: <tspan class="code-hi">(-shared_t, -shared_f, bin_idx)</tspan> 装箱</text>
+    <text x="816" y="630" class="font-ui body">• 特性: 超大单文件允许同文件零增长合箱，</text>
+    <text x="826" y="648" class="font-ui body">避免 N 个原子爆炸为 N 个重复任务</text>
+
+    <!-- Card 3.4: Rule 3 -->
+    <g filter="url(#cardShadow)">
+      <rect x="802" y="686" width="292" height="138" rx="10" fill="#FFFFFF" stroke="#FBBF24" stroke-width="1.5"/>
+    </g>
+    <text x="816" y="710" class="font-ui card-title">规则③ 超载单 Scope 递归二分</text>
+    <text x="816" y="732" class="font-ui body">• 条件: 单原子仍超路由 / 后端 / 输出阈值</text>
+    <text x="816" y="753" class="font-ui body">• 边界: ① <tspan class="code-hi">controller_file</tspan> → ② 静态路由子段</text>
+    <text x="826" y="772" class="font-ui body">→ ③ 图谱去重行数最小增量二分</text>
+    <text x="816" y="794" class="font-ui body">• 按钮: <tspan class="code-hi">api_ref</tspan> 随接口分配，无绑定与注释</text>
+    <text x="826" y="812" class="font-ui body">按钮归入最轻桶 (<tspan class="code-hi">is_primary_ui=True</tspan>)</text>
+
+    <!-- Right merge bus from 3 Rules -> Card 3.5 -->
+    <path d="M 1094 468 L 1112 468 L 1112 842 L 942 842 L 942 854" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <line x1="1094" y1="604" x2="1112" y2="604" stroke="#D97706" stroke-width="1.8"/>
+    <line x1="1094" y1="756" x2="1112" y2="756" stroke="#D97706" stroke-width="1.8"/>
+
+    <!-- Card 3.5: Fallback & Sibling Summaries -->
+    <g filter="url(#cardShadow)">
+      <rect x="774" y="860" width="336" height="156" rx="10" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.5"/>
+    </g>
+    <text x="788" y="885" class="font-ui card-title">空壳兜底与兄弟边界注入</text>
+    <line x1="788" y1="896" x2="1096" y2="896" stroke="#FEF3C7" stroke-width="1.2"/>
+    <text x="788" y="917" class="font-ui body">• 保底生成至少 1 个 <tspan class="code-hi">AnalyzePayload</tspan></text>
+    <text x="788" y="939" class="font-ui body">• 当 K ≥ 2 时互注 <tspan class="code-hi">sibling_summaries</tspan>，</text>
+    <text x="798" y="958" class="font-ui body">明确执行期职责边界 (严禁越界编写)</text>
+
+    <rect x="788" y="976" width="166" height="26" rx="6" fill="#FEF3C7"/>
+    <text x="871" y="993" text-anchor="middle" class="font-mono pill-text" fill="#B45309">输出 AnalyzePayload[1..K]</text>
+  </g>
+
+  <!-- ==================== COLUMN 4: 3-TIER FLAT DAG ==================== -->
+  <g id="col-4">
+    <rect x="1154" y="106" width="336" height="926" rx="14" fill="#F8F9FF" stroke="#C7D2FE" stroke-width="1.5"/>
+    <path d="M 1154 120 Q 1154 106 1168 106 L 1476 106 Q 1490 106 1490 120 L 1490 162 L 1154 162 Z" fill="#4F46E5"/>
+    <text x="1170" y="140" class="font-ui lane-title">4. 三层扁平 DAG (FeatureDagPlan)</text>
+
+    <!-- Outer FeatureDagPlan Container -->
+    <rect x="1168" y="178" width="308" height="838" rx="12" fill="#EEF2FF" stroke="#818CF8" stroke-width="1.5" stroke-dasharray="6 3"/>
+    <text x="1182" y="201" class="font-ui body-bold" fill="#3730A3">FeatureDagPlan (静态任务依赖图)</text>
+
+    <!-- Tier 1: AnalyzeTask[] -->
+    <g filter="url(#cardShadow)">
+      <rect x="1180" y="216" width="284" height="222" rx="10" fill="#FFFFFF" stroke="#818CF8" stroke-width="1.5"/>
+    </g>
+    <text x="1194" y="241" class="font-ui card-title">Tier 1: AnalyzeTask[]</text>
+    <text x="1194" y="259" class="font-mono card-sub">{fid}::analyze::01..K  |  deps = [] (并行)</text>
+    <line x1="1194" y1="270" x2="1450" y2="270" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="1194" y="292" class="font-ui body">• Payload: <tspan class="code-hi">AnalyzePayload</tspan> (分片目标与边界)</text>
+    <text x="1194" y="315" class="font-ui body">• 哈希: 16 位 <tspan class="code-hi">input_hash</tspan> (<tspan class="code-hi">content</tspan>/<tspan class="code-hi">stat</tspan>)</text>
+    <text x="1194" y="338" class="font-ui body">• 哈希因子: 前后端文件哈希、目标、按钮、</text>
+    <text x="1204" y="357" class="font-ui body"><tspan class="code-hi">widget_refs</tspan> 与规则/字典/预算指纹</text>
+    <text x="1194" y="381" class="font-ui body">• 预估: <tspan class="code-hi">fixed_scaffold + fe + be + out</tspan></text>
+
+    <rect x="1194" y="398" width="142" height="26" rx="6" fill="#E0E7FF"/>
+    <text x="1265" y="415" text-anchor="middle" class="font-mono pill-text" fill="#3730A3">_compute_analyze_hash</text>
+
+    <!-- Arrow Tier 1 -> Tier 2 -->
+    <line x1="1322" y1="438" x2="1322" y2="480" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+    <text x="1332" y="464" class="font-mono edge-label" fill="#4338CA">deps + dep_hashes</text>
+
+    <!-- Tier 2: ReduceTask -->
+    <g filter="url(#cardShadow)">
+      <rect x="1180" y="488" width="284" height="190" rx="10" fill="#FFFFFF" stroke="#818CF8" stroke-width="1.5"/>
+    </g>
+    <text x="1194" y="513" class="font-ui card-title">Tier 2: ReduceTask</text>
+    <text x="1194" y="531" class="font-mono card-sub">{fid}::reduce  |  deps = [analyze::01..K]</text>
+    <line x1="1194" y1="542" x2="1450" y2="542" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="1194" y="564" class="font-ui body">• Payload: <tspan class="code-hi">ReducePayload</tspan> (0-LLM 汇聚)</text>
+    <text x="1194" y="588" class="font-ui body">• 级联哈希: 绑定全部上游 <tspan class="code-hi">analyze</tspan></text>
+    <text x="1204" y="607" class="font-ui body"><tspan class="code-hi">input_hash</tspan>、权限与字典编码</text>
+    <text x="1194" y="631" class="font-ui body">• 预估 Token: <tspan class="code-hi">est_tokens = 0</tspan></text>
+    <text x="1194" y="655" class="font-ui body-sm" fill="#4338CA">★ 执行期固化唯一真源 FeatureFactIR</text>
+
+    <!-- Forked Arrows Tier 2 -> Tier 3a & Tier 3b -->
+    <path d="M 1322 678 L 1322 708 L 1248 708 L 1248 738" fill="none" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+    <path d="M 1322 708 L 1396 708 L 1396 738" fill="none" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+    <rect x="1276" y="695" width="92" height="22" rx="4" fill="#EEF2FF"/>
+    <text x="1322" y="710" text-anchor="middle" class="font-mono edge-label" fill="#4338CA">并行下游</text>
+
+    <!-- Tier 3a: RenderSrsTask -->
+    <g filter="url(#cardShadow)">
+      <rect x="1180" y="746" width="136" height="254" rx="10" fill="#FFFFFF" stroke="#818CF8" stroke-width="1.5"/>
+    </g>
+    <text x="1190" y="770" class="font-ui card-title" font-size="13">Tier 3a:</text>
+    <text x="1190" y="788" class="font-ui card-title" font-size="13">RenderSrsTask</text>
+    <text x="1190" y="806" class="font-mono card-sub">{fid}::render_srs</text>
+    <text x="1190" y="821" class="font-mono card-sub">deps = [reduce]</text>
+    <line x1="1190" y1="831" x2="1306" y2="831" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="1190" y="852" class="font-ui body-sm">• <tspan class="code-hi">RenderSrsPayload</tspan></text>
+    <text x="1190" y="874" class="font-ui body-sm">• 绑定 <tspan class="code-hi">reduce_hash</tspan></text>
+    <text x="1198" y="892" class="font-ui body-sm">+ <tspan class="code-hi">include_flowchart</tspan></text>
+    <text x="1190" y="916" class="font-ui body-sm">• 开关流程图仅失效</text>
+    <text x="1198" y="934" class="font-ui body-sm">本节点，不重跑上游</text>
+    <text x="1190" y="958" class="font-ui body-sm">• 0 源码读，编译</text>
+    <text x="1198" y="976" class="font-ui body-sm">产品可读版 SRS</text>
+
+    <!-- Tier 3b: TestCaseTask[] -->
+    <g filter="url(#cardShadow)">
+      <rect x="1328" y="746" width="136" height="254" rx="10" fill="#FFFFFF" stroke="#818CF8" stroke-width="1.5"/>
+    </g>
+    <text x="1338" y="770" class="font-ui card-title" font-size="13">Tier 3b:</text>
+    <text x="1338" y="788" class="font-ui card-title" font-size="13">TestCaseTask[]</text>
+    <text x="1338" y="806" class="font-mono card-sub">{fid}::testcase::01..K</text>
+    <text x="1338" y="821" class="font-mono card-sub">deps = [reduce]</text>
+    <line x1="1338" y1="831" x2="1454" y2="831" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="1338" y="852" class="font-ui body-sm">• <tspan class="code-hi">TestCasePayload</tspan></text>
+    <text x="1338" y="874" class="font-ui body-sm">• 与 <tspan class="code-hi">AnalyzeTask</tspan></text>
+    <text x="1346" y="892" class="font-ui body-sm">1:1 分片对应</text>
+    <text x="1338" y="916" class="font-ui body-sm">• 绑定 <tspan class="code-hi">reduce_hash</tspan></text>
+    <text x="1346" y="934" class="font-ui body-sm">+ <tspan class="code-hi">analyze_hash</tspan></text>
+    <text x="1338" y="958" class="font-ui body-sm">• <tspan class="code-hi">mode="full"</tspan> 启用</text>
+    <text x="1346" y="976" class="font-ui body-sm">生成端到端用例</text>
+  </g>
+
+  <!-- ==================== COLUMN 5: DUAL CONSUMERS ==================== -->
+  <g id="col-5">
+    <rect x="1520" y="106" width="304" height="926" rx="14" fill="#F2FDF7" stroke="#A7F3D0" stroke-width="1.5"/>
+    <path d="M 1520 120 Q 1520 106 1534 106 L 1810 106 Q 1824 106 1824 120 L 1824 162 L 1520 162 Z" fill="#059669"/>
+    <text x="1536" y="140" class="font-ui lane-title">5. 双消费出口</text>
+
+    <!-- Card 5.1: AuditRunner -->
+    <g filter="url(#cardShadow)">
+      <rect x="1534" y="246" width="276" height="296" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.5"/>
+    </g>
+    <text x="1548" y="272" class="font-ui card-title">AuditRunner 离线体检</text>
+    <rect x="1548" y="284" width="218" height="24" rx="5" fill="#D1FAE5"/>
+    <text x="1657" y="300" text-anchor="middle" class="font-mono pill-text" fill="#047857">hash_mode = "stat" (秒级静态校验)</text>
+    <line x1="1548" y1="318" x2="1796" y2="318" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="1548" y="341" class="font-ui body">• 0-Token 离线体检 (零源码全文读取)</text>
+    <text x="1548" y="366" class="font-ui body">• <tspan class="code-hi">INV-06</tspan> 告警: 检测未标 <tspan class="code-hi">lines</tspan> 且超</text>
+    <text x="1558" y="385" class="font-ui body">预算上限的整文件 Scope</text>
+    <text x="1548" y="410" class="font-ui body">• 统计轻页 K=1 占比与 DAG 拓扑</text>
+    <text x="1548" y="435" class="font-ui body">• 预估全仓基准 / 含重试 Token 区间</text>
+    <text x="1548" y="460" class="font-ui body">• 导出 <tspan class="code-hi">audit_report.json</tspan> 与基线对比</text>
+    <text x="1548" y="485" class="font-ui body">• 支持 <tspan class="code-hi">--fail-on-regression</tspan> 门禁</text>
+
+    <rect x="1548" y="504" width="122" height="24" rx="5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="1609" y="520" text-anchor="middle" class="font-ui pill-text" fill="#047857">离线预演 &amp; 审计</text>
+
+    <!-- Card 5.2: TaskScheduler -->
+    <g filter="url(#cardShadow)">
+      <rect x="1534" y="584" width="276" height="366" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.5"/>
+    </g>
+    <text x="1548" y="610" class="font-ui card-title">TaskScheduler 全局调度</text>
+    <rect x="1548" y="622" width="224" height="24" rx="5" fill="#D1FAE5"/>
+    <text x="1660" y="638" text-anchor="middle" class="font-mono pill-text" fill="#047857">hash_mode = "content" (生产构建)</text>
+    <line x1="1548" y1="656" x2="1796" y2="656" stroke="#E2E8F0" stroke-width="1"/>
+
+    <text x="1548" y="679" class="font-ui body">• 单层全局线程池并发调度 (零嵌套)</text>
+    <text x="1548" y="704" class="font-ui body">• 调度优先级排序:</text>
+    <text x="1558" y="723" class="font-mono body-sm">(feature_remaining, kind_priority,</text>
+    <text x="1558" y="741" class="font-mono body-sm">-est_tokens)</text>
+    <text x="1548" y="766" class="font-ui body">• 命中 <tspan class="code-hi">.cache/tasks/{id}.{hash}.json</tspan></text>
+    <text x="1558" y="785" class="font-ui body">直接 0-Token 缓存跳过 (断点续传)</text>
+    <text x="1548" y="810" class="font-ui body">• 未命中触发 <tspan class="code-hi">TaskContextLoader</tspan></text>
+    <text x="1558" y="829" class="font-ui body">懒加载源码并执行无状态 Executor</text>
+    <text x="1548" y="854" class="font-ui body">• 支持 K=1 内存态热 KV-Cache 透传</text>
+    <text x="1548" y="879" class="font-ui body">• 上游失败自动短路跳过下游任务</text>
+
+    <rect x="1548" y="910" width="136" height="24" rx="5" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+    <text x="1616" y="926" text-anchor="middle" class="font-ui pill-text" fill="#047857">TaskEngine 生产执行</text>
+  </g>
+
+  <!-- ==================== CROSS-COLUMN FLOW ARROWS ==================== -->
+
+  <!-- Col 1 -> Col 2: ManifestV3 -> Channel 1 & Channel 2 -->
+  <path d="M 350 282 L 374 282 L 374 532 L 402 532" fill="none" stroke="#64748B" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+  <line x1="374" y1="282" x2="402" y2="282" stroke="#64748B" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+
+  <!-- Col 1 -> Col 2: CodeGraph -> Channel 1, Channel 2, CallTreeMeta -->
+  <path d="M 350 582 L 384 582 L 384 352 L 402 352" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="384" y1="582" x2="402" y2="582" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <path d="M 384 582 L 384 824 L 402 824" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <!-- Col 2 -> Col 3: CallTreeMeta -> 3D Estimation -->
+  <path d="M 706 884 L 745 884 L 745 278 L 768 278" fill="none" stroke="#0D9488" stroke-width="2" marker-end="url(#arrowTeal)"/>
+
+  <!-- Col 3 -> Col 4: Fallback/Sibling -> Tier 1 AnalyzeTask[] -->
+  <path d="M 1110 938 L 1139 938 L 1139 326 L 1174 326" fill="none" stroke="#D97706" stroke-width="2" marker-end="url(#arrowAmber)"/>
+
+  <!-- Col 4 -> Col 5: FeatureDagPlan -> AuditRunner & TaskScheduler -->
+  <path d="M 1476 584 L 1504 584 L 1504 394 L 1528 394" fill="none" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+  <path d="M 1504 584 L 1504 766 L 1528 766" fill="none" stroke="#4F46E5" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+
+  <!-- Bottom Dashed Bus: BudgetProfile & Fingerprints -> Col 3 (thresholds) & Col 4 (input_hash) -->
+  <path d="M 200 1016 L 200 1064 L 1322 1064 L 1322 1022" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrowBlue)"/>
+  <line x1="942" y1="1064" x2="942" y2="1038" stroke="#2563EB" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrowBlue)"/>
+  <rect x="470" y="1051" width="386" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="663" y="1067" text-anchor="middle" class="font-ui edge-label" fill="#1D4ED8">全局透传: 预算阈值 / 模型上限 / 环境指纹 (_budget_fp · v5.1 · gate v6)</text>
+</svg>
