@@ -97,7 +97,7 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                     by_name.setdefault(os.path.basename(fl), []).append(full)
                     if stem := self._normalize_mapper_stem(os.path.basename(fl), vendor_re):
                         by_stem.setdefault(stem, []).append(full)
-                    if nm := self._NS_RE.search((repo_index.read_text(full) or "")[:1024]):
+                    if nm := self._NS_RE.search((repo_index.read_text(full) or "")[:8192]):
                         fqn = nm.group(1).strip()
                         simple = fqn.split(".")[-1]
                         by_ns.setdefault(fqn.lower(), []).append(full)
@@ -107,7 +107,7 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                 elif any(k in item.rel_path.lower() for k in ("entity", "model", "domain", "po", "bean")) or re.search(
                     r"(?:entity|po|do|model|domain)\.(?:java|kt)$", fl
                 ):
-                    if self._TBL_ANN_RE.search((repo_index.read_text(full) or "")[:1024]):
+                    if self._TBL_ANN_RE.search((repo_index.read_text(full) or "")[:8192]):
                         entity_idx[os.path.splitext(os.path.basename(fl))[0].lower()] = full
             catalog = (by_name, by_ns, by_stem, entity_idx)
             self._catalog_cache[key] = catalog
@@ -135,7 +135,7 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                 if m := re.match(r"^([A-Z][A-Za-z0-9]+?)(?:Controller|AppService|QueryService|TxService|ServiceImpl|Service|Mapper|Dao|Repository)$", fstem):
                     _add_k(m.group(1))
                 if re.search(r"(?:Mapper|Dao|Repository|ServiceImpl|Service)\.(?:java|kt)$", item.file_path, re.I):
-                    for gm in self._GENERIC_ENTITY_RE.finditer(_read_snippet(repo_index, item.file_path, 1, 30)):
+                    for gm in self._GENERIC_ENTITY_RE.finditer(_read_snippet(repo_index, item.file_path, 1, 80)):
                         _add_k(gm.group(1) or gm.group(2) or "")
             if item.code_snippet:
                 for gm in self._GENERIC_ENTITY_RE.finditer(item.code_snippet):
@@ -187,7 +187,73 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                     ))
 
     @staticmethod
-    def _extract_table_schemas(bslice: BackendSlice) -> None:
+    def _strip_xml_tags_preserving_cdata(xml_text: str) -> str:
+        cdata_parts: List[str] = []
+
+        def _stash(m: re.Match[str]) -> str:
+            cdata_parts.append(m.group(1))
+            return f" __CDATA_{len(cdata_parts) - 1}__ "
+
+        no_cdata = re.sub(r"<!\[CDATA\[([\s\S]*?)\]\]>", _stash, xml_text)
+        sql_only = re.sub(r"<[^>]+>", " ", no_cdata)
+        for idx_c, body in enumerate(cdata_parts):
+            sql_only = sql_only.replace(f"__CDATA_{idx_c}__", body)
+        return re.sub(r"\b(?:EXTRACT|TRIM|SUBSTRING)\s*\([^()]*\)", " ", sql_only, flags=re.I)
+
+    @classmethod
+    def _extract_sql_tables(cls, xml_fragment: str) -> List[str]:
+        sql_only = cls._strip_xml_tags_preserving_cdata(xml_fragment)
+        found: List[str] = []
+        for tm in re.finditer(r'\b(?:FROM|JOIN|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_]\w*[`"\']?\.[`"\']?)?([A-Za-z_]\w*)[`"\']?', sql_only, re.I):
+            t = tm.group(1)
+            if t.upper() not in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR") and t.lower() not in {x.lower() for x in found}:
+                found.append(t)
+        return found
+
+    @staticmethod
+    def _extract_top_level_annotation_args(code: str, open_paren_idx: int) -> str:
+        """Return only depth-1 text inside `@Table(...)` / `@TableName(...)`, skipping nested `(...)` and `{...}`."""
+        out: List[str] = []
+        paren_depth = 0
+        brace_depth = 0
+        quote: Optional[str] = None
+        escaped = False
+        for ch in code[open_paren_idx:]:
+            if quote is not None:
+                if paren_depth == 1 and brace_depth == 0:
+                    out.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                if paren_depth == 1 and brace_depth == 0:
+                    out.append(ch)
+                continue
+            if ch == "(":
+                paren_depth += 1
+                continue
+            if ch == ")":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    break
+                continue
+            if ch == "{":
+                brace_depth += 1
+                continue
+            if ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                continue
+            if paren_depth == 1 and brace_depth == 0:
+                out.append(ch)
+        return "".join(out)
+
+    @classmethod
+    def _extract_table_schemas(cls, bslice: BackendSlice) -> None:
         tables: Dict[str, Dict[str, Any]] = {
             tb.table_name.lower(): tb.model_dump() for tb in bslice.table_schemas if tb.table_name
         }
@@ -206,36 +272,56 @@ class JavaOrmSchemaExtractor(ISchemaExtractor):
                 continue
             if item.file_path.endswith(".xml") or item.kind == "sql_mapper":
                 clean = re.sub(r"<!--[\s\S]*?-->", "", code)
-                rm = re.search(r'<resultMap[^>]+type\s*=\s*[\'"]([^\'"]+)[\'"]', clean)
-                ent = rm.group(1).split(".")[-1] if rm else ""
-                sql_only = re.sub(r"<[^>]+>", " ", clean)
-                found: List[str] = []
-                for tm in re.finditer(r'\b(?:FROM|INTO|UPDATE)\s+[`"\']?(?:[A-Za-z_]\w*[`"\']?\.[`"\']?)?([A-Za-z_]\w*)[`"\']?', sql_only, re.I):
-                    t = tm.group(1)
-                    if t.upper() not in ("SELECT", "SET", "WHERE", "VALUES", "DUAL", "ID", "AND", "OR") and t.lower() not in {x.lower() for x in found}:
-                        found.append(t)
-                id_m = re.search(r'<id\b[^>]*column\s*=\s*[\'"]([^\'"]+)[\'"]', clean)
-                pk_col = id_m.group(1) if id_m else ""
-                cols: List[str] = []
-                for gm in re.finditer(r"<(?:id|result)\b([^>]+)>", clean):
-                    cm = re.search(r'\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
-                    pm = re.search(r'\bproperty\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
-                    if cm and pm:
-                        es = f"{cm.group(1)}({pm.group(1)})" if cm.group(1) != pm.group(1) else cm.group(1)
-                        if es not in cols:
-                            cols.append(es)
+                rm_catalog: Dict[str, Tuple[str, str, List[str]]] = {}
+                first_rm: Optional[Tuple[str, str, List[str]]] = None
+                for rm_m in re.finditer(r"<resultMap\b([^>]*)>([\s\S]*?)</resultMap>", clean, re.I):
+                    attrs, body = rm_m.group(1), rm_m.group(2)
+                    id_attr = re.search(r'\bid\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+                    type_attr = re.search(r'\btype\s*=\s*[\'"]([^\'"]+)[\'"]', attrs)
+                    ent_name = type_attr.group(1).split(".")[-1] if type_attr else ""
+                    pk_m = re.search(r'<id\b[^>]*\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', body)
+                    pk_col = pk_m.group(1) if pk_m else ""
+                    rm_cols: List[str] = []
+                    for gm in re.finditer(r"<(?:id|result)\b([^>]+)>", body):
+                        cm = re.search(r'\bcolumn\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
+                        pm = re.search(r'\bproperty\s*=\s*[\'"]([^\'"]+)[\'"]', gm.group(1))
+                        if cm and pm:
+                            es = f"{cm.group(1)}({pm.group(1)})" if cm.group(1) != pm.group(1) else cm.group(1)
+                            if es not in rm_cols:
+                                rm_cols.append(es)
+                    info = (ent_name, pk_col, rm_cols)
+                    if first_rm is None:
+                        first_rm = info
+                    if id_attr:
+                        rm_catalog[id_attr.group(1)] = info
+
+                table_rm_binding: Dict[str, Tuple[str, str, List[str]]] = {}
+                for stmt_m in re.finditer(r"<select\b([^>]*)>([\s\S]*?)</select>", clean, re.I):
+                    rm_ref = re.search(r'\bresultMap\s*=\s*[\'"]([^\'"]+)[\'"]', stmt_m.group(1))
+                    if rm_ref and rm_ref.group(1) in rm_catalog:
+                        stmt_tables = cls._extract_sql_tables(stmt_m.group(2))
+                        if stmt_tables:
+                            table_rm_binding.setdefault(stmt_tables[0].lower(), rm_catalog[rm_ref.group(1)])
+
+                found = cls._extract_sql_tables(clean)
+                if not table_rm_binding and first_rm is not None and found:
+                    table_rm_binding[found[0].lower()] = first_rm
+
                 for t in found[:5]:
-                    tb = _ensure(t, item.file_path, ent)
-                    tb["primary_key"] = tb["primary_key"] or pk_col
-                    for c in cols[:20]:
-                        if c not in tb["key_columns"]:
-                            tb["key_columns"].append(c)
+                    bound = table_rm_binding.get(t.lower())
+                    tb = _ensure(t, item.file_path, bound[0] if bound else "")
+                    if bound:
+                        tb["primary_key"] = tb["primary_key"] or bound[1]
+                        for c in bound[2][:20]:
+                            if c not in tb["key_columns"]:
+                                tb["key_columns"].append(c)
             elif item.file_path.endswith((".java", ".kt")):
-                if am := re.search(r"@(?:Table|TableName)\s*\(([^)]*)\)", code):
-                    args_str = am.group(1)
+                for am in cls._TBL_ANN_RE.finditer(code):
+                    args_str = cls._extract_top_level_annotation_args(code, am.end() - 1)
                     nm = re.search(r'\b(?:name|value)\s*=\s*[\'"]([^\'"]+)[\'"]', args_str) or re.match(r'\s*[\'"]([^\'"]+)[\'"]', args_str)
                     if nm:
                         _ensure(nm.group(1), item.file_path, item.name)
+                        break
         bslice.table_schemas = [TableSchemaEntity.model_validate(v) for v in tables.values()]
 
     def enrich_slice(

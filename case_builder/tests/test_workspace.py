@@ -478,3 +478,168 @@ def test_workspace_hardening_graph_store_repo_index_schema_and_normalizer(tmp_pa
     assert norm.find_best_route_match("/users/{id}", "GET", [{"method": "DELETE", "path": "/users/{id}"}, {"method": "ANY", "path": "/users/{id}"}])["method"] == "ANY"
     assert norm.find_best_route_match("/users", "GET", [{"method": None, "path": "/users"}]) is not None
     assert norm.find_best_route_match("/orders/{id}/{action}", "GET", [{"method": "GET", "path": "/{tenant}/{resource}"}]) is None
+
+
+def test_workspace_round2_hardening_regressions(tmp_path: Path):
+    """Covers all 15 Round-2 interrogation findings across schema_extractor, normalizer, and graph_store."""
+    from case_builder.config import ProjectConfig
+    from case_builder.workspace.models import BackendSlice, CallTreeNode
+    from case_builder.workspace.normalizer import PathNormalizer
+    from case_builder.workspace.repo_index import RepoIndex
+    from case_builder.workspace.schema_extractor import JavaOrmSchemaExtractor
+
+    def _extract(code: str, file_path: str, kind: str = "sql_mapper", name: str = "M"):
+        bs = BackendSlice(
+            route_path="/t",
+            controller_file="Ctrl.java",
+            call_tree=[CallTreeNode(node_id="n1", kind=kind, name=name, file_path=file_path, start_line=1, end_line=20, depth=1, code_snippet=code)],
+        )
+        JavaOrmSchemaExtractor._extract_table_schemas(bs)
+        return bs.table_schemas
+
+    # #1 CDATA SQL preserved (including < and > comparisons inside CDATA)
+    xml_cdata = '<mapper namespace="M"><select id="s"><![CDATA[ SELECT id FROM t_orders WHERE amount < 100 AND qty > 0 ]]></select></mapper>'
+    assert [t.table_name for t in _extract(xml_cdata, "OrderMapper.xml")] == ["t_orders"]
+
+    # #9 Nested parentheses in @Table / @TableName
+    java_idx = '@Table(indexes = {@Index(name = "idx_user_email", columnList = "email")}, name = "t_users")\npublic class User {}'
+    java_uc = '@Table(uniqueConstraints = {@UniqueConstraint(columnNames = {"code"})}, name = "t_roles")\npublic class Role {}'
+    assert [t.table_name for t in _extract(java_idx, "User.java", kind="class", name="User")] == ["t_users"]
+    assert [t.table_name for t in _extract(java_uc, "Role.java", kind="class", name="Role")] == ["t_roles"]
+
+    # #10 Long license header (>1024 bytes) still indexed for Entity and XML namespace
+    cat_root = tmp_path / "cat"
+    (cat_root / "entity").mkdir(parents=True)
+    (cat_root / "mapper").mkdir(parents=True)
+    long_hdr = "/*\n" + (" * Copyright header line 1234567890\n" * 45) + " */\n"
+    (cat_root / "entity" / "OrderEntity.java").write_text(long_hdr + '@Table(name = "t_big")\npublic class OrderEntity {}\n', encoding="utf-8")
+    (cat_root / "mapper" / "OrderMapper.xml").write_text(
+        '<?xml version="1.0"?>\n<!--\n' + ("license line 1234567890\n" * 50) + '-->\n<mapper namespace="com.acme.CustomNs"><select id="s">SELECT * FROM t_late</select></mapper>\n',
+        encoding="utf-8",
+    )
+    ext = JavaOrmSchemaExtractor()
+    _, by_ns, _, entity_idx = ext._ensure_xml_catalog(str(cat_root), RepoIndex(str(cat_root)), ProjectConfig(), ext._DB_VENDOR_RE)
+    assert "orderentity" in entity_idx and "com.acme.customns" in by_ns
+
+    # #11 JOIN tables extracted; #15 EXTRACT(YEAR FROM col) does not create phantom table
+    xml_join_ext = (
+        '<mapper namespace="M"><select id="s">'
+        'SELECT EXTRACT(YEAR FROM created_at), o.id FROM t_orders o LEFT JOIN t_users u ON o.uid=u.id INNER JOIN t_items i ON o.id=i.oid'
+        "</select></mapper>"
+    )
+    assert [t.table_name for t in _extract(xml_join_ext, "JoinMapper.xml")] == ["t_orders", "t_users", "t_items"]
+
+    # #12 Multi-table XML does not cross-pollute resultMap onto unrelated tables
+    xml_multi = (
+        '<mapper namespace="M">'
+        '<resultMap id="OrderMap" type="com.acme.OrderEntity"><id column="order_id" property="orderId"/><result column="total" property="total"/></resultMap>'
+        '<select id="s" resultMap="OrderMap">SELECT order_id FROM t_orders</select>'
+        '<insert id="log">INSERT INTO t_audit_log (msg) VALUES (\'ok\')</insert>'
+        "</mapper>"
+    )
+    multi = {t.table_name: t for t in _extract(xml_multi, "MultiMapper.xml")}
+    assert multi["t_orders"].entity_name == "OrderEntity" and multi["t_orders"].primary_key == "order_id"
+    assert multi["t_audit_log"].entity_name == "" and multi["t_audit_log"].primary_key == "" and multi["t_audit_log"].key_columns == []
+
+    # #7 Exact HTTP method beats ANY/ALL even when prefix stripping is required; #8 {param}+generic overlap rejected; #14 case-insensitive prefix stripping
+    norm = PathNormalizer(global_prefixes=["/api"])
+    assert norm.find_best_route_match("/orders", "POST", [{"method": "ANY", "path": "/api/orders"}, {"method": "POST", "path": "/api/orders"}])["method"] == "POST"
+    assert norm.find_best_route_match("/orders", "POST", [{"method": "ANY", "path": "/orders"}, {"method": "POST", "path": "/api/orders"}])["method"] == "POST"
+    assert norm.find_best_route_match("/orders/{id}/list", "GET", [{"method": "GET", "path": "/{id}/list"}]) is None
+    assert "/orders" in norm.generate_candidate_paths("/API/orders")
+
+    # #13 Proxy regex discovers ^/prod-api, nested rewrite {}, and 3-segment prefixes
+    proxy_root = tmp_path / "proxy"
+    proxy_root.mkdir()
+    (proxy_root / "vite.config.ts").write_text(
+        "export default { server: { proxy: {\n"
+        "  '^/prod-api': { target: 'http://localhost:8080' },\n"
+        "  '/nested': { rewrite: (p) => { return p.replace(/^\\/nested/, ''); }, target: 'http://localhost:8080' },\n"
+        "  '/v1/tenant/api': { target: 'http://localhost:8080' },\n"
+        "} } }",
+        encoding="utf-8",
+    )
+    discovered = set(PathNormalizer.from_project(str(proxy_root)).prefixes)
+    assert {"/prod-api", "/nested", "/v1/tenant/api"} <= discovered
+
+    # #2, #3, #4, #5, #6 GraphStore regressions
+    # #6 matches_ignore_patterns exact glob & segment semantics
+    assert GraphStore.matches_ignore_patterns("src/nested/app.ts", ("/*.ts",)) is False
+    assert GraphStore.matches_ignore_patterns("app.ts", ("/*.ts",)) is True
+    assert GraphStore.matches_ignore_patterns("src/case_builder/a.py", ("/build",)) is False
+    assert GraphStore.matches_ignore_patterns("build/out.py", ("/build",)) is True
+    assert GraphStore.matches_ignore_patterns("src/contest/a.py", ("test",)) is False
+    assert GraphStore.matches_ignore_patterns("src/test/a.py", ("test",)) is True
+    assert GraphStore.matches_ignore_patterns("src/gen/a.ts", ("src/**/gen/*.ts",)) is True
+    assert GraphStore.matches_ignore_patterns("src/x/y/gen/a.ts", ("src/**/gen/*.ts",)) is True
+
+    # #2 (file_path=None + whitespace), #3 (enclosing basename isolation), #4 (mixed-case language), #5 (SQL LIMIT starvation)
+    gs_root = tmp_path / "gs"
+    db_dir = gs_root / ".codegraph"
+    db_dir.mkdir(parents=True)
+    conn = sqlite3.connect(str(db_dir / "codegraph.db"))
+    conn.executescript(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT, start_line INT, end_line INT);"
+        "CREATE TABLE edges (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, target TEXT, kind TEXT, metadata TEXT);"
+        "CREATE VIRTUAL TABLE nodes_fts USING fts5(id UNINDEXED, name, qualified_name, file_path);"
+    )
+    nodes = [
+        ("n_a", "function", "foo", "a.foo", "src/a/index.ts", "typescript", 1, 10),
+        ("n_b", "function", "bar", "b.bar", "src/b/index.ts", "typescript", 40, 80),
+        ("r_nullfp", "route", "GET /nullfp", "GET /nullfp", None, "Java", 1, 1),
+        ("r_spaces", "route", "POST  /api/orders", "POST  /api/orders", "src/OrderCtrl.java", "Java", 1, 1),
+        ("r_tab", "route", "POST\t/api/tab", "POST\t/api/tab", "src/TabCtrl.java", "Java", 1, 1),
+        ("m_ctrl", "method", "create", "OrderCtrl.create", "src/OrderCtrl.java", "Java", 2, 20),
+        ("m_svc", "method", "save", "OrderSvc.save", "src/OrderSvc.java", "Java", 5, 30),
+        ("i_svc", "interface", "OrderSvc", "OrderSvc", "src/OrderSvc.java", "Java", 1, 4),
+        ("c_impl", "class", "OrderSvcImpl", "OrderSvcImpl", "src/OrderSvcImpl.java", "Java", 1, 40),
+        ("r_lim", "route", "GET /items", "GET /items", "src/Ctrl.ts", "typescript", 1, 1),
+        ("m_lim0", "function", "handler", "Ctrl.handler", "src/Ctrl.ts", "typescript", 2, 20),
+        ("t_lim1", "function", "mockA", "mockA", "__tests__/a.ts", "typescript", 1, 20),
+        ("t_lim2", "function", "mockB", "mockB", "__tests__/b.ts", "typescript", 1, 20),
+        ("m_real", "function", "realSvc", "realSvc", "src/svc.ts", "typescript", 1, 20),
+        ("real_srch", "function", "createOrder", "orders.createOrder", "src/orders/service.ts", "typescript", 1, 20),
+    ] + [
+        (f"ign_impl_{k}", "class", f"M{k}", f"M{k}", f"node_modules/p/M{k}.java", "Java", 1, 10) for k in range(8)
+    ] + [
+        (f"ign_srch_{k}", "function", "createOrder", "createOrder", f"node_modules/a{k}/f.ts", "typescript", 1, 10) for k in range(50)
+    ]
+    edges = [
+        ("r_spaces", "m_ctrl", "references", None),
+        ("m_ctrl", "m_svc", "calls", None),
+        ("c_impl", "i_svc", "implements", None),
+        ("r_lim", "m_lim0", "references", None),
+        ("m_lim0", "t_lim1", "calls", None),
+        ("m_lim0", "t_lim2", "calls", None),
+        ("m_lim0", "m_real", "calls", None),
+    ] + [(f"ign_impl_{k}", "i_svc", "implements", None) for k in range(8)]
+    conn.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?)", nodes)
+    conn.executemany("INSERT INTO edges (source, target, kind, metadata) VALUES (?,?,?,?)", edges)
+    conn.executemany("INSERT INTO nodes_fts VALUES (?,?,?,?)", [(n[0], n[2] or "", n[3] or "", n[4] or "") for n in nodes])
+    conn.commit()
+    conn.close()
+
+    cfg = ProjectConfig.model_validate({"backend_slicing": {"max_slice_nodes": 2}})
+    gs = GraphStore(str(gs_root), auto_index=False, project_config=cfg, schema_extractors=[])
+
+    # #3 find_enclosing_node does not leak across directories with same basename
+    assert gs.find_enclosing_node("src/a/index.ts", 50) is None
+    assert gs.find_enclosing_node("src/a/index.ts", 5) == (1, 10)
+
+    # #2 routes normalize file_path=None -> "", trim spaces, handle tabs, and slice_by_route does not crash
+    routes_by_id = {r["id"]: r for r in gs.get_all_routes()}
+    assert routes_by_id["r_nullfp"]["file_path"] == ""
+    assert gs.slice_by_route(routes_by_id["r_nullfp"]).controller_file == ""
+    assert routes_by_id["r_spaces"]["method"] == "POST" and routes_by_id["r_spaces"]["path"] == "/api/orders"
+    assert routes_by_id["r_tab"]["method"] == "POST" and routes_by_id["r_tab"]["path"] == "/api/tab"
+
+    # #4 mixed-case "Java" language traversed in call_tree & explore_node_graph
+    assert [n.node_id for n in gs.query_call_tree_meta("r_spaces", target_kind="route").nodes] == ["m_ctrl", "m_svc", "c_impl"]
+    explored = gs.explore_node_graph({"id": "m_ctrl", "kind": "method", "file_path": "src/OrderCtrl.java", "language": "Java"})
+    assert [x["id"] for x in explored["outgoing"]] == ["m_svc"]
+    assert [x["id"] for x in explored["implementations"]] == ["c_impl"]
+
+    # #5 SQL LIMIT does not starve real nodes behind ignored/test paths
+    assert [n.node_id for n in gs.query_call_tree_meta("r_lim", target_kind="route", lang="typescript").nodes] == ["m_lim0", "m_real"]
+    srch_hits, used_fts = gs.search_nodes("createOrder", limit=5)
+    assert used_fts is True and [h["id"] for h in srch_hits] == ["real_srch"]

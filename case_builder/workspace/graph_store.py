@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-import fnmatch
+import functools
 import json
 import logging
 import os
@@ -124,8 +124,8 @@ class GraphStore:
     def _sql_clauses(self, allowed_langs: Optional[Tuple[str, ...]], alias: str = "n") -> Tuple[str, Tuple[str, ...], str, Tuple[str, ...]]:
         lc, lp = "", ()
         if allowed_langs:
-            lc = f"AND {alias}.language IN ({','.join(['?'] * len(allowed_langs))})"
-            lp = tuple(allowed_langs)
+            lc = f"AND LOWER(COALESCE({alias}.language, '')) IN ({','.join(['?'] * len(allowed_langs))})"
+            lp = tuple(l.lower() for l in allowed_langs)
         nc, np = "", ()
         if self._cte_noise_methods:
             nc = f"AND {alias}.name NOT IN ({','.join(['?'] * len(self._cte_noise_methods))})"
@@ -167,12 +167,12 @@ class GraphStore:
                 if conn is not None:
                     row = conn.execute(
                         "SELECT start_line, end_line FROM nodes "
-                        "WHERE (file_path = ? OR LOWER(file_path) LIKE ?) "
+                        "WHERE REPLACE(LOWER(COALESCE(file_path, '')), '\\', '/') = ? "
                         "AND kind IN ('method', 'function', 'component', 'class', 'struct', 'interface') "
                         "AND start_line IS NOT NULL AND end_line IS NOT NULL "
                         "AND start_line <= ? AND end_line >= ? "
-                        "ORDER BY CASE WHEN file_path = ? THEN 0 ELSE 1 END ASC, (end_line - start_line) ASC LIMIT 1",
-                        (norm, f"%/{os.path.basename(norm).lower()}", int(line_no), int(line_no), norm),
+                        "ORDER BY (end_line - start_line) ASC LIMIT 1",
+                        (norm.lower(), int(line_no), int(line_no)),
                     ).fetchone()
                     if row and row[0] and row[1] and int(row[1]) >= int(row[0]):
                         span = (int(row[0]), int(row[1]))
@@ -505,6 +505,44 @@ class GraphStore:
             return ("typescript", "javascript")
         return language_family(lang)
 
+    @staticmethod
+    @functools.lru_cache(maxsize=256)
+    def _compile_glob_pattern(pat: str) -> Optional[re.Pattern[str]]:
+        anchored, clean = pat.startswith("/"), pat.lstrip("/")
+        if not clean:
+            return None
+        parts_rx: List[str] = []
+        i, n = 0, len(clean)
+        while i < n:
+            if clean[i : i + 3] == "**/":
+                parts_rx.append("(?:.+/)?")
+                i += 3
+            elif clean[i : i + 2] == "**":
+                parts_rx.append(".*")
+                i += 2
+            elif clean[i] == "*":
+                parts_rx.append("[^/]*")
+                i += 1
+            elif clean[i] == "?":
+                parts_rx.append("[^/]")
+                i += 1
+            elif clean[i] == "[":
+                j = clean.find("]", i + 1)
+                if j == -1:
+                    parts_rx.append(r"\[")
+                    i += 1
+                else:
+                    body = clean[i + 1 : j]
+                    if body.startswith("!"):
+                        body = "^" + body[1:]
+                    parts_rx.append(f"[{body}]")
+                    i = j + 1
+            else:
+                parts_rx.append(re.escape(clean[i]))
+                i += 1
+        rx = "".join(parts_rx)
+        return re.compile(rf"^{rx}$" if anchored else rf"(?:^|/){rx}$")
+
     @classmethod
     def matches_ignore_patterns(cls, file_path: str, patterns: Tuple[str, ...] = ()) -> bool:
         if not file_path:
@@ -515,22 +553,27 @@ class GraphStore:
         parts = [p for p in norm.split("/") if p]
         if any(seg in DEFAULT_IGNORE_DIRS for seg in parts):
             return True
-        base = parts[-1] if parts else norm
         for raw_pat in patterns:
             pat = (raw_pat or "").strip().replace("\\", "/").lower()
             if not pat:
                 continue
             if any(ch in pat for ch in ("*", "?", "[")):
-                anchored, clean = pat.startswith("/"), pat.lstrip("/")
-                cands = [clean, clean[3:]] if clean.startswith("**/") else [clean]
-                if any(
-                    fnmatch.fnmatch(norm, cp) or fnmatch.fnmatch(f"/{norm}", f"/{cp}")
-                    or (not anchored and fnmatch.fnmatch(norm, f"*/{cp}")) or ("/" not in cp and fnmatch.fnmatch(base, cp))
-                    for cp in cands
-                ):
+                rx = cls._compile_glob_pattern(pat)
+                if rx is not None and rx.search(norm):
                     return True
-            elif pat.strip("/") and pat.strip("/") in norm:
-                return True
+            else:
+                anchored = pat.startswith("/")
+                clean = pat.strip("/")
+                if not clean:
+                    continue
+                if anchored:
+                    if norm == clean or norm.startswith(clean + "/"):
+                        return True
+                elif "/" in clean:
+                    if norm == clean or norm.startswith(clean + "/") or f"/{clean}/" in f"/{norm}/" or norm.endswith("/" + clean):
+                        return True
+                elif clean in parts:
+                    return True
         return False
 
     def is_ignored_path(self, file_path: str, extra_patterns: Tuple[str, ...] = ()) -> bool:
@@ -585,15 +628,22 @@ class GraphStore:
 
             if ident_tokens and self._has_fts_index(db_conn):
                 fts_expr = " OR ".join(f'"{t}"*' for t in ident_tokens)
+                fts_budget = max(40, limit * 8)
                 try:
                     c.execute(
                         "SELECT n.id, n.kind, n.name, COALESCE(n.qualified_name, n.name), n.file_path, n.start_line, n.end_line, n.language, bm25(nodes_fts) "
-                        "FROM nodes_fts JOIN nodes n ON n.id = nodes_fts.id WHERE nodes_fts MATCH ? ORDER BY 9 ASC LIMIT ?",
-                        (fts_expr, max(40, limit * 8)),
+                        "FROM nodes_fts JOIN nodes n ON n.id = nodes_fts.id WHERE nodes_fts MATCH ? ORDER BY 9 ASC",
+                        (fts_expr,),
                     )
                     used_fts5 = True
-                    for nid, kind, name, qname, fpath, sline, eline, lang, bm25 in c.fetchall():
+                    kept_fts = 0
+                    for nid, kind, name, qname, fpath, sline, eline, lang, bm25 in c:
+                        before = len(candidates)
                         _upsert(nid, kind, name, qname, fpath, sline, eline, lang, float(bm25 or 0.0))
+                        if len(candidates) > before:
+                            kept_fts += 1
+                            if kept_fts >= fts_budget:
+                                break
                 except sqlite3.OperationalError:
                     used_fts5 = False
 
@@ -602,11 +652,17 @@ class GraphStore:
                     lt = f"%{tok.lower()}%"
                     c.execute(
                         "SELECT id, kind, name, COALESCE(qualified_name, name), file_path, start_line, end_line, language "
-                        "FROM nodes WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(qualified_name, '')) LIKE ? OR LOWER(file_path) LIKE ? LIMIT 30",
+                        "FROM nodes WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(qualified_name, '')) LIKE ? OR LOWER(file_path) LIKE ?",
                         (lt, lt, lt),
                     )
-                    for row in c.fetchall():
+                    kept_like = 0
+                    for row in c:
+                        before = len(candidates)
                         _upsert(*row)
+                        if len(candidates) > before:
+                            kept_like += 1
+                            if kept_like >= 30:
+                                break
 
             if not candidates:
                 return [], used_fts5
@@ -651,11 +707,11 @@ class GraphStore:
                 WHERE e.kind IN ('calls', 'references', 'implements') AND ht.depth < ? {lc} {nc} {node_filter}
             )
             SELECT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, n.language, MIN(ht.depth), MIN(ht.edge_kind)
-            FROM hop_tree ht JOIN nodes n ON ht.node_id = n.id WHERE n.id != ? GROUP BY n.id ORDER BY 8 ASC, n.file_path ASC, n.start_line ASC, n.id ASC LIMIT ?
+            FROM hop_tree ht JOIN nodes n ON ht.node_id = n.id WHERE n.id != ? GROUP BY n.id ORDER BY 8 ASC, n.file_path ASC, n.start_line ASC, n.id ASC
             """
-            c.execute(out_q, (nid,) + lp + np + (max(1, int(max_depth)),) + lp + np + (nid, max_outgoing * 3))
+            c.execute(out_q, (nid,) + lp + np + (max(1, int(max_depth)),) + lp + np + (nid,))
             outgoing, seen_out = [], set()
-            for r in c.fetchall():
+            for r in c:
                 if r[0] not in seen_out and not self.is_ignored_path(r[3], extra_patterns=extra_ignore_patterns):
                     seen_out.add(r[0])
                     outgoing.append({"id": r[0], "kind": r[1], "name": r[2], "file_path": r[3], "start_line": int(r[4] or 1), "end_line": int(r[5] or r[4] or 1), "language": (r[6] or "").lower(), "depth": int(r[7] or 1), "edge_kind": r[8] or "calls"})
@@ -677,24 +733,26 @@ class GraphStore:
                 iids = sorted(iface_ids)
                 c.execute(
                     f"SELECT DISTINCT impl.id, impl.kind, impl.name, impl.file_path, impl.start_line, impl.end_line, impl.language "
-                    f"FROM edges e JOIN nodes impl ON e.source = impl.id WHERE e.target IN ({','.join(['?'] * len(iids))}) AND e.kind = 'implements' AND impl.id != ? {lc.replace('n.', 'impl.')} ORDER BY impl.file_path ASC, impl.start_line ASC LIMIT 6",
+                    f"FROM edges e JOIN nodes impl ON e.source = impl.id WHERE e.target IN ({','.join(['?'] * len(iids))}) AND e.kind = 'implements' AND impl.id != ? {lc.replace('n.', 'impl.')} ORDER BY impl.file_path ASC, impl.start_line ASC",
                     tuple(iids) + (nid,) + lp,
                 )
                 seen_im = set()
-                for r in c.fetchall():
+                for r in c:
                     if r[0] not in seen_im and not self.is_ignored_path(r[3], extra_patterns=extra_ignore_patterns):
                         seen_im.add(r[0])
                         implementations.append({"id": r[0], "kind": r[1], "name": r[2], "file_path": r[3], "start_line": int(r[4] or 1), "end_line": int(r[5] or r[4] or 1), "language": (r[6] or "").lower()})
+                        if len(implementations) >= 6:
+                            break
 
             incoming = []
             if max_incoming > 0:
                 c.execute(
                     f"SELECT DISTINCT src.id, src.kind, src.name, src.file_path, src.start_line, src.end_line, src.language, e.kind "
-                    f"FROM edges e JOIN nodes src ON e.source = src.id WHERE e.target = ? AND e.kind IN ('calls', 'references') AND src.id != ? {lc.replace('n.', 'src.')} {nc.replace('n.', 'src.')} ORDER BY src.file_path ASC, src.start_line ASC LIMIT ?",
-                    (nid, nid) + lp + np + (max_incoming * 3,),
+                    f"FROM edges e JOIN nodes src ON e.source = src.id WHERE e.target = ? AND e.kind IN ('calls', 'references') AND src.id != ? {lc.replace('n.', 'src.')} {nc.replace('n.', 'src.')} ORDER BY src.file_path ASC, src.start_line ASC",
+                    (nid, nid) + lp + np,
                 )
                 seen_in = set()
-                for r in c.fetchall():
+                for r in c:
                     if r[0] not in seen_in and not self.is_ignored_path(r[3], extra_patterns=extra_ignore_patterns):
                         seen_in.add(r[0])
                         incoming.append({"id": r[0], "kind": r[1], "name": r[2], "file_path": r[3], "start_line": int(r[4] or 1), "end_line": int(r[5] or r[4] or 1), "language": (r[6] or "").lower(), "edge_kind": r[7] or "calls"})
@@ -726,10 +784,10 @@ class GraphStore:
                     raw_name = (name or "").strip()
                     if not raw_name:
                         continue
-                    parts = raw_name.split(" ", 1)
+                    parts = raw_name.split(None, 1)
                     routes.append({
                         "id": nid, "name": raw_name, "method": parts[0] if len(parts) > 1 else "GET",
-                        "path": parts[1] if len(parts) > 1 else parts[0], "file_path": fpath, "start_line": int(sline or 0), "language": lang,
+                        "path": parts[1].strip() if len(parts) > 1 else parts[0], "file_path": fpath or "", "start_line": int(sline or 0), "language": lang,
                     })
             self._routes_cache = routes
         except Exception as e:
@@ -752,7 +810,7 @@ class GraphStore:
             WHERE e.kind IN ('calls', 'references') AND ct.depth < ? {lc} {nc} {node_filter}
         )
         SELECT DISTINCT n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line, MIN(ct.depth)
-        FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.file_path ASC, n.start_line ASC, n.id ASC LIMIT ?;
+        FROM call_tree ct JOIN nodes n ON ct.node_id = n.id GROUP BY n.id ORDER BY 7 ASC, n.file_path ASC, n.start_line ASC, n.id ASC;
         """
         meta_nodes: List[NodeSpanMeta] = []
         with self._use_conn() as conn:
@@ -760,11 +818,13 @@ class GraphStore:
                 return meta_nodes
             c = conn.cursor()
             seen_ids: Set[str] = set()
-            for nid, kind, name, fpath, sline, eline, depth in c.execute(query, (seed_id, max_depth) + lp + np + (self._max_slice_nodes,)).fetchall():
+            for nid, kind, name, fpath, sline, eline, depth in c.execute(query, (seed_id, max_depth) + lp + np):
                 if self._is_excluded_slice_node(nid, fpath, seen_ids):
                     continue
                 seen_ids.add(nid)
                 meta_nodes.append(NodeSpanMeta(str(nid), str(kind or ""), str(name or ""), str(fpath or ""), int(sline or 0), int(eline or 0), int(depth or 0)))
+                if len(meta_nodes) >= self._max_slice_nodes:
+                    break
 
             iface_ids = {item.node_id for item in meta_nodes if item.kind == "interface"}
             mfiles = sorted({item.file_path for item in meta_nodes if item.kind == "method" and item.file_path})
@@ -790,16 +850,20 @@ class GraphStore:
                     src_cond = f"src.file_path IN ({','.join(['?'] * len(impl_files))})" + (f" AND src.name IN ({','.join(['?'] * len(called))})" if called else "")
                     src_params = tuple(impl_files) + (tuple(called) if called else ())
                     tgt_filter = self._build_node_filter_sql("tgt")
+                    added_impl_calls = 0
                     for nid, kind, name, fpath, sline, eline in c.execute(
                         f"SELECT DISTINCT tgt.id, tgt.kind, tgt.name, tgt.file_path, tgt.start_line, tgt.end_line "
                         f"FROM nodes src JOIN edges e ON e.source = src.id JOIN nodes tgt ON e.target = tgt.id "
                         f"WHERE {src_cond} AND e.kind IN ('calls', 'references') {lc.replace('n.', 'tgt.')} {nc.replace('n.', 'tgt.')} {tgt_filter} "
-                        f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC LIMIT 15",
+                        f"ORDER BY tgt.file_path ASC, tgt.start_line ASC, tgt.id ASC",
                         src_params + lp + np,
-                    ).fetchall():
+                    ):
                         if not self._is_excluded_slice_node(nid, fpath, seen_ids):
                             seen_ids.add(nid)
                             meta_nodes.append(NodeSpanMeta(str(nid), str(kind or ""), str(name or ""), str(fpath or ""), int(sline or 0), int(eline or 0), 3))
+                            added_impl_calls += 1
+                            if added_impl_calls >= 15:
+                                break
         return meta_nodes
 
     def query_call_tree_meta(
@@ -875,8 +939,8 @@ class GraphStore:
             if (rid, max_depth) in self._route_slice_cache:
                 return self._route_slice_cache[(rid, max_depth)].model_copy(deep=True)
         bslice = BackendSlice(
-            matched=True, route_id=rid, route_name=route_dict.get("name", ""), route_method=route_dict.get("method", "GET"),
-            route_path=route_dict.get("path", ""), controller_file=route_dict.get("file_path", ""), controller_line=int(route_dict.get("start_line") or 0),
+            matched=True, route_id=rid, route_name=route_dict.get("name") or "", route_method=route_dict.get("method") or "GET",
+            route_path=route_dict.get("path") or "", controller_file=route_dict.get("file_path") or "", controller_line=int(route_dict.get("start_line") or 0),
         )
         self._populate_slice_from_cte(bslice, seed_sql="SELECT target, 0 FROM edges WHERE source = ? AND kind = 'references'", seed_id=rid, lang=(route_dict.get("language") or "").lower(), max_depth=max_depth)
         if not bslice.notes.startswith("切片过程发生异常"):
@@ -895,7 +959,7 @@ class GraphStore:
         note = f"CodeGraph 跨层边直连 ({syn}, 注册点: {reg})" if reg else f"CodeGraph 跨层边直连 ({syn})"
         bslice = BackendSlice(
             matched=True, route_id=tid, route_name=f"{method} {path}".strip(), route_method=method, route_path=path,
-            controller_file=target_dict.get("target_file", ""), controller_line=int(target_dict.get("target_start_line") or 0), notes=note,
+            controller_file=target_dict.get("target_file") or "", controller_line=int(target_dict.get("target_start_line") or 0), notes=note,
         )
         self._populate_slice_from_cte(bslice, seed_sql="SELECT ?, 0", seed_id=tid, lang=(target_dict.get("target_language") or "").lower(), max_depth=max_depth)
         if not bslice.notes.startswith("切片过程发生异常"):

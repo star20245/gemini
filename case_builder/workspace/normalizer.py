@@ -82,7 +82,7 @@ class PathNormalizer:
                 if txt is None:
                     with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
                         txt = f.read(24576)
-                for m in re.finditer(r"['\"](/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)['\"]\s*:\s*\{[^}]{0,240}?target\s*:", txt[:24576], re.S):
+                for m in re.finditer(r"['\"]\^?((?:/[A-Za-z0-9_-]+)+)['\"]\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?target\s*:", txt[:24576], re.S):
                     _add(pfx_set, m.group(1))
 
         norm.prefixes = sorted(pfx_set, key=len, reverse=True)
@@ -128,10 +128,12 @@ class PathNormalizer:
         while changed:
             changed = False
             for p in all_prefixes:
+                pl = p.lower()
                 for base in list(cands):
-                    if base.startswith(p + "/"):
+                    bl = base.lower()
+                    if bl.startswith(pl + "/"):
                         nxt = "/" + base[len(p):].lstrip("/")
-                    elif base == p:
+                    elif bl == pl:
                         nxt = "/"
                     else:
                         continue
@@ -188,6 +190,9 @@ class PathNormalizer:
         for r, rm, rc in norm_routes:
             if rm == http_method and rc.lower() in cand_lower:
                 return r
+        for r, rm, _ in norm_routes:
+            if rm == http_method and self.routes_match(raw_path, r["path"], method_a=http_method, method_b=rm):
+                return r
         for r, rm, rc in norm_routes:
             if self.methods_compatible(rm, http_method) and rc.lower() in cand_lower:
                 return r
@@ -200,6 +205,10 @@ class PathNormalizer:
 
         def _safe_overlap(ov: List[str], fc: List[str], fr: List[str]) -> bool:
             if len(ov) < 2 or all(seg == "{param}" for seg in ov):
+                return False
+            if (len(fc) > len(ov) or len(fr) > len(ov)) and not any(
+                seg != "{param}" and seg not in self.GENERIC_TAIL_SEGMENTS for seg in ov
+            ):
                 return False
             return not (len(ov) == 2 and (len(fc) > 2 or len(fr) > 2) and ov[0] in self.GENERIC_TAIL_SEGMENTS)
 
